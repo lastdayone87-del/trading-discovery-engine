@@ -9,8 +9,10 @@ FROM mcr.microsoft.com/playwright:v1.62.1-noble
 # within observed CPU/RAM headroom without touching the browser-lease,
 # retry policy, or queue ordering. Takes effect on next deploy only.
 # Search worker concurrency: SEARCH_WORKER_CONCURRENCY scales the
-# SEARCH_YOUTUBE pool in startSearchWorkers. The production safety baseline
-# is 2 (discovery remains paused; do not let search outrun admission).
+# SEARCH_YOUTUBE pool in startSearchWorkers. The code-owned production
+# baseline is 4. Admission and quota reservations still bound downstream
+# work; do not raise this without rechecking DB pool headroom
+# (DATABASE_POOL_MAX default in server/dbCore.ts).
 # Takes effect on next deploy only. An explicit runtime value still overrides
 # this baked default.
 # Phase 2 Option C: persist the append-only acquisition lane baseline so
@@ -38,7 +40,7 @@ ENV NODE_ENV=production \
     RENDERED_ADMISSION_EMERGENCY_PER_HOUR=72 \
     RENDERED_ADMISSION_DISCOVERY_FLOOR_PCT=35 \
     RENDERED_FALLBACK_MAX_WAIT_MS=90000 \
-    SEARCH_WORKER_CONCURRENCY=2 \
+    SEARCH_WORKER_CONCURRENCY=4 \
     CRAWLEE_MEMORY_MBYTES=3072 \
     NODE_OPTIONS=--max-old-space-size=3072
 
