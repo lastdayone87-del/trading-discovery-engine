@@ -8,11 +8,11 @@ import {
 import { admissionEvidenceTimeoutMs, fetchAdmissionEvidence, setAdmissionEvidenceLoaderForTests } from './channelAdmission/evidence';
 
 test('database pool sizing is explicit and bounded', () => {
-  assert.equal(databasePoolMax({} as NodeJS.ProcessEnv), 25);
+  assert.equal(databasePoolMax({} as NodeJS.ProcessEnv), 30);
   assert.equal(databasePoolMax({ DATABASE_POOL_MAX: '30' } as NodeJS.ProcessEnv), 30);
   assert.equal(databasePoolMax({ DATABASE_POOL_MAX: '500' } as NodeJS.ProcessEnv), 50);
-  assert.equal(databasePoolMax({ DATABASE_POOL_MAX: 'junk' } as NodeJS.ProcessEnv), 25);
-  assert.equal(databasePoolMax({ DATABASE_POOL_MAX: '0' } as NodeJS.ProcessEnv), 25);
+  assert.equal(databasePoolMax({ DATABASE_POOL_MAX: 'junk' } as NodeJS.ProcessEnv), 30);
+  assert.equal(databasePoolMax({ DATABASE_POOL_MAX: '0' } as NodeJS.ProcessEnv), 30);
 });
 
 test('idle transactions are bounded without killing normal work', () => {

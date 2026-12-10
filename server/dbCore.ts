@@ -154,8 +154,8 @@ function postgresSslOptions(): false | { rejectUnauthorized: false } | undefined
  * delays heartbeats and makes healthy jobs look stale, so size explicitly.
  */
 export function databasePoolMax(env: NodeJS.ProcessEnv = process.env): number {
-  const parsed = Number(env.DATABASE_POOL_MAX || '25');
-  return Number.isFinite(parsed) && parsed >= 1 ? Math.min(50, Math.floor(parsed)) : 25;
+  const parsed = Number(env.DATABASE_POOL_MAX || '30');
+  return Number.isFinite(parsed) && parsed >= 1 ? Math.min(50, Math.floor(parsed)) : 30;
 }
 
 /** Abort a transaction that was left idle by a caller bug. */

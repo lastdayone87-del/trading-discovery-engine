@@ -20,6 +20,9 @@ dated 2026-07-29 and must keep its original values.
 
 Basis: the code-owned production baseline sets
 `SEARCH_WORKER_CONCURRENCY=4` for the autonomous `SEARCH_YOUTUBE` pool.
+Admission and quota reservations still bound downstream work. The default
+DB pool (`DATABASE_POOL_MAX`, code fallback `30` in `server/dbCore.ts`) keeps
+headroom over the estimated 27 concurrent worker loops at this baseline.
 Depth `30` matches the standing production database value (verified read-only).
 The value is also enforced by `config/production.json` and `npm run config:verify`.
 

@@ -10,7 +10,9 @@ FROM mcr.microsoft.com/playwright:v1.62.1-noble
 # retry policy, or queue ordering. Takes effect on next deploy only.
 # Search worker concurrency: SEARCH_WORKER_CONCURRENCY scales the
 # SEARCH_YOUTUBE pool in startSearchWorkers. The code-owned production
-# baseline is 4.
+# baseline is 4. Admission and quota reservations still bound downstream
+# work; do not raise this without rechecking DB pool headroom
+# (DATABASE_POOL_MAX default in server/dbCore.ts).
 # Takes effect on next deploy only. An explicit runtime value still overrides
 # this baked default.
 # Phase 2 Option C: persist the append-only acquisition lane baseline so
