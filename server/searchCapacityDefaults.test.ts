@@ -10,13 +10,13 @@ import {
   resolveDiscoveryTargetQueueDepth,
 } from './autonomousDiscovery';
 
-test('search worker code default is 2 (production safety baseline)', () => {
-  assert.equal(SEARCH_WORKER_CONCURRENCY_DEFAULT, 2);
+test('search worker code default is 4 (code-owned production baseline)', () => {
+  assert.equal(SEARCH_WORKER_CONCURRENCY_DEFAULT, 4);
 });
 
-test('unset SEARCH_WORKER_CONCURRENCY resolves to 2', () => {
-  assert.equal(resolveSearchWorkerCount({}), 2);
-  assert.equal(resolveSearchWorkerCount({ SEARCH_WORKER_CONCURRENCY: '' }), 2);
+test('unset SEARCH_WORKER_CONCURRENCY resolves to 4', () => {
+  assert.equal(resolveSearchWorkerCount({}), 4);
+  assert.equal(resolveSearchWorkerCount({ SEARCH_WORKER_CONCURRENCY: '' }), 4);
 });
 
 test('explicit SEARCH_WORKER_CONCURRENCY values keep prior validation', () => {
@@ -27,7 +27,7 @@ test('explicit SEARCH_WORKER_CONCURRENCY values keep prior validation', () => {
   // Math.max(1, …) still guards explicitly supplied values.
   assert.equal(resolveSearchWorkerCount({ SEARCH_WORKER_CONCURRENCY: '0' }), 1);
   // Non-numeric input falls back to the production default instead of NaN.
-  assert.equal(resolveSearchWorkerCount({ SEARCH_WORKER_CONCURRENCY: 'abc' }), 2);
+  assert.equal(resolveSearchWorkerCount({ SEARCH_WORKER_CONCURRENCY: 'abc' }), 4);
 });
 
 test('startSearchWorkers consumes the resolver (not a hardcoded 1)', () => {
@@ -64,7 +64,7 @@ test('getDiscoveryConfig resolves depth through the precedence helper', () => {
 test('Dockerfile, application, and .env.example defaults agree', () => {
   const dockerfile = readFileSync(new URL('../Dockerfile', import.meta.url), 'utf8');
   const example = readFileSync(new URL('../.env.example', import.meta.url), 'utf8');
-  const baked = dockerfile.match(/^\s*SEARCH_WORKER_CONCURRENCY=(\d+)\s*$/m);
+  const baked = dockerfile.match(/^\s*SEARCH_WORKER_CONCURRENCY=(\d+)\s*\\?\s*$/m);
   assert.ok(baked, 'Dockerfile must bake SEARCH_WORKER_CONCURRENCY');
   assert.equal(Number(baked[1]), SEARCH_WORKER_CONCURRENCY_DEFAULT);
   const exampleWorker = example.match(/^SEARCH_WORKER_CONCURRENCY="(\d+)"\s*$/m);

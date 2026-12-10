@@ -56,7 +56,7 @@ export function classificationRenderedFallbackMaxWaitMs(env: NodeJS.ProcessEnv =
 }
 
 /** Production search width; kept as a pure default for diagnostics. */
-export const SEARCH_WORKER_CONCURRENCY_DEFAULT = 2;
+export const SEARCH_WORKER_CONCURRENCY_DEFAULT = 4;
 /** Measured production enrichment width; Phase 3 preserves three workers. */
 export const ENRICHMENT_WORKER_CONCURRENCY_DEFAULT = 3;
 

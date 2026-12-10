@@ -39,7 +39,7 @@ test('production manifest owns the measured model defaults and revert baseline',
   assert.equal(manifest.environment.ENRICHMENT_WORKER_CONCURRENCY, '6');
   assert.equal(manifest.environment.ENRICHMENT_SCALE_GATE_ENABLED, 'true');
   assert.equal(manifest.environment.CLASSIFICATION_RENDERED_FALLBACK_MAX_WAIT_MS, '5000');
-  assert.equal(manifest.environment.SEARCH_WORKER_CONCURRENCY, '2');
+  assert.equal(manifest.environment.SEARCH_WORKER_CONCURRENCY, '4');
   assert.equal(manifest.environment.COMMUNITY_RETRY_WORKER_CONCURRENCY, '3');
   assert.equal(manifest.environment.RENDERED_ADMISSION_GOVERNOR_ENABLED, 'true');
   assert.equal(manifest.environment.RENDERED_ADMISSION_NOMINAL_PER_HOUR, '64');
