@@ -97,11 +97,17 @@ export async function loadQwenEvidence(channelId: string): Promise<QwenEvidenceS
   // Pair descriptions to their own video by source_entity_id; unpaired
   // descriptions append afterwards so title index i always matches
   // description index i for the same video when linkage exists.
+  // If every video shares one source_entity_id (creator-level key), entity
+  // pairing is meaningless: fall back to independent recency-ordered lists.
+  const distinctTitleEntities = new Set(
+    titlesRows.map((row: any) => row.source_entity_id ? String(row.source_entity_id) : '').filter(Boolean),
+  ).size;
+  const useEntityPairing = distinctTitleEntities > 1;
   const pairedDescriptions: string[] = [];
   const usedEntities = new Set<string>();
   for (const title of titlesRows) {
     const entity = title.source_entity_id ? String(title.source_entity_id) : '';
-    const description = entity ? descriptionsByEntity.get(entity) : undefined;
+    const description = useEntityPairing && entity ? descriptionsByEntity.get(entity) : undefined;
     if (description) { pairedDescriptions.push(description); usedEntities.add(entity); }
   }
   const seenDescriptionTexts = new Set(pairedDescriptions);

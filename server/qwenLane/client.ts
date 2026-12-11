@@ -30,29 +30,31 @@ export async function classifyWithQwenSidecar(
   const started = Date.now();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new Error('QWEN_REQUEST_TIMEOUT')), timeoutMs);
-  let response: Response;
+  timer.unref?.();
   try {
-    response = await fetchImpl(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      signal: controller.signal,
-      body: JSON.stringify({
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userText },
-        ],
-        temperature: 0,
-        max_tokens: deps.maxTokens ?? 320,
-        response_format: { type: 'json_object' },
-      }),
-    });
-  } catch (error) {
-    if (error instanceof Error && /QWEN_SIDECAR_HTTP_|QWEN_REQUEST_TIMEOUT/.test(error.message)) throw error;
-    const message = error instanceof Error ? error.message : String(error);
-    if (controller.signal.aborted || /abort/i.test(message)) throw new Error('QWEN_REQUEST_TIMEOUT');
-    throw new Error(`QWEN_SIDECAR_UNAVAILABLE: ${message.slice(0, 160)}`);
-  }
-  try {
+    let response: Response;
+    try {
+      response = await fetchImpl(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userText },
+          ],
+          temperature: 0,
+          max_tokens: deps.maxTokens ?? 320,
+          response_format: { type: 'json_object' },
+        }),
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (controller.signal.aborted || /abort/i.test(message) || /QWEN_REQUEST_TIMEOUT/.test(message)) {
+        throw new Error('QWEN_REQUEST_TIMEOUT');
+      }
+      throw new Error(`QWEN_SIDECAR_UNAVAILABLE: ${message.slice(0, 160)}`);
+    }
     if (!response.ok) throw new Error(`QWEN_SIDECAR_HTTP_${response.status}`);
     const payload = await response.json() as any;
     const raw = String(payload?.choices?.[0]?.message?.content || '');

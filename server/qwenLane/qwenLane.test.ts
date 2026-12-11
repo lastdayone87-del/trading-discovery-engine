@@ -214,3 +214,22 @@ test('batch scheduler propagates member attempt budgets into the batched call', 
   assert.equal(budgetA.remaining, 2);
   assert.equal(budgetB.remaining, 1);
 });
+
+test('sidecar client surfaces HTTP, network, and timeout failures distinctly', async () => {
+  const { classifyWithQwenSidecar } = await import('./client');
+  const okResponse = {
+    ok: true, status: 200,
+    json: async () => ({ choices: [{ message: { content: '{"status":"UNCERTAIN","primaryFocus":"OTHER","financeSignals":[],"counterSignals":[],"citedRefs":[],"confidence":10}' } }], usage: { prompt_tokens: 12, completion_tokens: 5 } }),
+  } as any;
+  const ok = await classifyWithQwenSidecar('sys', 'user', { fetchImpl: async () => okResponse });
+  assert.equal(ok.parsed?.status, 'UNCERTAIN');
+  assert.equal(ok.promptTokens, 12);
+  await assert.rejects(
+    classifyWithQwenSidecar('sys', 'user', { fetchImpl: async () => ({ ok: false, status: 503, json: async () => ({}) }) as any }),
+    /QWEN_SIDECAR_HTTP_503/,
+  );
+  await assert.rejects(
+    classifyWithQwenSidecar('sys', 'user', { fetchImpl: async () => { throw new Error('fetch failed'); } }),
+    /QWEN_SIDECAR_UNAVAILABLE/,
+  );
+});
