@@ -345,7 +345,7 @@ test('groq failover without a budget keeps the legacy uncapped route policy (voc
   assert.equal(calls, 5);
 });
 
-test('gemini-free capped all-unauthorized pool still trips the pool block', async () => {
+test('gemini-free capped all-unauthorized pool parks briefly without arming the 24h pool block', async () => {
   const { runGeminiFreeRouteFailover } = await import('./providers/GeminiFreeSemanticProvider');
   const routes = Array.from({ length: 5 }, (_, i) => ({ id: `free-${i + 1}`, key: `k${i}` })) as any[];
   let caught: any;
@@ -355,5 +355,7 @@ test('gemini-free capped all-unauthorized pool still trips the pool block', asyn
     }, { maxAttempts: 2, budget: { remaining: 10, limit: 10 } });
   } catch (error) { caught = error; }
   assert.ok(caught, 'expected capped pool-block error');
-  assert.equal(caught.allRoutesUnauthorized, true);
+  assert.equal(caught.providerCapacityExhausted, true);
+  assert.equal(caught.allRoutesUnauthorized, undefined);
+  assert.ok(caught.retryAt > Date.now());
 });

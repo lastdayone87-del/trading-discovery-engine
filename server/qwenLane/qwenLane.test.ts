@@ -150,16 +150,18 @@ test('direct classification builder emits governed decision without cloud', () =
 
 test('direct decision validation rejects stale checksum, old version, and revoked stratum', async () => {
   const { validateDirectQwenRow } = await import('./worker');
-  const row = {
+  const { QWEN_PROMPT_VERSION } = await import('./policy');
+  const matrix = { 'en|rich|education': { tcPrecision: 0.97, tcSample: 100 } };
+  const currentRow = {
     status: 'TRADING_CONFIRMED', stratum_key: 'en|rich|education',
-    model_version: 'qwen3-4b-instruct-2507-q4_k_m', prompt_version: 'qwen-classify-v2',
+    model_version: 'qwen3-4b-instruct-2507-q4_k_m', prompt_version: QWEN_PROMPT_VERSION,
     evidence_checksum: 'abc123',
   };
-  const matrix = { 'en|rich|education': { tcPrecision: 0.97, tcSample: 100 } };
-  assert.equal(validateDirectQwenRow(row, { evidenceChecksum: 'abc123', matrix, modelVersion: row.model_version, promptVersion: row.prompt_version }), true);
-  assert.equal(validateDirectQwenRow(row, { evidenceChecksum: 'changed', matrix, modelVersion: row.model_version, promptVersion: row.prompt_version }), false);
-  assert.equal(validateDirectQwenRow(row, { evidenceChecksum: 'abc123', matrix, modelVersion: 'newer-model', promptVersion: row.prompt_version }), false);
-  assert.equal(validateDirectQwenRow(row, { evidenceChecksum: 'abc123', matrix: {}, modelVersion: row.model_version, promptVersion: row.prompt_version }), false);
+  assert.equal(validateDirectQwenRow(currentRow, { evidenceChecksum: 'abc123', matrix }), true);
+  assert.equal(validateDirectQwenRow(currentRow, { evidenceChecksum: 'changed', matrix }), false);
+  assert.equal(validateDirectQwenRow({ ...currentRow, prompt_version: 'qwen-classify-v2' }, { evidenceChecksum: 'abc123', matrix }), false);
+  assert.equal(validateDirectQwenRow({ ...currentRow, model_version: 'stale-model' }, { evidenceChecksum: 'abc123', matrix }), false);
+  assert.equal(validateDirectQwenRow(currentRow, { evidenceChecksum: 'abc123', matrix: {} }), false);
 });
 
 test('batch scheduler propagates member attempt budgets into the batched call', async () => {
@@ -231,5 +233,14 @@ test('sidecar client surfaces HTTP, network, and timeout failures distinctly', a
   await assert.rejects(
     classifyWithQwenSidecar('sys', 'user', { fetchImpl: async () => { throw new Error('fetch failed'); } }),
     /QWEN_SIDECAR_UNAVAILABLE/,
+  );
+  await assert.rejects(
+    classifyWithQwenSidecar('sys', 'user', {
+      timeoutMs: 1,
+      fetchImpl: async (_input: any, init: any) => new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+      }),
+    }),
+    /QWEN_REQUEST_TIMEOUT/,
   );
 });

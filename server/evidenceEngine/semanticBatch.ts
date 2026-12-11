@@ -418,10 +418,33 @@ export class SemanticBatchScheduler {
     // tightest member budget governs downstream route retries for the batch;
     // the consumed delta is then applied to every member evaluation.
     const memberBudgets = pending.map(request => request.observability?.attemptBudget).filter((b): b is SemanticAttemptBudget => Boolean(b));
+    const syntheticProviderAttempts: Record<string, number> = {};
+    for (const budget of memberBudgets) {
+      for (const [providerId, used] of Object.entries(budget.providerAttempts || {})) {
+        syntheticProviderAttempts[providerId] = Math.max(syntheticProviderAttempts[providerId] || 0, used);
+      }
+    }
     const syntheticBudget: SemanticAttemptBudget | undefined = memberBudgets.length
-      ? { remaining: Math.min(...memberBudgets.map(b => b.remaining)), limit: Math.max(...memberBudgets.map(b => b.limit)) }
+      ? { remaining: Math.min(...memberBudgets.map(b => b.remaining)), limit: Math.max(...memberBudgets.map(b => b.limit)), providerAttempts: { ...syntheticProviderAttempts } }
       : undefined;
     const syntheticBefore = syntheticBudget?.remaining;
+    let budgetDeltaApplied = false;
+    const applyBatchBudgetDelta = () => {
+      if (budgetDeltaApplied || !syntheticBudget || syntheticBefore === undefined) return;
+      budgetDeltaApplied = true;
+      const used = Math.max(0, syntheticBefore - syntheticBudget.remaining);
+      if (used > 0) {
+        for (const budget of memberBudgets) budget.remaining = Math.max(0, budget.remaining - used);
+      }
+      for (const budget of memberBudgets) {
+        budget.providerAttempts = budget.providerAttempts || {};
+        for (const [providerId, nowUsed] of Object.entries(syntheticBudget.providerAttempts || {})) {
+          const before = syntheticProviderAttempts[providerId] || 0;
+          const delta = Math.max(0, nowUsed - before);
+          if (delta > 0) budget.providerAttempts[providerId] = (budget.providerAttempts[providerId] || 0) + delta;
+        }
+      }
+    };
     const batchObservability = (() => {
       const common = commonObservability(pending, pending.length);
       const channelIds = [...new Set(pending.map(request => request.observability?.channelId || request.observability?.requestMetadata?.channelId).filter((v): v is string => Boolean(v)))];
@@ -439,6 +462,7 @@ export class SemanticBatchScheduler {
         controller.signal,
         { batchSize: pending.length },
       );
+      applyBatchBudgetDelta();
       if (!isSemanticBatchContainerUsable(response)) {
         // A malformed container is a whole-batch failure. Per-item fallback
         // here would turn one call into N+1 and consume quota precisely when
@@ -468,12 +492,7 @@ export class SemanticBatchScheduler {
         if (active.has(request)) request.reject(error);
       }
     } finally {
-      if (syntheticBudget && syntheticBefore !== undefined) {
-        const used = Math.max(0, syntheticBefore - syntheticBudget.remaining);
-        if (used > 0) {
-          for (const budget of memberBudgets) budget.remaining = Math.max(0, budget.remaining - used);
-        }
-      }
+      applyBatchBudgetDelta();
       cleanup();
     }
   }

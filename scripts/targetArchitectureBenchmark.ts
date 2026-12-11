@@ -2,9 +2,11 @@
 /**
  * End-to-end benchmark for the target architecture (local, no network/DB).
  * 1) Prefilter v3 replay on the historical stratified sample.
- * 2) Gateway fan-out simulation seeded from the measured 24h provider ledger
- *    (19,721 attempts / 2,250 successes; Gemini ~17.3% per-attempt success,
- *    Groq ~5.3%) comparing unbounded failover vs global budget.
+ * 2) Gateway fan-out simulations: (a) independent per-attempt model at the
+ *    measured ledger rates (Gemini 1733/10042, Groq 517/9684); (b) correlated
+ *    per-org quota-window model with ASSUMED conditional success (0.7/0.5
+ *    while quota remains) and assumed quotas (300/120 per org per window) —
+ *    labeled assumption-driven, not ledger-derived.
  * 3) Synthetic concurrent-load run: fake classifiers + discovery tickers.
  * 4) Qwen accuracy from shadow results + manual verdicts (if present).
  * Live production numbers (flags on) are measured post-deploy via
@@ -13,6 +15,8 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { evaluateSemanticPrefilter, type SemanticPrefilterInput } from '../server/semanticPrefilter';
 import { semanticGlobalAttemptBudget, semanticRouteAttemptBudget } from '../server/evidenceEngine/providers/GeminiSemanticProvider';
+
+const BENCH_NOW_MS = Date.parse('2026-12-11T00:00:00Z');
 
 function mulberry32(seed: number) {
   return () => {
@@ -51,6 +55,7 @@ function toInput(row: any): SemanticPrefilterInput {
     subscriberCount: row.subscribers ?? undefined,
     videoCount: (row.titles || []).length,
     latestUploadAt: row.latest_upload_at || undefined,
+    uploadsLast365Days: row.uploads_last_365_days ?? undefined,
   };
 }
 
@@ -136,7 +141,7 @@ async function concurrentSimulation() {
   let withheld = 0;
   const workers = Array.from({ length: 8 }, async (_, workerIndex) => {
     for (let i = workerIndex; i < rows.length; i += 8) {
-      const decision = evaluateSemanticPrefilter(toInput(rows[i]), Date.now(), {});
+      const decision = evaluateSemanticPrefilter(toInput(rows[i]), BENCH_NOW_MS, {});
       if (decision.disposition === 'WITHHOLD_SEMANTIC') withheld++;
       // Simulated semantic latency for non-withheld channels (10ms local fake).
       if (decision.disposition !== 'WITHHOLD_SEMANTIC') { semanticClassified++; await new Promise(resolve => setTimeout(resolve, 10)); }
@@ -210,7 +215,7 @@ async function main() {
   for (const row of rows) {
     const bucket = byLabel[row.prod_label] ||= { n: 0, withheld: 0 };
     bucket.n++;
-    const decision = evaluateSemanticPrefilter(toInput(row), Date.now(), {});
+    const decision = evaluateSemanticPrefilter(toInput(row), BENCH_NOW_MS, {});
     if (decision.disposition === 'WITHHOLD_SEMANTIC') {
       bucket.withheld++;
       const tier = decision.reasonCodes.includes('PREFILTER_TIER_A') ? 'TIER_A'

@@ -430,7 +430,7 @@ test('the resolution sweep is throttled independently of the maintenance tick', 
   assert.equal(calls.filter(call => call === 'resolution').length, 2);
 });
 
-test('prefilter outcomes flush runs even when the Qwen lane is disabled, and failed flushes requeue', async () => {
+test('standalone flush helper requeues on failure (scheduler tick runs it independently of the Qwen gate)', async () => {
   const { applySemanticPrefilter, drainSemanticPrefilterOutcomes } = await import('./semanticPrefilter');
   const { flushSemanticPrefilterOutcomes } = await import('./operationalMaintenanceScheduler');
   const raw: any = {

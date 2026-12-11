@@ -94,9 +94,9 @@ const FINANCE_SIGNALS: Array<[string, RegExp]> = [
  * present with sufficient evidence.
  */
 const NARROW_FINANCE_SIGNALS: Array<[string, RegExp]> = [
-  ['NARROW_TRADING_LITERAL', /(?<![\p{L}\p{N}])(trading|traders?|day\s*trading|swing\s*trading|market\s*analysis|scalping|forex|futures?|options?\s*(trading|strategy|greeks?)|cfd|derivatives?|short\s*selling|technical\s*analysis|price\s*action|order\s*flow|candlestick|chart\s*patterns?|support\s*(and|&)\s*resistance|trendline|breakout|macd|vwap|bollinger|ichimoku|prop\s*firm|tradingview|live\s*trading|trading\s*signals?|intraday)(?![\p{L}\p{N}])/iu],
+  ['NARROW_TRADING_LITERAL', /(?<![\p{L}\p{N}])(trading|traders?|day\s*trading|swing\s*trading|market\s*analysis|scalping|forex|futures\s+(contract|trading|market|price)s?|options?\s*(trading|strategy|greeks?)|cfd|derivatives?|short\s*selling|technical\s*analysis|price\s*action|order\s*flow|candlestick|chart\s*patterns?|support\s*(and|&)\s*resistance|trendline|breakout|macd|vwap|bollinger|ichimoku|prop\s*firm|tradingview|live\s*trading|trading\s*signals?|intraday)(?![\p{L}\p{N}])/iu],
   ['NARROW_INSTRUMENTS', /(?<![\p{L}\p{N}])(\$[A-Z]{1,6}\b|[A-Z]{2,5}\s*(USD|USDT|EUR|GBP|JPY)\b|btc\/usdt|eth\/usdt|xauusd|xagusd|eurusd|gbpusd|usdjpy|nifty|banknifty|sensex|nasdaq|nyse|amex|tsx|s&p\s*500|dow\s*jones|ftse|nikkei|hang\s*seng|dax|perpetual\s*futures)(?![\p{L}\p{N}])/iu],
-  ['NARROW_MARKET_NOUNS', /(?<![\p{L}\p{N}])(stocks?|equities|shares?|cryptocurrency|crypto|bitcoin|ethereum|aktien|börse|beurs|aandelen|acciones|bolsa\s*de\s*valores|akcje|giełda|börs|aktier|hisseler|saham|chứng\s*khoán|cổ\s*phiếu|marché\s*(boursier|financier)|bourse)(?![\p{L}\p{N}])/iu],
+  ['NARROW_MARKET_NOUNS', /(?<![\p{L}\p{N}])(stocks?|equities|cryptocurrency|crypto|bitcoin|ethereum|aktien|börse|beurs|aandelen|acciones|bolsa\s*de\s*valores|akcje|giełda|börs|aktier|hisseler|saham|chứng\s*khoán|cổ\s*phiếu|marché\s*(boursier|financier)|bourse)(?![\p{L}\p{N}])/iu],
   ['NARROW_NONLATIN', /(трейдинг|акции|биржа|форекс|криптовалюта|تداول|أسهم|بورصة|تحليل\s*فني|หุ้น|ตลาดหุ้น|เทรด|ฟอเร็กซ์|株式|先物|為替|テクニカル|チャート|주식|선물|외환|차트|코스피|코스닥|股票|期货|外汇|技术分析|炒股|ट्रेडिंग|शेयर)/u],
   ['NARROW_PLATFORM', /(?<![\p{L}\p{N}])(tradingview\.com|forexfactory\.com|myfxbook\.com|investing\.com|binance\.com|bybit\.com)(?![\p{L}\p{N}])/iu],
 ];
@@ -324,10 +324,13 @@ export function evaluateSemanticPrefilter(
   }
 
   if (sufficientEvidence && tierBSignals.length > 0) {
+    const tierBReason = tierBSignals.includes('CONSUMER_FINANCE') ? 'CONSUMER_FINANCE_DOMAIN_DETECTED'
+      : tierBSignals.includes('MAKE_MONEY_ONLINE') ? 'MAKE_MONEY_DOMAIN_DETECTED'
+      : 'BUSINESS_DOMAIN_DETECTED';
     return {
       disposition: 'WITHHOLD_SEMANTIC',
       reasonCodes: [
-        'CONSUMER_FINANCE_DOMAIN_DETECTED',
+        tierBReason,
         'NO_NARROW_FINANCE_SIGNAL',
         'DO_NOT_SPEND_SEMANTIC_QUOTA',
         'PREFILTER_TIER_B',
@@ -340,7 +343,7 @@ export function evaluateSemanticPrefilter(
   // Absence-strong: rich evidence, no narrow signal, no domain hit. Withheld
   // only when SEMANTIC_PREFILTER_ABSENCE_ENFORCE=true (enforced in
   // decisionForPrefilter); counted in shadow until then.
-  if (financeSignals.length === 0 && (input.videoTitles || []).filter(title => String(title || '').trim().length > 0).length >= 8 && clean(input.description).length >= 300
+  if (narrowFinanceSignals.length === 0 && (input.videoTitles || []).filter(title => String(title || '').trim().length > 0).length >= 8 && clean(input.description).length >= 300
     && unrelatedSignals.length === 0 && tierBSignals.length === 0) {
     return {
       disposition: 'WITHHOLD_SEMANTIC',
@@ -354,6 +357,10 @@ export function evaluateSemanticPrefilter(
     };
   }
 
+  // Stale/low-audience rules intentionally keep the BROAD finance set (v2
+  // semantics): dormant or thin-surface creators are precision-first cases
+  // where any finance vocabulary protects them, unlike Tier A/B which
+  // require an explicit domain signal before withholding.
   const daysSinceUpload = staleDays(input.latestUploadAt, nowMs);
   const noRecentUploads = input.uploadsLast365Days !== undefined && input.uploadsLast365Days <= 0;
   const configuredStaleDays = envNumber(env, 'SEMANTIC_PREFILTER_STALE_DAYS', 730);

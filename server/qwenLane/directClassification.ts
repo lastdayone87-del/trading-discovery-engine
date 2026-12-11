@@ -68,7 +68,7 @@ export function buildQwenDirectClassification(
     LIVE_TRADING: 'General Trading',
     TRADING_EDUCATION: 'General Trading',
   };
-  const category = categoryByFocus[record.parsed.primaryFocus] || 'General Trading';
+  const category = trading ? (categoryByFocus[record.parsed.primaryFocus] || 'General Trading') : 'Non-Trading';
   const decision: VerificationDecision = {
     status: record.status,
     confidenceScore: confidence,
@@ -165,7 +165,7 @@ export function buildQwenDirectClassification(
       consistency_ratio: 1,
       ai_reviewed: true,
       classification_method: 'QWEN_DIRECT',
-      confidence_basis: 'CALIBRATED',
+      confidence_basis: 'HEURISTIC',
       reasoning: [
         `Qwen direct classification (${record.modelVersion}) in validated stratum ${record.stratumKey}.`,
         trading ? `Trading signals: ${signals.join(', ') || 'primary trading focus'}.` : `Non-trading focus: ${record.parsed.primaryFocus}.`,

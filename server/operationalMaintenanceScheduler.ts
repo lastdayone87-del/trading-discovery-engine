@@ -129,6 +129,13 @@ export async function flushSemanticPrefilterOutcomes(
         `INSERT INTO semantic_prefilter_outcomes(provider, channel_id, disposition, reason_codes, matched_signals, mode, created_at) VALUES ${values}`,
         params,
       );
+      // Retention (batched, best-effort): outcomes 30d, Qwen results 90d.
+      try {
+        await db.query(`DELETE FROM semantic_prefilter_outcomes WHERE id IN (SELECT id FROM semantic_prefilter_outcomes WHERE created_at < now()-interval '30 days' LIMIT 1000)`);
+        await db.query(`DELETE FROM qwen_classification_results WHERE id IN (SELECT id FROM qwen_classification_results WHERE created_at < now()-interval '90 days' LIMIT 1000)`);
+      } catch (pruneError) {
+        console.warn('[Operational Maintenance] outcome retention prune failed:', pruneError instanceof Error ? pruneError.message : String(pruneError));
+      }
     }
     return outcomes.length;
   } catch (error) {

@@ -55,8 +55,19 @@ export async function classifyWithQwenSidecar(
       }
       throw new Error(`QWEN_SIDECAR_UNAVAILABLE: ${message.slice(0, 160)}`);
     }
-    if (!response.ok) throw new Error(`QWEN_SIDECAR_HTTP_${response.status}`);
-    const payload = await response.json() as any;
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error(`QWEN_SIDECAR_HTTP_${response.status}`);
+    }
+    let payload: any;
+    try {
+      payload = await response.json();
+    } catch (error) {
+      if (controller.signal.aborted) throw new Error('QWEN_REQUEST_TIMEOUT');
+      if (error instanceof SyntaxError) throw error;
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(`QWEN_SIDECAR_UNAVAILABLE: ${message.slice(0, 160)}`);
+    }
     const raw = String(payload?.choices?.[0]?.message?.content || '');
     return {
       parsed: parseQwenOutput(raw),

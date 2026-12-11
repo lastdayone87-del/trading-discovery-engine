@@ -138,7 +138,7 @@ function semanticChainFlightKey(
   // incompatible deadlines (Stage 0 2.5s vs enrichment 15s) — would return
   // evidence computed from the wrong inputs under the wrong budget.
   const deadlineBucket = options.deadlineAtMs != null
-    ? Math.ceil(Math.max(0, options.deadlineAtMs - Date.now()) / 2500)
+    ? Math.ceil(Math.max(0, options.deadlineAtMs - Date.now()) / 250)
     : null;
   return createHash('sha256').update(JSON.stringify([
     candidates.map(provider => provider.name),
@@ -153,7 +153,11 @@ function semanticChainFlightKey(
     (input.transcript_excerpts || []).map(excerpt => excerpt.text || ''),
     (input.visual_evidence || []).map(visual => visual.description || ''),
     input.external_links || [],
-    (input.detected_languages || []).map(language => language.language),
+    (input.detected_languages || []).map(language => [language.language, language.confidence ?? null, language.field || '']),
+    input.topic_details ?? null,
+    input.location_tag || '',
+    input.discord_invite || '',
+    (input as any).search_match_context ?? null,
     input.country || '',
     input.enrichment_stage || 0,
     options.attemptTimeoutMs ?? null,
@@ -441,7 +445,7 @@ export class EvidenceBasedTradingEngine {
           if (!evidence.some(item => !isSemanticProviderName(item.source) && item.polarity === 'NEGATIVE' && (item.provenance?.fields?.length || 0) > 0)) return false;
           const decision = evaluateSemanticPrefilter(semanticPrefilterInputFromRaw(input), Date.now(), process.env);
           return decision.disposition === 'WITHHOLD_SEMANTIC' && decision.reasonCodes.includes('PREFILTER_TIER_A');
-        } catch { return false; }
+        } catch (err: any) { console.warn('[EvidenceEngine] Prefilter Tier-A evaluation failed:', err?.message || err); return false; }
       })();
       const creatorLevelCoverage = semanticCreatorLevelNegative || legacyCreatorLevelCoverage || prefilterTierA;
       const independentNegativeSupport=negativeObservationKeys.size>=2&&(negativeSourceFamilies.size>=2||new Set(negativeFields.map(field=>field.field==='video_title'||field.field==='video_description'?`video:${field.sourceId||field.index}`:field.field)).size>=2);

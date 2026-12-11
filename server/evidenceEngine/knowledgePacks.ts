@@ -34,14 +34,14 @@ export const GLOBAL_NEGATIVE_TERMS = [
   'baking', 'pâtisserie', 'garten', 'pflanzen', 'padel', 'flamenco', 'lucha libre', 'cricket match', 'futebol',
   'desert safari', 'oud oils', 'hawker food', 'outdoor hockey', 'surfing beach', 'lifestyle',
   'sermon', 'bible study', 'preaching', 'church service', 'quran', 'prayer',
-  'car review', 'motorcycle vlog', 'drifting', 'car meet',
+  'car review', 'motorcycle vlog', 'drift car', 'car meet',
   'home renovation', 'interior design', 'house tour', 'room makeover',
   'learn english', 'english grammar', 'math tutorial', 'history documentary',
   'parenting', 'toddler', 'mom life', 'baby routine',
   'prank', 'comedy sketch', 'funny moments', 'fail compilation',
   'iphone review', 'laptop review', 'gadget review', 'tech review',
   'match highlights', 'match replay', 'football skills', 'soccer highlights',
-  'lyrics', 'album', 'singer', 'songwriter'
+  'lyrics', 'music album', 'singer', 'songwriter'
 ];
 
 // ============================================================================

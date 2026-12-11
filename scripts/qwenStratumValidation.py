@@ -65,11 +65,12 @@ def user_text(row):
     pinned = row.get("pinned_comment") or row.get("pinnedComment")
     if pinned:
         lines.append(f"Pinned comment: {trunc(pinned, 500)}")
-    return "\n".join(lines)
+    joined = "\n".join(lines)
+    return joined[:6000]
 
 
 def sufficiency(row):
-    titles = len([t for t in (row.get("titles") or []) if t])
+    titles = len([t for t in (row.get("titles") or []) if str(t or "").strip()])
     desc_len = len(str(row.get("about") or "").strip())
     has_desc = any(str(d or "").strip() for d in (row.get("descriptions") or []))
     if titles >= 6 and (desc_len >= 300 or has_desc):
@@ -110,7 +111,7 @@ def call_sidecar(url, prompt_text, timeout_s=900):
             {"role": "user", "content": prompt_text},
         ],
         "temperature": 0,
-        "max_tokens": 160,
+        "max_tokens": 320,
         "response_format": {"type": "json_object"},
     }
     req = urllib.request.Request(url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
@@ -150,11 +151,22 @@ def write_matrix(results, matrix_path):
             # Production direct authority requires sufficient evidence; sparse
             # strata never apply direct decisions, so exclude them from matrix.
             continue
+        # Mirror production policy gates: uncited or signal-free verdicts and
+        # self-contradictory focus never count as direct decisions.
+        rendered = min(rec.get("title_count", 0), 12) + min(rec.get("description_count", 0), 3) + min(rec.get("playlist_count", 0), 8)
+        refs = rec.get("citedRefs") or []
+        cited_ok = bool(refs) and all(isinstance(r, int) and 0 <= r < max(rendered, 1) for r in refs)
+        focus = str(rec.get("primaryFocus") or "").upper()
+        trading_focuses = {"LIVE_TRADING", "TRADING_EDUCATION", "MARKET_ANALYSIS", "MARKET_NEWS", "SIGNALS_COMMUNITY", "PLATFORM_BROKER", "INVESTING_EDUCATION"}
         if rec["status"] == "TRADING_CONFIRMED":
+            if not cited_ok or not (rec.get("financeSignals") or []) or focus not in trading_focuses:
+                continue
             bucket["tc_pred"] += 1
             if rec["prod_label"] == "TRADING_CONFIRMED":
                 bucket["tc_correct"] += 1
         elif rec["status"] == "NON_TRADING":
+            if not cited_ok or not (rec.get("counterSignals") or []) or (rec.get("financeSignals") or []) or focus in trading_focuses:
+                continue
             bucket["nt_pred"] += 1
             if rec["prod_label"] == "NON_TRADING":
                 bucket["nt_correct"] += 1
@@ -187,28 +199,34 @@ def main():
         rows = json.loads(raw)
     except Exception:
         line = next((entry for entry in raw.split("\n") if entry.strip().startswith("[")), None)
-        rows = json.loads(line) if line else []
-    # Deterministic stratified pick: per-label md5 order, round-robin to limit.
-    by_label = {}
+        if not line:
+            raise SystemExit(f"--sample is not a JSON array: {args.sample}")
+        rows = json.loads(line)
+    # Stratify by production label x language group x evidence sufficiency
+    # (content-type is an outcome, known only after classification). Round-robin
+    # across strata so the picked sample covers the matrix keys directly.
+    by_stratum = {}
     for row in rows:
-        by_label.setdefault(row["prod_label"], []).append(row)
-    for bucket in by_label.values():
+        key = (row["prod_label"], language_group(row), sufficiency(row))
+        by_stratum.setdefault(key, []).append(row)
+    for bucket in by_stratum.values():
         bucket.sort(key=lambda r: hashlib.md5(r["channel_id"].encode()).hexdigest())
     picked = []
-    labels = sorted(by_label)
-    while len(picked) < args.limit and any(by_label.values()):
-        for label in labels:
-            bucket = by_label.get(label) or []
+    strata = sorted(by_stratum)
+    while len(picked) < args.limit and any(by_stratum.values()):
+        for key in strata:
+            bucket = by_stratum.get(key) or []
             if bucket and len(picked) < args.limit:
                 picked.append(bucket.pop(0))
 
+    sample_sha = hashlib.sha256(open(args.sample, "rb").read()).hexdigest()
     done_ids = set()
     results = []
     if os.path.exists(args.out):
         for entry in open(args.out):
             try:
                 rec = json.loads(entry)
-                if rec.get("status"):
+                if rec.get("status") and rec.get("prompt_version") == "qwen-classify-v3" and rec.get("sample_sha") == sample_sha:
                     done_ids.add(rec["channel_id"])
                 results.append(rec)
             except Exception:
@@ -237,9 +255,16 @@ def main():
                 "stratum_key": stratum_of(row, parsed),
                 "latency_s": latency,
                 "gate_wait_s": waited,
+                "financeSignals": (parsed or {}).get("financeSignals") or [],
+                "counterSignals": (parsed or {}).get("counterSignals") or [],
+                "citedRefs": (parsed or {}).get("citedRefs") or [],
+                "title_count": len([t for t in (row.get("titles") or []) if str(t or "").strip()]),
+                "description_count": len([d for d in (row.get("descriptions") or []) if str(d or "").strip()]),
+                "playlist_count": len([p for p in (row.get("playlists") or []) if str(p or "").strip()]),
                 "prompt_tokens": usage.get("prompt_tokens"),
                 "completion_tokens": usage.get("completion_tokens"),
                 "prompt_version": "qwen-classify-v3",
+                "sample_sha": sample_sha,
                 "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             }
             out_fh.write(json.dumps(rec) + "\n")

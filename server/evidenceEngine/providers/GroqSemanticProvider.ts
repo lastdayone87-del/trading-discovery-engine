@@ -335,6 +335,8 @@ export interface GroqRouteFailoverOptions {
   maxAttempts?: number;
   /** Shared global per-evaluation budget across providers; decremented per call. */
   budget?: SemanticAttemptBudget;
+  /** True on the classification path: applies the per-provider cap even without a budget object. */
+  classification?: boolean;
 }
 
 const DEFAULT_GROQ_MAX_CONTENT_FAILURES = 2;
@@ -382,7 +384,7 @@ export async function runGroqRouteFailover<T>(
   }
   // Opt-in cap: classification passes a budget; other callers (vocabulary
   // extraction) keep their existing route/deadline policy uncapped here.
-  const maxAttempts = opts?.maxAttempts ?? (opts?.budget ? semanticRouteAttemptBudget() : Number.POSITIVE_INFINITY);
+  const maxAttempts = opts?.maxAttempts ?? ((opts?.budget || opts?.classification) ? semanticRouteAttemptBudget() : Number.POSITIVE_INFINITY);
   let attemptsMade = 0;
   for (const route of ordered) {
     if (tried.has(route)) continue;
@@ -1463,6 +1465,7 @@ export function defaultClient(
       isOrgCooling: orgId => groqOrgCooldownRemainingMs(orgId) > 0,
       signal,
       budget: observability?.attemptBudget,
+      classification: true,
       maxContentFailures: Math.max(1, Math.floor(Number(process.env.GROQ_JSON_VALIDATION_MAX_ROUTES || '2')) || 2),
     }).catch(async (error: unknown) => {
       // Every configured key rejected is a pool-wide credential outage, not a

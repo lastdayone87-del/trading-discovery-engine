@@ -41,6 +41,10 @@ export async function runQwenProjectorSweep(options: {
                          WHERE r.channel_id=c.channel_id
                            AND r.model_version=$2 AND r.prompt_version=$3
                            AND r.created_at >= c.updated_at)
+         AND NOT EXISTS (SELECT 1 FROM jobs j
+                         WHERE j.type='QWEN_CLASSIFY_CHANNEL' AND j.status='FAILED'
+                           AND j.payload->>'channelId' = c.channel_id
+                           AND j.updated_at > now()-interval '7 days')
        ORDER BY c.created_at ASC, c.channel_id ASC
        LIMIT $1`,
       [batch, process.env.QWEN_MODEL_VERSION || QWEN_MODEL_VERSION_DEFAULT, QWEN_PROMPT_VERSION],
@@ -51,8 +55,12 @@ export async function runQwenProjectorSweep(options: {
   const channelIds = await loadParkedChannels(limit);
   let enqueued = 0;
   for (const channelId of channelIds) {
-    const id = await enqueue(channelId);
-    if (id) enqueued += 1;
+    try {
+      const id = await enqueue(channelId);
+      if (id) enqueued += 1;
+    } catch (error) {
+      console.warn(`[QwenProjector] enqueue failed for ${channelId}:`, error instanceof Error ? error.message : String(error));
+    }
   }
   return { enqueued, skipped: channelIds.length - enqueued, throttled: false };
 }

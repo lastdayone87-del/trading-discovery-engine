@@ -379,7 +379,14 @@ export async function runGeminiRouteFailover<T>(
     if (tried.has(route)) continue;
     if (opts?.budget && opts.budget.remaining <= 0) throw semanticAttemptBudgetError('global', lastError);
     if (attemptsMade >= maxAttempts || providerAttemptsUsed(opts?.budget, 'gemini') >= maxAttempts) {
-      throw semanticAttemptBudgetError('provider', lastError);
+      const budgetError = semanticAttemptBudgetError('provider', lastError);
+      // Every tried route was credential-rejected: park briefly for retry
+      // scheduling. allRoutesUnauthorized (pool block) is only armed by the
+      // classify-level handler when every configured route was tested.
+      if (attemptsMade > 0 && unauthorizedFailures >= attemptsMade) {
+        Object.assign(budgetError, { providerCapacityExhausted: true, retryAt: Date.now() + 90_000 });
+      }
+      throw budgetError;
     }
     if (opts?.signal?.aborted) {
       if (abortedByDeadline(opts.signal)) {

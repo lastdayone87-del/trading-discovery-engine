@@ -2,6 +2,8 @@ import { readFileSync } from 'node:fs';
 import { getDb } from '../db';
 import {
   claimNextJob,
+  enqueueClassificationJobAtomic,
+  getJobByIdempotencyKey,
   completeJob,
   enqueueJob,
   failJob,
@@ -9,6 +11,9 @@ import {
   rescheduleJob,
   type DurableJob,
 } from '../dbCore';
+import { buildClassificationJobPayload } from '../classificationDecoupling';
+import type { DiscoverySource } from '../../src/types';
+import type { DiscoveredChannelRaw } from '../youtube';
 import { classifyWithQwenSidecar } from './client';
 import {
   assessQwenSufficiency,
@@ -173,11 +178,6 @@ export interface FindDirectQwenOptions {
   matrix?: ReturnType<typeof loadQwenValidationMatrix>;
 }
 
-/**
- * Latest direct decision, revalidated against current evidence checksum,
- * model/prompt versions and the live validation matrix. Any mismatch returns
- * null so a stale or revoked-stratum verdict can never be applied.
- */
 export interface DirectQwenRowLike {
   status: string;
   stratum_key: string;
@@ -199,10 +199,17 @@ export function validateDirectQwenRow(row: DirectQwenRowLike, options: FindDirec
   return (precision ?? 0) >= 0.95 && (sample ?? 0) >= 30;
 }
 
+/**
+ * Latest direct decision, revalidated against the caller's current evidence
+ * checksum (REQUIRED — a decision is never applied without a checksum match),
+ * model/prompt versions and the live validation matrix. Any mismatch returns
+ * null so a stale or revoked-stratum verdict can never be applied.
+ */
 export async function findDirectQwenDecision(
   channelId: string,
   options: FindDirectQwenOptions = {},
 ): Promise<QwenDirectDecisionRow | null> {
+  if (!options.evidenceChecksum) return null;
   const db = await getDb();
   const res = await db.query(
     `SELECT status, stratum_key, model_version, prompt_version, evidence_checksum, route_action,
@@ -389,22 +396,67 @@ export function startQwenLane(): boolean {
 
 export async function enqueueQwenCloudHandoff(channelId: string): Promise<string | null> {
   if (!channelId) return null;
+  const db = await getDb();
+  const channelRes = await db.query(
+    `SELECT channel_id, channel_name, youtube_url, country, country_status,
+            discovery_source, quota_origin, subscriber_count, channel_thumbnail_url
+     FROM channels WHERE channel_id=$1`,
+    [channelId],
+  );
+  if (!channelRes.rowCount) return null;
+  const row = channelRes.rows[0];
+  // targetCountry is retrieval scope, never creator evidence: reconstruct it
+  // from the latest sighting, exactly like discord-evidence reclassification.
+  // Without a recorded target we cannot safely reconstruct the scope.
+  const sighting = await db.query(
+    `SELECT metadata->>'targetCountry' AS target_country
+     FROM channel_sightings
+     WHERE channel_id=$1 AND metadata->>'targetCountry' IS NOT NULL
+     ORDER BY observed_at DESC LIMIT 1`,
+    [channelId],
+  );
+  const targetCountry = String(sighting.rows[0]?.target_country || '').trim();
+  if (!targetCountry) return null;
+  const candidate = {
+    channelId: String(row.channel_id),
+    channelName: String(row.channel_name || ''),
+    youtubeUrl: String(row.youtube_url || ''),
+    description: '',
+    videoTitles: [],
+    channelLinks: [],
+    subscriberCount: row.subscriber_count ?? undefined,
+    channelThumbnailUrl: row.channel_thumbnail_url || undefined,
+    enrichmentStage: 1,
+  } as DiscoveredChannelRaw;
+  const payload = buildClassificationJobPayload({
+    candidate,
+    targetCountry,
+    source: (row.discovery_source || 'qwen-lane') as DiscoverySource,
+    queryScopeKey: `qwen:${channelId}`,
+    discoveryJobId: `qwen-handoff:${channelId}`,
+    quotaOrigin: row.quota_origin === 'PROBE' ? 'PROBE' : 'NORMAL',
+    forceExtraction: false,
+    forceClassification: true,
+  });
   const day = new Date().toISOString().slice(0, 10);
-  const job = await enqueueJob('CLASSIFY_DISCOVERED_CHANNEL', { channelId, source: 'qwen-lane' }, {
+  const queued = await enqueueClassificationJobAtomic(channelId, payload, {
     priority: 21,
     maxAttempts: 4,
     idempotencyKey: `classify:${channelId}:${day}`,
     preventReopen: true,
   });
-  return job?.id || null;
+  return queued?.id || null;
 }
 
 export async function enqueueQwenClassification(channelId: string, reason = 'parked_projection'): Promise<string | null> {
   const day = new Date().toISOString().slice(0, 10);
+  const idempotencyKey = `qwen-classify:${channelId}:${day}`;
+  const existing = await getJobByIdempotencyKey(idempotencyKey).catch(() => null);
+  if (existing) return null;
   const job = await enqueueJob(QWEN_CLASSIFY_JOB_TYPE, { channelId, reason }, {
     priority: QWEN_CLASSIFY_PRIORITY,
     maxAttempts: 2,
-    idempotencyKey: `qwen-classify:${channelId}:${day}`,
+    idempotencyKey,
     preventReopen: true,
   });
   return job?.id || null;

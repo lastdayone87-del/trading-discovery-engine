@@ -6,6 +6,7 @@ export interface DashboardOperationalSummary {
   storedChannels: number;
   activeDiscords: number;
   pendingScans: number;
+  deferredScans: number;
   pendingReviews: number;
   legacyUnclassifiedChannels: number;
   scope: { storedChannels: 'ALL_STORED_CHANNELS'; operationalMetrics: 'ALL_STORED_CHANNELS'; pendingReviews: 'DURABLE_REVIEW_QUEUE' };

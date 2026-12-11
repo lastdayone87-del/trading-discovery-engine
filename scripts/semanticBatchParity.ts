@@ -96,7 +96,10 @@ async function main(): Promise<void> {
   process.env.SEMANTIC_BATCH_CLASSIFICATION_ENABLED = 'false';
   const single = new Map<string, string>();
   for (const row of sample) {
-    const items = await provider.collectEvidence(toInput(row), {} as any).catch(() => []);
+    const items = await provider.collectEvidence(toInput(row), {} as any).catch(error => {
+      console.error(`parity single phase failed for ${row.channel_id}:`, error instanceof Error ? error.message : String(error));
+      return [] as any[];
+    });
     single.set(row.channel_id, labelOf(items as any[]));
   }
   // Batched: concurrent calls inside the batch window coalesce.
@@ -104,30 +107,50 @@ async function main(): Promise<void> {
   process.env.SEMANTIC_BATCH_MAX_SIZE = '8';
   const batched = new Map<string, string>();
   const batchedItems = new Map<string, any[]>();
-  await Promise.all(sample.map(async (row) => {
-    const items = await provider.collectEvidence(toInput(row), {} as any).catch(() => []);
-    batched.set(row.channel_id, labelOf(items as any[]));
-    batchedItems.set(row.channel_id, items as any[]);
-  }));
+  // Bound concurrency to the batch size: launching every row at once would
+  // turn provider rate-limit bursts into false parity failures.
+  const chunkSize = Math.max(1, Math.min(10, Number(process.env.SEMANTIC_BATCH_MAX_SIZE || '8') || 8));
+  for (let start = 0; start < sample.length; start += chunkSize) {
+    const chunk = sample.slice(start, start + chunkSize);
+    await Promise.all(chunk.map(async (row) => {
+      const items = await provider.collectEvidence(toInput(row), {} as any).catch(error => {
+        console.error(`parity batched phase failed for ${row.channel_id}:`, error instanceof Error ? error.message : String(error));
+        return [] as any[];
+      });
+      batched.set(row.channel_id, labelOf(items as any[]));
+      batchedItems.set(row.channel_id, items as any[]);
+    }));
+  }
   // Citation leakage: a batched item must only cite its own channel's
   // documents. Flag any item whose fact/rawMatches reference a sibling
   // sample channel's title, or whose field indices exceed its own evidence.
   let leakageViolations = 0;
   // Leakage is checked on the exact items produced by the scored batched
   // phase above (batchedItems), never on a second batch run.
-  const siblingTitles = sample.flatMap(row => (row.titles || []).slice(0, 3));
+  const siblingTexts = sample.flatMap(row => [
+    ...(row.titles || []).slice(0, 3),
+    ...(row.descriptions || []).slice(0, 2),
+    ...(row.playlists || []).slice(0, 2),
+  ]);
+  const ownTextSet = (row: any) => new Set([
+    ...(row.titles || []).slice(0, 3),
+    ...(row.descriptions || []).slice(0, 2),
+    ...(row.playlists || []).slice(0, 2),
+  ]);
   for (const row of sample) {
-    const ownTitles = new Set((row.titles || []).slice(0, 3));
+    const ownTitles = ownTextSet(row);
     for (const item of batchedItems.get(row.channel_id) || []) {
       const haystack = [item?.fact || '', ...((item?.rawMatches || []) as string[])].join(' ');
-      if (siblingTitles.some(title => title && !ownTitles.has(title) && title.length > 12 && haystack.includes(title))) {
+      if (siblingTexts.some(text => text && !ownTitles.has(text) && text.length > 12 && haystack.includes(text))) {
         leakageViolations++;
       }
       const fields = item?.provenance?.fields || [];
       for (const field of fields) {
         const limit = field.field === 'video_title' ? (row.titles || []).length
+          : field.field === 'video_description' ? (row.descriptions || []).length
+          : field.field === 'playlist_name' || field.field === 'playlist_description' ? (row.playlists || []).length
           : field.field === 'channel_bio' ? 1
-          : Number.MAX_SAFE_INTEGER;
+          : 0;
         if (typeof field.index === 'number' && field.index >= limit) leakageViolations++;
       }
     }

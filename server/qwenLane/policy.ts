@@ -30,6 +30,8 @@ export interface QwenSufficiency {
   tier: QwenSufficiencyTier;
   titleCount: number;
   descriptionChars: number;
+  /** Items actually rendered (numbered) in the user prompt: titles<=12 + descriptions<=3 + playlists<=8. */
+  renderedItemCount: number;
   reasons: string[];
 }
 
@@ -42,7 +44,10 @@ export function assessQwenSufficiency(evidence: QwenEvidenceSnapshot): QwenSuffi
   if (titleCount >= 6 && (descriptionChars >= 300 || hasDescriptions)) tier = 'rich';
   else if (titleCount >= 3 || descriptionChars >= 150) tier = 'medium';
   if (tier === 'sparse') reasons.push('INSUFFICIENT_STORED_EVIDENCE');
-  return { sufficient: tier !== 'sparse', tier, titleCount, descriptionChars, reasons };
+  const renderedItemCount = Math.min(titleCount, 12)
+    + Math.min((evidence.descriptions || []).filter(text => String(text || '').trim().length > 0).length, 3)
+    + Math.min((evidence.playlists || []).filter(Boolean).length, 8);
+  return { sufficient: tier !== 'sparse', tier, titleCount, descriptionChars, renderedItemCount, reasons };
 }
 
 export function languageGroupOf(languages?: string[]): string {
@@ -105,10 +110,13 @@ export function parseQwenOutput(raw: string): QwenParsed | null {
   };
   const status = aliases[statusRaw];
   if (!status) return null;
+  const VALID_FOCUS = new Set(['LIVE_TRADING', 'TRADING_EDUCATION', 'MARKET_ANALYSIS', 'MARKET_NEWS', 'SIGNALS_COMMUNITY', 'PLATFORM_BROKER', 'INVESTING_EDUCATION', 'PERSONAL_FINANCE', 'BUSINESS_GENERAL', 'UNRELATED', 'OTHER']);
+  const normalizedFocus = String(record.primaryFocus || record.primary_focus || 'OTHER').trim().toUpperCase().replace(/[\s-]+/g, '_');
+  if (!VALID_FOCUS.has(normalizedFocus)) return null;
   const confidence = Number(record.confidence);
   return {
     status,
-    primaryFocus: String(record.primaryFocus || record.primary_focus || 'OTHER').trim().toUpperCase().slice(0, 48) || 'OTHER',
+    primaryFocus: String(record.primaryFocus || record.primary_focus || 'OTHER').trim().toUpperCase().replace(/[\s-]+/g, '_').slice(0, 48) || 'OTHER',
     financeSignals: cleanStringArray(record.financeSignals || record.finance_signals),
     counterSignals: cleanStringArray(record.counterSignals || record.counter_signals),
     citedRefs: Array.isArray(record.citedRefs || record.cited_refs)
@@ -166,7 +174,7 @@ export function routeQwenDecision(input: {
   if (parsed.status === 'UNCERTAIN') return { action: 'CLOUD', stratumKey: key, reasons: ['MODEL_UNCERTAIN'] };
   // Uncited verdicts are never terminal: direct decisions need cited evidence
   // refs (within the evidence actually supplied) and matching signal lists.
-  const maxPlausibleRef = input.sufficiency.titleCount + 6;
+  const maxPlausibleRef = input.sufficiency.renderedItemCount - 1;
   const hasUsableCitations = parsed.citedRefs.length > 0
     && parsed.citedRefs.every(ref => Number.isInteger(ref) && ref >= 0 && ref <= maxPlausibleRef);
   if (!hasUsableCitations) return { action: 'CLOUD', stratumKey: key, reasons: ['UNCITED_VERDICT'] };
@@ -184,6 +192,9 @@ export function routeQwenDecision(input: {
   // Conflicting signals: counter-evidence at least matching finance evidence.
   if (parsed.status === 'TRADING_CONFIRMED' && parsed.counterSignals.length > 0
     && parsed.counterSignals.length >= Math.max(1, parsed.financeSignals.length)) {
+    return { action: 'CLOUD', stratumKey: key, reasons: ['CONFLICTING_SIGNALS'] };
+  }
+  if (parsed.status === 'TRADING_CONFIRMED' && !['LIVE_TRADING', 'TRADING_EDUCATION', 'MARKET_ANALYSIS', 'MARKET_NEWS', 'SIGNALS_COMMUNITY', 'PLATFORM_BROKER', 'INVESTING_EDUCATION'].includes(parsed.primaryFocus)) {
     return { action: 'CLOUD', stratumKey: key, reasons: ['CONFLICTING_SIGNALS'] };
   }
   const validation = input.matrix[key];
@@ -227,11 +238,14 @@ export function buildQwenUserText(evidence: QwenEvidenceSnapshot): string {
   if (evidence.channelName) lines.push(`Channel: ${truncate(evidence.channelName, 200)}`);
   if (evidence.description) lines.push(`About: ${truncate(evidence.description, 1000)}`);
   const titles = (evidence.titles || []).filter(Boolean).slice(0, 12);
-  if (titles.length) lines.push(`Recent video titles:\n${titles.map((title, index) => `${index}: ${truncate(title, 200)}`).join('\n')}`);
   const descriptions = (evidence.descriptions || []).filter(Boolean).slice(0, 3);
-  if (descriptions.length) lines.push(`Video descriptions:\n${descriptions.map((text, index) => `${index}: ${truncate(text, 300)}`).join('\n')}`);
   const playlists = (evidence.playlists || []).filter(Boolean).slice(0, 8);
-  if (playlists.length) lines.push(`Playlists: ${playlists.map(title => truncate(title, 120)).join(' | ')}`);
+  // Continuous indexing across lists so citedRefs unambiguously address one
+  // rendered item (titles first, then descriptions, then playlists).
+  let nextRef = 0;
+  if (titles.length) lines.push(`Recent video titles:\n${titles.map(title => `${nextRef++}: ${truncate(title, 200)}`).join('\n')}`);
+  if (descriptions.length) lines.push(`Video descriptions:\n${descriptions.map(text => `${nextRef++}: ${truncate(text, 300)}`).join('\n')}`);
+  if (playlists.length) lines.push(`Playlists:\n${playlists.map(title => `${nextRef++}: ${truncate(title, 120)}`).join('\n')}`);
   if (evidence.pinnedComment) lines.push(`Pinned comment: ${truncate(evidence.pinnedComment, 500)}`);
   const joined = lines.join('\n');
   // Hard overall cap: worst-case builder output stays inside the sidecar
@@ -262,7 +276,8 @@ export function snapshotFromRawInput(input: {
 }
 
 export function qwenEvidenceChecksum(evidence: QwenEvidenceSnapshot): string {
-  return createHash('sha256').update(buildQwenUserText(evidence)).digest('hex');
+  const languages = [...new Set((evidence.languages || []).map(code => String(code || '').toLowerCase().split(/[-_]/)[0]).filter(Boolean))].sort();
+  return createHash('sha256').update(JSON.stringify({ text: buildQwenUserText(evidence), languages })).digest('hex');
 }
 
 export interface QwenCpuState { load1: number; discoveryPending: number }

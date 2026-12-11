@@ -178,10 +178,11 @@ export async function runGeminiFreeRouteFailover<T>(routes: GeminiFreeRoute[], c
     if (opts?.budget && opts.budget.remaining <= 0) throw semanticAttemptBudgetError('global', lastError);
     if (attemptsMade >= maxAttempts || providerAttemptsUsed(opts?.budget, 'gemini_free') >= maxAttempts) {
       const budgetError = semanticAttemptBudgetError('provider', lastError);
-      // A capped pool where every tried key was rejected is still a pool-wide
-      // credential outage: mark it so the caller parks instead of retrying.
+      // Capped partial pool: park briefly for retry scheduling, but do NOT arm
+      // the 24h in-process credential block — untried keys may still be valid.
+      // The 24h block is reserved for all-routes-tested exhaustion below.
       if (attemptsMade > 0 && unauthorizedFailures >= attemptsMade) {
-        Object.assign(budgetError, { allRoutesUnauthorized: true, providerCapacityExhausted: true, retryAt: Date.now() + 90_000 });
+        Object.assign(budgetError, { providerCapacityExhausted: true, retryAt: Date.now() + 90_000 });
       }
       throw budgetError;
     }
@@ -226,7 +227,7 @@ export async function runGeminiFreeRouteFailover<T>(routes: GeminiFreeRoute[], c
   // Every configured free key rejected its credential. Block the fallback in
   // this process and mark the error so the job parks instead of consuming a
   // retry attempt.
-  if (unauthorizedFailures >= routes.length || (attemptsMade > 0 && unauthorizedFailures >= attemptsMade)) {
+  if (unauthorizedFailures >= routes.length && routes.length > 0) {
     const credentialBlockUntil = Date.now() + 24 * 60 * 60_000;
     geminiFreeCredentialExhaustedUntilMs = Math.max(geminiFreeCredentialExhaustedUntilMs, credentialBlockUntil);
     if (lastError && typeof lastError === 'object') {
