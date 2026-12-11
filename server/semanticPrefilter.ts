@@ -64,7 +64,7 @@ export interface SemanticPrefilterDecision {
  * would silently miss them.
  */
 const FINANCE_SIGNALS: Array<[string, RegExp]> = [
-  ['TRADING_LITERAL', /(?<![\p{L}\p{N}])(trading|trader|day\s*trading|swing\s*trading|scalping|forex|fx|futures?|options?|cfd|stocks?|equities|shares?|investing|investor|portfolio|market\s*analysis|technical\s*analysis|price\s*action|order\s*flow|crypto|bitcoin|ethereum|blockchain|prop\s*firm|broker)(?![\p{L}\p{N}])/iu],
+  ['TRADING_LITERAL', /(?<![\p{L}\p{N}])(trading|traders?|day\s*trading|swing\s*trading|scalping|forex|fx|futures?|options?|cfd|stocks?|equities|shares?|investing|investor|portfolio|market\s*analysis|technical\s*analysis|price\s*action|order\s*flow|crypto|bitcoin|ethereum|blockchain|prop\s*firm|broker)(?![\p{L}\p{N}])/iu],
   ['SPANISH_PORTUGUESE_FINANCE', /(?<![\p{L}\p{N}])(bolsa|acciones|mercado|inversi[oó]n|inversiones|inversor|divisas|trading|criptomonedas|a[cç][oõ]es|investimento|mercado\s*financeiro)(?![\p{L}\p{N}])/iu],
   ['FRENCH_FINANCE', /(?<![\p{L}\p{N}])(bourse|march[eé]|investissement|investisseur|actions?|devises|trading|analyse\s*technique|crypto)(?![\p{L}\p{N}])/iu],
   ['GERMAN_DUTCH_FINANCE', /(?<![\p{L}\p{N}])(b[oö]rse|aktien?|finanzen|investment|anleger|handel|trading|beleggen|aandelen|beurs|analyse\s*technique)(?![\p{L}\p{N}])/iu],
@@ -94,7 +94,7 @@ const FINANCE_SIGNALS: Array<[string, RegExp]> = [
  * present with sufficient evidence.
  */
 const NARROW_FINANCE_SIGNALS: Array<[string, RegExp]> = [
-  ['NARROW_TRADING_LITERAL', /(?<![\p{L}\p{N}])(trading|trader|day\s*trading|swing\s*trading|market\s*analysis|scalping|forex|futures?|options?\s*(trading|strategy|greeks?)|cfd|derivatives?|short\s*selling|technical\s*analysis|price\s*action|order\s*flow|candlestick|chart\s*patterns?|support\s*(and|&)\s*resistance|trendline|breakout|macd|vwap|bollinger|ichimoku|prop\s*firm|tradingview|live\s*trading|trading\s*signals?|intraday)(?![\p{L}\p{N}])/iu],
+  ['NARROW_TRADING_LITERAL', /(?<![\p{L}\p{N}])(trading|traders?|day\s*trading|swing\s*trading|market\s*analysis|scalping|forex|futures?|options?\s*(trading|strategy|greeks?)|cfd|derivatives?|short\s*selling|technical\s*analysis|price\s*action|order\s*flow|candlestick|chart\s*patterns?|support\s*(and|&)\s*resistance|trendline|breakout|macd|vwap|bollinger|ichimoku|prop\s*firm|tradingview|live\s*trading|trading\s*signals?|intraday)(?![\p{L}\p{N}])/iu],
   ['NARROW_INSTRUMENTS', /(?<![\p{L}\p{N}])(\$[A-Z]{1,6}\b|[A-Z]{2,5}\s*(USD|USDT|EUR|GBP|JPY)\b|btc\/usdt|eth\/usdt|xauusd|xagusd|eurusd|gbpusd|usdjpy|nifty|banknifty|sensex|nasdaq|nyse|amex|tsx|s&p\s*500|dow\s*jones|ftse|nikkei|hang\s*seng|dax|perpetual\s*futures)(?![\p{L}\p{N}])/iu],
   ['NARROW_MARKET_NOUNS', /(?<![\p{L}\p{N}])(stocks?|equities|shares?|cryptocurrency|crypto|bitcoin|ethereum|aktien|börse|beurs|aandelen|acciones|bolsa\s*de\s*valores|akcje|giełda|börs|aktier|hisseler|saham|chứng\s*khoán|cổ\s*phiếu|marché\s*(boursier|financier)|bourse)(?![\p{L}\p{N}])/iu],
   ['NARROW_NONLATIN', /(трейдинг|акции|биржа|форекс|криптовалюта|تداول|أسهم|بورصة|تحليل\s*فني|หุ้น|ตลาดหุ้น|เทรด|ฟอเร็กซ์|株式|先物|為替|テクニカル|チャート|주식|선물|외환|차트|코스피|코스닥|股票|期货|外汇|技术分析|炒股|ट्रेडिंग|शेयर)/u],
@@ -290,7 +290,7 @@ export function evaluateSemanticPrefilter(
   // No language metadata at all: scripts outside the cheap lexicon still veto
   // withholding (the finance vocabulary may live in that script).
   const unmodeledScript = (input.detectedLanguages || []).length === 0 &&
-    /[\u0370-\u03FF\u0590-\u05FF\u0530-\u058F\u10A0-\u10FF\u0D80-\u0DFF\u1780-\u17FF\u0E80-\u0EFF\u1200-\u137F\u0980-\u09FF\u0B80-\u0BFF\u0C00-\u0C7F\u0C80-\u0CFF\u0A80-\u0AFF\u0A00-\u0A7F\u1000-\u109F\u1800-\u18AF]/u.test(creatorText);
+    ((creatorText.match(/[\u0370-\u03FF\u0590-\u05FF\u0530-\u058F\u10A0-\u10FF\u0D80-\u0DFF\u1780-\u17FF\u0E80-\u0EFF\u1200-\u137F\u0980-\u09FF\u0B80-\u0BFF\u0C00-\u0C7F\u0C80-\u0CFF\u0A80-\u0AFF\u0A00-\u0A7F\u1000-\u109F\u1800-\u18AF]/gu) || []).length >= 3);
   if (unmodeledLanguage || unmodeledScript) {
     return {
       disposition: 'CLASSIFY',
@@ -305,7 +305,7 @@ export function evaluateSemanticPrefilter(
   // absence/domain-based withholding (sparse channels always reach semantics).
   const domainInBio = [...UNRELATED_DOMAIN_SIGNALS, ...TIER_B_DOMAIN_SIGNALS]
     .some(([, pattern]) => pattern.test(`${input.channelName || ''} ${input.description || ''}`));
-  const sufficientEvidence = (input.videoTitles || []).length >= 2
+  const sufficientEvidence = (input.videoTitles || []).filter(title => String(title || '').trim().length > 0).length >= 2
     || clean(input.description).length >= 150
     || domainInBio;
 
@@ -340,7 +340,7 @@ export function evaluateSemanticPrefilter(
   // Absence-strong: rich evidence, no narrow signal, no domain hit. Withheld
   // only when SEMANTIC_PREFILTER_ABSENCE_ENFORCE=true (enforced in
   // decisionForPrefilter); counted in shadow until then.
-  if ((input.videoTitles || []).length >= 8 && clean(input.description).length >= 300
+  if (financeSignals.length === 0 && (input.videoTitles || []).filter(title => String(title || '').trim().length > 0).length >= 8 && clean(input.description).length >= 300
     && unrelatedSignals.length === 0 && tierBSignals.length === 0) {
     return {
       disposition: 'WITHHOLD_SEMANTIC',
@@ -421,6 +421,7 @@ export interface SemanticPrefilterMetrics {
   tierCounts: Record<string, number>;
   /** Outcomes buffered for durable persistence (drained by the scheduler). */
   bufferedOutcomes: number;
+  droppedOutcomes: number;
 }
 
 export interface SemanticPrefilterOutcomeRecord {
@@ -459,9 +460,10 @@ let metrics: SemanticPrefilterMetrics = {
   providerCounts: {},
   tierCounts: {},
   bufferedOutcomes: 0,
+  droppedOutcomes: 0,
 };
 
-const OUTCOME_BUFFER_LIMIT = 500;
+const OUTCOME_BUFFER_LIMIT = 5000;
 const outcomeBuffer: SemanticPrefilterOutcomeRecord[] = [];
 
 /** Return drained outcomes to the front of the buffer after a failed flush. */
@@ -478,13 +480,13 @@ export function drainSemanticPrefilterOutcomes(limit = OUTCOME_BUFFER_LIMIT): Se
   return outcomeBuffer.splice(0, Math.max(0, Math.min(limit, outcomeBuffer.length)));
 }
 
-function recordPrefilter(decision: SemanticPrefilterDecision, provider: string, mode: SemanticPrefilterMode, channelId?: string): void {
+function recordPrefilter(decision: SemanticPrefilterDecision, provider: string, mode: SemanticPrefilterMode, channelId?: string, skipped = false): void {
   metrics.mode = mode;
   metrics.evaluations += 1;
   metrics.providerCounts[provider] = (metrics.providerCounts[provider] || 0) + 1;
   if (decision.disposition === 'WITHHOLD_SEMANTIC') {
     metrics.withheld += 1;
-    if (mode === 'enforce') metrics.enforcedWithholds += 1;
+    if (skipped) metrics.enforcedWithholds += 1;
     for (const reason of decision.reasonCodes) {
       metrics.reasonCounts[reason] = (metrics.reasonCounts[reason] || 0) + 1;
       if (reason.startsWith('PREFILTER_')) {
@@ -500,7 +502,11 @@ function recordPrefilter(decision: SemanticPrefilterDecision, provider: string, 
       mode,
       at: new Date().toISOString(),
     });
-    if (outcomeBuffer.length > OUTCOME_BUFFER_LIMIT) outcomeBuffer.splice(0, outcomeBuffer.length - OUTCOME_BUFFER_LIMIT);
+    if (outcomeBuffer.length > OUTCOME_BUFFER_LIMIT) {
+      const dropped = outcomeBuffer.length - OUTCOME_BUFFER_LIMIT;
+      outcomeBuffer.splice(0, dropped);
+      metrics.droppedOutcomes += dropped;
+    }
     metrics.bufferedOutcomes = outcomeBuffer.length;
   }
 }
@@ -529,7 +535,7 @@ function decisionForPrefilter(
     evaluationCache.set(input, byProvider);
   }
   byProvider.set(key, { mode, ...result });
-  if (record) recordPrefilter(decision, provider, mode, input.channel_id);
+  if (record) recordPrefilter(decision, provider, mode, input.channel_id, result.skip);
   return result;
 }
 
@@ -606,6 +612,7 @@ export function resetSemanticPrefilterMetricsForTests(env: NodeJS.ProcessEnv = p
     providerCounts: {},
     tierCounts: {},
     bufferedOutcomes: 0,
+    droppedOutcomes: 0,
   };
   outcomeBuffer.length = 0;
 }

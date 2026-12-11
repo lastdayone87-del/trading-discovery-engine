@@ -60,8 +60,15 @@ function dominantScriptLanguage(texts: string[]): string | undefined {
     ['ja', /[\u3040-\u30FF]/u], ['ko', /[\uAC00-\uD7AF]/u], ['th', /[\u0E00-\u0E7F]/u],
     ['he', /[\u0590-\u05FF]/u], ['el', /[\u0370-\u03FF]/u], ['hi', /[\u0900-\u097F]/u],
   ];
-  for (const [code, pattern] of ranges) if (pattern.test(sample)) return code;
-  return /[A-Za-z]/.test(sample) ? 'en' : undefined;
+  let bestCode: string | undefined;
+  let bestCount = 0;
+  for (const [code, pattern] of ranges) {
+    const count = (sample.match(new RegExp(pattern.source, 'gu')) || []).length;
+    if (count > bestCount) { bestCount = count; bestCode = code; }
+  }
+  const latinCount = (sample.match(/[A-Za-z]/g) || []).length;
+  if (latinCount > bestCount) return 'en';
+  return bestCode;
 }
 
 export async function loadQwenEvidence(channelId: string): Promise<QwenEvidenceSnapshot | null> {
@@ -85,7 +92,7 @@ export async function loadQwenEvidence(channelId: string): Promise<QwenEvidenceS
   const titlesRows = byType('VIDEO_TITLE').slice(0, 12);
   const descriptionsByEntity = new Map<string, string>();
   for (const row of byType('VIDEO_DESCRIPTION')) {
-    if (row.source_entity_id) descriptionsByEntity.set(String(row.source_entity_id), String(row.normalized_text));
+    if (row.source_entity_id && !descriptionsByEntity.has(String(row.source_entity_id))) descriptionsByEntity.set(String(row.source_entity_id), String(row.normalized_text));
   }
   // Pair descriptions to their own video by source_entity_id; unpaired
   // descriptions append afterwards so title index i always matches
@@ -97,9 +104,14 @@ export async function loadQwenEvidence(channelId: string): Promise<QwenEvidenceS
     const description = entity ? descriptionsByEntity.get(entity) : undefined;
     if (description) { pairedDescriptions.push(description); usedEntities.add(entity); }
   }
+  const seenDescriptionTexts = new Set(pairedDescriptions);
   for (const row of byType('VIDEO_DESCRIPTION')) {
     const entity = row.source_entity_id ? String(row.source_entity_id) : '';
-    if (!entity || !usedEntities.has(entity)) pairedDescriptions.push(String(row.normalized_text));
+    const text = String(row.normalized_text);
+    if ((!entity || !usedEntities.has(entity)) && !seenDescriptionTexts.has(text)) {
+      pairedDescriptions.push(text);
+      seenDescriptionTexts.add(text);
+    }
     if (pairedDescriptions.length >= 12) break;
   }
   const titles = titlesRows.map((row: any) => String(row.normalized_text));
@@ -187,15 +199,17 @@ export async function findDirectQwenDecision(
 ): Promise<QwenDirectDecisionRow | null> {
   const db = await getDb();
   const res = await db.query(
-    `SELECT status, stratum_key, model_version, prompt_version, evidence_checksum,
+    `SELECT status, stratum_key, model_version, prompt_version, evidence_checksum, route_action,
             primary_focus, finance_signals, counter_signals, cited_refs, raw_confidence
      FROM qwen_classification_results
-     WHERE channel_id=$1 AND route_action IN ('DIRECT_TRADING','DIRECT_NON_TRADING')
+     WHERE channel_id=$1
      ORDER BY created_at DESC LIMIT 1`,
     [channelId],
   );
   if (!res.rowCount) return null;
   const row = res.rows[0];
+  // A newer CLOUD/UNCERTAIN row supersedes any older direct verdict.
+  if (row.route_action !== 'DIRECT_TRADING' && row.route_action !== 'DIRECT_NON_TRADING') return null;
   if (!validateDirectQwenRow(row, options)) return null;
   return {
     status: row.status,
@@ -335,11 +349,18 @@ export function startQwenLane(): boolean {
         if (job) {
           const heartbeat = setInterval(() => { heartbeatJob(job.id, workerId).catch(() => undefined); }, 60_000);
           try {
-            await processQwenClassifyJob(job, { loadAtCall: readLoad1() });
+            const routed = await processQwenClassifyJob(job, { loadAtCall: readLoad1() });
+            // Active mode: durable governed-classification handoff BEFORE
+            // completing the local job. The pipeline seam applies validated
+            // direct decisions; CLOUD routes run the normal cloud classifier.
+            if (String(process.env.QWEN_DIRECT_APPLY_ENABLED || '').trim().toLowerCase() === 'true') {
+              await enqueueQwenCloudHandoff(String((job.payload as any)?.channelId || ''));
+            }
+            void routed;
             await completeJob(job.id);
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
-            if (/QWEN_SIDECAR|QWEN_REQUEST_TIMEOUT|fetch failed|ECONNREFUSED|ECONNRESET/i.test(message)) {
+            if (/QWEN_SIDECAR_HTTP_5|QWEN_SIDECAR_UNAVAILABLE|QWEN_REQUEST_TIMEOUT|fetch failed|ECONNREFUSED|ECONNRESET|ETIMEDOUT/i.test(message)) {
               // Sidecar unavailable/stalled: park attempt-free for a minute
               // instead of burning the job's retry budget or failing it.
               await rescheduleJob(job.id, new Date(Date.now() + 60_000).toISOString(), `QWEN_SIDECAR_UNAVAILABLE: ${message.slice(0, 200)}`, { workerId }).catch(() => undefined);
@@ -358,6 +379,18 @@ export function startQwenLane(): boolean {
   };
   void tick();
   return true;
+}
+
+export async function enqueueQwenCloudHandoff(channelId: string): Promise<string | null> {
+  if (!channelId) return null;
+  const day = new Date().toISOString().slice(0, 10);
+  const job = await enqueueJob('CLASSIFY_DISCOVERED_CHANNEL', { channelId, source: 'qwen-lane' }, {
+    priority: 21,
+    maxAttempts: 4,
+    idempotencyKey: `classify:${channelId}:${day}`,
+    preventReopen: true,
+  });
+  return job?.id || null;
 }
 
 export async function enqueueQwenClassification(channelId: string, reason = 'parked_projection'): Promise<string | null> {

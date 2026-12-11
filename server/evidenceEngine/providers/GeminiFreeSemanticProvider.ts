@@ -26,6 +26,9 @@ import {
   semanticAttemptBudgetError,
   semanticEvaluationBudgetFromInput,
   isLocalProviderDeferral,
+  providerAttemptsUsed,
+  recordProviderAttempt,
+  refundProviderAttempt,
   type SemanticAttemptBudget,
   SEMANTIC_FEATURE_VERSION,
   SEMANTIC_PROMPT_VERSION,
@@ -172,8 +175,16 @@ export async function runGeminiFreeRouteFailover<T>(routes: GeminiFreeRoute[], c
   const maxAttempts = opts?.maxAttempts ?? semanticRouteAttemptBudget();
   let attemptsMade = 0;
   for (const route of routes) {
-    if (opts?.budget && opts.budget.remaining <= 0) throw semanticAttemptBudgetError('global');
-    if (attemptsMade >= maxAttempts) throw semanticAttemptBudgetError('provider');
+    if (opts?.budget && opts.budget.remaining <= 0) throw semanticAttemptBudgetError('global', lastError);
+    if (attemptsMade >= maxAttempts || providerAttemptsUsed(opts?.budget, 'gemini_free') >= maxAttempts) {
+      const budgetError = semanticAttemptBudgetError('provider', lastError);
+      // A capped pool where every tried key was rejected is still a pool-wide
+      // credential outage: mark it so the caller parks instead of retrying.
+      if (attemptsMade > 0 && unauthorizedFailures >= attemptsMade) {
+        Object.assign(budgetError, { allRoutesUnauthorized: true, providerCapacityExhausted: true, retryAt: Date.now() + 90_000 });
+      }
+      throw budgetError;
+    }
     if (opts?.signal?.aborted) {
       if (abortedByDeadline(opts.signal)) {
         throw new ProviderCallError('Free Gemini route failover deadline exhausted.', 'TIMEOUT', true, { cause: opts.signal.reason });
@@ -181,6 +192,7 @@ export async function runGeminiFreeRouteFailover<T>(routes: GeminiFreeRoute[], c
       throw geminiFreeFailoverCancelled(opts.signal);
     }
     attemptsMade += 1;
+    recordProviderAttempt(opts?.budget, 'gemini_free');
     if (opts?.budget) opts.budget.remaining -= 1;
     try {
       const result = await call(route);
@@ -192,6 +204,7 @@ export async function runGeminiFreeRouteFailover<T>(routes: GeminiFreeRoute[], c
       lastError = error;
       if (isLocalProviderDeferral(error)) {
         attemptsMade -= 1;
+        refundProviderAttempt(opts?.budget, 'gemini_free');
         if (opts?.budget) opts.budget.remaining += 1;
       }
       // The caller already abandoned this evaluation; do not advance to
@@ -213,7 +226,7 @@ export async function runGeminiFreeRouteFailover<T>(routes: GeminiFreeRoute[], c
   // Every configured free key rejected its credential. Block the fallback in
   // this process and mark the error so the job parks instead of consuming a
   // retry attempt.
-  if (unauthorizedFailures >= routes.length) {
+  if (unauthorizedFailures >= routes.length || (attemptsMade > 0 && unauthorizedFailures >= attemptsMade)) {
     const credentialBlockUntil = Date.now() + 24 * 60 * 60_000;
     geminiFreeCredentialExhaustedUntilMs = Math.max(geminiFreeCredentialExhaustedUntilMs, credentialBlockUntil);
     if (lastError && typeof lastError === 'object') {

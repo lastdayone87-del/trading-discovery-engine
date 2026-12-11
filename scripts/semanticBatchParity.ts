@@ -16,6 +16,7 @@ const SAMPLE_CANDIDATES = [
   process.env.SEMANTIC_BATCH_PARITY_SAMPLE_PATH,
   'historical_sample.json',
   'scripts/fixtures/historical_sample.json',
+  '/tmp/opencode/historical_sample_raw.json',
 ].filter((value): value is string => Boolean(value));
 const SAMPLE_PATH = SAMPLE_CANDIDATES.find(candidate => existsSync(candidate)) || SAMPLE_CANDIDATES[0];
 const live = String(process.env.SEMANTIC_BATCH_PARITY_LIVE || '').trim().toLowerCase() === 'true';
@@ -24,30 +25,38 @@ const sampleCap = Math.min(200, Math.max(1, Number(process.env.SEMANTIC_BATCH_PA
 function loadSample(): any[] {
   if (!existsSync(SAMPLE_PATH)) return [];
   const raw = readFileSync(SAMPLE_PATH, 'utf8');
-  const line = raw.split('\n').find(entry => entry.trim().startsWith('['));
-  if (!line) return [];
   try {
-    const rows = JSON.parse(line) as any[];
+    const rows = (JSON.parse(raw.includes('\"channel_id\"') && raw.trim().startsWith('[') ? raw : raw.split('\n').find(entry => entry.trim().startsWith('[')) || '[]')) as any[];
     const byLabel = new Map<string, any[]>();
     for (const row of rows) {
       const bucket = byLabel.get(row.prod_label) || [];
       bucket.push(row);
       byLabel.set(row.prod_label, bucket);
     }
+    // Round-robin across label buckets so no single label exhausts the sample.
     const picked: any[] = [];
-    perLabel: for (const [, bucket] of byLabel) {
-      for (const row of bucket) {
-        if (picked.length >= sampleCap) break perLabel;
-        picked.push(row);
+    const buckets = [...byLabel.values()];
+    let exhausted = false;
+    while (!exhausted && picked.length < sampleCap) {
+      exhausted = true;
+      for (const bucket of buckets) {
+        const row = bucket.shift();
+        if (row) { exhausted = false; picked.push(row); if (picked.length >= sampleCap) break; }
       }
     }
     return picked;
-  } catch {
+  } catch (error) {
+    console.error(`Failed to parse parity sample ${SAMPLE_PATH}: ${error instanceof Error ? error.message : String(error)}`);
     return [];
   }
 }
 
 async function main(): Promise<void> {
+  if (sampleArg && !existsSync(sampleArg.slice('--sample='.length))) {
+    console.error(`Explicit --sample path does not exist: ${sampleArg.slice('--sample='.length)}`);
+    process.exitCode = 1;
+    return;
+  }
   const sample = loadSample();
   console.log(JSON.stringify({
     mode: live ? 'live' : 'dry-run',
@@ -80,9 +89,10 @@ async function main(): Promise<void> {
   }) as any;
   const labelOf = (items: any[]) => {
     const item = items.find(entry => entry?.provenance?.semantic?.taxonomyLabel);
-    return item?.provenance?.semantic?.taxonomyLabel || (items.length ? 'EXECUTED' : 'NONE');
+    return item?.provenance?.semantic?.taxonomyLabel || (items.length ? 'EXECUTED' : 'FAILED');
   };
-  // Single: batch disabled in env for this process segment.
+  // Single: batch disabled; result cache disabled so both phases measure live provider behavior.
+  process.env.SEMANTIC_RESULT_CACHE_ENABLED = 'false';
   process.env.SEMANTIC_BATCH_CLASSIFICATION_ENABLED = 'false';
   const single = new Map<string, string>();
   for (const row of sample) {
@@ -93,19 +103,18 @@ async function main(): Promise<void> {
   process.env.SEMANTIC_BATCH_CLASSIFICATION_ENABLED = 'true';
   process.env.SEMANTIC_BATCH_MAX_SIZE = '8';
   const batched = new Map<string, string>();
+  const batchedItems = new Map<string, any[]>();
   await Promise.all(sample.map(async (row) => {
     const items = await provider.collectEvidence(toInput(row), {} as any).catch(() => []);
     batched.set(row.channel_id, labelOf(items as any[]));
+    batchedItems.set(row.channel_id, items as any[]);
   }));
   // Citation leakage: a batched item must only cite its own channel's
   // documents. Flag any item whose fact/rawMatches reference a sibling
   // sample channel's title, or whose field indices exceed its own evidence.
   let leakageViolations = 0;
-  const batchedItems = new Map<string, any[]>();
-  await Promise.all(sample.map(async (row) => {
-    const items = await provider.collectEvidence(toInput(row), {} as any).catch(() => []);
-    batchedItems.set(row.channel_id, items as any[]);
-  }));
+  // Leakage is checked on the exact items produced by the scored batched
+  // phase above (batchedItems), never on a second batch run.
   const siblingTitles = sample.flatMap(row => (row.titles || []).slice(0, 3));
   for (const row of sample) {
     const ownTitles = new Set((row.titles || []).slice(0, 3));
@@ -124,17 +133,25 @@ async function main(): Promise<void> {
     }
   }
   let agree = 0;
+  let compared = 0;
+  let phaseFailures = 0;
   for (const row of sample) {
-    if (single.get(row.channel_id) === batched.get(row.channel_id)) agree += 1;
+    const singleLabel = single.get(row.channel_id);
+    const batchedLabel = batched.get(row.channel_id);
+    if (singleLabel === 'FAILED' || batchedLabel === 'FAILED') { phaseFailures++; continue; }
+    compared++;
+    if (singleLabel === batchedLabel) agree += 1;
   }
-  const agreement = sample.length ? agree / sample.length : 0;
+  const agreement = compared ? agree / compared : 0;
   console.log(JSON.stringify({
-    compared: sample.length,
+    sampleSize: sample.length,
     exactAgreement: agreement,
     citationLeakageViolations: leakageViolations,
-    gate: agreement >= 0.98 && leakageViolations === 0 ? 'PASS — batching may be enabled' : 'FAIL — batching stays disabled',
+    compared,
+    phaseFailures,
+    gate: agreement >= 0.98 && leakageViolations === 0 && phaseFailures === 0 && compared === sample.length ? 'PASS — batching may be enabled' : 'FAIL — batching stays disabled',
   }, null, 2));
-  if (agreement < 0.98 || leakageViolations > 0) process.exitCode = 2;
+  if (agreement < 0.98 || leakageViolations > 0 || phaseFailures > 0 || compared !== sample.length) process.exitCode = 2;
 }
 
 main().catch(error => {

@@ -931,6 +931,7 @@ async function startServer() {
       shuttingDown = true;
       console.log(`[Shutdown] ${signal} received; draining HTTP server.`);
       stopQwenLane();
+      stopAutonomousDiscoveryScheduler();
       const force = setTimeout(() => process.exit(0), 10_000);
       force.unref?.();
       httpServer.close(() => { clearTimeout(force); process.exit(0); });

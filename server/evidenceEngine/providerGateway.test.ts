@@ -180,6 +180,7 @@ test('tier-A prefilter grants creator-level terminal-negative coverage without s
   const engine = new EvidenceBasedTradingEngine();
   const previousMode = process.env.SEMANTIC_PREFILTER_MODE;
   process.env.SEMANTIC_PREFILTER_MODE = 'enforce';
+  try {
   const input = {
     channel_id: 'UC-tier-a',
     channel_name: 'Block World',
@@ -193,8 +194,10 @@ test('tier-A prefilter grants creator-level terminal-negative coverage without s
   assert.ok(sufficiency, 'expected terminalNegativeSufficiency in evidence collection');
   assert.equal(sufficiency.status, 'SUFFICIENT');
   assert.ok(sufficiency.reasonCodes.includes('PREFILTER_TIER_A_CREATOR_LEVEL_COVERAGE'));
-  if (previousMode === undefined) delete process.env.SEMANTIC_PREFILTER_MODE;
-  else process.env.SEMANTIC_PREFILTER_MODE = previousMode;
+  } finally {
+    if (previousMode === undefined) delete process.env.SEMANTIC_PREFILTER_MODE;
+    else process.env.SEMANTIC_PREFILTER_MODE = previousMode;
+  }
 });
 
 test('gemini-free failover participates in the global attempt budget', async () => {
@@ -295,4 +298,62 @@ test('tier-A works for religion domain with deterministic negative evidence', as
     if (previous === undefined) delete process.env.SEMANTIC_PREFILTER_MODE;
     else process.env.SEMANTIC_PREFILTER_MODE = previous;
   }
+});
+
+test('per-provider attempt counter is shared across passes of one evaluation', async () => {
+  const routes = [
+    { id: 'gemini-1', key: 'a', orgId: 'org-1' },
+    { id: 'gemini-2', key: 'b', orgId: 'org-2' },
+    { id: 'gemini-3', key: 'c', orgId: 'org-3' },
+  ];
+  const budget = { remaining: 10, limit: 10, providerAttempts: {} as Record<string, number> };
+  let calls = 0;
+  const failing = async () => { calls += 1; throw new ProviderCallError('503', 'TRANSIENT', true); };
+  await assert.rejects(runGeminiRouteFailover(routes, failing, { maxAttempts: 2, budget }));
+  assert.equal(calls, 2);
+  // A second pass (adjudication/repair) in the same evaluation starts capped.
+  await assert.rejects(
+    runGeminiRouteFailover(routes, failing, { maxAttempts: 2, budget }),
+    (err: unknown) => isSemanticAttemptBudgetError(err),
+  );
+  assert.equal(calls, 2);
+});
+
+test('budget exhaustion preserves quota org and retry metadata from the underlying failure', async () => {
+  const quotaError = new ProviderCallError('quota exhausted', 'RATE_LIMIT', true, { providerReasons: ['PROVIDER_RATE_LIMIT'] });
+  Object.assign(quotaError, { geminiOrg: 'org-9', retryAt: Date.now() + 60_000, providerCapacityExhausted: true });
+  const routes = [{ id: 'gemini-1', key: 'a', orgId: 'org-9' }, { id: 'gemini-2', key: 'b', orgId: 'org-2' }];
+  let caught: any;
+  try {
+    await runGeminiRouteFailover(routes, async () => { throw quotaError; }, { maxAttempts: 1 });
+  } catch (error) { caught = error; }
+  assert.ok(caught, 'expected budget error');
+  assert.ok(isSemanticAttemptBudgetError(caught));
+  assert.equal(caught.geminiOrg, 'org-9');
+  assert.ok(caught.retryAt > Date.now());
+  assert.equal(caught.providerCapacityExhausted, true);
+  assert.ok((caught.providerReasons || []).includes('PROVIDER_RATE_LIMIT'));
+});
+
+test('groq failover without a budget keeps the legacy uncapped route policy (vocabulary)', async () => {
+  const routes = Array.from({ length: 5 }, (_, i) => ({ id: `groq-${i + 1}`, key: `k${i}`, orgId: `slot-${i + 1}` }));
+  let calls = 0;
+  await assert.rejects(runGroqRouteFailover(routes, async () => {
+    calls += 1;
+    throw new ProviderCallError('503', 'TRANSIENT', true);
+  }));
+  assert.equal(calls, 5);
+});
+
+test('gemini-free capped all-unauthorized pool still trips the pool block', async () => {
+  const { runGeminiFreeRouteFailover } = await import('./providers/GeminiFreeSemanticProvider');
+  const routes = Array.from({ length: 5 }, (_, i) => ({ id: `free-${i + 1}`, key: `k${i}` })) as any[];
+  let caught: any;
+  try {
+    await runGeminiFreeRouteFailover(routes, async () => {
+      throw new ProviderCallError('401', 'CREDENTIALS_EXHAUSTED', true, { providerReasons: ['PROVIDER_ROUTE_UNAUTHORIZED'] });
+    }, { maxAttempts: 2, budget: { remaining: 10, limit: 10 } });
+  } catch (error) { caught = error; }
+  assert.ok(caught, 'expected capped pool-block error');
+  assert.equal(caught.allRoutesUnauthorized, true);
 });

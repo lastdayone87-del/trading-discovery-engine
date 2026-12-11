@@ -89,7 +89,7 @@ export function buildQwenDirectClassification(
       decisionEngineVersion: versionTag,
       scoringEngineVersion: versionTag,
       knowledgePackVersion: versionTag,
-      geminiModelVersion: versionTag,
+      geminiModelVersion: 'none',
     },
     mathematicalJustification: `Validated direct Qwen decision (${record.stratumKey}) via local classification engine; no cloud semantic call spent.`,
     evidenceCollection: {
@@ -113,12 +113,18 @@ export function buildQwenDirectClassification(
           independentObservations: 0,
           reasonCodes: ['QWEN_DIRECT_NOT_TERMINAL_NEGATIVE'],
         }
-        : {
+        : record.parsed.citedRefs.length > 0 ? {
           status: 'SUFFICIENT',
           creatorLevelCoverage: true,
           independentSourceFamilies: 1,
           independentObservations: evidence[0].rawMatches.length,
           reasonCodes: ['QWEN_DIRECT_NEGATIVE_COVERAGE'],
+        } : {
+          status: 'INSUFFICIENT',
+          creatorLevelCoverage: false,
+          independentSourceFamilies: 0,
+          independentObservations: 0,
+          reasonCodes: ['QWEN_DIRECT_UNCITED_NEGATIVE'],
         },
     },
     timestamp,
@@ -129,7 +135,7 @@ export function buildQwenDirectClassification(
       coverageConfidence: 100,
       reasonCodes: ['QWEN_DIRECT_CONFIRMED'],
     },
-    classificationMethod: 'SEMANTIC_ADMISSION',
+    classificationMethod: 'QWEN_DIRECT',
     recognitionState: trading ? 'DECISIVE_TRADING' : 'DECISIVE_NON_TRADING',
     semanticPolicy: 'SKIP',
     providerCoverage: 1,
@@ -158,7 +164,7 @@ export function buildQwenDirectClassification(
       stage_a_score: confidence,
       consistency_ratio: 1,
       ai_reviewed: true,
-      classification_method: 'SEMANTIC_ADMISSION',
+      classification_method: 'QWEN_DIRECT',
       confidence_basis: 'CALIBRATED',
       reasoning: [
         `Qwen direct classification (${record.modelVersion}) in validated stratum ${record.stratumKey}.`,

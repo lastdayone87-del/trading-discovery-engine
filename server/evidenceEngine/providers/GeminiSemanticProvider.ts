@@ -68,7 +68,12 @@ export const SEMANTIC_ATTEMPT_BUDGET_REASON = 'SEMANTIC_ATTEMPT_BUDGET_EXHAUSTED
 export const SEMANTIC_PROVIDER_BUDGET_REASON = 'SEMANTIC_PROVIDER_ATTEMPT_BUDGET_EXHAUSTED';
 
 /** Mutable counter shared across every provider in one chain evaluation. */
-export interface SemanticAttemptBudget { remaining: number; limit: number }
+export interface SemanticAttemptBudget {
+  remaining: number;
+  limit: number;
+  /** Per-provider attempts already spent in this evaluation (keyed by provider id). */
+  providerAttempts?: Record<string, number>;
+}
 
 const EVALUATION_BUDGET_SYMBOL = Symbol.for('trading-discovery-engine.semantic-evaluation-budget');
 
@@ -104,15 +109,49 @@ export function semanticRouteAttemptBudget(env: NodeJS.ProcessEnv = process.env)
   return Math.min(12, Math.max(1, Math.floor(parsed)));
 }
 
-export function semanticAttemptBudgetError(scope: 'global' | 'provider' = 'global'): ProviderCallError {
-  return new ProviderCallError(
+export function semanticAttemptBudgetError(scope: 'global' | 'provider' = 'global', cause?: unknown): ProviderCallError {
+  const causeRecord = (cause || {}) as Record<string, unknown>;
+  const causeReasons = Array.isArray(causeRecord.providerReasons) ? causeRecord.providerReasons.map(String) : [];
+  const reasons = [...new Set([
+    scope === 'global' ? SEMANTIC_ATTEMPT_BUDGET_REASON : SEMANTIC_PROVIDER_BUDGET_REASON,
+    ...causeReasons,
+  ])];
+  const error = new ProviderCallError(
     scope === 'global'
       ? 'Semantic evaluation attempt budget exhausted.'
       : 'Semantic provider attempt budget exhausted.',
     'TRANSIENT',
     true,
-    { providerReasons: [scope === 'global' ? SEMANTIC_ATTEMPT_BUDGET_REASON : SEMANTIC_PROVIDER_BUDGET_REASON] },
+    { providerReasons: reasons },
   );
+  // Preserve actionable capacity metadata from the failure that consumed the
+  // budget (org, retry time, capacity-park marking) so job retry scheduling
+  // still waits for provider recovery instead of taking a generic retry path.
+  for (const field of ['geminiOrg', 'groqOrg', 'geminiRoute', 'groqRoute'] as const) {
+    if (causeRecord[field] !== undefined) (error as unknown as Record<string, unknown>)[field] = causeRecord[field];
+  }
+  if (causeRecord.providerCapacityExhausted === true) (error as unknown as Record<string, unknown>).providerCapacityExhausted = true;
+  const retryAt = Number(causeRecord.retryAt);
+  if (Number.isFinite(retryAt) && retryAt > 0) (error as unknown as Record<string, unknown>).retryAt = retryAt;
+  const retryAfterMs = Number(causeRecord.retryAfterMs);
+  if (Number.isFinite(retryAfterMs) && retryAfterMs > 0) (error as unknown as Record<string, unknown>).retryAfterMs = retryAfterMs;
+  return error;
+}
+
+/** Per-provider attempts already spent in this evaluation (shared across passes). */
+export function providerAttemptsUsed(budget: SemanticAttemptBudget | undefined, providerId: string): number {
+  return budget?.providerAttempts?.[providerId] || 0;
+}
+
+export function recordProviderAttempt(budget: SemanticAttemptBudget | undefined, providerId: string): void {
+  if (!budget) return;
+  budget.providerAttempts = budget.providerAttempts || {};
+  budget.providerAttempts[providerId] = (budget.providerAttempts[providerId] || 0) + 1;
+}
+
+export function refundProviderAttempt(budget: SemanticAttemptBudget | undefined, providerId: string): void {
+  if (!budget?.providerAttempts) return;
+  budget.providerAttempts[providerId] = Math.max(0, (budget.providerAttempts[providerId] || 0) - 1);
 }
 
 export function isSemanticAttemptBudgetError(error: unknown): boolean {
@@ -337,8 +376,11 @@ export async function runGeminiRouteFailover<T>(
   const maxAttempts = opts?.maxAttempts ?? semanticRouteAttemptBudget();
   let attemptsMade = 0;
   for (const route of ordered) {
-    if (opts?.budget && opts.budget.remaining <= 0) throw semanticAttemptBudgetError('global');
-    if (attemptsMade >= maxAttempts) throw semanticAttemptBudgetError('provider');
+    if (tried.has(route)) continue;
+    if (opts?.budget && opts.budget.remaining <= 0) throw semanticAttemptBudgetError('global', lastError);
+    if (attemptsMade >= maxAttempts || providerAttemptsUsed(opts?.budget, 'gemini') >= maxAttempts) {
+      throw semanticAttemptBudgetError('provider', lastError);
+    }
     if (opts?.signal?.aborted) {
       if (abortedByDeadline(opts.signal)) {
         throw new ProviderCallError('Gemini route failover deadline exhausted.', 'TIMEOUT', true, { cause: opts.signal.reason });
@@ -351,6 +393,7 @@ export async function runGeminiRouteFailover<T>(
     if (tried.has(route)) continue;
     tried.add(route);
     attemptsMade += 1;
+    recordProviderAttempt(opts?.budget, 'gemini');
     if (opts?.budget) opts.budget.remaining -= 1;
     try {
       return await call(route);
@@ -359,6 +402,7 @@ export async function runGeminiRouteFailover<T>(
       // Local deferrals never reached upstream: refund the attempt slot.
       if (isLocalProviderDeferral(error)) {
         attemptsMade -= 1;
+        refundProviderAttempt(opts?.budget, 'gemini');
         if (opts?.budget) opts.budget.remaining += 1;
       }
       // The caller already abandoned this evaluation: retrying another route

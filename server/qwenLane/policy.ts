@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
  * per-stratum validated precision decide direct authority.
  */
 
-export const QWEN_PROMPT_VERSION = 'qwen-classify-v2';
+export const QWEN_PROMPT_VERSION = 'qwen-classify-v3';
 export const QWEN_MODEL_VERSION_DEFAULT = 'qwen3-4b-instruct-2507-q4_k_m';
 
 export type QwenDecisionStatus = 'TRADING_CONFIRMED' | 'NON_TRADING' | 'UNCERTAIN';
@@ -34,7 +34,7 @@ export interface QwenSufficiency {
 }
 
 export function assessQwenSufficiency(evidence: QwenEvidenceSnapshot): QwenSufficiency {
-  const titleCount = (evidence.titles || []).filter(Boolean).length;
+  const titleCount = (evidence.titles || []).filter(title => String(title || '').trim().length > 0).length;
   const descriptionChars = String(evidence.description || '').trim().length;
   const hasDescriptions = (evidence.descriptions || []).some(text => String(text || '').trim().length > 0);
   const reasons: string[] = [];
@@ -164,6 +164,23 @@ export function routeQwenDecision(input: {
   if (!input.sufficiency.sufficient) return { action: 'CLOUD', stratumKey: key, reasons: ['INSUFFICIENT_EVIDENCE'] };
   const { parsed } = input;
   if (parsed.status === 'UNCERTAIN') return { action: 'CLOUD', stratumKey: key, reasons: ['MODEL_UNCERTAIN'] };
+  // Uncited verdicts are never terminal: direct decisions need cited evidence
+  // refs (within the evidence actually supplied) and matching signal lists.
+  const maxPlausibleRef = input.sufficiency.titleCount + 6;
+  const hasUsableCitations = parsed.citedRefs.length > 0
+    && parsed.citedRefs.every(ref => Number.isInteger(ref) && ref >= 0 && ref <= maxPlausibleRef);
+  if (!hasUsableCitations) return { action: 'CLOUD', stratumKey: key, reasons: ['UNCITED_VERDICT'] };
+  if (parsed.status === 'TRADING_CONFIRMED' && parsed.financeSignals.length === 0) {
+    return { action: 'CLOUD', stratumKey: key, reasons: ['UNCITED_VERDICT'] };
+  }
+  // A NON_TRADING verdict whose own primary focus is a trading category is a
+  // self-cont contradiction: cloud decides.
+  if (parsed.status === 'NON_TRADING' && ['LIVE_TRADING', 'TRADING_EDUCATION', 'MARKET_ANALYSIS', 'MARKET_NEWS', 'SIGNALS_COMMUNITY', 'PLATFORM_BROKER', 'INVESTING_EDUCATION'].includes(parsed.primaryFocus)) {
+    return { action: 'CLOUD', stratumKey: key, reasons: ['CONFLICTING_SIGNALS'] };
+  }
+  if (parsed.status === 'NON_TRADING' && parsed.counterSignals.length === 0) {
+    return { action: 'CLOUD', stratumKey: key, reasons: ['UNCITED_VERDICT'] };
+  }
   // Conflicting signals: counter-evidence at least matching finance evidence.
   if (parsed.status === 'TRADING_CONFIRMED' && parsed.counterSignals.length > 0
     && parsed.counterSignals.length >= Math.max(1, parsed.financeSignals.length)) {
@@ -216,7 +233,10 @@ export function buildQwenUserText(evidence: QwenEvidenceSnapshot): string {
   const playlists = (evidence.playlists || []).filter(Boolean).slice(0, 8);
   if (playlists.length) lines.push(`Playlists: ${playlists.map(title => truncate(title, 120)).join(' | ')}`);
   if (evidence.pinnedComment) lines.push(`Pinned comment: ${truncate(evidence.pinnedComment, 500)}`);
-  return lines.join('\n');
+  const joined = lines.join('\n');
+  // Hard overall cap: worst-case builder output stays inside the sidecar
+  // context (3072 tokens ≈ 6000+ chars for CJK/Arabic scripts).
+  return joined.length > 6000 ? joined.slice(0, 6000) : joined;
 }
 
 export function snapshotFromRawInput(input: {
@@ -248,8 +268,10 @@ export function qwenEvidenceChecksum(evidence: QwenEvidenceSnapshot): string {
 export interface QwenCpuState { load1: number; discoveryPending: number }
 
 export function qwenCpuGate(state: QwenCpuState, env: NodeJS.ProcessEnv = process.env): { allow: boolean; reasons: string[] } {
-  const maxLoad = Number(env.QWEN_MAX_LOAD1 || '6');
-  const maxDiscovery = Number(env.QWEN_MAX_DISCOVERY_PENDING || '2000');
+  const parsedLoad = Number(env.QWEN_MAX_LOAD1);
+  const maxLoad = Number.isFinite(parsedLoad) && parsedLoad > 0 ? parsedLoad : 6;
+  const parsedDiscovery = Number(env.QWEN_MAX_DISCOVERY_PENDING);
+  const maxDiscovery = Number.isFinite(parsedDiscovery) && parsedDiscovery > 0 ? parsedDiscovery : 2000;
   const reasons: string[] = [];
   if (Number.isFinite(maxLoad) && state.load1 > maxLoad) reasons.push(`LOAD_${state.load1.toFixed(2)}_ABOVE_${maxLoad}`);
   if (Number.isFinite(maxDiscovery) && state.discoveryPending > maxDiscovery) reasons.push(`DISCOVERY_PENDING_${state.discoveryPending}_ABOVE_${maxDiscovery}`);

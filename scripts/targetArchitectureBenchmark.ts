@@ -12,6 +12,7 @@
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { evaluateSemanticPrefilter, type SemanticPrefilterInput } from '../server/semanticPrefilter';
+import { semanticGlobalAttemptBudget, semanticRouteAttemptBudget } from '../server/evidenceEngine/providers/GeminiSemanticProvider';
 
 function mulberry32(seed: number) {
   return () => {
@@ -34,6 +35,7 @@ function loadHistorical(): any[] {
   const path = candidates.find(candidate => existsSync(candidate));
   if (!path) return [];
   const raw = readFileSync(path, 'utf8');
+  try { return JSON.parse(raw); } catch { /* fall through to first-line form */ }
   const line = raw.split('\n').find(entry => entry.trim().startsWith('['));
   return line ? JSON.parse(line) : [];
 }
@@ -57,7 +59,11 @@ function fanoutSimulation() {
   // Correlated quota model: each org has a per-window attempt quota; attempts
   // against an exhausted org fail deterministically until the window resets.
   // (Independent coin flips would overstate success under correlated outages.)
-  const runCorrelated = (geminiRoutes: number, groqRoutes: number) => {
+  const runCorrelated = (label: string) => {
+    // Production-faithful: one shared global counter consumed sequentially —
+    // Gemini routes first (per-provider sub-cap), then Groq with what remains.
+    const globalCap = label === 'baseline' ? 12 : semanticGlobalAttemptBudget({} as any);
+    const perProviderCap = label === 'baseline' ? 99 : semanticRouteAttemptBudget({} as any);
     const evaluations = 20_000;
     const windowEvaluations = 2_000;
     const geminiQuotaPerOrg = 300;
@@ -72,15 +78,14 @@ function fanoutSimulation() {
         groqLeft = new Array(7).fill(groqQuotaPerOrg);
       }
       let ok = false;
-      for (let r = 0; r < geminiRoutes && !ok; r++) {
-        attempts++;
-        const org = r % 5;
-        if (geminiLeft[org] > 0) { geminiLeft[org]--; ok = rand() < 0.7; }
+      let spent = 0;
+      for (let r = 0; r < 5 && !ok && spent < perProviderCap && spent < globalCap; r++) {
+        attempts++; spent++;
+        if (geminiLeft[r] > 0) { geminiLeft[r]--; ok = rand() < 0.7; }
       }
-      for (let r = 0; r < groqRoutes && !ok; r++) {
-        attempts++;
-        const org = r % 7;
-        if (groqLeft[org] > 0) { groqLeft[org]--; ok = rand() < 0.5; }
+      for (let r = 0; r < 7 && !ok && spent < globalCap; r++) {
+        attempts++; spent++;
+        if (groqLeft[r] > 0) { groqLeft[r]--; ok = rand() < 0.5; }
       }
       if (ok) successes++;
     }
@@ -90,10 +95,26 @@ function fanoutSimulation() {
       successRate: Number((successes / evaluations).toFixed(3)),
     };
   };
+  const runIndependentMeasured = (globalCap: number, perProviderCap: number) => {
+    const evaluations = 50_000;
+    let attempts = 0; let successes = 0;
+    for (let i = 0; i < evaluations; i++) {
+      let ok = false; let spent = 0;
+      for (let r = 0; r < 5 && !ok && spent < perProviderCap && spent < globalCap; r++) { attempts++; spent++; ok = rand() < 1733 / 10042; }
+      for (let r = 0; r < 7 && !ok && spent < globalCap; r++) { attempts++; spent++; ok = rand() < 517 / 9684; }
+      if (ok) successes++;
+    }
+    return {
+      attemptsPerEvaluation: Number((attempts / evaluations).toFixed(3)),
+      attemptsPerSuccess: successes ? Number((attempts / successes).toFixed(3)) : null,
+      successRate: Number((successes / evaluations).toFixed(3)),
+    };
+  };
   return {
-    correlated_baseline_5plus7: runCorrelated(5, 7),
-    correlated_gateway_global3: runCorrelated(2, 1),
-    correlated_gateway_global4: runCorrelated(2, 2),
+    independent_measured_rates_baseline: runIndependentMeasured(12, 99),
+    independent_measured_rates_gateway: runIndependentMeasured(semanticGlobalAttemptBudget({} as any), semanticRouteAttemptBudget({} as any)),
+    correlated_baseline_unbounded: runCorrelated('baseline'),
+    correlated_gateway_global_cap: runCorrelated('gateway'),
     note: 'correlated per-org quota windows; cap converts wasted attempts into attempt-free deferrals that retry after reset (success within a window understates steady-state success)',
   };
 }
@@ -111,13 +132,14 @@ async function concurrentSimulation() {
   const loops = [discoveryLoop(), discoveryLoop(), discoveryLoop(), discoveryLoop()];
   const started = Date.now();
   let classified = 0;
+  let semanticClassified = 0;
   let withheld = 0;
   const workers = Array.from({ length: 8 }, async (_, workerIndex) => {
     for (let i = workerIndex; i < rows.length; i += 8) {
       const decision = evaluateSemanticPrefilter(toInput(rows[i]), Date.now(), {});
       if (decision.disposition === 'WITHHOLD_SEMANTIC') withheld++;
       // Simulated semantic latency for non-withheld channels (10ms local fake).
-      if (decision.disposition !== 'WITHHOLD_SEMANTIC') await new Promise(resolve => setTimeout(resolve, 10));
+      if (decision.disposition !== 'WITHHOLD_SEMANTIC') { semanticClassified++; await new Promise(resolve => setTimeout(resolve, 10)); }
       classified++;
     }
   });
@@ -130,9 +152,10 @@ async function concurrentSimulation() {
     classified,
     withheld,
     elapsedSec: Number(elapsedSec.toFixed(2)),
-    classificationsPerHour: Math.round(classified / elapsedSec * 3600),
+    processedPerHour: Math.round(classified / elapsedSec * 3600),
+    semanticClassifiedPerHour: Math.round(semanticClassified / elapsedSec * 3600),
     discoveryTicksDuringRun: discoveryTicks,
-    note: 'synthetic local concurrency (fake 10ms semantic latency); discovery tickers starved less as workers decoupled',
+    note: 'synthetic local concurrency (fake 10ms semantic latency); discovery tick rate reported raw with no baseline comparison claimed',
   };
 }
 
@@ -214,6 +237,8 @@ async function main() {
         n: b.n, withheld: b.withheld, rate: Number((b.withheld / b.n).toFixed(4)),
       }])),
       populationWeightedWithholdRate: Number((weightedNum / weightedDen).toFixed(4)),
+      missingLabels: labels.filter(label => !byLabel[label]),
+      coverageComplete: labels.every(label => Boolean(byLabel[label])),
       byTier: Object.fromEntries(Object.entries(byTier).map(([tier, labels]) => [tier,
         Object.fromEntries(Object.entries(labels).map(([label, b]) => [label, {
           withheld: b.withheld, rateOfLabel: Number((b.withheld / Math.max(1, (byLabel[label]?.n || 1))).toFixed(4)),

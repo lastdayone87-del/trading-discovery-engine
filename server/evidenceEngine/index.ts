@@ -167,6 +167,20 @@ function semanticChainFlightKey(
  * instead of paying twice. Sequential duplicates still resolve via the
  * semantic result cache inside each provider.
  */
+
+function withCallerDeadline<T>(promise: Promise<T>, deadlineAtMs?: number): Promise<T> {
+  if (deadlineAtMs == null) return promise;
+  const remaining = deadlineAtMs - Date.now();
+  if (remaining <= 0) {
+    return Promise.reject(Object.assign(new Error('Semantic chain deadline exceeded for coalesced caller.'), { errorClass: 'TIMEOUT' }));
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(Object.assign(new Error('Semantic chain deadline exceeded for coalesced caller.'), { errorClass: 'TIMEOUT' })), remaining);
+  });
+  return Promise.race([promise, timeout]).finally(() => { if (timer) clearTimeout(timer); });
+}
+
 export async function executeSemanticChain(
   candidates: EvidenceProvider[],
   input: RawChannelInput,
@@ -176,7 +190,7 @@ export async function executeSemanticChain(
   const key = semanticChainFlightKey(candidates, input, options);
   const existing = semanticChainInFlight.get(key);
   if (existing) {
-    const shared = await existing;
+    const shared = await withCallerDeadline(existing, options.deadlineAtMs);
     return structuredClone(shared);
   }
   const pending = executeSemanticChainInternal(candidates, input, knowledgeContext, options);
@@ -424,7 +438,7 @@ export class EvidenceBasedTradingEngine {
           // deterministic negative evidence — a prefilter hit alone is routing,
           // not evidence of non-trading focus.
           if (semanticPrefilterMode(process.env) !== 'enforce') return false;
-          if (negativeFields.length === 0) return false;
+          if (!evidence.some(item => !isSemanticProviderName(item.source) && item.polarity === 'NEGATIVE' && (item.provenance?.fields?.length || 0) > 0)) return false;
           const decision = evaluateSemanticPrefilter(semanticPrefilterInputFromRaw(input), Date.now(), process.env);
           return decision.disposition === 'WITHHOLD_SEMANTIC' && decision.reasonCodes.includes('PREFILTER_TIER_A');
         } catch { return false; }

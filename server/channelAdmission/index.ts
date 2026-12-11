@@ -971,8 +971,9 @@ export async function verifyAdmissionCandidate(
     }
 
     let preCatalogError: string | null = null;
+    const resolvedJobId = options.jobId || input.discoveryJobId;
     const classified = await classifyTradingRelevanceDetailed(evidenceToInput(evidence, {
-      jobId: options.jobId,
+      jobId: resolvedJobId,
       runId: options.runId || input.queryRunId,
     })).catch(error => {
       preCatalogError = error instanceof Error ? error.message : String(error);
@@ -1016,7 +1017,7 @@ export async function verifyAdmissionCandidate(
         input: classified.input,
         decision,
         queryRunId: input.queryRunId,
-        jobId: input.discoveryJobId,
+        jobId: resolvedJobId,
       });
     }
     if (isPreCatalogProviderDeferredDecision(decision)) {

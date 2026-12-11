@@ -1406,7 +1406,7 @@ async function processChannelThroughPipelineInContext(
       evidenceChecksum: qwenEvidenceChecksum(snapshotFromRawInput(classifierInput)),
       promptVersion: QWEN_PROMPT_VERSION,
       matrix: loadQwenValidationMatrix(),
-    }).catch(() => null)
+    }).catch(error => { console.warn(`[QwenLane] direct decision lookup failed for ${candidate.channelId}:`, error instanceof Error ? error.message : String(error)); return null; })
     : null;
   const productionClassification = admissionShortcut
     ? buildAdmissionConfirmedClassification(classifierInput, candidate)

@@ -40,7 +40,7 @@ export const GLOBAL_NEGATIVE_TERMS = [
   'parenting', 'toddler', 'mom life', 'baby routine',
   'prank', 'comedy sketch', 'funny moments', 'fail compilation',
   'iphone review', 'laptop review', 'gadget review', 'tech review',
-  'highlights', 'match replay', 'football skills', 'soccer highlights',
+  'match highlights', 'match replay', 'football skills', 'soccer highlights',
   'lyrics', 'album', 'singer', 'songwriter'
 ];
 

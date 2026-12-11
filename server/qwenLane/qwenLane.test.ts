@@ -89,12 +89,14 @@ test('routing: sparse evidence always routes to cloud', () => {
 });
 
 test('cpu gate defers under load or discovery backlog', () => {
-  assert.equal(qwenCpuGate({ load1: 3, discoveryPending: 10 }).allow, true);
-  assert.equal(qwenCpuGate({ load1: 9, discoveryPending: 10 }).allow, false);
-  assert.equal(qwenCpuGate({ load1: 3, discoveryPending: 99999 }).allow, false);
+  assert.equal(qwenCpuGate({ load1: 3, discoveryPending: 10 }, {} as any).allow, true);
+  assert.equal(qwenCpuGate({ load1: 9, discoveryPending: 10 }, {} as any).allow, false);
+  assert.equal(qwenCpuGate({ load1: 3, discoveryPending: 99999 }, {} as any).allow, false);
+  // Malformed env values fall back to defaults instead of disabling the gate.
+  assert.equal(qwenCpuGate({ load1: 9, discoveryPending: 10 }, { QWEN_MAX_LOAD1: 'bogus', QWEN_MAX_DISCOVERY_PENDING: 'bogus' } as any).allow, false);
 });
 
-test('worker records routing without touching production status', async () => {
+test('worker records the routing decision only (no production status write in the lane)', async () => {
   const records: any[] = [];
   const result = await processQwenClassifyJob(
     { id: 'job-1', payload: { channelId: 'UC1' }, attempts: 1 } as any,
@@ -116,14 +118,16 @@ test('worker records routing without touching production status', async () => {
 
 test('projector enqueues oldest parked channels through the injected seam', async () => {
   const enqueued: string[] = [];
+  let seenLimit: number | undefined;
   const result = await runQwenProjectorSweep({
     force: true,
     limit: 3,
     deps: {
-      loadParkedChannels: async () => ['UC-a', 'UC-b'],
+      loadParkedChannels: async (limit) => { seenLimit = limit; return ['UC-a', 'UC-b']; },
       enqueue: async (channelId) => { enqueued.push(channelId); return `job-${channelId}`; },
     },
   });
+  assert.equal(seenLimit, 3);
   assert.equal(result.enqueued, 2);
   assert.deepEqual(enqueued, ['UC-a', 'UC-b']);
 });
@@ -180,15 +184,27 @@ test('batch scheduler propagates member attempt budgets into the batched call', 
       } as any;
     },
   } as any;
+  const callbacks: Array<{ handle: ReturnType<typeof setTimeout>; callback: () => void }> = [];
   const scheduler = new SemanticBatchScheduler({
     config: { enabled: true, maxSize: 8, windowMs: 1, maxPromptChars: 120_000 },
+    setTimeoutFn: (callback: () => void) => {
+      const handle = { unref() {} } as unknown as ReturnType<typeof setTimeout>;
+      callbacks.push({ handle, callback });
+      return handle;
+    },
+    clearTimeoutFn: (handle: ReturnType<typeof setTimeout>) => {
+      const index = callbacks.findIndex(entry => entry.handle === handle);
+      if (index >= 0) callbacks.splice(index, 1);
+    },
   });
   const budgetA = { remaining: 3, limit: 3 };
   const budgetB = { remaining: 2, limit: 3 };
-  const results = await Promise.all([
+  const submissions = Promise.all([
     scheduler.submit({ client, prompt: '{"task":"CANDIDATE"}', model: 'm', observability: { attemptBudget: budgetA, requestMetadata: { channelId: 'UC-a' } } as any }),
     scheduler.submit({ client, prompt: '{"task":"CANDIDATE"}', model: 'm', observability: { attemptBudget: budgetB, requestMetadata: { channelId: 'UC-b' } } as any }),
   ]);
+  while (callbacks.length) callbacks.shift()!.callback();
+  const results = await submissions;
   assert.equal(results.length, 2);
   // Budget propagation lands in the scheduler's finally, which can settle
   // after the member promises resolve; let it run before asserting.

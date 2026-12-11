@@ -25,6 +25,9 @@ import {
   semanticAttemptBudgetError,
   semanticEvaluationBudgetFromInput,
   isLocalProviderDeferral,
+  providerAttemptsUsed,
+  recordProviderAttempt,
+  refundProviderAttempt,
   type SemanticAttemptBudget,
   SEMANTIC_FEATURE_VERSION,
   SEMANTIC_PROMPT_VERSION,
@@ -377,11 +380,16 @@ export async function runGroqRouteFailover<T>(
       providerReasons: ['PROVIDER_ROUTE_UNAUTHORIZED'],
     });
   }
-  const maxAttempts = opts?.maxAttempts ?? semanticRouteAttemptBudget();
+  // Opt-in cap: classification passes a budget; other callers (vocabulary
+  // extraction) keep their existing route/deadline policy uncapped here.
+  const maxAttempts = opts?.maxAttempts ?? (opts?.budget ? semanticRouteAttemptBudget() : Number.POSITIVE_INFINITY);
   let attemptsMade = 0;
   for (const route of ordered) {
-    if (opts?.budget && opts.budget.remaining <= 0) throw semanticAttemptBudgetError('global');
-    if (attemptsMade >= maxAttempts) throw semanticAttemptBudgetError('provider');
+    if (tried.has(route)) continue;
+    if (opts?.budget && opts.budget.remaining <= 0) throw semanticAttemptBudgetError('global', lastError);
+    if (attemptsMade >= maxAttempts || providerAttemptsUsed(opts?.budget, 'groq') >= maxAttempts) {
+      throw semanticAttemptBudgetError('provider', lastError);
+    }
     if (opts?.signal?.aborted) {
       if (abortedByDeadline(opts.signal)) {
         throw new ProviderCallError('Groq route failover deadline exhausted.', 'TIMEOUT', true, { cause: opts.signal.reason });
@@ -404,6 +412,7 @@ export async function runGroqRouteFailover<T>(
     }
     // Count only attempts that actually reach the upstream call below.
     attemptsMade += 1;
+    recordProviderAttempt(opts?.budget, 'groq');
     if (opts?.budget) opts.budget.remaining -= 1;
     try {
       return await call(route);
@@ -413,11 +422,13 @@ export async function runGroqRouteFailover<T>(
         // org pacing slot. Skip it without renewing the cache or counting a
         // second failure. No upstream call happened: refund the attempt slot.
         attemptsMade -= 1;
+        refundProviderAttempt(opts?.budget, 'groq');
         if (opts?.budget) opts.budget.remaining += 1;
         continue;
       }
       if (isLocalProviderDeferral(error)) {
         attemptsMade -= 1;
+        refundProviderAttempt(opts?.budget, 'groq');
         if (opts?.budget) opts.budget.remaining += 1;
       }
       lastError = error;

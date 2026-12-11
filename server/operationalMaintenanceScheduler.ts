@@ -108,6 +108,35 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+export async function flushSemanticPrefilterOutcomes(
+  insertOutcomes?: (outcomes: ReturnType<typeof drainSemanticPrefilterOutcomes>) => Promise<void>,
+): Promise<number> {
+  const outcomes = drainSemanticPrefilterOutcomes(500);
+  if (!outcomes.length) return 0;
+  try {
+    if (insertOutcomes) {
+      await insertOutcomes(outcomes);
+    } else {
+      const db = await getDb();
+      const params: unknown[] = [];
+      const values = outcomes.map((outcome, index) => {
+        const base = index * 7;
+        params.push(outcome.provider, outcome.channelId || null, outcome.disposition,
+          JSON.stringify(outcome.reasonCodes), JSON.stringify(outcome.matchedSignals), outcome.mode, outcome.at);
+        return `($${base + 1},$${base + 2},$${base + 3},$${base + 4},$${base + 5},$${base + 6},$${base + 7})`;
+      }).join(',');
+      await db.query(
+        `INSERT INTO semantic_prefilter_outcomes(provider, channel_id, disposition, reason_codes, matched_signals, mode, created_at) VALUES ${values}`,
+        params,
+      );
+    }
+    return outcomes.length;
+  } catch (error) {
+    requeueSemanticPrefilterOutcomes(outcomes);
+    throw error;
+  }
+}
+
 export function createOperationalMaintenanceScheduler(
   dependencies: OperationalMaintenanceDependencies,
   options: OperationalMaintenanceSchedulerOptions = {}
@@ -246,27 +275,7 @@ export function createOperationalMaintenanceScheduler(
     // requeue on failure so transient DB errors never silently drop records).
     if ((lastPrefilterFlushMs === null || nowMs - lastPrefilterFlushMs >= 60_000)) {
       lastPrefilterFlushMs = nowMs;
-      await isolate('semantic_prefilter_outcomes_flush', async () => {
-        const outcomes = drainSemanticPrefilterOutcomes(500);
-        if (!outcomes.length) return;
-        try {
-          const db = await getDb();
-          const params: unknown[] = [];
-          const values = outcomes.map((outcome, index) => {
-            const base = index * 6;
-            params.push(outcome.provider, outcome.channelId || null, outcome.disposition,
-              JSON.stringify(outcome.reasonCodes), JSON.stringify(outcome.matchedSignals), outcome.mode);
-            return `($${base + 1},$${base + 2},$${base + 3},$${base + 4},$${base + 5},$${base + 6})`;
-          }).join(',');
-          await db.query(
-            `INSERT INTO semantic_prefilter_outcomes(provider, channel_id, disposition, reason_codes, matched_signals, mode) VALUES ${values}`,
-            params,
-          );
-        } catch (error) {
-          requeueSemanticPrefilterOutcomes(outcomes);
-          throw error;
-        }
-      });
+      await isolate('semantic_prefilter_outcomes_flush', () => flushSemanticPrefilterOutcomes());
     }
     if (dependencies.runQwenProjectorSweep
       && String(process.env.QWEN_LANE_ENABLED || '').trim().toLowerCase() === 'true'

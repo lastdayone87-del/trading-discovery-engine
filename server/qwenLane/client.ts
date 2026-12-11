@@ -22,13 +22,17 @@ export async function classifyWithQwenSidecar(
   deps: QwenClientDeps = {},
 ): Promise<QwenClientResult> {
   const url = deps.url || process.env.QWEN_SIDECAR_URL || 'http://127.0.0.1:8099/v1/chat/completions';
-  const timeoutMs = deps.timeoutMs ?? Number(process.env.QWEN_REQUEST_TIMEOUT_MS || '600000');
+  const parsedTimeout = Number(process.env.QWEN_REQUEST_TIMEOUT_MS);
+  const timeoutMs = deps.timeoutMs ?? (Number.isFinite(parsedTimeout) && parsedTimeout > 0
+    ? Math.min(parsedTimeout, 2147483647)
+    : 600000);
   const fetchImpl = deps.fetchImpl ?? fetch;
   const started = Date.now();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new Error('QWEN_REQUEST_TIMEOUT')), timeoutMs);
+  let response: Response;
   try {
-    const response = await fetchImpl(url, {
+    response = await fetchImpl(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: controller.signal,
@@ -38,10 +42,17 @@ export async function classifyWithQwenSidecar(
           { role: 'user', content: userText },
         ],
         temperature: 0,
-        max_tokens: deps.maxTokens ?? 160,
+        max_tokens: deps.maxTokens ?? 320,
         response_format: { type: 'json_object' },
       }),
     });
+  } catch (error) {
+    if (error instanceof Error && /QWEN_SIDECAR_HTTP_|QWEN_REQUEST_TIMEOUT/.test(error.message)) throw error;
+    const message = error instanceof Error ? error.message : String(error);
+    if (controller.signal.aborted || /abort/i.test(message)) throw new Error('QWEN_REQUEST_TIMEOUT');
+    throw new Error(`QWEN_SIDECAR_UNAVAILABLE: ${message.slice(0, 160)}`);
+  }
+  try {
     if (!response.ok) throw new Error(`QWEN_SIDECAR_HTTP_${response.status}`);
     const payload = await response.json() as any;
     const raw = String(payload?.choices?.[0]?.message?.content || '');

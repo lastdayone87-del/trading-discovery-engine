@@ -62,6 +62,9 @@ def user_text(row):
     playlists = [p for p in (row.get("playlists") or []) if p][:8]
     if playlists:
         lines.append("Playlists: " + " | ".join(trunc(p, 120) for p in playlists))
+    pinned = row.get("pinned_comment") or row.get("pinnedComment")
+    if pinned:
+        lines.append(f"Pinned comment: {trunc(pinned, 500)}")
     return "\n".join(lines)
 
 
@@ -126,6 +129,8 @@ def call_sidecar(url, prompt_text, timeout_s=900):
                 parsed = json.loads(content[start:end + 1])
             except Exception:
                 parsed = None
+    if not isinstance(parsed, dict):
+        parsed = None
     return parsed, round(time.time() - started, 1), usage
 
 
@@ -140,6 +145,10 @@ def write_matrix(results, matrix_path):
         key = rec["stratum_key"]
         bucket = stats.setdefault(key, {"tc_pred": 0, "tc_correct": 0, "nt_pred": 0, "nt_correct": 0})
         if rec["prod_label"] not in ("TRADING_CONFIRMED", "NON_TRADING"):
+            continue
+        if "|sparse|" in rec["stratum_key"]:
+            # Production direct authority requires sufficient evidence; sparse
+            # strata never apply direct decisions, so exclude them from matrix.
             continue
         if rec["status"] == "TRADING_CONFIRMED":
             bucket["tc_pred"] += 1
@@ -174,8 +183,11 @@ def main():
     args = parser.parse_args()
 
     raw = open(args.sample).read()
-    line = next((entry for entry in raw.split("\n") if entry.strip().startswith("[")), None)
-    rows = json.loads(line) if line else json.loads(raw)
+    try:
+        rows = json.loads(raw)
+    except Exception:
+        line = next((entry for entry in raw.split("\n") if entry.strip().startswith("[")), None)
+        rows = json.loads(line) if line else []
     # Deterministic stratified pick: per-label md5 order, round-robin to limit.
     by_label = {}
     for row in rows:
@@ -196,7 +208,8 @@ def main():
         for entry in open(args.out):
             try:
                 rec = json.loads(entry)
-                done_ids.add(rec["channel_id"])
+                if rec.get("status"):
+                    done_ids.add(rec["channel_id"])
                 results.append(rec)
             except Exception:
                 pass
@@ -213,6 +226,8 @@ def main():
                 parsed, latency, usage = None, None, {}
                 print(f"ERROR {row['channel_id']}: {exc}", flush=True)
             status_raw = str((parsed or {}).get("status") or "").upper().replace("-", "_").replace(" ", "_")
+            status_aliases = {"TRADING": "TRADING_CONFIRMED", "CONFIRMED": "TRADING_CONFIRMED", "NOT_TRADING": "NON_TRADING", "UNRELATED": "NON_TRADING", "AMBIGUOUS": "UNCERTAIN", "NEEDS_REVIEW": "UNCERTAIN"}
+            status_raw = status_aliases.get(status_raw, status_raw)
             status = status_raw if status_raw in ("TRADING_CONFIRMED", "NON_TRADING", "UNCERTAIN") else None
             rec = {
                 "channel_id": row["channel_id"],
@@ -224,6 +239,7 @@ def main():
                 "gate_wait_s": waited,
                 "prompt_tokens": usage.get("prompt_tokens"),
                 "completion_tokens": usage.get("completion_tokens"),
+                "prompt_version": "qwen-classify-v3",
                 "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             }
             out_fh.write(json.dumps(rec) + "\n")

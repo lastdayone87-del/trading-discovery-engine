@@ -1,4 +1,5 @@
 [Unit]
+StartLimitBurst=5
 Description=Qwen3-4B local classification sidecar (idle-only, loopback)
 After=network.target
 
@@ -8,19 +9,18 @@ User=qwen
 WorkingDirectory=/opt/qwen
 # --cache-ram 0 is load-bearing: llama.cpp defaults to an 8192 MiB RAM prompt
 # cache that grows unboundedly (~24-32 MiB per request state) and OOM-killed
-# the 4.5 GB shadow cgroup during validation. -c 2048 is ample for <=600-token
-# prompts (KV ~0.3 GB) keeping steady-state RSS ~2.9 GB, well under MemoryMax.
-ExecStart=/opt/qwen/llama.cpp/llama-server -m /opt/qwen/model.gguf --host 127.0.0.1 --port 8099 -t 4 -c 2048 --parallel 1 -b 256 -ub 256 --cache-ram 0
+# the 4.5 GB shadow cgroup during validation. -c 3072 covers the builder's
+# worst-case prompt (~6000 chars) with KV ~0.45 GB, keeping steady-state
+# anon RSS ~2.6 GB, well under MemoryMax.
+ExecStart=/opt/qwen/llama.cpp/llama-server -m /opt/qwen/model.gguf --host 127.0.0.1 --port 8099 -t 4 -c 3072 --parallel 1 -b 256 -ub 256 --cache-ram 0
 Restart=on-failure
 RestartSec=5
-StartLimitBurst=5
 MemoryMax=4500M
 MemorySwapMax=0
 CPUWeight=1
 IOWeight=10
 Nice=19
-# SCHED_IDLE via sidecar wrapper if available; CPUWeight/Nice above are the
-# portable floor. The app-side duty-cycle gate is the primary protection.
+CPUSchedulingPolicy=idle
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
