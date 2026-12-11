@@ -85,6 +85,7 @@ async function main(): Promise<void> {
     video_titles: row.titles || [],
     video_descriptions: row.descriptions || [],
     country: row.country || 'UNKNOWN',
+    playlists: (row.playlists || []).map((name: string) => ({ name })),
     job_id: 'semantic-batch-parity',
   }) as any;
   const labelOf = (items: any[]) => {
@@ -129,12 +130,12 @@ async function main(): Promise<void> {
   // phase above (batchedItems), never on a second batch run.
   const siblingTexts = sample.flatMap(row => [
     ...(row.titles || []).slice(0, 3),
-    ...(row.descriptions || []).slice(0, 2),
+    ...(row.descriptions || []).slice(0, 2).map((text: string) => String(text).slice(0, 1200)),
     ...(row.playlists || []).slice(0, 2),
   ]);
   const ownTextSet = (row: any) => new Set([
     ...(row.titles || []).slice(0, 3),
-    ...(row.descriptions || []).slice(0, 2),
+    ...(row.descriptions || []).slice(0, 2).map((text: string) => String(text).slice(0, 1200)),
     ...(row.playlists || []).slice(0, 2),
   ]);
   for (const row of sample) {

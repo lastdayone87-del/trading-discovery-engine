@@ -1407,7 +1407,7 @@ async function processChannelThroughPipelineInContext(
   // evidence cannot be loaded (in which case no stored verdict can match).
   const qwenDirect = !admissionShortcut && String(process.env.QWEN_DIRECT_APPLY_ENABLED || '').trim().toLowerCase() === 'true'
     ? await (async () => {
-      const storedSnapshot = await loadQwenEvidence(candidate.channelId).catch(() => null);
+      const storedSnapshot = await loadQwenEvidence(candidate.channelId).catch(error => { console.warn(`[QwenLane] evidence snapshot load failed for ${candidate.channelId}:`, error instanceof Error ? error.message : String(error)); return null; });
       const snapshot = storedSnapshot ?? snapshotFromRawInput(classifierInput);
       return findDirectQwenDecision(candidate.channelId, {
         evidenceChecksum: qwenEvidenceChecksum(snapshot),

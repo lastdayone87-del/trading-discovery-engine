@@ -25,6 +25,7 @@ import {
   semanticAttemptBudgetError,
   semanticEvaluationBudgetFromInput,
   isLocalProviderDeferral,
+  isSemanticAttemptBudgetError,
   providerAttemptsUsed,
   recordProviderAttempt,
   refundProviderAttempt,
@@ -382,8 +383,9 @@ export async function runGroqRouteFailover<T>(
       providerReasons: ['PROVIDER_ROUTE_UNAUTHORIZED'],
     });
   }
-  // Opt-in cap: classification passes a budget; other callers (vocabulary
-  // extraction) keep their existing route/deadline policy uncapped here.
+  // Opt-in cap: classification (budget attached or classification:true) is
+  // capped; other callers (vocabulary extraction) keep their existing
+  // route/deadline policy uncapped here.
   const maxAttempts = opts?.maxAttempts ?? ((opts?.budget || opts?.classification) ? semanticRouteAttemptBudget() : Number.POSITIVE_INFINITY);
   let attemptsMade = 0;
   for (const route of ordered) {
@@ -1499,7 +1501,8 @@ export function defaultClient(
       // reset. A transient 5xx must follow the normal retry path, not park
       // behind an unrelated credential block.
       const capacityClassError = error instanceof ProviderCallError
-        && (error.errorClass === 'RATE_LIMIT' || error.errorClass === 'CREDENTIALS_EXHAUSTED');
+        && (error.errorClass === 'RATE_LIMIT' || error.errorClass === 'CREDENTIALS_EXHAUSTED'
+          || (isSemanticAttemptBudgetError(error) && routeFailureResets.length > 0));
       if (capacityClassError && routeFailureResets.length && error && typeof error === 'object') {
         Object.assign(error, {
           retryAt: Math.min(...routeFailureResets),

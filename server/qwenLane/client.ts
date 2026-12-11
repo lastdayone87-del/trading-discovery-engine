@@ -30,7 +30,6 @@ export async function classifyWithQwenSidecar(
   const started = Date.now();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new Error('QWEN_REQUEST_TIMEOUT')), timeoutMs);
-  timer.unref?.();
   try {
     let response: Response;
     try {

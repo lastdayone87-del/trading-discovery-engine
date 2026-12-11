@@ -367,13 +367,18 @@ export function startQwenLane(): boolean {
             // completing the local job. The pipeline seam applies validated
             // direct decisions; CLOUD routes run the normal cloud classifier.
             if (String(process.env.QWEN_DIRECT_APPLY_ENABLED || '').trim().toLowerCase() === 'true') {
-              await enqueueQwenCloudHandoff(String((job.payload as any)?.channelId || ''));
+              const handoffId = await enqueueQwenCloudHandoff(String((job.payload as any)?.channelId || ''));
+              if (!handoffId) throw new Error('QWEN_HANDOFF_UNAVAILABLE: handoff enqueue returned no job');
             }
             void routed;
             await completeJob(job.id);
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
-            if (/QWEN_SIDECAR_HTTP_5|QWEN_SIDECAR_UNAVAILABLE|QWEN_REQUEST_TIMEOUT|fetch failed|ECONNREFUSED|ECONNRESET|ETIMEDOUT/i.test(message)) {
+            if (/QWEN_HANDOFF_UNAVAILABLE/i.test(message)) {
+              // Missing recorded scope is not retryable on a 60s cadence:
+              // park the local job for an hour instead of completing it.
+              await rescheduleJob(job.id, new Date(Date.now() + 3_600_000).toISOString(), `QWEN_HANDOFF_UNAVAILABLE: ${message.slice(0, 200)}`, { workerId }).catch(() => undefined);
+            } else if (/QWEN_SIDECAR_HTTP_5|QWEN_SIDECAR_UNAVAILABLE|QWEN_REQUEST_TIMEOUT|fetch failed|ECONNREFUSED|ECONNRESET|ETIMEDOUT/i.test(message)) {
               // Sidecar unavailable/stalled: park attempt-free for a minute
               // instead of burning the job's retry budget or failing it.
               await rescheduleJob(job.id, new Date(Date.now() + 60_000).toISOString(), `QWEN_SIDECAR_UNAVAILABLE: ${message.slice(0, 200)}`, { workerId }).catch(() => undefined);
@@ -403,7 +408,7 @@ export async function enqueueQwenCloudHandoff(channelId: string): Promise<string
      FROM channels WHERE channel_id=$1`,
     [channelId],
   );
-  if (!channelRes.rowCount) return null;
+  if (!channelRes.rowCount) throw new Error(`QWEN_HANDOFF_UNAVAILABLE: channel ${channelId} not found`);
   const row = channelRes.rows[0];
   // targetCountry is retrieval scope, never creator evidence: reconstruct it
   // from the latest sighting, exactly like discord-evidence reclassification.
@@ -416,7 +421,7 @@ export async function enqueueQwenCloudHandoff(channelId: string): Promise<string
     [channelId],
   );
   const targetCountry = String(sighting.rows[0]?.target_country || '').trim();
-  if (!targetCountry) return null;
+  if (!targetCountry) throw new Error(`QWEN_HANDOFF_UNAVAILABLE: no recorded target country for ${channelId}`);
   const candidate = {
     channelId: String(row.channel_id),
     channelName: String(row.channel_name || ''),
@@ -442,7 +447,7 @@ export async function enqueueQwenCloudHandoff(channelId: string): Promise<string
   const queued = await enqueueClassificationJobAtomic(channelId, payload, {
     priority: 21,
     maxAttempts: 4,
-    idempotencyKey: `classify:${channelId}:${day}`,
+    idempotencyKey: `qwen-handoff-classify:${channelId}:${day}`,
     preventReopen: true,
   });
   return queued?.id || null;

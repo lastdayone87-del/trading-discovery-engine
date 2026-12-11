@@ -18,10 +18,10 @@ export async function runQwenProjectorSweep(options: {
     loadParkedChannels?: (limit: number) => Promise<string[]>;
     enqueue?: (channelId: string) => Promise<string | null>;
   };
-} = {}): Promise<{ enqueued: number; skipped: number; throttled: boolean }> {
+} = {}): Promise<{ enqueued: number; skipped: number; failed: number; throttled: boolean }> {
   const nowMs = options.nowMs ?? Date.now();
   if (!options.force && nowMs - lastProjectorRunMs < PROJECTOR_INTERVAL_MS) {
-    return { enqueued: 0, skipped: 0, throttled: true };
+    return { enqueued: 0, skipped: 0, failed: 0, throttled: true };
   }
   lastProjectorRunMs = nowMs;
   const limit = Math.min(500, Math.max(1, Math.floor(options.limit ?? Number(process.env.QWEN_PROJECTOR_BATCH || '25')) || 25));
@@ -54,13 +54,15 @@ export async function runQwenProjectorSweep(options: {
   const enqueue = options.deps?.enqueue ?? enqueueQwenClassification;
   const channelIds = await loadParkedChannels(limit);
   let enqueued = 0;
+  let failed = 0;
   for (const channelId of channelIds) {
     try {
       const id = await enqueue(channelId);
       if (id) enqueued += 1;
     } catch (error) {
+      failed += 1;
       console.warn(`[QwenProjector] enqueue failed for ${channelId}:`, error instanceof Error ? error.message : String(error));
     }
   }
-  return { enqueued, skipped: channelIds.length - enqueued, throttled: false };
+  return { enqueued, skipped: channelIds.length - enqueued - failed, failed, throttled: false };
 }

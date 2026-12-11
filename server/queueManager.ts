@@ -6880,11 +6880,6 @@ async function startDiscoveryWorkerLanes(): Promise<void> {
   startDedicatedDiscoveryWorkerLanes(plan);
 }
 
-/**
- * Start the durable queue consumers explicitly, after HTTP readiness. Keeping
- * this idempotent prevents duplicate consumers if startup orchestration is
- * retried; individual ticks already preserve the existing claim/retry rules.
- */
 let discoveryWorkersStopped = false;
 
 /** Stop claiming new jobs during HTTP shutdown drain (in-flight jobs finish or recover via stale leases). */
@@ -6892,6 +6887,15 @@ export function stopDiscoveryWorkers(): void {
   discoveryWorkersStopped = true;
 }
 
+export function isDiscoveryWorkersStopped(): boolean {
+  return discoveryWorkersStopped;
+}
+
+/**
+ * Start the durable queue consumers explicitly, after HTTP readiness. Keeping
+ * this idempotent prevents duplicate consumers if startup orchestration is
+ * retried; individual ticks already preserve the existing claim/retry rules.
+ */
 export function startSearchWorkers(): void {
   if (workersStarted) return;
   workersStarted = true;

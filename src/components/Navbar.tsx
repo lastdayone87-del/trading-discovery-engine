@@ -71,6 +71,8 @@ export const Navbar: React.FC<Props> = ({ activeTab, setActiveTab, queueStatus, 
               <Clock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
               <span>Pending Scans:</span>
               <span className="font-extrabold font-mono">{operationalSummary?.pendingScans ?? '—'}</span>
+              <span className="text-slate-500 dark:text-slate-400">Deferred:</span>
+              <span className="font-extrabold font-mono">{operationalSummary?.deferredScans ?? '—'}</span>
             </div>
 
             <div title="Stored channels with no discovery pass, no inspection trail, and no candidate evidence — distinct from inspected clean negatives." className="px-3 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center gap-2">

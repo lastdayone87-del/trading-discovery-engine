@@ -460,7 +460,11 @@ function createDefaultDependencies(): OperationalMaintenanceDependencies {
     },
     reconcileQueryArmOutcomes: () => reconcileQueryArmOutcomes(50),
     supersedeConfirmedReviewDebt: () => supersedeConfirmedReviewDebt(500),
-    runQwenProjectorSweep: async () => runQwenProjectorSweep({ force: true }),
+    runQwenProjectorSweep: async () => {
+      const result = await runQwenProjectorSweep({ force: true });
+      if (result.failed > 0) throw new Error(`Qwen projector sweep had ${result.failed} enqueue failure(s); enqueued=${result.enqueued}, skipped=${result.skipped}.`);
+      return result;
+    },
   };
 }
 

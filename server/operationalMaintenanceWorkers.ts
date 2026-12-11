@@ -1,4 +1,4 @@
-import { processNextSearchJob, reserveOfficialRecheckQuota, triggerManualRecheck } from './queueManager';
+import { processNextSearchJob, reserveOfficialRecheckQuota, triggerManualRecheck, isDiscoveryWorkersStopped } from './queueManager';
 import {
   claimNextJob,
   completeJob,
@@ -169,7 +169,7 @@ function startCommunityRetryWorker(workerId: string): void {
     communityRetryHealth.ticks += 1;
     communityRetryHealth.lastTickAt = new Date().toISOString();
     try {
-      const claimed = await processNextSearchJob(COMMUNITY_RETRY_TYPES, workerId);
+      const claimed = isDiscoveryWorkersStopped() ? false : await processNextSearchJob(COMMUNITY_RETRY_TYPES, workerId);
       if (claimed) {
         communityRetryHealth.claimed += 1;
         communityRetryHealth.lastOutcome = 'CLAIMED';
@@ -216,7 +216,7 @@ function startOfficialRecheckWorker(workerId: string): void {
         nextDelayMs = QUOTA_BACKOFF_MS;
         return;
       }
-      const processed = await processNextSearchJob(OFFICIAL_RECHECK_TYPES, workerId);
+      const processed = isDiscoveryWorkersStopped() ? false : await processNextSearchJob(OFFICIAL_RECHECK_TYPES, workerId);
       await finishQuotaReservation('OPERATIONAL_RECHECK', operationId, processed);
       reserved = false;
     } catch (error) {
@@ -257,7 +257,7 @@ function startFalseNegativeRecoveryWorker(workerId: string): void {
         return;
       }
 
-      const job = await claimNextJob(workerId, [FALSE_NEGATIVE_RECOVERY_JOB]);
+      const job = isDiscoveryWorkersStopped() ? null : await claimNextJob(workerId, [FALSE_NEGATIVE_RECOVERY_JOB]);
       if (!job) {
         await finishQuotaReservation('OPERATIONAL_RECHECK', operationId, false);
         reserved = false;
@@ -329,7 +329,7 @@ function startCountryBoundaryRecoveryWorker(workerId: string): void {
         nextDelayMs = QUOTA_BACKOFF_MS;
         return;
       }
-      const job = await claimNextJob(workerId, COUNTRY_BOUNDARY_RECOVERY_TYPES);
+      const job = isDiscoveryWorkersStopped() ? null : await claimNextJob(workerId, COUNTRY_BOUNDARY_RECOVERY_TYPES);
       if (!job) {
         await finishQuotaReservation('OPERATIONAL_RECHECK', operationId, false);
         reserved = false;
@@ -475,7 +475,7 @@ function startCorpusPipelineWorker(workerId: string): void {
     corpusPipelineHealth.ticks += 1;
     corpusPipelineHealth.lastTickAt = new Date().toISOString();
     try {
-      const claimed = await processNextSearchJob(CORPUS_PIPELINE_TYPES, workerId);
+      const claimed = isDiscoveryWorkersStopped() ? false : await processNextSearchJob(CORPUS_PIPELINE_TYPES, workerId);
       if (claimed) {
         corpusPipelineHealth.claimed += 1;
         corpusPipelineHealth.lastOutcome = 'CLAIMED';

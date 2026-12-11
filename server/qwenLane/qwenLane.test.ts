@@ -150,11 +150,11 @@ test('direct classification builder emits governed decision without cloud', () =
 
 test('direct decision validation rejects stale checksum, old version, and revoked stratum', async () => {
   const { validateDirectQwenRow } = await import('./worker');
-  const { QWEN_PROMPT_VERSION } = await import('./policy');
+  const { QWEN_PROMPT_VERSION, QWEN_MODEL_VERSION_DEFAULT } = await import('./policy');
   const matrix = { 'en|rich|education': { tcPrecision: 0.97, tcSample: 100 } };
   const currentRow = {
     status: 'TRADING_CONFIRMED', stratum_key: 'en|rich|education',
-    model_version: 'qwen3-4b-instruct-2507-q4_k_m', prompt_version: QWEN_PROMPT_VERSION,
+    model_version: process.env.QWEN_MODEL_VERSION || QWEN_MODEL_VERSION_DEFAULT, prompt_version: QWEN_PROMPT_VERSION,
     evidence_checksum: 'abc123',
   };
   assert.equal(validateDirectQwenRow(currentRow, { evidenceChecksum: 'abc123', matrix }), true);
@@ -234,6 +234,35 @@ test('sidecar client surfaces HTTP, network, and timeout failures distinctly', a
     classifyWithQwenSidecar('sys', 'user', { fetchImpl: async () => { throw new Error('fetch failed'); } }),
     /QWEN_SIDECAR_UNAVAILABLE/,
   );
+  // Body-read network failure (connection drops mid-body) -> UNAVAILABLE.
+  await assert.rejects(
+    classifyWithQwenSidecar('sys', 'user', {
+      fetchImpl: async () => ({ ok: true, status: 200, json: async () => { throw new TypeError('terminated'); } }) as any,
+    }),
+    /QWEN_SIDECAR_UNAVAILABLE/,
+  );
+  // Abort during body read -> TIMEOUT.
+  await assert.rejects(
+    classifyWithQwenSidecar('sys', 'user', {
+      timeoutMs: 1,
+      fetchImpl: async (_input: any, init: any) => ({
+        ok: true, status: 200,
+        json: async () => new Promise((_resolve: any, reject: any) => {
+          init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+        }),
+      }) as any,
+    }),
+    /QWEN_REQUEST_TIMEOUT/,
+  );
+  // Non-OK response body is cancelled before throwing.
+  let bodyCancelled = false;
+  await assert.rejects(
+    classifyWithQwenSidecar('sys', 'user', {
+      fetchImpl: async () => ({ ok: false, status: 503, body: { cancel: async () => { bodyCancelled = true; } }, json: async () => ({}) }) as any,
+    }),
+    /QWEN_SIDECAR_HTTP_503/,
+  );
+  assert.equal(bodyCancelled, true);
   await assert.rejects(
     classifyWithQwenSidecar('sys', 'user', {
       timeoutMs: 1,

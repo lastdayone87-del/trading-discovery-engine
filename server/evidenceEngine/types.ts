@@ -51,7 +51,7 @@ export const SEMANTIC_CLASSIFICATION_SOURCES: readonly EvidenceSourceType[] = [
 export function isSemanticClassificationSource(
   source: unknown,
 ): source is 'gemini_semantic' | 'groq_semantic' | 'gemini_free_semantic' | 'qwen_semantic' {
-  return source === 'gemini_semantic' || source === 'groq_semantic' || source === 'gemini_free_semantic' || source === 'qwen_semantic';
+  return (SEMANTIC_CLASSIFICATION_SOURCES as readonly string[]).includes(String(source));
 }
 
 export type EvidenceCategory =
