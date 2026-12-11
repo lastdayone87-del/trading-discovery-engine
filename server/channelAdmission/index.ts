@@ -713,6 +713,10 @@ export interface VerifyAdmissionOptions {
   evidenceOverride?: AdmissionEvidence;
   /** Snapshot-only audits must not spend an evidence attempt or expire. */
   evidenceAttemptsPreserved?: boolean;
+  /** Durable admission job id for provider-ledger attribution. */
+  jobId?: string;
+  /** Query run id for provider-ledger attribution (defaults to input.queryRunId). */
+  runId?: string;
 }
 
 export async function verifyAdmissionCandidate(
@@ -967,7 +971,10 @@ export async function verifyAdmissionCandidate(
     }
 
     let preCatalogError: string | null = null;
-    const classified = await classifyTradingRelevanceDetailed(evidenceToInput(evidence)).catch(error => {
+    const classified = await classifyTradingRelevanceDetailed(evidenceToInput(evidence, {
+      jobId: options.jobId,
+      runId: options.runId || input.queryRunId,
+    })).catch(error => {
       preCatalogError = error instanceof Error ? error.message : String(error);
       return null;
     });

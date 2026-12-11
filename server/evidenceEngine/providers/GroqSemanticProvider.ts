@@ -21,6 +21,10 @@ import {
   hasCreatorLevelSemanticContext,
   parseSemanticResult,
   semanticObservabilityFields,
+  semanticRouteAttemptBudget,
+  semanticAttemptBudgetError,
+  semanticEvaluationBudgetFromInput,
+  type SemanticAttemptBudget,
   SEMANTIC_FEATURE_VERSION,
   SEMANTIC_PROMPT_VERSION,
   type SemanticModelClient,
@@ -323,6 +327,10 @@ export interface GroqRouteFailoverOptions {
    * configured organization in one request.
    */
   maxUnauthorizedFailures?: number;
+  /** Max route calls in this failover; defaults to the gateway attempt budget. */
+  maxAttempts?: number;
+  /** Shared global per-evaluation budget across providers; decremented per call. */
+  budget?: SemanticAttemptBudget;
 }
 
 const DEFAULT_GROQ_MAX_CONTENT_FAILURES = 2;
@@ -368,7 +376,11 @@ export async function runGroqRouteFailover<T>(
       providerReasons: ['PROVIDER_ROUTE_UNAUTHORIZED'],
     });
   }
+  const maxAttempts = opts?.maxAttempts ?? semanticRouteAttemptBudget();
+  let attemptsMade = 0;
   for (const route of ordered) {
+    if (opts?.budget && opts.budget.remaining <= 0) throw semanticAttemptBudgetError('global');
+    if (attemptsMade >= maxAttempts) throw semanticAttemptBudgetError('provider');
     if (opts?.signal?.aborted) {
       if (abortedByDeadline(opts.signal)) {
         throw new ProviderCallError('Groq route failover deadline exhausted.', 'TIMEOUT', true, { cause: opts.signal.reason });
@@ -383,6 +395,8 @@ export async function runGroqRouteFailover<T>(
     // same-org sibling of an exhausted account is never retried.
     if (tried.has(route)) continue;
     tried.add(route);
+    attemptsMade += 1;
+    if (opts?.budget) opts.budget.remaining -= 1;
     // A paced wait can outlast the aggregate budget: recheck before calling
     // so an expired budget skips the fetch instead of wasting quota on a
     // result the caller has already abandoned.
@@ -1429,6 +1443,7 @@ export function defaultClient(
     }, {
       isOrgCooling: orgId => groqOrgCooldownRemainingMs(orgId) > 0,
       signal,
+      budget: observability?.attemptBudget,
       maxContentFailures: Math.max(1, Math.floor(Number(process.env.GROQ_JSON_VALIDATION_MAX_ROUTES || '2')) || 2),
     }).catch(async (error: unknown) => {
       // Every configured key rejected is a pool-wide credential outage, not a
@@ -1605,6 +1620,8 @@ export class GroqSemanticProvider implements EvidenceProvider {
     const observability = {
       jobId: input.job_id,
       runId: input.run_id,
+      channelId: input.channel_id,
+      attemptBudget: semanticEvaluationBudgetFromInput(input),
       requestMetadata: {
         channelId: input.channel_id,
         evidenceChecksum: cacheIdentityKeys.inputChecksum,

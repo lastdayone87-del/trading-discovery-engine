@@ -1,0 +1,26 @@
+[Unit]
+Description=Qwen3-4B local classification sidecar (idle-only, loopback)
+After=network.target
+
+[Service]
+Type=simple
+User=qwen
+WorkingDirectory=/opt/qwen
+ExecStart=/opt/qwen/llama.cpp/llama-server -m /opt/qwen/model.gguf --host 127.0.0.1 --port 8099 -t 4 -c 4096 --parallel 1 -b 512 -ub 512
+Restart=on-failure
+RestartSec=5
+StartLimitBurst=5
+MemoryMax=4500M
+MemorySwapMax=0
+CPUWeight=1
+IOWeight=10
+Nice=19
+# SCHED_IDLE via sidecar wrapper if available; CPUWeight/Nice above are the
+# portable floor. The app-side duty-cycle gate is the primary protection.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/qwen
+
+[Install]
+WantedBy=multi-user.target

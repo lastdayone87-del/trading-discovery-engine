@@ -175,6 +175,7 @@ import {
 import { enqueueAdmissionVerification, getAdmissionMode, hasActiveAdmissionJob, upsertAdmissionCandidate } from './channelAdmission/store';
 import { admissionRediscoveryDisposition, isWaitingAdmissionStatus } from './channelAdmission/types';
 import { ADMISSION_VERIFICATION_JOB_TYPE, processAdmissionVerificationJob } from './channelAdmission/worker';
+import { startQwenLane } from './qwenLane/worker';
 import { evaluateQueryAdmissionGuard } from './channelAdmission/queryGuard';
 import { allRoutesCoolingDown, groqFallbackCoolingDown } from './channelAdmission/routeHealth';
 export { allRoutesCoolingDown, groqFallbackCoolingDown, judgeRoutePoolHealthy } from './channelAdmission/routeHealth';
@@ -6893,4 +6894,7 @@ export function startSearchWorkers(): void {
   // lanes with independent env-sized concurrency. The scale gate no longer
   // throttles discovery-critical work.
   void startDiscoveryWorkerLanes();
+  // Qwen lane: separate idle-only lane, no-op unless QWEN_LANE_ENABLED=true.
+  // It never shares a claim path with discovery or cloud classification.
+  startQwenLane();
 }

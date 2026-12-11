@@ -379,3 +379,61 @@ test('all production semantic providers apply the prefilter at availability', ()
     assert.match(source, /prefilter\.skip/, `${file} must honor enforce mode`);
   }
 });
+
+test('v3 tier A: broad investor words no longer veto an explicit unrelated domain', () => {
+  const decision = evaluateSemanticPrefilter({
+    channelName: 'Game Investor',
+    description: 'Minecraft gameplay walkthrough for investor gamers. Portfolio of skins.',
+    videoTitles: ['Minecraft part 1', 'Roblox speedrun'],
+  }, NOW);
+  assert.equal(decision.disposition, 'WITHHOLD_SEMANTIC');
+  assert.ok(decision.reasonCodes.includes('PREFILTER_TIER_A'));
+});
+
+test('v3 narrow stock signal vetoes withholding despite a domain cue', () => {
+  const decision = evaluateSemanticPrefilter({
+    channelName: 'Aktien Daily',
+    description: 'Börse und Aktien analysiert. Minecraft gameplay am Freitag.',
+    videoTitles: ['Aktien Crash Analyse', 'Minecraft'],
+  }, NOW);
+  assert.equal(decision.disposition, 'CLASSIFY');
+  assert.ok(decision.reasonCodes.includes('FINANCE_SIGNAL_PRESENT'));
+});
+
+test('v3 tier B: consumer finance without a narrow market signal withholds as tier B', () => {
+  const decision = evaluateSemanticPrefilter({
+    channelName: 'Budget Basics',
+    description: 'Personal finance budgeting tips: pay off debt and credit card savings hacks for beginners.',
+    videoTitles: ['Budget planner tour', 'Pay off debt fast'],
+  }, NOW);
+  assert.equal(decision.disposition, 'WITHHOLD_SEMANTIC');
+  assert.ok(decision.reasonCodes.includes('PREFILTER_TIER_B'));
+});
+
+test('v3 absence-strong withholds in shadow decision but is not enforced without its flag', () => {
+  const raw: RawChannelInput = {
+    channel_name: 'Quiet Creator',
+    description: 'Welcome to my channel. New videos every week about my daily projects and hobbies from around the world with friends and family, including weekend trips, home projects, seasonal updates, stories from our neighbourhood, and long-form conversations about everyday life, travel memories, and whatever we happen to build or cook or explore next.',
+    video_titles: ['Ep 1', 'Ep 2', 'Ep 3', 'Ep 4', 'Ep 5', 'Ep 6', 'Ep 7', 'Ep 8'],
+    video_descriptions: [],
+  };
+  const decision = evaluateSemanticPrefilter(semanticPrefilterInputFromRaw(raw), NOW, {} as any);
+  assert.equal(decision.disposition, 'WITHHOLD_SEMANTIC');
+  assert.ok(decision.reasonCodes.includes('PREFILTER_ABSENCE_STRONG'));
+  const shadowed = applySemanticPrefilter(raw, 'gemini_semantic', { SEMANTIC_PREFILTER_MODE: 'enforce' } as any);
+  assert.equal(shadowed.skip, false);
+  const enforced = applySemanticPrefilter(raw, 'gemini_semantic', { SEMANTIC_PREFILTER_MODE: 'enforce', SEMANTIC_PREFILTER_ABSENCE_ENFORCE: 'true' } as any);
+  assert.equal(enforced.skip, true);
+});
+
+test('v3 outcome buffer drains withheld decisions for persistence', async () => {
+  const { drainSemanticPrefilterOutcomes } = await import('./semanticPrefilter');
+  const raw: RawChannelInput = {
+    channel_name: 'Block World',
+    channel_id: 'UC-buffer-test',
+    description: 'Minecraft gameplay walkthrough and speedrun.',
+  };
+  applySemanticPrefilter(raw, 'gemini_semantic', { SEMANTIC_PREFILTER_MODE: 'shadow' } as any);
+  const drained = drainSemanticPrefilterOutcomes(10);
+  assert.ok(drained.some((record: any) => record.channelId === 'UC-buffer-test' && record.disposition === 'WITHHOLD_SEMANTIC'));
+});

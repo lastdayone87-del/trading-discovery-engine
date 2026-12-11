@@ -18,6 +18,8 @@ import { enqueueCommunityAcquisitionRetry, enqueueOperationalEnrichmentRecoveryJ
 import { runQuerySaturationSweep } from './querySaturationSweep';
 import { reconcileQueryArmOutcomes } from './queryDiscoveryArms';
 import { supersedeConfirmedReviewDebt } from './reviewStore';
+import { runQwenProjectorSweep } from './qwenLane/projector';
+import { drainSemanticPrefilterOutcomes } from './semanticPrefilter';
 
 /**
  * Non-claim-critical maintenance cadence. Worker pools still tick every second
@@ -57,6 +59,8 @@ export interface OperationalMaintenanceDependencies {
   reconcileQueryArmOutcomes?(): Promise<unknown>;
   /** Retire PENDING review rows whose channel is already TRADING_CONFIRMED. */
   supersedeConfirmedReviewDebt?(): Promise<unknown>;
+  /** Project parked UNCERTAIN channels into the Qwen lane (flag-gated internally). */
+  runQwenProjectorSweep?(): Promise<unknown>;
 }
 
 export interface OperationalMaintenanceSnapshot {
@@ -140,6 +144,7 @@ export function createOperationalMaintenanceScheduler(
   let lastQuerySaturationSweepMs: number | null = null;
   let lastQueryArmReconcileMs: number | null = null;
   let lastConfirmedReviewDebtSweepMs: number | null = null;
+  let lastQwenProjectorSweepMs: number | null = null;
   let ticks = 0;
   let failures = 0;
   let lastTickAt: string | null = null;
@@ -232,6 +237,26 @@ export function createOperationalMaintenanceScheduler(
         if (result?.dryRun !== true
           && (result?.enqueued || 0) + (result?.exhaustedReviews || 0) + (result?.permanentFailures || 0) > 0) {
           console.info('[Operational Maintenance] classification resolution recovery', result);
+        }
+      });
+    }
+    if (dependencies.runQwenProjectorSweep
+      && String(process.env.QWEN_LANE_ENABLED || '').trim().toLowerCase() === 'true'
+      && (lastQwenProjectorSweepMs === null
+        || nowMs - lastQwenProjectorSweepMs >= 10 * 60_000)) {
+      lastQwenProjectorSweepMs = nowMs;
+      await isolate('qwen_projector_sweep', () => dependencies.runQwenProjectorSweep!());
+      await isolate('semantic_prefilter_outcomes_flush', async () => {
+        const outcomes = drainSemanticPrefilterOutcomes(500);
+        if (!outcomes.length) return;
+        const db = await getDb();
+        for (const outcome of outcomes) {
+          await db.query(
+            `INSERT INTO semantic_prefilter_outcomes(provider, channel_id, disposition, reason_codes, matched_signals, mode)
+             VALUES ($1,$2,$3,$4,$5,$6)`,
+            [outcome.provider, outcome.channelId || null, outcome.disposition,
+             JSON.stringify(outcome.reasonCodes), JSON.stringify(outcome.matchedSignals), outcome.mode],
+          ).catch(() => undefined);
         }
       });
     }
@@ -403,6 +428,7 @@ function createDefaultDependencies(): OperationalMaintenanceDependencies {
     },
     reconcileQueryArmOutcomes: () => reconcileQueryArmOutcomes(50),
     supersedeConfirmedReviewDebt: () => supersedeConfirmedReviewDebt(500),
+    runQwenProjectorSweep: async () => runQwenProjectorSweep({ force: true }),
   };
 }
 

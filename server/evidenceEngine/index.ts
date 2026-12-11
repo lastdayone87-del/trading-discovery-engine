@@ -4,7 +4,7 @@ import { ChannelMetadataProvider } from './providers/ChannelMetadataProvider';
 import { VideoMetadataProvider } from './providers/VideoMetadataProvider';
 import { ExternalLinkProvider } from './providers/ExternalLinkProvider';
 import { CountryKnowledgeProvider } from './providers/CountryKnowledgeProvider';
-import { GeminiSemanticProvider } from './providers/GeminiSemanticProvider';
+import { GeminiSemanticProvider, attachSemanticEvaluationBudget, isSemanticAttemptBudgetError, isSemanticGlobalAttemptBudgetError, semanticGlobalAttemptBudget, SEMANTIC_ATTEMPT_BUDGET_REASON, SEMANTIC_PROVIDER_BUDGET_REASON } from './providers/GeminiSemanticProvider';
 import { GroqSemanticProvider, shouldUseGroqSemantic } from './providers/GroqSemanticProvider';
 import { GeminiFreeSemanticProvider, shouldUseGeminiFreeSemantic } from './providers/GeminiFreeSemanticProvider';
 import { DiscordProvider } from './providers/DiscordProvider';
@@ -19,6 +19,8 @@ import { hasCreatorLevelSemanticUnrelatedNegative } from './negativeEvidenceRole
 import type { ContextualCompositionReport } from './contextualComposition';
 import type { RecognitionAssessment } from './recognitionState';
 import { hasMeaningfulCreatorFields } from './creatorText';
+import { evaluateSemanticPrefilter, semanticPrefilterInputFromRaw } from '../semanticPrefilter';
+import { createHash } from 'node:crypto';
 
 /**
  * Parse a positive finite millisecond budget. Non-numeric, zero/negative and
@@ -124,7 +126,48 @@ type SemanticChainResult = {
  * provider is tried. Never throws: total provider outage degrades to empty
  * evidence with FAILED reports, exactly as a single-provider failure does.
  */
+const semanticChainInFlight = new Map<string, Promise<SemanticChainResult>>();
+
+function semanticChainFlightKey(candidates: EvidenceProvider[], input: RawChannelInput): string {
+  return createHash('sha256').update(JSON.stringify([
+    candidates.map(provider => provider.name),
+    input.channel_id || '',
+    input.channel_name || '',
+    input.description || '',
+    input.video_titles || [],
+    input.video_descriptions || [],
+    input.enrichment_stage || 0,
+  ])).digest('hex');
+}
+
+/**
+ * Single-flight coalescing: concurrent evaluations of identical evidence
+ * (e.g. admission and pipeline overlapping) share one provider chain run
+ * instead of paying twice. Sequential duplicates still resolve via the
+ * semantic result cache inside each provider.
+ */
 export async function executeSemanticChain(
+  candidates: EvidenceProvider[],
+  input: RawChannelInput,
+  knowledgeContext: LayeredKnowledgeContext,
+  options: { deadlineAtMs?: number; attemptTimeoutMs?: number } = {}
+): Promise<SemanticChainResult> {
+  const key = semanticChainFlightKey(candidates, input);
+  const existing = semanticChainInFlight.get(key);
+  if (existing) {
+    const shared = await existing;
+    return structuredClone(shared);
+  }
+  const pending = executeSemanticChainInternal(candidates, input, knowledgeContext, options);
+  semanticChainInFlight.set(key, pending);
+  try {
+    return await pending;
+  } finally {
+    if (semanticChainInFlight.get(key) === pending) semanticChainInFlight.delete(key);
+  }
+}
+
+async function executeSemanticChainInternal(
   candidates: EvidenceProvider[],
   input: RawChannelInput,
   knowledgeContext: LayeredKnowledgeContext,
@@ -132,6 +175,14 @@ export async function executeSemanticChain(
 ): Promise<SemanticChainResult> {
   const items: EvidenceItem[] = [];
   const reports: SemanticChainResult['reports'] = [];
+  // Global per-evaluation attempt budget shared by every provider/route in
+  // this chain (gateway). Per-provider caps still apply inside each provider;
+  // only global exhaustion stops the chain.
+  const globalLimit = semanticGlobalAttemptBudget();
+  attachSemanticEvaluationBudget(input, {
+    remaining: globalLimit,
+    limit: globalLimit,
+  });
   let priorFailed = false;
   for (const provider of candidates) {
     const started = Date.now();
@@ -182,9 +233,14 @@ export async function executeSemanticChain(
       // decideJobFailure can park without consuming the generic retry budget.
       const providerCapacityExhausted = (err as { providerCapacityExhausted?: unknown })?.providerCapacityExhausted === true;
       const capacityRetryAt = Number((err as { retryAt?: unknown })?.retryAt);
+      const globalBudgetExhausted = isSemanticGlobalAttemptBudgetError(err);
+      const anyBudgetExhausted = isSemanticAttemptBudgetError(err);
       reports.push({ provider: provider.name, availability: 'FAILED', evidenceCount: 0,
         outcome: timeout ? 'FAILED_TIMEOUT' : 'FAILED_PROVIDER',
-        reasonCodes: safeProviderFailureReasonCodes(err, timeout),
+        reasonCodes: anyBudgetExhausted
+          ? [...new Set([...safeProviderFailureReasonCodes(err, timeout),
+              globalBudgetExhausted ? SEMANTIC_ATTEMPT_BUDGET_REASON : SEMANTIC_PROVIDER_BUDGET_REASON])]
+          : safeProviderFailureReasonCodes(err, timeout),
         // Keep the report to the error class; raw provider SDK messages can
         // carry request details and remain on the existing log line only.
         reason: `Provider failure (${String(err?.errorClass || 'UNKNOWN')}).`,
@@ -196,6 +252,11 @@ export async function executeSemanticChain(
               ...(Number.isFinite(capacityRetryAt) && capacityRetryAt > Date.now() ? { retryAt: capacityRetryAt } : {}),
             }
           : {}) });
+      // Global gateway budget: stop the chain instead of spending the next
+      // provider's quota on an evaluation that already exhausted the global
+      // budget. A per-provider cap alone advances to the next provider, which
+      // spends from the same remaining global budget.
+      if (globalBudgetExhausted) return { items, reports };
       priorFailed = true;
     }
   }
@@ -331,9 +392,19 @@ export class EvidenceBasedTradingEngine {
       // make a non-semantic observation terminal.
       const semanticCreatorLevelNegative = hasCreatorLevelSemanticUnrelatedNegative(evidence, input);
       const legacyCreatorLevelCoverage = (input.description?.trim().length || 0) >= 40 && negativeFields.some(field => field.field === 'channel_bio');
-      const creatorLevelCoverage = semanticCreatorLevelNegative || legacyCreatorLevelCoverage;
+      // Prefilter v3 Tier A: explicit unrelated domain with sufficient creator
+      // evidence and no narrow trading signal is creator-level negative
+      // coverage in its own right, so deterministic negative evidence can
+      // terminate without spending semantic quota.
+      const prefilterTierA = (() => {
+        try {
+          const decision = evaluateSemanticPrefilter(semanticPrefilterInputFromRaw(input), Date.now(), process.env);
+          return decision.disposition === 'WITHHOLD_SEMANTIC' && decision.reasonCodes.includes('PREFILTER_TIER_A');
+        } catch { return false; }
+      })();
+      const creatorLevelCoverage = semanticCreatorLevelNegative || legacyCreatorLevelCoverage || prefilterTierA;
       const independentNegativeSupport=negativeObservationKeys.size>=2&&(negativeSourceFamilies.size>=2||new Set(negativeFields.map(field=>field.field==='video_title'||field.field==='video_description'?`video:${field.sourceId||field.index}`:field.field)).size>=2);
-      const terminalNegativeSufficiency={status:creatorLevelCoverage||independentNegativeSupport?'SUFFICIENT' as const:'INSUFFICIENT' as const,creatorLevelCoverage,independentSourceFamilies:negativeSourceFamilies.size,independentObservations:negativeObservationKeys.size,reasonCodes:semanticCreatorLevelNegative?['SEMANTIC_CREATOR_LEVEL_NEGATIVE']:creatorLevelCoverage?['CREATOR_LEVEL_NEGATIVE_COVERAGE']:independentNegativeSupport?['INDEPENDENT_NEGATIVE_SUPPORT']:['TERMINAL_NEGATIVE_EVIDENCE_INSUFFICIENT']};
+      const terminalNegativeSufficiency={status:creatorLevelCoverage||independentNegativeSupport?'SUFFICIENT' as const:'INSUFFICIENT' as const,creatorLevelCoverage,independentSourceFamilies:negativeSourceFamilies.size,independentObservations:negativeObservationKeys.size,reasonCodes:semanticCreatorLevelNegative?['SEMANTIC_CREATOR_LEVEL_NEGATIVE']:prefilterTierA?['PREFILTER_TIER_A_CREATOR_LEVEL_COVERAGE']:creatorLevelCoverage?['CREATOR_LEVEL_NEGATIVE_COVERAGE']:independentNegativeSupport?['INDEPENDENT_NEGATIVE_SUPPORT']:['TERMINAL_NEGATIVE_EVIDENCE_INSUFFICIENT']};
       // C3: provider coverage, a populated field or a long bio never suffices
       // on its own. Only a real evidence item, or an explicit creator-level
       // negative, can make the collection SUFFICIENT.

@@ -1,0 +1,193 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  SEMANTIC_ATTEMPT_BUDGET_REASON,
+  SEMANTIC_PROVIDER_BUDGET_REASON,
+  isSemanticAttemptBudgetError,
+  isSemanticGlobalAttemptBudgetError,
+  runGeminiRouteFailover,
+  semanticGlobalAttemptBudget,
+  semanticObservabilityFields,
+  semanticRouteAttemptBudget,
+} from './providers/GeminiSemanticProvider';
+import { runGroqRouteFailover } from './providers/GroqSemanticProvider';
+import { executeSemanticChain } from './index';
+import { ProviderCallError } from '../providerResilience';
+import { evidenceToInput } from '../channelAdmission/deterministic';
+import type { AdmissionEvidence } from '../channelAdmission/types';
+
+test('semanticRouteAttemptBudget defaults to 3, clamps, and 0 disables', () => {
+  assert.equal(semanticRouteAttemptBudget({} as any), 3);
+  assert.equal(semanticRouteAttemptBudget({ SEMANTIC_MAX_ROUTE_ATTEMPTS_PER_PROVIDER: '0' } as any), Number.POSITIVE_INFINITY);
+  assert.equal(semanticRouteAttemptBudget({ SEMANTIC_MAX_ROUTE_ATTEMPTS_PER_PROVIDER: '2' } as any), 2);
+  assert.equal(semanticRouteAttemptBudget({ SEMANTIC_MAX_ROUTE_ATTEMPTS_PER_PROVIDER: '99' } as any), 12);
+  assert.equal(semanticRouteAttemptBudget({ SEMANTIC_MAX_ROUTE_ATTEMPTS_PER_PROVIDER: 'nonsense' } as any), 3);
+});
+
+test('gemini failover stops at the attempt budget', async () => {
+  const routes = [
+    { id: 'gemini-1', key: 'a', orgId: 'org-1' },
+    { id: 'gemini-2', key: 'b', orgId: 'org-2' },
+    { id: 'gemini-3', key: 'c', orgId: 'org-3' },
+    { id: 'gemini-4', key: 'd', orgId: 'org-4' },
+  ];
+  let calls = 0;
+  await assert.rejects(
+    runGeminiRouteFailover(routes, async () => {
+      calls += 1;
+      throw new ProviderCallError('503 unavailable', 'TRANSIENT', true);
+    }, { maxAttempts: 2 }),
+    (err: unknown) => isSemanticAttemptBudgetError(err),
+  );
+  assert.equal(calls, 2);
+});
+
+test('groq failover stops at the attempt budget', async () => {
+  const routes = [
+    { id: 'groq-1', key: 'a', orgId: 'slot-1' },
+    { id: 'groq-2', key: 'b', orgId: 'slot-2' },
+    { id: 'groq-3', key: 'c', orgId: 'slot-3' },
+    { id: 'groq-4', key: 'd', orgId: 'slot-4' },
+  ];
+  let calls = 0;
+  await assert.rejects(
+    runGroqRouteFailover(routes, async () => {
+      calls += 1;
+      throw new ProviderCallError('503 unavailable', 'TRANSIENT', true);
+    }, { maxAttempts: 2 }),
+    (err: unknown) => isSemanticAttemptBudgetError(err),
+  );
+  assert.equal(calls, 2);
+});
+
+test('semantic chain stops after an attempt-budget failure instead of spending the next provider', async () => {
+  const budgetError = new ProviderCallError('attempt budget exhausted', 'TRANSIENT', true, {
+    providerReasons: [SEMANTIC_ATTEMPT_BUDGET_REASON],
+  });
+  let secondProviderCalls = 0;
+  const first = {
+    name: 'gemini_semantic',
+    availability: () => ({ availability: 'AVAILABLE' as const }),
+    async collectEvidence() { throw budgetError; },
+  } as any;
+  const second = {
+    name: 'groq_semantic',
+    availability: () => ({ availability: 'AVAILABLE' as const }),
+    async collectEvidence() { secondProviderCalls += 1; return []; },
+  } as any;
+  const input = { channel_name: 'x', description: 'y' } as any;
+  const result = await executeSemanticChain([first, second], input, {} as any);
+  assert.equal(secondProviderCalls, 0);
+  assert.equal(result.reports.length, 1);
+  assert.ok(result.reports[0].reasonCodes.includes(SEMANTIC_ATTEMPT_BUDGET_REASON));
+});
+
+test('observability fields carry channelId into requestMetadata without overwriting explicit values', () => {
+  const fields = semanticObservabilityFields({ jobId: 'job-1', runId: 'run-1', channelId: 'UC123' });
+  assert.equal(fields.jobId, 'job-1');
+  assert.equal(fields.requestMetadata?.channelId, 'UC123');
+  const explicit = semanticObservabilityFields({ channelId: 'UC-other', requestMetadata: { channelId: 'UC-explicit' } });
+  assert.equal(explicit.requestMetadata?.channelId, 'UC-explicit');
+});
+
+test('admission evidenceToInput threads job/run attribution', () => {
+  const evidence = {
+    channelId: 'UC123',
+    channelName: 'Example',
+    description: 'desc',
+    videos: [],
+    links: [],
+    playlists: [],
+  } as unknown as AdmissionEvidence;
+  const input = evidenceToInput(evidence, { jobId: 'job-9', runId: 'run-9' });
+  assert.equal(input.job_id, 'job-9');
+  assert.equal(input.run_id, 'run-9');
+  assert.equal(input.channel_id, 'UC123');
+  const unattributed = evidenceToInput(evidence);
+  assert.equal(unattributed.job_id, undefined);
+});
+
+test('semanticGlobalAttemptBudget defaults to 6 and 0 disables', () => {
+  assert.equal(semanticGlobalAttemptBudget({} as any), 6);
+  assert.equal(semanticGlobalAttemptBudget({ SEMANTIC_MAX_ATTEMPTS_PER_EVALUATION: '0' } as any), Number.POSITIVE_INFINITY);
+  assert.equal(semanticGlobalAttemptBudget({ SEMANTIC_MAX_ATTEMPTS_PER_EVALUATION: '4' } as any), 4);
+});
+
+test('shared global budget decrements across failovers and stops at zero', async () => {
+  const budget = { remaining: 2, limit: 2 };
+  const routes = [
+    { id: 'gemini-1', key: 'a', orgId: 'org-1' },
+    { id: 'gemini-2', key: 'b', orgId: 'org-2' },
+    { id: 'gemini-3', key: 'c', orgId: 'org-3' },
+  ];
+  let calls = 0;
+  await assert.rejects(
+    runGeminiRouteFailover(routes, async () => {
+      calls += 1;
+      throw new ProviderCallError('503 unavailable', 'TRANSIENT', true);
+    }, { maxAttempts: 10, budget }),
+    (err: unknown) => isSemanticGlobalAttemptBudgetError(err),
+  );
+  assert.equal(calls, 2);
+  assert.equal(budget.remaining, 0);
+});
+
+test('per-provider budget exhaustion advances the chain to the next provider', async () => {
+  const providerBudgetError = new ProviderCallError('provider attempt budget exhausted', 'TRANSIENT', true, {
+    providerReasons: [SEMANTIC_PROVIDER_BUDGET_REASON],
+  });
+  let secondProviderCalls = 0;
+  const first = {
+    name: 'gemini_semantic',
+    availability: () => ({ availability: 'AVAILABLE' as const }),
+    async collectEvidence() { throw providerBudgetError; },
+  } as any;
+  const second = {
+    name: 'groq_semantic',
+    availability: () => ({ availability: 'AVAILABLE' as const }),
+    async collectEvidence() { secondProviderCalls += 1; return []; },
+  } as any;
+  const input = { channel_name: 'x', description: 'y' } as any;
+  const result = await executeSemanticChain([first, second], input, {} as any);
+  assert.equal(secondProviderCalls, 1);
+  assert.equal(result.reports.length, 2);
+  assert.ok(result.reports[0].reasonCodes.includes(SEMANTIC_PROVIDER_BUDGET_REASON));
+});
+
+test('single-flight coalesces concurrent identical chain evaluations', async () => {
+  let calls = 0;
+  const provider = {
+    name: 'gemini_semantic',
+    availability: () => ({ availability: 'AVAILABLE' as const }),
+    async collectEvidence() {
+      calls += 1;
+      await new Promise(resolve => setTimeout(resolve, 50));
+      return [{ category: 'SEMANTIC_ABSTENTION', rawMatches: [], polarity: 'NEUTRAL' } as any];
+    },
+  } as any;
+  const input = { channel_id: 'UC-flight', channel_name: 'x', description: 'y', video_titles: ['a'] } as any;
+  const [a, b] = await Promise.all([
+    executeSemanticChain([provider], input, {} as any),
+    executeSemanticChain([provider], { ...input }, {} as any),
+  ]);
+  assert.equal(calls, 1);
+  assert.deepEqual(a.reports, b.reports);
+});
+
+test('tier-A prefilter grants creator-level terminal-negative coverage without semantics', async () => {
+  const { EvidenceBasedTradingEngine } = await import('./index');
+  const engine = new EvidenceBasedTradingEngine();
+  const input = {
+    channel_id: 'UC-tier-a',
+    channel_name: 'Block World',
+    description: 'Minecraft gameplay walkthrough and speedrun videos every day.',
+    video_titles: ['Minecraft part 1 gameplay', 'Roblox speedrun walkthrough'],
+    video_descriptions: ['Minecraft gameplay', 'Roblox walkthrough'],
+    country: 'United States',
+  } as any;
+  const decision = await engine.evaluateChannel(input, { semanticMode: 'OFF' });
+  const sufficiency = (decision as any).evidenceCollection?.terminalNegativeSufficiency;
+  assert.ok(sufficiency, 'expected terminalNegativeSufficiency in evidence collection');
+  assert.equal(sufficiency.status, 'SUFFICIENT');
+  assert.ok(sufficiency.reasonCodes.includes('PREFILTER_TIER_A_CREATOR_LEVEL_COVERAGE'));
+});

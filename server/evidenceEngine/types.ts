@@ -24,6 +24,7 @@ export type EvidenceSourceType =
   | 'gemini_semantic'
   | 'groq_semantic'
   | 'gemini_free_semantic'
+  | 'qwen_semantic'
   | 'discord_metadata'
   /**
    * The durable admission decision itself. A confirmed admission is a

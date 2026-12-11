@@ -1,0 +1,235 @@
+import { createHash } from 'node:crypto';
+
+/**
+ * Qwen lane policy (target architecture §3.5/§3.6, capability-first).
+ * Pure functions only — no DB, no network — so routing is unit-testable.
+ * Qwen's raw numeric confidence is telemetry; structural criteria and
+ * per-stratum validated precision decide direct authority.
+ */
+
+export const QWEN_PROMPT_VERSION = 'qwen-classify-v2';
+export const QWEN_MODEL_VERSION_DEFAULT = 'qwen3-4b-instruct-2507-q4_k_m';
+
+export type QwenDecisionStatus = 'TRADING_CONFIRMED' | 'NON_TRADING' | 'UNCERTAIN';
+export type QwenSufficiencyTier = 'rich' | 'medium' | 'sparse';
+export type QwenRouteAction = 'DIRECT_TRADING' | 'DIRECT_NON_TRADING' | 'CLOUD';
+
+export interface QwenEvidenceSnapshot {
+  channelName?: string;
+  description?: string;
+  titles: string[];
+  descriptions: string[];
+  playlists?: string[];
+  pinnedComment?: string;
+  languages?: string[];
+  subscriberCount?: number;
+}
+
+export interface QwenSufficiency {
+  sufficient: boolean;
+  tier: QwenSufficiencyTier;
+  titleCount: number;
+  descriptionChars: number;
+  reasons: string[];
+}
+
+export function assessQwenSufficiency(evidence: QwenEvidenceSnapshot): QwenSufficiency {
+  const titleCount = (evidence.titles || []).filter(Boolean).length;
+  const descriptionChars = String(evidence.description || '').trim().length;
+  const hasDescriptions = (evidence.descriptions || []).some(text => String(text || '').trim().length > 0);
+  const reasons: string[] = [];
+  let tier: QwenSufficiencyTier = 'sparse';
+  if (titleCount >= 6 && (descriptionChars >= 300 || hasDescriptions)) tier = 'rich';
+  else if (titleCount >= 3 || descriptionChars >= 150) tier = 'medium';
+  if (tier === 'sparse') reasons.push('INSUFFICIENT_STORED_EVIDENCE');
+  return { sufficient: tier !== 'sparse', tier, titleCount, descriptionChars, reasons };
+}
+
+export function languageGroupOf(languages?: string[]): string {
+  const codes = [...new Set((languages || []).map(code => String(code || '').toLowerCase().split(/[-_]/)[0]).filter(Boolean))];
+  if (codes.length === 0) return 'unknown';
+  if (codes.length > 1) return 'mixed';
+  return codes[0];
+}
+
+const FOCUS_CONTENT_TYPES: Record<string, string> = {
+  LIVE_TRADING: 'live_trading',
+  TRADING_EDUCATION: 'education',
+  MARKET_ANALYSIS: 'analysis_commentary',
+  MARKET_NEWS: 'analysis_commentary',
+  SIGNALS_COMMUNITY: 'signals_community',
+  PLATFORM_BROKER: 'platform',
+  INVESTING_EDUCATION: 'investing',
+  PERSONAL_FINANCE: 'personal_finance',
+  BUSINESS_GENERAL: 'business_general',
+  UNRELATED: 'unrelated',
+  OTHER: 'other',
+};
+
+export function contentTypeOf(primaryFocus?: string | null): string {
+  return FOCUS_CONTENT_TYPES[String(primaryFocus || 'OTHER').toUpperCase()] || 'other';
+}
+
+export interface QwenParsed {
+  status: QwenDecisionStatus;
+  primaryFocus: string;
+  financeSignals: string[];
+  counterSignals: string[];
+  citedRefs: number[];
+  confidence?: number;
+}
+
+function cleanStringArray(value: unknown, limit = 12): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter(item => typeof item === 'string' && item.trim().length > 0).slice(0, limit).map(item => String(item).slice(0, 80));
+}
+
+export function parseQwenOutput(raw: string): QwenParsed | null {
+  if (!raw) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    const start = raw.indexOf('{');
+    const end = raw.lastIndexOf('}');
+    if (start < 0 || end <= start) return null;
+    try { parsed = JSON.parse(raw.slice(start, end + 1)); } catch { return null; }
+  }
+  if (!parsed || typeof parsed !== 'object') return null;
+  const record = parsed as Record<string, unknown>;
+  const statusRaw = String(record.status || '').trim().toUpperCase().replace(/[\s-]+/g, '_');
+  const aliases: Record<string, QwenDecisionStatus> = {
+    TRADING_CONFIRMED: 'TRADING_CONFIRMED', TRADING: 'TRADING_CONFIRMED', CONFIRMED: 'TRADING_CONFIRMED',
+    NON_TRADING: 'NON_TRADING', NOT_TRADING: 'NON_TRADING', UNRELATED: 'NON_TRADING',
+    UNCERTAIN: 'UNCERTAIN', AMBIGUOUS: 'UNCERTAIN',
+  };
+  const status = aliases[statusRaw];
+  if (!status) return null;
+  const confidence = Number(record.confidence);
+  return {
+    status,
+    primaryFocus: String(record.primaryFocus || record.primary_focus || 'OTHER').trim().toUpperCase().slice(0, 48) || 'OTHER',
+    financeSignals: cleanStringArray(record.financeSignals || record.finance_signals),
+    counterSignals: cleanStringArray(record.counterSignals || record.counter_signals),
+    citedRefs: Array.isArray(record.citedRefs || record.cited_refs)
+      ? ((record.citedRefs || record.cited_refs) as unknown[]).filter((n): n is number => typeof n === 'number').slice(0, 24)
+      : [],
+    ...(Number.isFinite(confidence) ? { confidence: Math.max(0, Math.min(100, Math.round(confidence))) } : {}),
+  };
+}
+
+export interface QwenStratumValidation {
+  tcPrecision?: number;
+  tcSample?: number;
+  ntPrecision?: number;
+  ntSample?: number;
+}
+
+export type QwenValidationMatrix = Record<string, QwenStratumValidation>;
+
+export function loadQwenValidationMatrix(env: NodeJS.ProcessEnv = process.env): QwenValidationMatrix {
+  const raw = String(env.QWEN_VALIDATION_MATRIX_JSON || '').trim();
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as QwenValidationMatrix : {};
+  } catch {
+    return {};
+  }
+}
+
+export function stratumKey(input: { languageGroup: string; sufficiencyTier: string; contentType: string }): string {
+  return `${input.languageGroup}|${input.sufficiencyTier}|${input.contentType}`;
+}
+
+const DIRECT_PRECISION_MIN = 0.95;
+const DIRECT_SAMPLE_MIN = 30;
+
+export interface QwenRouteResult {
+  action: QwenRouteAction;
+  stratumKey: string;
+  reasons: string[];
+}
+
+export function routeQwenDecision(input: {
+  parsed: QwenParsed | null;
+  sufficiency: QwenSufficiency;
+  languageGroup: string;
+  matrix: QwenValidationMatrix;
+}): QwenRouteResult {
+  const contentType = contentTypeOf(input.parsed?.primaryFocus);
+  const key = stratumKey({ languageGroup: input.languageGroup, sufficiencyTier: input.sufficiency.tier, contentType });
+  const reasons: string[] = [];
+  if (!input.parsed) return { action: 'CLOUD', stratumKey: key, reasons: ['PARSE_FAILURE'] };
+  if (!input.sufficiency.sufficient) return { action: 'CLOUD', stratumKey: key, reasons: ['INSUFFICIENT_EVIDENCE'] };
+  const { parsed } = input;
+  if (parsed.status === 'UNCERTAIN') return { action: 'CLOUD', stratumKey: key, reasons: ['MODEL_UNCERTAIN'] };
+  // Conflicting signals: counter-evidence at least matching finance evidence.
+  if (parsed.status === 'TRADING_CONFIRMED' && parsed.counterSignals.length > 0
+    && parsed.counterSignals.length >= Math.max(1, parsed.financeSignals.length)) {
+    return { action: 'CLOUD', stratumKey: key, reasons: ['CONFLICTING_SIGNALS'] };
+  }
+  const validation = input.matrix[key];
+  if (parsed.status === 'TRADING_CONFIRMED') {
+    if ((validation?.tcPrecision ?? 0) >= DIRECT_PRECISION_MIN && (validation?.tcSample ?? 0) >= DIRECT_SAMPLE_MIN) {
+      return { action: 'DIRECT_TRADING', stratumKey: key, reasons: ['STRATUM_TC_VALIDATED'] };
+    }
+    return { action: 'CLOUD', stratumKey: key, reasons: ['STRATUM_TC_NOT_VALIDATED'] };
+  }
+  // NON_TRADING: any finance signal keeps the channel on the cloud path so a
+  // real trading channel is never rejected on a borderline local read.
+  if (parsed.financeSignals.length > 0) {
+    return { action: 'CLOUD', stratumKey: key, reasons: ['CONFLICTING_SIGNALS'] };
+  }
+  if ((validation?.ntPrecision ?? 0) >= DIRECT_PRECISION_MIN && (validation?.ntSample ?? 0) >= DIRECT_SAMPLE_MIN) {
+    return { action: 'DIRECT_NON_TRADING', stratumKey: key, reasons: ['STRATUM_NT_VALIDATED'] };
+  }
+  return { action: 'CLOUD', stratumKey: key, reasons: ['STRATUM_NT_NOT_VALIDATED'] };
+}
+
+export function buildQwenSystemPrompt(): string {
+  return [
+    'You classify a YouTube creator\'s PRIMARY focus. Judge topic focus only — never quality, ethics, or whether content is good advice.',
+    'TRADING_CONFIRMED means the primary focus is trading or investing markets: instruments, exchanges, chart/market analysis, execution, trading education, platforms/brokers, or trading community — in ANY language or script. Titles and bio in any language count equally; finance terms in any language are evidence.',
+    'Market commentary, market news and trade reviews/roasts by a trader about markets or their own trades are trading-relevant. General commentary/news that merely mentions money, business or celebrities is not.',
+    'NON_TRADING means the primary focus is unrelated (gaming, cooking, music, beauty, sports, travel, general education, religion, automotive, comedy) or consumer finance with no market-instrument focus (budgeting, debt payoff, credit cards, savings tips, make-money-online).',
+    'Scam warnings or signal-quality criticism do not change topic focus by themselves.',
+    'If the evidence is genuinely insufficient or signals conflict, output UNCERTAIN. Never guess.',
+    'Raw confidence is not used for decisions; rely on the cited signals.',
+    'Reply with ONE JSON object only: {"status":"TRADING_CONFIRMED|NON_TRADING|UNCERTAIN","primaryFocus":"LIVE_TRADING|TRADING_EDUCATION|MARKET_ANALYSIS|MARKET_NEWS|SIGNALS_COMMUNITY|PLATFORM_BROKER|INVESTING_EDUCATION|PERSONAL_FINANCE|BUSINESS_GENERAL|UNRELATED|OTHER","financeSignals":["..."],"counterSignals":["..."],"citedRefs":[0],"confidence":0}',
+  ].join('\n');
+}
+
+function truncate(value: string, limit: number): string {
+  const text = String(value || '').replace(/\s+/g, ' ').trim();
+  return text.length > limit ? `${text.slice(0, limit)}…` : text;
+}
+
+export function buildQwenUserText(evidence: QwenEvidenceSnapshot): string {
+  const lines: string[] = [];
+  if (evidence.channelName) lines.push(`Channel: ${truncate(evidence.channelName, 200)}`);
+  if (evidence.description) lines.push(`About: ${truncate(evidence.description, 1200)}`);
+  const titles = (evidence.titles || []).filter(Boolean).slice(0, 12);
+  if (titles.length) lines.push(`Recent video titles:\n${titles.map((title, index) => `${index}: ${truncate(title, 300)}`).join('\n')}`);
+  const descriptions = (evidence.descriptions || []).filter(Boolean).slice(0, 6);
+  if (descriptions.length) lines.push(`Video descriptions:\n${descriptions.map((text, index) => `${index}: ${truncate(text, 500)}`).join('\n')}`);
+  const playlists = (evidence.playlists || []).filter(Boolean).slice(0, 8);
+  if (playlists.length) lines.push(`Playlists: ${playlists.map(title => truncate(title, 120)).join(' | ')}`);
+  if (evidence.pinnedComment) lines.push(`Pinned comment: ${truncate(evidence.pinnedComment, 500)}`);
+  return lines.join('\n');
+}
+
+export function qwenEvidenceChecksum(evidence: QwenEvidenceSnapshot): string {
+  return createHash('sha256').update(buildQwenUserText(evidence)).digest('hex');
+}
+
+export interface QwenCpuState { load1: number; discoveryPending: number }
+
+export function qwenCpuGate(state: QwenCpuState, env: NodeJS.ProcessEnv = process.env): { allow: boolean; reasons: string[] } {
+  const maxLoad = Number(env.QWEN_MAX_LOAD1 || '6');
+  const maxDiscovery = Number(env.QWEN_MAX_DISCOVERY_PENDING || '2000');
+  const reasons: string[] = [];
+  if (Number.isFinite(maxLoad) && state.load1 > maxLoad) reasons.push(`LOAD_${state.load1.toFixed(2)}_ABOVE_${maxLoad}`);
+  if (Number.isFinite(maxDiscovery) && state.discoveryPending > maxDiscovery) reasons.push(`DISCOVERY_PENDING_${state.discoveryPending}_ABOVE_${maxDiscovery}`);
+  return { allow: reasons.length === 0, reasons };
+}
