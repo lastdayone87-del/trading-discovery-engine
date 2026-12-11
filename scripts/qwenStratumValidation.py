@@ -33,6 +33,98 @@ SYSTEM_PROMPT = "\n".join([
     'Reply with ONE JSON object only: {"status":"TRADING_CONFIRMED|NON_TRADING|UNCERTAIN","primaryFocus":"LIVE_TRADING|TRADING_EDUCATION|MARKET_ANALYSIS|MARKET_NEWS|SIGNALS_COMMUNITY|PLATFORM_BROKER|INVESTING_EDUCATION|PERSONAL_FINANCE|BUSINESS_GENERAL|UNRELATED|OTHER","financeSignals":["..."],"counterSignals":["..."],"citedRefs":[0],"confidence":0}',
 ])
 
+LADDER_SYSTEM_PROMPT = (
+    "Classify the creator's primary focus. Topic only, any language. "
+    "Market trading/investing focus = T. Unrelated or consumer-finance-only focus = N. "
+    "If evidence is insufficient or conflicting reply U. Never guess. "
+    'JSON only: {"v":"T|N|U","s":"<signals, max 3 short words>"}'
+)
+LADDER_PROMPT_VERSION = "qwen-ladder-v1"
+NARROW_WORDS = ["trading", "trader", "forex", "futures", "options trading", "technical analysis",
+                "price action", "order flow", "candlestick", "stocks", "crypto", "bitcoin",
+                "day trading", "swing trading", "scalping", "intraday"]
+UNRELATED_WORDS = ["minecraft", "gameplay", "walkthrough", "roblox", "fortnite", "recipe",
+                   "cooking", "music video", "lyrics", "makeup", "vlog", "unboxing", "prank",
+                   "anime", "manga", "sermon", "bible", "budgeting", "passive income"]
+
+
+def _signal_score(text):
+    lowered = str(text or "").lower()
+    score = sum(3 for word in NARROW_WORDS if word in lowered)
+    score += sum(3 for word in UNRELATED_WORDS if word in lowered)
+    score += min(2, len(lowered) // 300)
+    return score
+
+
+def select_minimal(row):
+    titles = row.get("titles") or []
+    descriptions = row.get("descriptions") or []
+    playlists = row.get("playlists") or []
+    video_index, best = -1, -1
+    for i in range(max(len(titles), len(descriptions))):
+        score = _signal_score(f"{titles[i] if i < len(titles) else ''} {descriptions[i] if i < len(descriptions) else ''}")
+        if score > best:
+            best, video_index = score, i
+    playlist_index, best_p = -1, -1
+    for i, playlist in enumerate(playlists):
+        score = _signal_score(playlist)
+        if score > best_p:
+            best_p, playlist_index = score, i
+    return video_index, playlist_index
+
+
+def ladder_user_text(row, tier):
+    lines = []
+    name = row.get("channel_name")
+    if name:
+        lines.append(f"Channel: {trunc(name, 120)}")
+    if row.get("about"):
+        lines.append(f"Bio: {trunc(row['about'], 300)}")
+    ref = 0
+    if tier in ("L1", "L2a", "L2b"):
+        titles = [t for t in (row.get("titles") or []) if t][:6]
+        if titles:
+            lines.append("Titles:\n" + "\n".join(f"{ref + i}: {trunc(t, 160)}" for i, t in enumerate(titles)))
+            ref += len(titles)
+    if tier in ("L2a", "L2b"):
+        video_index, playlist_index = select_minimal(row)
+        descriptions = row.get("descriptions") or []
+        if 0 <= video_index < len(descriptions):
+            lines.append(f"Video description:\n{ref}: {trunc(descriptions[video_index], 400)}")
+            ref += 1
+        if tier == "L2b" and 0 <= playlist_index < len(row.get("playlists") or []):
+            lines.append(f"Playlist:\n{ref}: {trunc(row['playlists'][playlist_index], 160)}")
+    return "\n".join(lines)[:6000]
+
+
+def parse_ladder(raw):
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        start, end = raw.find("{"), raw.rfind("}")
+        if start < 0 or end <= start:
+            return None
+        try:
+            parsed = json.loads(raw[start:end + 1])
+        except Exception:
+            return None
+    if not isinstance(parsed, dict):
+        return None
+    verdict = str(parsed.get("v") or parsed.get("verdict") or parsed.get("status") or "").upper()
+    aliases = {"T": "TRADING_CONFIRMED", "TC": "TRADING_CONFIRMED", "TRADING": "TRADING_CONFIRMED",
+               "N": "NON_TRADING", "NT": "NON_TRADING", "NON_TRADING": "NON_TRADING", "UNRELATED": "NON_TRADING",
+               "U": "UNCERTAIN", "UNCERTAIN": "UNCERTAIN"}
+    status = aliases.get(verdict)
+    if not status:
+        return None
+    signals_raw = parsed.get("s") or parsed.get("signals") or ""
+    if isinstance(signals_raw, list):
+        signals = [str(x).strip().lower() for x in signals_raw if str(x).strip()][:3]
+    else:
+        signals = [x.strip().lower() for x in str(signals_raw).split(",") if x.strip()][:3]
+    return {"status": status, "signals": signals}
+
+
 FOCUS_CONTENT = {
     "LIVE_TRADING": "live_trading", "TRADING_EDUCATION": "education",
     "MARKET_ANALYSIS": "analysis_commentary", "MARKET_NEWS": "analysis_commentary",
@@ -108,14 +200,14 @@ def load_gate(max_load=6.0, force_after_s=1800):
         waited += 15
 
 
-def call_sidecar(url, prompt_text, timeout_s=900):
+def call_sidecar(url, prompt_text, timeout_s=900, system_prompt=None, max_tokens=320):
     body = {
         "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt or SYSTEM_PROMPT},
             {"role": "user", "content": prompt_text},
         ],
         "temperature": 0,
-        "max_tokens": 320,
+        "max_tokens": max_tokens,
         "response_format": {"type": "json_object"},
     }
     req = urllib.request.Request(url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
@@ -192,6 +284,103 @@ def write_matrix(results, matrix_path):
     return matrix
 
 
+def run_ladder_row(row, args, waited):
+    """One ladder evaluation; returns a record shaped like the full-path records."""
+    started = time.time()
+    total_prompt = 0
+    total_completion = 0
+    tier_reached = "L0"
+    status = None
+    signals = []
+    # L0: bio only, only when usable (substantial or decisive signal present).
+    bio = str(row.get("about") or "")
+    bio_text = f"{row.get('channel_name') or ''} {bio}"
+    narrow = any(word in bio_text.lower() for word in NARROW_WORDS)
+    unrelated = any(word in bio_text.lower() for word in UNRELATED_WORDS)
+    usable = len(bio.strip()) >= 40 or narrow or unrelated
+    if usable and not (narrow and unrelated):
+        parsed, latency, usage = call_sidecar(args.url, ladder_user_text(row, "L0"), system_prompt=LADDER_SYSTEM_PROMPT, max_tokens=48)
+        total_prompt += usage.get("prompt_tokens") or 0
+        total_completion += usage.get("completion_tokens") or 0
+        ladder_parsed = parse_ladder_row(parsed)
+        if ladder_parsed and ladder_parsed["status"] == "TRADING_CONFIRMED" and ladder_parsed["signals"]:
+            status = "TRADING_CONFIRMED"
+            signals = ladder_parsed["signals"]
+            return _ladder_record(row, args, status, tier_reached, signals, total_prompt, total_completion, round(time.time() - started, 1), waited)
+        if ladder_parsed and ladder_parsed["status"] == "NON_TRADING":
+            status = "NON_TRADING"
+            signals = ladder_parsed["signals"]
+            # Bio-only NT is never direct: escalate evidence, then cloud.
+    # L1: + titles
+    tier_reached = "L1"
+    parsed, latency, usage = call_sidecar(args.url, ladder_user_text(row, "L1"), system_prompt=LADDER_SYSTEM_PROMPT, max_tokens=64)
+    total_prompt += usage.get("prompt_tokens") or 0
+    total_completion += usage.get("completion_tokens") or 0
+    ladder_parsed = parse_ladder_row(parsed)
+    if ladder_parsed and ladder_parsed["status"] == "TRADING_CONFIRMED" and ladder_parsed["signals"]:
+        return _ladder_record(row, args, "TRADING_CONFIRMED", tier_reached, ladder_parsed["signals"], total_prompt, total_completion, round(time.time() - started, 1), waited)
+    if ladder_parsed and ladder_parsed["status"] == "NON_TRADING":
+        status = "NON_TRADING"
+        signals = ladder_parsed["signals"]
+    # L2a: + one best video description; L2b: + one best playlist if needed.
+    for tier in ("L2a", "L2b"):
+        tier_reached = tier
+        parsed, latency, usage = call_sidecar(args.url, ladder_user_text(row, tier), system_prompt=LADDER_SYSTEM_PROMPT, max_tokens=64)
+        total_prompt += usage.get("prompt_tokens") or 0
+        total_completion += usage.get("completion_tokens") or 0
+        ladder_parsed = parse_ladder_row(parsed)
+        if ladder_parsed and ladder_parsed["status"] == "TRADING_CONFIRMED" and ladder_parsed["signals"]:
+            return _ladder_record(row, args, "TRADING_CONFIRMED", tier, ladder_parsed["signals"], total_prompt, total_completion, round(time.time() - started, 1), waited)
+        if ladder_parsed and ladder_parsed["status"] == "NON_TRADING":
+            status = "NON_TRADING"
+            signals = ladder_parsed["signals"]
+        if tier == "L2a" and select_minimal(row)[1] < 0:
+            break
+    return _ladder_record(row, args, status, tier_reached, signals, total_prompt, total_completion, round(time.time() - started, 1), waited)
+
+
+def parse_ladder_row(parsed):
+    if not isinstance(parsed, dict):
+        return None
+    raw_verdict = str(parsed.get("v") or parsed.get("verdict") or parsed.get("status") or "").upper()
+    aliases = {"T": "TRADING_CONFIRMED", "TC": "TRADING_CONFIRMED", "TRADING": "TRADING_CONFIRMED",
+               "N": "NON_TRADING", "NT": "NON_TRADING", "NON_TRADING": "NON_TRADING", "UNRELATED": "NON_TRADING",
+               "U": "UNCERTAIN", "UNCERTAIN": "UNCERTAIN"}
+    status = aliases.get(raw_verdict)
+    if not status:
+        return None
+    signals_raw = parsed.get("s") or parsed.get("signals") or ""
+    if isinstance(signals_raw, list):
+        signals = [str(x).strip().lower() for x in signals_raw if str(x).strip()][:3]
+    else:
+        signals = [x.strip().lower() for x in str(signals_raw).split(",") if x.strip()][:3]
+    return {"status": status, "signals": signals}
+
+
+def _ladder_record(row, args, status, tier_reached, signals, prompt_tokens, completion_tokens, latency, waited):
+    return {
+        "channel_id": row["channel_id"],
+        "prod_label": row.get("prod_label"),
+        "status": status,
+        "tier_reached": tier_reached,
+        "primaryFocus": None,
+        "financeSignals": signals if status == "TRADING_CONFIRMED" else [],
+        "counterSignals": signals if status == "NON_TRADING" else [],
+        "citedRefs": [0] if signals else [],
+        "title_count": len([t for t in (row.get("titles") or []) if str(t or "").strip()]),
+        "description_count": len([d for d in (row.get("descriptions") or []) if str(d or "").strip()]),
+        "playlist_count": len([p for p in (row.get("playlists") or []) if str(p or "").strip()]),
+        "stratum_key": f"ladder:{tier_reached}|{language_group(row)}|{sufficiency(row)}",
+        "latency_s": latency,
+        "gate_wait_s": waited,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "prompt_version": LADDER_PROMPT_VERSION,
+        "sample_sha": hashlib.sha256(open(args.sample, "rb").read()).hexdigest(),
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--sample", required=True)
@@ -199,6 +388,7 @@ def main():
     parser.add_argument("--matrix", required=True)
     parser.add_argument("--limit", type=int, default=300)
     parser.add_argument("--url", default="http://127.0.0.1:8099/v1/chat/completions")
+    parser.add_argument("--ladder", action="store_true", help="run L0->L1->L2 minimal-evidence ladder instead of full projection")
     args = parser.parse_args()
 
     raw = open(args.sample).read()
@@ -233,7 +423,7 @@ def main():
         for entry in open(args.out):
             try:
                 rec = json.loads(entry)
-                if rec.get("status") and rec.get("prompt_version") == "qwen-classify-v4" and rec.get("sample_sha") == sample_sha:
+                if rec.get("status") and rec.get("prompt_version") == (LADDER_PROMPT_VERSION if args.ladder else "qwen-classify-v4") and rec.get("sample_sha") == sample_sha:
                     done_ids.add(rec["channel_id"])
                 results.append(rec)
             except Exception:
@@ -242,6 +432,16 @@ def main():
     with open(args.out, "a") as out_fh:
         for index, row in enumerate(picked):
             if row["channel_id"] in done_ids:
+                continue
+            if args.ladder:
+                waited = load_gate()
+                rec = run_ladder_row(row, args, waited)
+                out_fh.write(json.dumps(rec) + "\n")
+                out_fh.flush()
+                results.append(rec)
+                print(f"[{index + 1}/{len(picked)}] {row['channel_id']} prod={row.get('prod_label')} ladder={rec.get('status')}@{rec.get('tier_reached')} lat={rec.get('latency_s')}s gate={waited}s", flush=True)
+                if len(results) % 25 == 0:
+                    write_matrix(results, args.matrix)
                 continue
             waited = load_gate()
             text = user_text(row)

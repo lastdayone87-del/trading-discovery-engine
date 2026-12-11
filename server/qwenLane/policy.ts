@@ -12,7 +12,7 @@ export const QWEN_MODEL_VERSION_DEFAULT = 'qwen3-4b-instruct-2507-q4_k_m';
 
 export type QwenDecisionStatus = 'TRADING_CONFIRMED' | 'NON_TRADING' | 'UNCERTAIN';
 export type QwenSufficiencyTier = 'rich' | 'medium' | 'sparse';
-export type QwenRouteAction = 'DIRECT_TRADING' | 'DIRECT_NON_TRADING' | 'CLOUD';
+export type QwenRouteAction = 'DIRECT_TRADING' | 'DIRECT_NON_TRADING' | 'CLOUD' | 'ESCALATE';
 
 export interface QwenEvidenceSnapshot {
   channelName?: string;
@@ -228,7 +228,7 @@ export function buildQwenSystemPrompt(): string {
   ].join('\n');
 }
 
-function truncate(value: string, limit: number): string {
+export function truncate(value: string, limit: number): string {
   const text = String(value || '').replace(/\s+/g, ' ').trim();
   return text.length > limit ? `${text.slice(0, limit)}…` : text;
 }
@@ -313,4 +313,149 @@ export function qwenCpuGate(state: QwenCpuState, env: NodeJS.ProcessEnv = proces
   if (Number.isFinite(maxLoad) && state.load1 > maxLoad) reasons.push(`LOAD_${state.load1.toFixed(2)}_ABOVE_${maxLoad}`);
   if (Number.isFinite(maxDiscovery) && state.discoveryPending > maxDiscovery) reasons.push(`DISCOVERY_PENDING_${state.discoveryPending}_ABOVE_${maxDiscovery}`);
   return { allow: reasons.length === 0, reasons };
+}
+
+/* ------------------------------------------------------------------ *
+ * Evidence ladder (L0 bio -> L1 titles -> L2 full), flag-gated.
+ * Separate experimental path: the full-evidence baseline above is
+ * unchanged when QWEN_EVIDENCE_LADDER_ENABLED is not enabled.
+ * ------------------------------------------------------------------ */
+import { NARROW_FINANCE_SIGNALS, UNRELATED_DOMAIN_SIGNALS } from '../semanticPrefilter';
+
+export const QWEN_LADDER_PROMPT_VERSION = 'qwen-ladder-v1';
+export type LadderTier = 'L0' | 'L1' | 'L2';
+export type LadderVerdict = 'TC' | 'NT' | 'U';
+
+export interface LadderBioPlan {
+  usable: boolean;
+  reasons: string[];
+  hasNarrowSignal: boolean;
+  hasUnrelatedSignal: boolean;
+}
+
+/**
+ * L0 usability: a bio is usable when it is substantial (>=40 chars) or itself
+ * decisive ("I'm a stock trader." is short but unambiguous). Short/generic/
+ * conflicting bios plan straight to L1 — the escalation decision is made
+ * BEFORE any title/playlist retrieval.
+ */
+export function planLadderBio(snapshot: Pick<QwenEvidenceSnapshot, 'channelName' | 'description'>): LadderBioPlan {
+  const text = `${snapshot.channelName || ''} ${snapshot.description || ''}`;
+  const hasNarrowSignal = NARROW_FINANCE_SIGNALS.some(([, pattern]) => pattern.test(text));
+  const hasUnrelatedSignal = UNRELATED_DOMAIN_SIGNALS.some(([, pattern]) => pattern.test(text));
+  const reasons: string[] = [];
+  if (String(snapshot.description || '').trim().length < 40 && !hasNarrowSignal && !hasUnrelatedSignal) {
+    reasons.push('BIO_TOO_SHORT');
+  }
+  if (hasNarrowSignal && hasUnrelatedSignal) reasons.push('BIO_CONFLICTING');
+  const usable = reasons.length === 0 && (String(snapshot.description || '').trim().length >= 40 || hasNarrowSignal || hasUnrelatedSignal);
+  if (!usable && !reasons.length) reasons.push('BIO_INSUFFICIENT');
+  return { usable, reasons, hasNarrowSignal, hasUnrelatedSignal };
+}
+
+export function buildLadderSystemPrompt(): string {
+  return 'Classify the creator\'s primary focus. Topic only, any language. Market trading/investing focus = T. Unrelated or consumer-finance-only focus = N. If evidence is insufficient or conflicting reply U. Never guess. JSON only: {"v":"T|N|U","s":"<signals, max 3 short words>"}';
+}
+
+export function buildL0UserText(snapshot: QwenEvidenceSnapshot): string {
+  const lines: string[] = [];
+  if (snapshot.channelName) lines.push(`Channel: ${truncate(snapshot.channelName, 120)}`);
+  if (snapshot.description) lines.push(`Bio: ${truncate(snapshot.description, 300)}`);
+  return lines.join('\n');
+}
+
+export function buildL1UserText(snapshot: QwenEvidenceSnapshot): string {
+  const lines: string[] = [];
+  if (snapshot.channelName) lines.push(`Channel: ${truncate(snapshot.channelName, 120)}`);
+  if (snapshot.description) lines.push(`Bio: ${truncate(snapshot.description, 300)}`);
+  const titles = (snapshot.titles || []).filter(Boolean).slice(0, 6);
+  if (titles.length) lines.push(`Titles:\n${titles.map((title, index) => `${index}: ${truncate(title, 160)}`).join('\n')}`);
+  return lines.join('\n');
+}
+
+export interface LadderParsed {
+  verdict: LadderVerdict;
+  signals: string[];
+}
+
+export function parseLadderOutput(raw: string): LadderParsed | null {
+  if (!raw) return null;
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw); } catch {
+    const start = raw.indexOf('{');
+    const end = raw.lastIndexOf('}');
+    if (start < 0 || end <= start) return null;
+    try { parsed = JSON.parse(raw.slice(start, end + 1)); } catch { return null; }
+  }
+  if (!parsed || typeof parsed !== 'object') return null;
+  const record = parsed as Record<string, unknown>;
+  const rawVerdict = String(record.v ?? record.verdict ?? record.status ?? '').trim().toUpperCase();
+  const aliases: Record<string, LadderVerdict> = {
+    T: 'TC', TC: 'TC', TRADING_CONFIRMED: 'TC', TRADING: 'TC',
+    N: 'NT', NT: 'NT', NON_TRADING: 'NT', UNRELATED: 'NT',
+    U: 'U', UNCERTAIN: 'U', AMBIGUOUS: 'U',
+  };
+  const verdict = aliases[rawVerdict];
+  if (!verdict) return null;
+  const signalText = String(record.s ?? record.signals ?? '');
+  const signals = signalText.split(/[,;|]/).map(item => item.trim().toLowerCase()).filter(Boolean).slice(0, 3);
+  const listSignals = Array.isArray(record.s) ? (record.s as unknown[]).filter(item => typeof item === 'string').map(item => String(item).trim().toLowerCase()).slice(0, 3) : signals;
+  return { verdict, signals: listSignals };
+}
+
+export function ladderStratumKey(tier: LadderTier, languageGroup: string, sufficiencyTier: string): string {
+  return `ladder:${tier}|${languageGroup}|${sufficiencyTier}`;
+}
+
+export interface LadderRouteResult {
+  action: 'DIRECT_TRADING' | 'DIRECT_NON_TRADING' | 'ESCALATE';
+  stratumKey: string;
+  reasons: string[];
+}
+
+/**
+ * L0/L1 routing. Direct authority is per-tier validation: L0 NT is NEVER
+ * direct (bio-only non-trading stays cloud-routed until its own stratum
+ * validates), and no tier is direct without >=95% precision on >=30 samples
+ * in the ladder validation matrix for that exact stratum.
+ */
+export function routeLadderDecision(input: {
+  tier: 'L0' | 'L1' | 'L2';
+  parsed: LadderParsed | null;
+  languageGroup: string;
+  sufficiencyTier: string;
+  matrix: QwenValidationMatrix;
+}): LadderRouteResult {
+  const key = ladderStratumKey(input.tier, input.languageGroup, input.sufficiencyTier);
+  if (!input.parsed) return { action: 'ESCALATE', stratumKey: key, reasons: ['PARSE_FAILURE'] };
+  if (input.parsed.verdict === 'U') return { action: 'ESCALATE', stratumKey: key, reasons: ['MODEL_UNCERTAIN'] };
+  if (input.parsed.verdict === 'NT') {
+    // Bio/title-only NT is never direct. At L2 (one selective video, then one
+    // playlist) NT may be direct only when that L2 stratum itself validates.
+    if (input.tier === 'L2') {
+      const validation = input.matrix[key];
+      if ((validation?.ntPrecision ?? 0) >= DIRECT_PRECISION_MIN && (validation?.ntSample ?? 0) >= DIRECT_SAMPLE_MIN
+        && input.parsed.signals.length > 0) {
+        return { action: 'DIRECT_NON_TRADING', stratumKey: key, reasons: ['STRATUM_NT_VALIDATED'] };
+      }
+    }
+    return { action: 'ESCALATE', stratumKey: key, reasons: ['NT_NEVER_DIRECT_FROM_LADDER_TIER'] };
+  }
+  if (input.parsed.signals.length === 0) return { action: 'ESCALATE', stratumKey: key, reasons: ['UNCITED_VERDICT'] };
+  const validation = input.matrix[key];
+  if ((validation?.tcPrecision ?? 0) >= DIRECT_PRECISION_MIN && (validation?.tcSample ?? 0) >= DIRECT_SAMPLE_MIN) {
+    return { action: 'DIRECT_TRADING', stratumKey: key, reasons: ['STRATUM_TC_VALIDATED'] };
+  }
+  return { action: 'ESCALATE', stratumKey: key, reasons: ['STRATUM_TC_NOT_VALIDATED'] };
+}
+
+export function loadQwenLadderMatrix(env: NodeJS.ProcessEnv = process.env): QwenValidationMatrix {
+  const raw = String(env.QWEN_LADDER_VALIDATION_MATRIX_JSON || '').trim();
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as QwenValidationMatrix : {};
+  } catch {
+    return {};
+  }
 }

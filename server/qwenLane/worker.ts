@@ -17,6 +17,16 @@ import type { DiscoveredChannelRaw } from '../youtube';
 import { classifyWithQwenSidecar } from './client';
 import {
   assessQwenSufficiency,
+  buildL0UserText,
+  buildL1UserText,
+  buildLadderSystemPrompt,
+  ladderStratumKey,
+  loadQwenLadderMatrix,
+  parseLadderOutput,
+  planLadderBio,
+  routeLadderDecision,
+  QWEN_LADDER_PROMPT_VERSION,
+  type LadderTier,
   buildQwenSystemPrompt,
   buildQwenUserText,
   contentTypeOf,
@@ -31,6 +41,7 @@ import {
   type QwenParsed,
   type QwenRouteAction,
 } from './policy';
+import { buildL2aUserText, buildL2bUserText, selectMinimalEvidence } from './ladderEvidence';
 
 export const QWEN_CLASSIFY_JOB_TYPE = 'QWEN_CLASSIFY_CHANNEL';
 export const QWEN_CLASSIFY_PRIORITY = 8;
@@ -248,6 +259,242 @@ export interface QwenProcessDeps {
   loadAtCall?: number;
 }
 
+/** L0 snapshot: channel name + bio ONLY. No video/playlist retrieval happens here. */
+export async function loadQwenBioSnapshot(channelId: string): Promise<QwenEvidenceSnapshot | null> {
+  const db = await getDb();
+  const channel = await db.query(`SELECT channel_name FROM channels WHERE channel_id=$1`, [channelId]);
+  if (!channel.rowCount) return null;
+  const docs = await db.query(
+    `SELECT normalized_text, language FROM evidence_documents
+     WHERE channel_id=$1 AND document_type='CHANNEL_ABOUT' AND length(coalesce(normalized_text,'')) > 0
+     ORDER BY observed_at DESC NULLS LAST, id LIMIT 1`,
+    [channelId],
+  );
+  return {
+    channelName: channel.rows[0].channel_name,
+    description: docs.rows[0]?.normalized_text || '',
+    titles: [],
+    descriptions: [],
+    languages: docs.rows[0]?.language ? [docs.rows[0].language] : [],
+  };
+}
+
+/** L1 titles only: latest 6 VIDEO_TITLE documents, nothing else fetched. */
+export async function loadQwenTitles(channelId: string): Promise<string[]> {
+  const db = await getDb();
+  const docs = await db.query(
+    `SELECT normalized_text FROM evidence_documents
+     WHERE channel_id=$1 AND document_type='VIDEO_TITLE' AND length(coalesce(normalized_text,'')) > 0
+     ORDER BY observed_at DESC NULLS LAST, id LIMIT 6`,
+    [channelId],
+  );
+  return docs.rows.map((row: any) => String(row.normalized_text));
+}
+
+export interface QwenLadderDeps {
+  loadBio?: typeof loadQwenBioSnapshot;
+  loadTitles?: typeof loadQwenTitles;
+  loadFull?: typeof loadQwenEvidence;
+  loadMinimal?: (channelId: string) => Promise<QwenEvidenceSnapshot | null>;
+  classifyText?: (systemPrompt: string, userText: string, maxTokens: number) => Promise<{ raw: string; latencyMs: number; promptTokens?: number; completionTokens?: number }>;
+  classifyFull?: QwenProcessDeps['classify'];
+  record?: (record: QwenResultRecord) => Promise<unknown>;
+  ladderMatrix?: ReturnType<typeof loadQwenLadderMatrix>;
+  fullMatrix?: ReturnType<typeof loadQwenValidationMatrix>;
+  loadAtCall?: number;
+}
+
+function ladderRecordBase(
+  channelId: string,
+  jobId: string | undefined,
+  evidence: QwenEvidenceSnapshot,
+  tier: LadderTier,
+  deps: QwenLadderDeps,
+): Omit<QwenResultRecord, 'status' | 'routeAction' | 'stratumKey' | 'financeSignals' | 'counterSignals' | 'citedRefs'> {
+  const sufficiency = assessQwenSufficiency(evidence);
+  return {
+    channelId,
+    jobId,
+    evidenceChecksum: qwenEvidenceChecksum(evidence),
+    modelVersion: process.env.QWEN_MODEL_VERSION || QWEN_MODEL_VERSION_DEFAULT,
+    promptVersion: QWEN_LADDER_PROMPT_VERSION,
+    sufficiencyTier: sufficiency.tier,
+    languageGroup: languageGroupOf(evidence.languages),
+    contentType: tier === 'L2' ? 'other' : 'other',
+    loadAtCall: deps.loadAtCall,
+  };
+}
+
+/**
+ * Evidence ladder experiment (flag QWEN_EVIDENCE_LADDER_ENABLED): L0 bio ->
+ * L1 titles -> L2 full. Escalation is decided structurally BEFORE each
+ * retrieval step, so decisive bios never trigger title/playlist fetches.
+ * Records keep the tier in stratum_key (ladder:L0|lang|tier) and never mix
+ * with the full-evidence baseline validation results.
+ */
+/** Bounded minimal snapshot for L2: bio + <=6 titles + <=3 descriptions + <=4 playlists. */
+export async function loadQwenMinimalEvidence(channelId: string): Promise<QwenEvidenceSnapshot | null> {
+  const db = await getDb();
+  const channel = await db.query(`SELECT channel_name FROM channels WHERE channel_id=$1`, [channelId]);
+  if (!channel.rowCount) return null;
+  const docs = await db.query(
+    `SELECT document_type, normalized_text, language FROM (
+       SELECT document_type, normalized_text, language,
+              ROW_NUMBER() OVER (PARTITION BY document_type ORDER BY observed_at DESC NULLS LAST, id) AS rn
+       FROM evidence_documents
+       WHERE channel_id=$1 AND length(coalesce(normalized_text,'')) > 0
+         AND document_type IN ('CHANNEL_ABOUT','VIDEO_TITLE','VIDEO_DESCRIPTION','PLAYLIST_TITLE')
+     ) ranked WHERE rn <= 6 ORDER BY document_type, observed_at DESC NULLS LAST, id`,
+    [channelId],
+  );
+  const byType = (type: string) => docs.rows.filter((row: any) => row.document_type === type).map((row: any) => String(row.normalized_text));
+  return {
+    channelName: channel.rows[0].channel_name,
+    description: byType('CHANNEL_ABOUT')[0] || '',
+    titles: byType('VIDEO_TITLE').slice(0, 6),
+    descriptions: byType('VIDEO_DESCRIPTION').slice(0, 3),
+    playlists: byType('PLAYLIST_TITLE').slice(0, 4),
+    languages: [...new Set(docs.rows.map((row: any) => row.language).filter(Boolean))],
+  };
+}
+
+export async function processQwenLadderJob(
+  job: Pick<DurableJob, 'id' | 'payload' | 'attempts'>,
+  deps: QwenLadderDeps = {},
+): Promise<{ action: QwenRouteAction; tierReached: LadderTier; stratumKey: string; reasons: string[] }> {
+  const channelId = String((job.payload as any)?.channelId || '');
+  if (!channelId) throw new Error('QWEN_JOB_CHANNEL_ID_REQUIRED');
+  const loadBio = deps.loadBio ?? loadQwenBioSnapshot;
+  const loadTitles = deps.loadTitles ?? loadQwenTitles;
+  const loadFull = deps.loadFull ?? loadQwenEvidence;
+  const record = deps.record ?? recordQwenResult;
+  const ladderMatrix = deps.ladderMatrix ?? loadQwenLadderMatrix();
+  const classifyText = deps.classifyText ?? (async (systemPrompt: string, userText: string, maxTokens: number) => {
+    const result = await classifyWithQwenSidecar(systemPrompt, userText, { maxTokens });
+    return { raw: result.raw, latencyMs: result.latencyMs, promptTokens: result.promptTokens, completionTokens: result.completionTokens };
+  });
+
+  const bioSnapshot = await loadBio(channelId);
+  if (!bioSnapshot) {
+    await record({
+      channelId, jobId: job.id, evidenceChecksum: 'none',
+      modelVersion: process.env.QWEN_MODEL_VERSION || QWEN_MODEL_VERSION_DEFAULT,
+      promptVersion: QWEN_LADDER_PROMPT_VERSION, status: 'UNCERTAIN',
+      financeSignals: [], counterSignals: [], citedRefs: [],
+      sufficiencyTier: 'sparse', languageGroup: 'unknown', contentType: 'other',
+      stratumKey: 'ladder:L0|unknown|sparse', routeAction: 'CLOUD', loadAtCall: deps.loadAtCall,
+    });
+    return { action: 'CLOUD', tierReached: 'L0', stratumKey: 'ladder:L0|unknown|sparse', reasons: ['NO_EVIDENCE'] };
+  }
+
+  const plan = planLadderBio(bioSnapshot);
+  let currentSnapshot: QwenEvidenceSnapshot = bioSnapshot;
+  let tierReached: LadderTier = 'L0';
+
+  if (plan.usable) {
+    const sufficiency = assessQwenSufficiency(bioSnapshot);
+    const languageGroup = languageGroupOf(bioSnapshot.languages);
+    const result = await classifyText(buildLadderSystemPrompt(), buildL0UserText(bioSnapshot), 48);
+    const parsed = parseLadderOutput(result.raw);
+    const route = routeLadderDecision({
+      tier: 'L0', parsed,
+      languageGroup, sufficiencyTier: sufficiency.tier, matrix: ladderMatrix,
+    });
+    // routeLadderDecision expects QwenParsed shape; verdict mapping above keeps
+    // signals/citations honest for the minimal contract (signals are the refs).
+    await record({
+      ...ladderRecordBase(channelId, job.id, bioSnapshot, 'L0', deps),
+      status: parsed?.verdict === 'TC' ? 'TRADING_CONFIRMED' : parsed?.verdict === 'NT' ? 'NON_TRADING' : 'UNCERTAIN',
+      primaryFocus: null,
+      financeSignals: parsed?.verdict === 'TC' ? parsed.signals : [],
+      counterSignals: parsed?.verdict === 'NT' ? parsed.signals : [],
+      citedRefs: parsed && parsed.signals.length ? [0] : [],
+      stratumKey: route.stratumKey,
+      routeAction: route.action === 'ESCALATE' ? 'ESCALATE' as QwenRouteAction : route.action,
+      latencyMs: result.latencyMs, promptTokens: result.promptTokens, completionTokens: result.completionTokens,
+    });
+    if (route.action === 'DIRECT_TRADING') {
+      return { action: 'DIRECT_TRADING', tierReached: 'L0', stratumKey: route.stratumKey, reasons: route.reasons };
+    }
+    // Unvalidated/uncertain/NT at L0: escalate evidence, do not finalize.
+  }
+
+  // L1: titles only, fetched only now that L0 proved insufficient.
+  tierReached = 'L1';
+  const titles = await loadTitles(channelId).catch(() => []);
+  currentSnapshot = { ...bioSnapshot, titles };
+  {
+    const sufficiency = assessQwenSufficiency(currentSnapshot);
+    const languageGroup = languageGroupOf(currentSnapshot.languages);
+    const result = await classifyText(buildLadderSystemPrompt(), buildL1UserText(currentSnapshot), 64);
+    const parsed = parseLadderOutput(result.raw);
+    const route = routeLadderDecision({
+      tier: 'L1', parsed,
+      languageGroup, sufficiencyTier: sufficiency.tier, matrix: ladderMatrix,
+    });
+    await record({
+      ...ladderRecordBase(channelId, job.id, currentSnapshot, 'L1', deps),
+      status: parsed?.verdict === 'TC' ? 'TRADING_CONFIRMED' : parsed?.verdict === 'NT' ? 'NON_TRADING' : 'UNCERTAIN',
+      primaryFocus: null,
+      financeSignals: parsed?.verdict === 'TC' ? parsed.signals : [],
+      counterSignals: parsed?.verdict === 'NT' ? parsed.signals : [],
+      citedRefs: parsed && parsed.signals.length ? [0] : [],
+      stratumKey: route.stratumKey,
+      routeAction: route.action === 'ESCALATE' ? 'ESCALATE' as QwenRouteAction : route.action,
+      latencyMs: result.latencyMs, promptTokens: result.promptTokens, completionTokens: result.completionTokens,
+    });
+    if (route.action === 'DIRECT_TRADING') {
+      return { action: 'DIRECT_TRADING', tierReached: 'L1', stratumKey: route.stratumKey, reasons: route.reasons };
+    }
+  }
+
+  // L2: MINIMAL selective evidence — never the full projection. L2a adds the
+  // single most informative video (title+description); L2b adds the single
+  // most informative playlist only if L2a still cannot resolve. If neither
+  // resolves, the verdict is UNCERTAIN and the cloud path decides.
+  tierReached = 'L2';
+  const loadMinimal = deps.loadMinimal ?? loadQwenMinimalEvidence;
+  const minimalSnapshot = await loadMinimal(channelId).catch(() => null);
+  const l2Evidence = minimalSnapshot ?? currentSnapshot;
+  const pick = selectMinimalEvidence(l2Evidence);
+  const l2Steps: Array<{ label: 'L2a' | 'L2b'; text: string }> = [
+    { label: 'L2a', text: buildL2aUserText(l2Evidence, pick) },
+  ];
+  if (pick.playlistIndex >= 0) l2Steps.push({ label: 'L2b', text: buildL2bUserText(l2Evidence, pick) });
+  let finalRoute: ReturnType<typeof routeLadderDecision> | null = null;
+  for (const step of l2Steps) {
+    const sufficiency = assessQwenSufficiency(l2Evidence);
+    const languageGroup = languageGroupOf(l2Evidence.languages);
+    const result = await classifyText(buildLadderSystemPrompt(), step.text, 64);
+    const parsed = parseLadderOutput(result.raw);
+    const route = routeLadderDecision({
+      tier: 'L2', parsed,
+      languageGroup, sufficiencyTier: sufficiency.tier, matrix: ladderMatrix,
+    });
+    await record({
+      ...ladderRecordBase(channelId, job.id, l2Evidence, 'L2', deps),
+      status: parsed?.verdict === 'TC' ? 'TRADING_CONFIRMED' : parsed?.verdict === 'NT' ? 'NON_TRADING' : 'UNCERTAIN',
+      primaryFocus: null,
+      financeSignals: parsed?.verdict === 'TC' ? parsed.signals : [],
+      counterSignals: parsed?.verdict === 'NT' ? parsed.signals : [],
+      citedRefs: parsed && parsed.signals.length ? [0] : [],
+      stratumKey: `${step.label}|${route.stratumKey}`,
+      routeAction: route.action === 'ESCALATE' ? 'ESCALATE' as QwenRouteAction : route.action,
+      latencyMs: result.latencyMs, promptTokens: result.promptTokens, completionTokens: result.completionTokens,
+    });
+    finalRoute = route;
+    if (route.action === 'DIRECT_TRADING' || route.action === 'DIRECT_NON_TRADING') {
+      return { action: route.action, tierReached, stratumKey: route.stratumKey, reasons: [...route.reasons, step.label] };
+    }
+  }
+  return {
+    action: 'CLOUD',
+    tierReached,
+    stratumKey: finalRoute?.stratumKey || ladderStratumKey('L2', languageGroupOf(l2Evidence.languages), assessQwenSufficiency(l2Evidence).tier),
+    reasons: finalRoute?.reasons || ['L2_UNRESOLVED'],
+  };
+}
+
 export async function processQwenClassifyJob(
   job: Pick<DurableJob, 'id' | 'payload' | 'attempts'>,
   deps: QwenProcessDeps = {},
@@ -363,7 +610,9 @@ export function startQwenLane(): boolean {
         if (job) {
           const heartbeat = setInterval(() => { heartbeatJob(job.id, workerId).catch(() => undefined); }, 60_000);
           try {
-            const routed = await processQwenClassifyJob(job, { loadAtCall: readLoad1() });
+            const routed = String(process.env.QWEN_EVIDENCE_LADDER_ENABLED || '').trim().toLowerCase() === 'true'
+              ? await processQwenLadderJob(job, { loadAtCall: readLoad1() })
+              : await processQwenClassifyJob(job, { loadAtCall: readLoad1() });
             // Active mode: durable governed-classification handoff BEFORE
             // completing the local job. The pipeline seam applies validated
             // direct decisions; CLOUD routes run the normal cloud classifier.

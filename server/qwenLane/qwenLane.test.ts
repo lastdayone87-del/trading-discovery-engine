@@ -310,3 +310,75 @@ test('handoff propagates evidence-load failure as unavailable', async () => {
     /QWEN_HANDOFF_UNAVAILABLE: evidence snapshot load failed: db exploded/,
   );
 });
+
+test('ladder L0: decisive short bio does not fetch titles', async () => {
+  const { processQwenLadderJob } = await import('./worker');
+  let titlesFetched = false;
+  const records: any[] = [];
+  const result = await processQwenLadderJob(
+    { id: 'job-l0', payload: { channelId: 'UC1' }, attempts: 1 } as any,
+    {
+      loadBio: async () => ({ channelName: 'Desk', description: "I'm a stock trader.", titles: [], descriptions: [], languages: ['en'] }),
+      loadTitles: async () => { titlesFetched = true; return ['x']; },
+      classifyText: async () => ({ raw: '{"v":"T","s":"stocks"}', latencyMs: 10 }),
+      record: async (row: any) => { records.push(row); },
+      ladderMatrix: { 'ladder:L0|en|sparse': { tcPrecision: 0.99, tcSample: 200 } },
+    },
+  );
+  assert.equal(result.action, 'DIRECT_TRADING');
+  assert.equal(result.tierReached, 'L0');
+  assert.equal(titlesFetched, false);
+  assert.equal(records.length, 1);
+});
+
+test('ladder: ambiguous bio escalates to titles, then minimal L2 video', async () => {
+  const { processQwenLadderJob } = await import('./worker');
+  const texts: string[] = [];
+  let call = 0;
+  const result = await processQwenLadderJob(
+    { id: 'job-l2', payload: { channelId: 'UC2' }, attempts: 1 } as any,
+    {
+      loadBio: async () => ({ channelName: 'Creator', description: 'Welcome to my channel, new videos every week about my life and hobbies and daily adventures with friends.', titles: [], descriptions: [], languages: ['en'] }),
+      loadTitles: async () => ['Day trading futures live', 'Morning vlog'],
+      loadMinimal: async () => ({
+        channelName: 'Creator',
+        description: 'Welcome to my channel, new videos every week about my life and hobbies and daily adventures with friends.',
+        titles: ['Day trading futures live', 'Morning vlog'],
+        descriptions: ['Live futures trading breakdown with charts', 'a day in my life'],
+        playlists: ['Trading course'],
+        languages: ['en'],
+      }),
+      classifyText: async (_sys: string, user: string) => {
+        texts.push(user);
+        call++;
+        if (call === 1) return { raw: '{"v":"U","s":""}', latencyMs: 5 };
+        if (call === 2) return { raw: '{"v":"U","s":""}', latencyMs: 5 };
+        return { raw: '{"v":"T","s":"futures,trading"}', latencyMs: 5 };
+      },
+      record: async () => undefined,
+      ladderMatrix: {},
+      fullMatrix: {},
+    },
+  );
+  assert.equal(result.tierReached, 'L2');
+  assert.equal(result.action, 'CLOUD');
+  assert.ok(texts[2].includes('Live futures trading breakdown'), 'L2a must include only the selected description');
+  assert.ok(!texts[2].includes('Trading course'), 'L2a must not include playlists before L2b is needed');
+});
+
+test('ladder evidence selection picks the most informative video and playlist', async () => {
+  const { selectMinimalEvidence, buildL2aUserText } = await import('./ladderEvidence');
+  const snapshot: any = {
+    channelName: 'X', description: 'bio',
+    titles: ['Morning vlog', 'Futures trading live breakdown'],
+    descriptions: ['a day in my life', 'order flow and futures trading analysis'],
+    playlists: ['Daily vlogs', 'Stock trading course'],
+    languages: ['en'],
+  };
+  const pick = selectMinimalEvidence(snapshot);
+  assert.equal(pick.videoIndex, 1);
+  assert.equal(pick.playlistIndex, 1);
+  const text = buildL2aUserText(snapshot, pick);
+  assert.ok(text.includes('order flow and futures trading analysis'));
+  assert.ok(!text.includes('Stock trading course'));
+});

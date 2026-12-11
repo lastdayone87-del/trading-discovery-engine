@@ -93,7 +93,7 @@ const FINANCE_SIGNALS: Array<[string, RegExp]> = [
  * explicit unrelated domain (Tier A) or consumer-finance domain (Tier B) is
  * present with sufficient evidence.
  */
-const NARROW_FINANCE_SIGNALS: Array<[string, RegExp]> = [
+export const NARROW_FINANCE_SIGNALS: Array<[string, RegExp]> = [
   ['NARROW_TRADING_LITERAL', /(?<![\p{L}\p{N}])(trading|traders?|day\s*trading|swing\s*trading|market\s*analysis|scalping|forex|futures\s+(contract|trading|market|price)s?|options?\s*(trading|strategy|greeks?)|cfd|derivatives?|short\s*selling|technical\s*analysis|price\s*action|order\s*flow|candlestick|chart\s*patterns?|support\s*(and|&)\s*resistance|trendline|breakout|macd|vwap|bollinger|ichimoku|prop\s*firm|tradingview|live\s*trading|trading\s*signals?|intraday)(?![\p{L}\p{N}])/iu],
   ['NARROW_INSTRUMENTS', /(?<![\p{L}\p{N}])(\$[A-Z]{1,6}\b|[A-Z]{2,5}\s*(USD|USDT|EUR|GBP|JPY)\b|btc\/usdt|eth\/usdt|xauusd|xagusd|eurusd|gbpusd|usdjpy|nifty|banknifty|sensex|nasdaq|nyse|amex|tsx|s&p\s*500|dow\s*jones|ftse|nikkei|hang\s*seng|dax|perpetual\s*futures)(?![\p{L}\p{N}])/iu],
   ['NARROW_MARKET_NOUNS', /(?<![\p{L}\p{N}])(stocks?|equities|cryptocurrency|crypto|bitcoin|ethereum|aktien|börse|beurs|aandelen|acciones|bolsa\s*de\s*valores|akcje|giełda|börs|aktier|hisseler|saham|chứng\s*khoán|cổ\s*phiếu|marché\s*(boursier|financier)|bourse)(?![\p{L}\p{N}])/iu],
@@ -109,7 +109,7 @@ const TIER_B_DOMAIN_SIGNALS: Array<[string, RegExp]> = [
 ];
 
 /** Strong unrelated-domain cues. Only a match with no finance signal can withhold. */
-const UNRELATED_DOMAIN_SIGNALS: Array<[string, RegExp]> = [
+export const UNRELATED_DOMAIN_SIGNALS: Array<[string, RegExp]> = [
   ['GAMING', /(?<![\p{L}\p{N}])(gameplay|walkthrough|playthrough|minecraft|roblox|fortnite|valorant|league\s*of\s*legends|gta\s*v|gta\s*5|call\s*of\s*duty|pokemon|pokémon|genshin|esports?|speedrun)(?![\p{L}\p{N}])/iu],
   ['COOKING', /(?<![\p{L}\p{N}])(recipe|recipes|cooking|kitchen|bake|baking|chef|cuisine|mukbang|street\s*food)(?![\p{L}\p{N}])/iu],
   ['MUSIC', /(?<![\p{L}\p{N}])(official\s*music\s*video|music\s*video|official\s*audio|lyrics?|lyric\s*video|album|singer|songwriter|record\s*label|clip\s*officiel|chanson)(?![\p{L}\p{N}])/iu],
