@@ -71,7 +71,7 @@ export const Navbar: React.FC<Props> = ({ activeTab, setActiveTab, queueStatus, 
               <Clock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
               <span>Pending Scans:</span>
               <span className="font-extrabold font-mono">{operationalSummary?.pendingScans ?? '—'}</span>
-              <span className="text-slate-500 dark:text-slate-400">Deferred:</span>
+              <span className="text-slate-500 dark:text-slate-400" title="Channels in INTAKE_DEFERRED / PROVIDER_DEFERRED scan states, counted separately from Pending Scans">Deferred:</span>
               <span className="font-extrabold font-mono">{operationalSummary?.deferredScans ?? '—'}</span>
             </div>
 

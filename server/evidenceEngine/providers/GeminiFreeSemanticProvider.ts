@@ -175,7 +175,6 @@ export async function runGeminiFreeRouteFailover<T>(routes: GeminiFreeRoute[], c
   const maxAttempts = opts?.maxAttempts ?? semanticRouteAttemptBudget();
   let attemptsMade = 0;
   for (const route of routes) {
-    if (opts?.budget && opts.budget.remaining <= 0) throw semanticAttemptBudgetError('global', lastError);
     if (attemptsMade >= maxAttempts || providerAttemptsUsed(opts?.budget, 'gemini_free') >= maxAttempts) {
       const budgetError = semanticAttemptBudgetError('provider', lastError);
       // Capped partial pool: park briefly for retry scheduling, but do NOT arm
@@ -186,6 +185,7 @@ export async function runGeminiFreeRouteFailover<T>(routes: GeminiFreeRoute[], c
       }
       throw budgetError;
     }
+    if (opts?.budget && opts.budget.remaining <= 0) throw semanticAttemptBudgetError('global', lastError);
     if (opts?.signal?.aborted) {
       if (abortedByDeadline(opts.signal)) {
         throw new ProviderCallError('Free Gemini route failover deadline exhausted.', 'TIMEOUT', true, { cause: opts.signal.reason });

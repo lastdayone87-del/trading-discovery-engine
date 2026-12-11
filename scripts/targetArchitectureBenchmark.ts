@@ -36,6 +36,10 @@ function loadHistorical(): any[] {
     'scripts/fixtures/historical_sample.json',
     '/tmp/opencode/historical_sample_raw.json',
   ].filter((value): value is string => Boolean(value));
+  const explicit = sampleArg?.slice('--sample='.length);
+  if (explicit && !existsSync(explicit)) {
+    throw new Error(`Explicit --sample path does not exist: ${explicit}`);
+  }
   const path = candidates.find(candidate => existsSync(candidate));
   if (!path) return [];
   const raw = readFileSync(path, 'utf8');
@@ -67,8 +71,8 @@ function fanoutSimulation() {
   const runCorrelated = (label: string) => {
     // Production-faithful: one shared global counter consumed sequentially —
     // Gemini routes first (per-provider sub-cap), then Groq with what remains.
-    const globalCap = label === 'baseline' ? 12 : semanticGlobalAttemptBudget({} as any);
-    const perProviderCap = label === 'baseline' ? 99 : semanticRouteAttemptBudget({} as any);
+    const globalCap = label === 'baseline' ? 12 : semanticGlobalAttemptBudget(process.env);
+    const perProviderCap = label === 'baseline' ? 99 : semanticRouteAttemptBudget(process.env);
     const evaluations = 20_000;
     const windowEvaluations = 2_000;
     const geminiQuotaPerOrg = 300;
@@ -83,13 +87,13 @@ function fanoutSimulation() {
         groqLeft = new Array(7).fill(groqQuotaPerOrg);
       }
       let ok = false;
-      let spent = 0;
-      for (let r = 0; r < 5 && !ok && spent < perProviderCap && spent < globalCap; r++) {
-        attempts++; spent++;
+      let spent = 0; let geminiSpent = 0; let groqSpent = 0;
+      for (let r = 0; r < 5 && !ok && geminiSpent < perProviderCap && spent < globalCap; r++) {
+        attempts++; spent++; geminiSpent++;
         if (geminiLeft[r] > 0) { geminiLeft[r]--; ok = rand() < 0.7; }
       }
-      for (let r = 0; r < 7 && !ok && spent < globalCap; r++) {
-        attempts++; spent++;
+      for (let r = 0; r < 7 && !ok && groqSpent < perProviderCap && spent < globalCap; r++) {
+        attempts++; spent++; groqSpent++;
         if (groqLeft[r] > 0) { groqLeft[r]--; ok = rand() < 0.5; }
       }
       if (ok) successes++;
@@ -104,9 +108,9 @@ function fanoutSimulation() {
     const evaluations = 50_000;
     let attempts = 0; let successes = 0;
     for (let i = 0; i < evaluations; i++) {
-      let ok = false; let spent = 0;
-      for (let r = 0; r < 5 && !ok && spent < perProviderCap && spent < globalCap; r++) { attempts++; spent++; ok = rand() < 1733 / 10042; }
-      for (let r = 0; r < 7 && !ok && spent < globalCap; r++) { attempts++; spent++; ok = rand() < 517 / 9684; }
+      let ok = false; let spent = 0; let geminiSpent = 0; let groqSpent = 0;
+      for (let r = 0; r < 5 && !ok && geminiSpent < perProviderCap && spent < globalCap; r++) { attempts++; spent++; geminiSpent++; ok = rand() < 1733 / 10042; }
+      for (let r = 0; r < 7 && !ok && groqSpent < perProviderCap && spent < globalCap; r++) { attempts++; spent++; groqSpent++; ok = rand() < 517 / 9684; }
       if (ok) successes++;
     }
     return {
@@ -117,9 +121,9 @@ function fanoutSimulation() {
   };
   return {
     independent_measured_rates_baseline: runIndependentMeasured(12, 99),
-    independent_measured_rates_gateway: runIndependentMeasured(semanticGlobalAttemptBudget({} as any), semanticRouteAttemptBudget({} as any)),
+    independent_measured_rates_gateway_defaults_only: runIndependentMeasured(semanticGlobalAttemptBudget(process.env), semanticRouteAttemptBudget(process.env)),
     correlated_baseline_unbounded: runCorrelated('baseline'),
-    correlated_gateway_global_cap: runCorrelated('gateway'),
+    correlated_gateway_global_cap_defaults_only: runCorrelated('gateway'),
     note: 'correlated per-org quota windows; cap converts wasted attempts into attempt-free deferrals that retry after reset (success within a window understates steady-state success)',
   };
 }

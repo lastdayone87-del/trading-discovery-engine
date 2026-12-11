@@ -377,7 +377,8 @@ export async function runGeminiRouteFailover<T>(
   let attemptsMade = 0;
   for (const route of ordered) {
     if (tried.has(route)) continue;
-    if (opts?.budget && opts.budget.remaining <= 0) throw semanticAttemptBudgetError('global', lastError);
+    // Provider scope first: with equal defaults both caps trip together, and
+    // the provider error is the one that can arm the brief credential park.
     if (attemptsMade >= maxAttempts || providerAttemptsUsed(opts?.budget, 'gemini') >= maxAttempts) {
       const budgetError = semanticAttemptBudgetError('provider', lastError);
       // Every tried route was credential-rejected: park briefly for retry
@@ -388,6 +389,7 @@ export async function runGeminiRouteFailover<T>(
       }
       throw budgetError;
     }
+    if (opts?.budget && opts.budget.remaining <= 0) throw semanticAttemptBudgetError('global', lastError);
     if (opts?.signal?.aborted) {
       if (abortedByDeadline(opts.signal)) {
         throw new ProviderCallError('Gemini route failover deadline exhausted.', 'TIMEOUT', true, { cause: opts.signal.reason });

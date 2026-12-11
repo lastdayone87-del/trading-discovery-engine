@@ -390,10 +390,10 @@ export async function runGroqRouteFailover<T>(
   let attemptsMade = 0;
   for (const route of ordered) {
     if (tried.has(route)) continue;
-    if (opts?.budget && opts.budget.remaining <= 0) throw semanticAttemptBudgetError('global', lastError);
     if (attemptsMade >= maxAttempts || providerAttemptsUsed(opts?.budget, 'groq') >= maxAttempts) {
       throw semanticAttemptBudgetError('provider', lastError);
     }
+    if (opts?.budget && opts.budget.remaining <= 0) throw semanticAttemptBudgetError('global', lastError);
     if (opts?.signal?.aborted) {
       if (abortedByDeadline(opts.signal)) {
         throw new ProviderCallError('Groq route failover deadline exhausted.', 'TIMEOUT', true, { cause: opts.signal.reason });

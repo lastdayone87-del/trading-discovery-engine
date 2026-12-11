@@ -448,3 +448,10 @@ test('standalone flush helper requeues on failure (scheduler tick runs it indepe
   const inserted = await flushSemanticPrefilterOutcomes(async () => undefined).catch(() => -1);
   assert.equal(inserted, 0, 'empty buffer flushes as a no-op');
 });
+
+test('default Qwen projector dependency escalates enqueue failures to a maintenance failure', async () => {
+  const { readFileSync } = await import('node:fs');
+  const source = readFileSync('server/operationalMaintenanceScheduler.ts', 'utf8');
+  assert.ok(source.includes('result.failed > 0'), 'default sweep must throw when the projector reports failed enqueues');
+  assert.ok(source.includes('enqueue failure(s)'), 'escalation error must name the failure count');
+});

@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
  * per-stratum validated precision decide direct authority.
  */
 
-export const QWEN_PROMPT_VERSION = 'qwen-classify-v3';
+export const QWEN_PROMPT_VERSION = 'qwen-classify-v4';
 export const QWEN_MODEL_VERSION_DEFAULT = 'qwen3-4b-instruct-2507-q4_k_m';
 
 export type QwenDecisionStatus = 'TRADING_CONFIRMED' | 'NON_TRADING' | 'UNCERTAIN';
@@ -275,9 +275,31 @@ export function snapshotFromRawInput(input: {
   };
 }
 
+function canonicalContent(value: string): string {
+  return String(value || '').normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+function canonicalSet(values?: string[]): string[] {
+  return [...new Set((values || []).map(canonicalContent).filter(Boolean))].sort();
+}
+
+/**
+ * Canonical content checksum: order- and normalization-insensitive, so the
+ * DB-loaded snapshot (worker) and the live candidate snapshot (pipeline)
+ * produce the same checksum iff they carry the same channel content, even
+ * when ordering or whitespace/unicode normalization differ between sources.
+ */
 export function qwenEvidenceChecksum(evidence: QwenEvidenceSnapshot): string {
   const languages = [...new Set((evidence.languages || []).map(code => String(code || '').toLowerCase().split(/[-_]/)[0]).filter(Boolean))].sort();
-  return createHash('sha256').update(JSON.stringify({ text: buildQwenUserText(evidence), languages })).digest('hex');
+  return createHash('sha256').update(JSON.stringify({
+    channelName: canonicalContent(evidence.channelName || ''),
+    description: canonicalContent(evidence.description || ''),
+    titles: canonicalSet(evidence.titles),
+    descriptions: canonicalSet(evidence.descriptions),
+    playlists: canonicalSet(evidence.playlists),
+    pinnedComment: canonicalContent(evidence.pinnedComment || ''),
+    languages,
+  })).digest('hex');
 }
 
 export interface QwenCpuState { load1: number; discoveryPending: number }

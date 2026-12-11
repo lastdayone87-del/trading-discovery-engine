@@ -75,8 +75,24 @@ async function main(): Promise<void> {
     process.exitCode = 1;
     return;
   }
-  const { GeminiSemanticProvider } = await import('../server/evidenceEngine/providers/GeminiSemanticProvider');
-  const provider = new GeminiSemanticProvider();
+  const { GeminiSemanticProvider, defaultClient } = await import('../server/evidenceEngine/providers/GeminiSemanticProvider');
+  // Wrap the underlying client to prove batched execution actually happened:
+  // record every classify call that carried a batchSize>1 option.
+  let batchedRows = 0;
+  let batchedCalls = 0;
+  const baseClient = defaultClient();
+  const countingClient = baseClient ? {
+    ...baseClient,
+    classify: async (...args: any[]) => {
+      const options = args[4] as { batchSize?: number } | undefined;
+      if (options?.batchSize && options.batchSize > 1) {
+        batchedCalls++;
+        batchedRows += options.batchSize;
+      }
+      return (baseClient.classify as any)(...args);
+    },
+  } : undefined;
+  const provider = new GeminiSemanticProvider(countingClient as any);
   const toInput = (row: any) => ({
     channel_id: row.channel_id,
     channel_name: row.channel_name,
@@ -173,9 +189,12 @@ async function main(): Promise<void> {
     citationLeakageViolations: leakageViolations,
     compared,
     phaseFailures,
-    gate: agreement >= 0.98 && leakageViolations === 0 && phaseFailures === 0 && compared === sample.length ? 'PASS — batching may be enabled' : 'FAIL — batching stays disabled',
+    batchedRows,
+    batchedCalls,
+    batchedShare: sample.length ? Number((batchedRows / sample.length).toFixed(3)) : 0,
+    gate: agreement >= 0.98 && leakageViolations === 0 && phaseFailures === 0 && compared === sample.length && batchedRows >= Math.ceil(sample.length * 0.8) ? 'PASS — batching may be enabled' : 'FAIL — batching stays disabled (agreement, leakage, failures, or batched-share gate failed)',
   }, null, 2));
-  if (agreement < 0.98 || leakageViolations > 0 || phaseFailures > 0 || compared !== sample.length) process.exitCode = 2;
+  if (agreement < 0.98 || leakageViolations > 0 || phaseFailures > 0 || compared !== sample.length || batchedRows < Math.ceil(sample.length * 0.8)) process.exitCode = 2;
 }
 
 main().catch(error => {

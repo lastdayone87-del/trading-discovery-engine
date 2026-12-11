@@ -61,6 +61,8 @@ export interface OperationalMaintenanceDependencies {
   supersedeConfirmedReviewDebt?(): Promise<unknown>;
   /** Project parked UNCERTAIN channels into the Qwen lane (flag-gated internally). */
   runQwenProjectorSweep?(): Promise<unknown>;
+  /** Retention prune for prefilter outcomes (30d) and Qwen results (90d). */
+  prunePrefilterAndQwenRetention?(): Promise<unknown>;
 }
 
 export interface OperationalMaintenanceSnapshot {
@@ -129,13 +131,7 @@ export async function flushSemanticPrefilterOutcomes(
         `INSERT INTO semantic_prefilter_outcomes(provider, channel_id, disposition, reason_codes, matched_signals, mode, created_at) VALUES ${values}`,
         params,
       );
-      // Retention (batched, best-effort): outcomes 30d, Qwen results 90d.
-      try {
-        await db.query(`DELETE FROM semantic_prefilter_outcomes WHERE id IN (SELECT id FROM semantic_prefilter_outcomes WHERE created_at < now()-interval '30 days' LIMIT 1000)`);
-        await db.query(`DELETE FROM qwen_classification_results WHERE id IN (SELECT id FROM qwen_classification_results WHERE created_at < now()-interval '90 days' LIMIT 1000)`);
-      } catch (pruneError) {
-        console.warn('[Operational Maintenance] outcome retention prune failed:', pruneError instanceof Error ? pruneError.message : String(pruneError));
-      }
+
     }
     return outcomes.length;
   } catch (error) {
@@ -182,6 +178,7 @@ export function createOperationalMaintenanceScheduler(
   let lastConfirmedReviewDebtSweepMs: number | null = null;
   let lastQwenProjectorSweepMs: number | null = null;
   let lastPrefilterFlushMs: number | null = null;
+  let lastRetentionPruneMs: number | null = null;
   let ticks = 0;
   let failures = 0;
   let lastTickAt: string | null = null;
@@ -283,6 +280,13 @@ export function createOperationalMaintenanceScheduler(
     if ((lastPrefilterFlushMs === null || nowMs - lastPrefilterFlushMs >= 60_000)) {
       lastPrefilterFlushMs = nowMs;
       await isolate('semantic_prefilter_outcomes_flush', () => flushSemanticPrefilterOutcomes());
+    }
+    // Retention runs on its own hourly cadence, independent of prefilter
+    // outcomes being buffered or the Qwen lane being enabled.
+    if (dependencies.prunePrefilterAndQwenRetention
+      && (lastRetentionPruneMs === null || nowMs - lastRetentionPruneMs >= 3_600_000)) {
+      lastRetentionPruneMs = nowMs;
+      await isolate('prefilter_qwen_retention', () => dependencies.prunePrefilterAndQwenRetention!());
     }
     if (dependencies.runQwenProjectorSweep
       && String(process.env.QWEN_LANE_ENABLED || '').trim().toLowerCase() === 'true'
@@ -460,6 +464,11 @@ function createDefaultDependencies(): OperationalMaintenanceDependencies {
     },
     reconcileQueryArmOutcomes: () => reconcileQueryArmOutcomes(50),
     supersedeConfirmedReviewDebt: () => supersedeConfirmedReviewDebt(500),
+    prunePrefilterAndQwenRetention: async () => {
+      const db = await getDb();
+      await db.query(`DELETE FROM semantic_prefilter_outcomes WHERE id IN (SELECT id FROM semantic_prefilter_outcomes WHERE created_at < now()-interval '30 days' LIMIT 1000)`);
+      await db.query(`DELETE FROM qwen_classification_results WHERE id IN (SELECT id FROM qwen_classification_results WHERE created_at < now()-interval '90 days' LIMIT 1000)`);
+    },
     runQwenProjectorSweep: async () => {
       const result = await runQwenProjectorSweep({ force: true });
       if (result.failed > 0) throw new Error(`Qwen projector sweep had ${result.failed} enqueue failure(s); enqueued=${result.enqueued}, skipped=${result.skipped}.`);

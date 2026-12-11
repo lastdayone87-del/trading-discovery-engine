@@ -477,7 +477,10 @@ const outcomeBuffer: SemanticPrefilterOutcomeRecord[] = [];
 export function requeueSemanticPrefilterOutcomes(records: SemanticPrefilterOutcomeRecord[]): void {
   outcomeBuffer.unshift(...records);
   if (outcomeBuffer.length > OUTCOME_BUFFER_LIMIT) {
-    outcomeBuffer.splice(OUTCOME_BUFFER_LIMIT);
+    // Same overflow policy as recordPrefilter: drop oldest, counted.
+    const dropped = outcomeBuffer.length - OUTCOME_BUFFER_LIMIT;
+    outcomeBuffer.splice(0, dropped);
+    metrics.droppedOutcomes += dropped;
   }
   metrics.bufferedOutcomes = outcomeBuffer.length;
 }

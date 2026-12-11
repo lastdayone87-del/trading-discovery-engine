@@ -72,7 +72,7 @@ function dominantScriptLanguage(texts: string[]): string | undefined {
     if (count > bestCount) { bestCount = count; bestCode = code; }
   }
   const latinCount = (sample.match(/[A-Za-z]/g) || []).length;
-  if (latinCount > bestCount) return 'en';
+  void latinCount;
   return bestCode;
 }
 
@@ -142,15 +142,15 @@ export async function loadQwenEvidence(channelId: string): Promise<QwenEvidenceS
   };
 }
 
-export async function recordQwenResult(record: QwenResultRecord): Promise<void> {
+export async function recordQwenResult(record: QwenResultRecord): Promise<string | null> {
   const db = await getDb();
-  await db.query(
+  const inserted = await db.query(
     `INSERT INTO qwen_classification_results
        (channel_id, job_id, evidence_checksum, model_version, prompt_version, status,
         primary_focus, finance_signals, counter_signals, cited_refs, raw_confidence,
         sufficiency_tier, language_group, content_type, stratum_key, route_action,
         latency_ms, prompt_tokens, completion_tokens, load_at_call)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`,
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20) RETURNING id`,
     [
       record.channelId, record.jobId || null, record.evidenceChecksum, record.modelVersion,
       record.promptVersion, record.status, record.primaryFocus || null,
@@ -161,6 +161,7 @@ export async function recordQwenResult(record: QwenResultRecord): Promise<void> 
       record.completionTokens ?? null, record.loadAtCall ?? null,
     ],
   );
+  return inserted.rows[0]?.id || null;
 }
 
 export interface QwenDirectDecisionRow {
@@ -242,7 +243,7 @@ export async function findDirectQwenDecision(
 export interface QwenProcessDeps {
   loadEvidence?: typeof loadQwenEvidence;
   classify?: (evidence: QwenEvidenceSnapshot) => Promise<{ parsed: QwenParsed | null; latencyMs: number; promptTokens?: number; completionTokens?: number }>;
-  record?: typeof recordQwenResult;
+  record?: (record: QwenResultRecord) => Promise<unknown>;
   matrix?: ReturnType<typeof loadQwenValidationMatrix>;
   loadAtCall?: number;
 }
@@ -367,7 +368,7 @@ export function startQwenLane(): boolean {
             // completing the local job. The pipeline seam applies validated
             // direct decisions; CLOUD routes run the normal cloud classifier.
             if (String(process.env.QWEN_DIRECT_APPLY_ENABLED || '').trim().toLowerCase() === 'true') {
-              const handoffId = await enqueueQwenCloudHandoff(String((job.payload as any)?.channelId || ''));
+              const handoffId = await enqueueQwenCloudHandoff(String((job.payload as any)?.channelId || ''), job.id);
               if (!handoffId) throw new Error('QWEN_HANDOFF_UNAVAILABLE: handoff enqueue returned no job');
             }
             void routed;
@@ -399,7 +400,7 @@ export function startQwenLane(): boolean {
   return true;
 }
 
-export async function enqueueQwenCloudHandoff(channelId: string): Promise<string | null> {
+export async function enqueueQwenCloudHandoff(channelId: string, qwenJobId?: string): Promise<string | null> {
   if (!channelId) return null;
   const db = await getDb();
   const channelRes = await db.query(
@@ -422,12 +423,16 @@ export async function enqueueQwenCloudHandoff(channelId: string): Promise<string
   );
   const targetCountry = String(sighting.rows[0]?.target_country || '').trim();
   if (!targetCountry) throw new Error(`QWEN_HANDOFF_UNAVAILABLE: no recorded target country for ${channelId}`);
+  // The cloud classifier must see the same evidence Qwen classified: build the
+  // candidate from the stored snapshot (forceExtraction does not supply titles).
+  const snapshot = await loadQwenEvidence(channelId).catch(() => null);
   const candidate = {
     channelId: String(row.channel_id),
     channelName: String(row.channel_name || ''),
     youtubeUrl: String(row.youtube_url || ''),
-    description: '',
-    videoTitles: [],
+    description: snapshot?.description || '',
+    videoTitles: snapshot?.titles || [],
+    videoDescriptions: snapshot?.descriptions || [],
     channelLinks: [],
     subscriberCount: row.subscriber_count ?? undefined,
     channelThumbnailUrl: row.channel_thumbnail_url || undefined,
@@ -444,13 +449,23 @@ export async function enqueueQwenCloudHandoff(channelId: string): Promise<string
     forceClassification: true,
   });
   const day = new Date().toISOString().slice(0, 10);
+  // Unique per Qwen job: a same-day ordinary classification (or a completed
+  // handoff from an earlier attempt of this same job) must not suppress the
+  // forced reclassification this handoff exists to run.
   const queued = await enqueueClassificationJobAtomic(channelId, payload, {
     priority: 21,
     maxAttempts: 4,
-    idempotencyKey: `qwen-handoff-classify:${channelId}:${day}`,
+    idempotencyKey: `qwen-handoff-classify:${channelId}:${day}:${qwenJobId || 'manual'}`,
     preventReopen: true,
   });
-  return queued?.id || null;
+  // enqueueClassificationJobAtomic returns null when a classification job is
+  // already pending/processing for this channel: the handoff is satisfied.
+  if (!queued) return 'already-queued';
+  if (queued.status === 'COMPLETED' || queued.status === 'FAILED') {
+    console.warn(`[QwenLane] handoff for ${channelId} returned terminal job ${queued.id} (${queued.status}); treating as already classified for this Qwen job.`);
+    return 'already-queued';
+  }
+  return queued.id;
 }
 
 export async function enqueueQwenClassification(channelId: string, reason = 'parked_projection'): Promise<string | null> {

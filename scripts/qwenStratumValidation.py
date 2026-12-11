@@ -54,14 +54,18 @@ def user_text(row):
     if row.get("about"):
         lines.append(f"About: {trunc(row['about'], 1000)}")
     titles = [t for t in (row.get("titles") or []) if t][:12]
-    if titles:
-        lines.append("Recent video titles:\n" + "\n".join(f"{i}: {trunc(t, 200)}" for i, t in enumerate(titles)))
     descriptions = [d for d in (row.get("descriptions") or []) if d][:3]
-    if descriptions:
-        lines.append("Video descriptions:\n" + "\n".join(f"{i}: {trunc(d, 300)}" for i, d in enumerate(descriptions)))
     playlists = [p for p in (row.get("playlists") or []) if p][:8]
+    # Continuous numbering across lists, exactly like production policy.ts.
+    ref = 0
+    if titles:
+        lines.append("Recent video titles:\n" + "\n".join(f"{ref + i}: {trunc(t, 200)}" for i, t in enumerate(titles)))
+        ref += len(titles)
+    if descriptions:
+        lines.append("Video descriptions:\n" + "\n".join(f"{ref + i}: {trunc(d, 300)}" for i, d in enumerate(descriptions)))
+        ref += len(descriptions)
     if playlists:
-        lines.append("Playlists: " + " | ".join(trunc(p, 120) for p in playlists))
+        lines.append("Playlists:\n" + "\n".join(f"{ref + i}: {trunc(p, 120)}" for i, p in enumerate(playlists)))
     pinned = row.get("pinned_comment") or row.get("pinnedComment")
     if pinned:
         lines.append(f"Pinned comment: {trunc(pinned, 500)}")
@@ -161,6 +165,9 @@ def write_matrix(results, matrix_path):
         if rec["status"] == "TRADING_CONFIRMED":
             if not cited_ok or not (rec.get("financeSignals") or []) or focus not in trading_focuses:
                 continue
+            # Production conflict rule: counter-signals at/over finance signals -> CLOUD.
+            if len(rec.get("counterSignals") or []) >= max(1, len(rec.get("financeSignals") or [])):
+                continue
             bucket["tc_pred"] += 1
             if rec["prod_label"] == "TRADING_CONFIRMED":
                 bucket["tc_correct"] += 1
@@ -226,7 +233,7 @@ def main():
         for entry in open(args.out):
             try:
                 rec = json.loads(entry)
-                if rec.get("status") and rec.get("prompt_version") == "qwen-classify-v3" and rec.get("sample_sha") == sample_sha:
+                if rec.get("status") and rec.get("prompt_version") == "qwen-classify-v4" and rec.get("sample_sha") == sample_sha:
                     done_ids.add(rec["channel_id"])
                 results.append(rec)
             except Exception:
@@ -263,7 +270,7 @@ def main():
                 "playlist_count": len([p for p in (row.get("playlists") or []) if str(p or "").strip()]),
                 "prompt_tokens": usage.get("prompt_tokens"),
                 "completion_tokens": usage.get("completion_tokens"),
-                "prompt_version": "qwen-classify-v3",
+                "prompt_version": "qwen-classify-v4",
                 "sample_sha": sample_sha,
                 "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             }

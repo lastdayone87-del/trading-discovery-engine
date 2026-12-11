@@ -257,7 +257,12 @@ function startFalseNegativeRecoveryWorker(workerId: string): void {
         return;
       }
 
-      const job = isDiscoveryWorkersStopped() ? null : await claimNextJob(workerId, [FALSE_NEGATIVE_RECOVERY_JOB]);
+      if (isDiscoveryWorkersStopped()) {
+        await finishQuotaReservation('OPERATIONAL_RECHECK', operationId, false);
+        reserved = false;
+        return;
+      }
+      const job = await claimNextJob(workerId, [FALSE_NEGATIVE_RECOVERY_JOB]);
       if (!job) {
         await finishQuotaReservation('OPERATIONAL_RECHECK', operationId, false);
         reserved = false;
@@ -329,7 +334,12 @@ function startCountryBoundaryRecoveryWorker(workerId: string): void {
         nextDelayMs = QUOTA_BACKOFF_MS;
         return;
       }
-      const job = isDiscoveryWorkersStopped() ? null : await claimNextJob(workerId, COUNTRY_BOUNDARY_RECOVERY_TYPES);
+      if (isDiscoveryWorkersStopped()) {
+        await finishQuotaReservation('OPERATIONAL_RECHECK', operationId, false);
+        reserved = false;
+        return;
+      }
+      const job = await claimNextJob(workerId, COUNTRY_BOUNDARY_RECOVERY_TYPES);
       if (!job) {
         await finishQuotaReservation('OPERATIONAL_RECHECK', operationId, false);
         reserved = false;

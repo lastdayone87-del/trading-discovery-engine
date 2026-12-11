@@ -42,6 +42,9 @@ export async function runQwenProjectorSweep(options: {
                            AND r.model_version=$2 AND r.prompt_version=$3
                            AND r.created_at >= c.updated_at)
          AND NOT EXISTS (SELECT 1 FROM jobs j
+                         WHERE j.type='QWEN_CLASSIFY_CHANNEL'
+                           AND j.idempotency_key = 'qwen-classify:' || c.channel_id || ':' || to_char(now(),'YYYY-MM-DD'))
+         AND NOT EXISTS (SELECT 1 FROM jobs j
                          WHERE j.type='QWEN_CLASSIFY_CHANNEL' AND j.status='FAILED'
                            AND j.payload->>'channelId' = c.channel_id
                            AND j.updated_at > now()-interval '7 days')
