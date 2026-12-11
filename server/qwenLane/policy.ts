@@ -425,6 +425,9 @@ export function routeLadderDecision(input: {
   languageGroup: string;
   sufficiencyTier: string;
   matrix: QwenValidationMatrix;
+  /** Deterministic narrow-signal presence in this tier's evidence text. */
+  hasNarrowSignal?: boolean;
+  hasUnrelatedSignal?: boolean;
 }): LadderRouteResult {
   const key = ladderStratumKey(input.tier, input.languageGroup, input.sufficiencyTier);
   if (!input.parsed) return { action: 'ESCALATE', stratumKey: key, reasons: ['PARSE_FAILURE'] };
@@ -442,6 +445,12 @@ export function routeLadderDecision(input: {
     return { action: 'ESCALATE', stratumKey: key, reasons: ['NT_NEVER_DIRECT_FROM_LADDER_TIER'] };
   }
   if (input.parsed.signals.length === 0) return { action: 'ESCALATE', stratumKey: key, reasons: ['UNCITED_VERDICT'] };
+  // Structural gate: model TC alone is never enough at L0/L1 — the tier
+  // evidence itself must carry a narrow trading signal and no unrelated cue.
+  // (Adjudicated failures: multi-topic and generic bios overcalled TC.)
+  if (input.parsed.verdict === 'TC' && (input.hasNarrowSignal !== true || input.hasUnrelatedSignal === true)) {
+    return { action: 'ESCALATE', stratumKey: key, reasons: ['STRUCTURAL_SIGNAL_MISSING'] };
+  }
   const validation = input.matrix[key];
   if ((validation?.tcPrecision ?? 0) >= DIRECT_PRECISION_MIN && (validation?.tcSample ?? 0) >= DIRECT_SAMPLE_MIN) {
     return { action: 'DIRECT_TRADING', stratumKey: key, reasons: ['STRATUM_TC_VALIDATED'] };

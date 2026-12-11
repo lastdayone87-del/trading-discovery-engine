@@ -42,7 +42,11 @@ LADDER_SYSTEM_PROMPT = (
 LADDER_PROMPT_VERSION = "qwen-ladder-v1"
 NARROW_WORDS = ["trading", "trader", "forex", "futures", "options trading", "technical analysis",
                 "price action", "order flow", "candlestick", "stocks", "crypto", "bitcoin",
-                "day trading", "swing trading", "scalping", "intraday"]
+                "day trading", "swing trading", "scalping", "intraday",
+                "aktien", "börse", "acciones", "bolsa de valores", "bourse",
+                "تداول", "أسهم", "فوركس", "بورصة", "акции", "биржа", "форекс", "трейдинг",
+                "주식", "투자", "股票", "投资", "期货", "外汇", "株式", "先物", "トレード",
+                "หุ้น", "เทรด", "ट्रेडिंग", "शेयर"]
 UNRELATED_WORDS = ["minecraft", "gameplay", "walkthrough", "roblox", "fortnite", "recipe",
                    "cooking", "music video", "lyrics", "makeup", "vlog", "unboxing", "prank",
                    "anime", "manga", "sermon", "bible", "budgeting", "passive income"]
@@ -284,6 +288,12 @@ def write_matrix(results, matrix_path):
     return matrix
 
 
+
+def _has_narrow_text(text):
+    lowered = str(text or "").lower()
+    return any(word in lowered for word in NARROW_WORDS)
+
+
 def run_ladder_row(row, args, waited):
     """One ladder evaluation; returns a record shaped like the full-path records."""
     started = time.time()
@@ -303,8 +313,7 @@ def run_ladder_row(row, args, waited):
         total_prompt += usage.get("prompt_tokens") or 0
         total_completion += usage.get("completion_tokens") or 0
         ladder_parsed = parse_ladder_row(parsed)
-        if ladder_parsed and ladder_parsed["status"] == "TRADING_CONFIRMED" and ladder_parsed["signals"]:
-            status = "TRADING_CONFIRMED"
+        if ladder_parsed and ladder_parsed["status"] == "TRADING_CONFIRMED" and ladder_parsed["signals"] and _has_narrow_text(ladder_user_text(row, "L0")):
             signals = ladder_parsed["signals"]
             return _ladder_record(row, args, status, tier_reached, signals, total_prompt, total_completion, round(time.time() - started, 1), waited)
         if ladder_parsed and ladder_parsed["status"] == "NON_TRADING":
@@ -317,7 +326,7 @@ def run_ladder_row(row, args, waited):
     total_prompt += usage.get("prompt_tokens") or 0
     total_completion += usage.get("completion_tokens") or 0
     ladder_parsed = parse_ladder_row(parsed)
-    if ladder_parsed and ladder_parsed["status"] == "TRADING_CONFIRMED" and ladder_parsed["signals"]:
+    if ladder_parsed and ladder_parsed["status"] == "TRADING_CONFIRMED" and ladder_parsed["signals"] and _has_narrow_text(ladder_user_text(row, "L1")):
         return _ladder_record(row, args, "TRADING_CONFIRMED", tier_reached, ladder_parsed["signals"], total_prompt, total_completion, round(time.time() - started, 1), waited)
     if ladder_parsed and ladder_parsed["status"] == "NON_TRADING":
         status = "NON_TRADING"
@@ -329,7 +338,7 @@ def run_ladder_row(row, args, waited):
         total_prompt += usage.get("prompt_tokens") or 0
         total_completion += usage.get("completion_tokens") or 0
         ladder_parsed = parse_ladder_row(parsed)
-        if ladder_parsed and ladder_parsed["status"] == "TRADING_CONFIRMED" and ladder_parsed["signals"]:
+        if ladder_parsed and ladder_parsed["status"] == "TRADING_CONFIRMED" and ladder_parsed["signals"] and _has_narrow_text(ladder_user_text(row, tier)):
             return _ladder_record(row, args, "TRADING_CONFIRMED", tier, ladder_parsed["signals"], total_prompt, total_completion, round(time.time() - started, 1), waited)
         if ladder_parsed and ladder_parsed["status"] == "NON_TRADING":
             status = "NON_TRADING"

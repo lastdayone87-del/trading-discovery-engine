@@ -12,6 +12,7 @@ import {
   type DurableJob,
 } from '../dbCore';
 import { buildClassificationJobPayload } from '../classificationDecoupling';
+import { NARROW_FINANCE_SIGNALS, UNRELATED_DOMAIN_SIGNALS } from '../semanticPrefilter';
 import type { DiscoverySource } from '../../src/types';
 import type { DiscoveredChannelRaw } from '../youtube';
 import { classifyWithQwenSidecar } from './client';
@@ -358,6 +359,14 @@ export async function loadQwenMinimalEvidence(channelId: string): Promise<QwenEv
   };
 }
 
+function ladderStructuralSignals(evidence: QwenEvidenceSnapshot): { hasNarrowSignal: boolean; hasUnrelatedSignal: boolean } {
+  const text = [evidence.channelName, evidence.description, ...(evidence.titles || []), ...(evidence.playlists || [])].filter(Boolean).join(' ');
+  return {
+    hasNarrowSignal: NARROW_FINANCE_SIGNALS.some(([, pattern]) => pattern.test(text)),
+    hasUnrelatedSignal: UNRELATED_DOMAIN_SIGNALS.some(([, pattern]) => pattern.test(text)),
+  };
+}
+
 export async function processQwenLadderJob(
   job: Pick<DurableJob, 'id' | 'payload' | 'attempts'>,
   deps: QwenLadderDeps = {},
@@ -399,6 +408,7 @@ export async function processQwenLadderJob(
     const route = routeLadderDecision({
       tier: 'L0', parsed,
       languageGroup, sufficiencyTier: sufficiency.tier, matrix: ladderMatrix,
+      ...ladderStructuralSignals(bioSnapshot),
     });
     // routeLadderDecision expects QwenParsed shape; verdict mapping above keeps
     // signals/citations honest for the minimal contract (signals are the refs).
@@ -431,6 +441,7 @@ export async function processQwenLadderJob(
     const route = routeLadderDecision({
       tier: 'L1', parsed,
       languageGroup, sufficiencyTier: sufficiency.tier, matrix: ladderMatrix,
+      ...ladderStructuralSignals(currentSnapshot),
     });
     await record({
       ...ladderRecordBase(channelId, job.id, currentSnapshot, 'L1', deps),
