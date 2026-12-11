@@ -24,6 +24,7 @@ import {
   semanticRouteAttemptBudget,
   semanticAttemptBudgetError,
   semanticEvaluationBudgetFromInput,
+  isLocalProviderDeferral,
   type SemanticAttemptBudget,
   SEMANTIC_FEATURE_VERSION,
   SEMANTIC_PROMPT_VERSION,
@@ -395,22 +396,29 @@ export async function runGroqRouteFailover<T>(
     // same-org sibling of an exhausted account is never retried.
     if (tried.has(route)) continue;
     tried.add(route);
-    attemptsMade += 1;
-    if (opts?.budget) opts.budget.remaining -= 1;
     // A paced wait can outlast the aggregate budget: recheck before calling
     // so an expired budget skips the fetch instead of wasting quota on a
     // result the caller has already abandoned.
     if (opts?.deadlineAtMs !== undefined && (opts?.nowMs ?? Date.now)() >= opts.deadlineAtMs) {
       throw lastError || new ProviderCallError('Groq route pool aggregate deadline exhausted.', 'TIMEOUT', true);
     }
+    // Count only attempts that actually reach the upstream call below.
+    attemptsMade += 1;
+    if (opts?.budget) opts.budget.remaining -= 1;
     try {
       return await call(route);
     } catch (error) {
       if ((error as { groqRouteCachedUnauthorized?: unknown } | null)?.groqRouteCachedUnauthorized === true) {
         // A queued call found the credential rejected while it waited for the
         // org pacing slot. Skip it without renewing the cache or counting a
-        // second failure.
+        // second failure. No upstream call happened: refund the attempt slot.
+        attemptsMade -= 1;
+        if (opts?.budget) opts.budget.remaining += 1;
         continue;
+      }
+      if (isLocalProviderDeferral(error)) {
+        attemptsMade -= 1;
+        if (opts?.budget) opts.budget.remaining += 1;
       }
       lastError = error;
       // Caller cancellation is terminal: keep retries for provider timeouts,

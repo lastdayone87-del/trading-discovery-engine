@@ -175,7 +175,8 @@ import {
 import { enqueueAdmissionVerification, getAdmissionMode, hasActiveAdmissionJob, upsertAdmissionCandidate } from './channelAdmission/store';
 import { admissionRediscoveryDisposition, isWaitingAdmissionStatus } from './channelAdmission/types';
 import { ADMISSION_VERIFICATION_JOB_TYPE, processAdmissionVerificationJob } from './channelAdmission/worker';
-import { startQwenLane } from './qwenLane/worker';
+import { startQwenLane, stopQwenLane } from './qwenLane/worker';
+export { stopQwenLane };
 import { evaluateQueryAdmissionGuard } from './channelAdmission/queryGuard';
 import { allRoutesCoolingDown, groqFallbackCoolingDown } from './channelAdmission/routeHealth';
 export { allRoutesCoolingDown, groqFallbackCoolingDown, judgeRoutePoolHealthy } from './channelAdmission/routeHealth';

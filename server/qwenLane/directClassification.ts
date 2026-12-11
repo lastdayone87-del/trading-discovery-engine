@@ -57,7 +57,18 @@ export function buildQwenDirectClassification(
     },
     timestamp,
   }];
-  const category = trading ? 'General Trading' : 'General Trading';
+  const categoryByFocus: Record<string, string> = {
+    INVESTING_EDUCATION: 'Investing',
+    PERSONAL_FINANCE: 'General Finance',
+    BUSINESS_GENERAL: 'General Finance',
+    MARKET_ANALYSIS: 'Market Structure',
+    MARKET_NEWS: 'Macro',
+    PLATFORM_BROKER: 'Prop Firm',
+    SIGNALS_COMMUNITY: 'General Trading',
+    LIVE_TRADING: 'General Trading',
+    TRADING_EDUCATION: 'General Trading',
+  };
+  const category = categoryByFocus[record.parsed.primaryFocus] || 'General Trading';
   const decision: VerificationDecision = {
     status: record.status,
     confidenceScore: confidence,

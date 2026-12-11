@@ -94,7 +94,7 @@ const FINANCE_SIGNALS: Array<[string, RegExp]> = [
  * present with sufficient evidence.
  */
 const NARROW_FINANCE_SIGNALS: Array<[string, RegExp]> = [
-  ['NARROW_TRADING_LITERAL', /(?<![\p{L}\p{N}])(day\s*trading|swing\s*trading|scalping|forex|futures?|options?\s*(trading|strategy|greeks?)|cfd|derivatives?|short\s*selling|technical\s*analysis|price\s*action|order\s*flow|candlestick|chart\s*patterns?|support\s*(and|&)\s*resistance|trendline|breakout|macd|vwap|bollinger|ichimoku|prop\s*firm|tradingview|live\s*trading|trading\s*signals?|intraday)(?![\p{L}\p{N}])/iu],
+  ['NARROW_TRADING_LITERAL', /(?<![\p{L}\p{N}])(trading|trader|day\s*trading|swing\s*trading|market\s*analysis|scalping|forex|futures?|options?\s*(trading|strategy|greeks?)|cfd|derivatives?|short\s*selling|technical\s*analysis|price\s*action|order\s*flow|candlestick|chart\s*patterns?|support\s*(and|&)\s*resistance|trendline|breakout|macd|vwap|bollinger|ichimoku|prop\s*firm|tradingview|live\s*trading|trading\s*signals?|intraday)(?![\p{L}\p{N}])/iu],
   ['NARROW_INSTRUMENTS', /(?<![\p{L}\p{N}])(\$[A-Z]{1,6}\b|[A-Z]{2,5}\s*(USD|USDT|EUR|GBP|JPY)\b|btc\/usdt|eth\/usdt|xauusd|xagusd|eurusd|gbpusd|usdjpy|nifty|banknifty|sensex|nasdaq|nyse|amex|tsx|s&p\s*500|dow\s*jones|ftse|nikkei|hang\s*seng|dax|perpetual\s*futures)(?![\p{L}\p{N}])/iu],
   ['NARROW_MARKET_NOUNS', /(?<![\p{L}\p{N}])(stocks?|equities|shares?|cryptocurrency|crypto|bitcoin|ethereum|aktien|börse|beurs|aandelen|acciones|bolsa\s*de\s*valores|akcje|giełda|börs|aktier|hisseler|saham|chứng\s*khoán|cổ\s*phiếu|marché\s*(boursier|financier)|bourse)(?![\p{L}\p{N}])/iu],
   ['NARROW_NONLATIN', /(трейдинг|акции|биржа|форекс|криптовалюта|تداول|أسهم|بورصة|تحليل\s*فني|หุ้น|ตลาดหุ้น|เทรด|ฟอเร็กซ์|株式|先物|為替|テクニカル|チャート|주식|선물|외환|차트|코스피|코스닥|股票|期货|外汇|技术分析|炒股|ट्रेडिंग|शेयर)/u],
@@ -287,7 +287,11 @@ export function evaluateSemanticPrefilter(
   // unrelated cue. Any unmodeled language vetoes withholding.
   const unmodeledLanguage = (input.detectedLanguages || []).length > 0 &&
     (input.detectedLanguages || []).some(code => !FINANCE_LANGUAGE_CODES.has(String(code || '').toLowerCase().split(/[-_]/)[0]));
-  if (unmodeledLanguage) {
+  // No language metadata at all: scripts outside the cheap lexicon still veto
+  // withholding (the finance vocabulary may live in that script).
+  const unmodeledScript = (input.detectedLanguages || []).length === 0 &&
+    /[\u0370-\u03FF\u0590-\u05FF\u0530-\u058F\u10A0-\u10FF\u0D80-\u0DFF\u1780-\u17FF\u0E80-\u0EFF\u1200-\u137F\u0980-\u09FF\u0B80-\u0BFF\u0C00-\u0C7F\u0C80-\u0CFF\u0A80-\u0AFF\u0A00-\u0A7F\u1000-\u109F\u1800-\u18AF]/u.test(creatorText);
+  if (unmodeledLanguage || unmodeledScript) {
     return {
       disposition: 'CLASSIFY',
       reasonCodes: ['UNMODELED_LANGUAGE_NEEDS_SEMANTICS', 'SEMANTIC_CLASSIFICATION_RETAINED'],
@@ -459,6 +463,15 @@ let metrics: SemanticPrefilterMetrics = {
 
 const OUTCOME_BUFFER_LIMIT = 500;
 const outcomeBuffer: SemanticPrefilterOutcomeRecord[] = [];
+
+/** Return drained outcomes to the front of the buffer after a failed flush. */
+export function requeueSemanticPrefilterOutcomes(records: SemanticPrefilterOutcomeRecord[]): void {
+  outcomeBuffer.unshift(...records);
+  if (outcomeBuffer.length > OUTCOME_BUFFER_LIMIT) {
+    outcomeBuffer.splice(OUTCOME_BUFFER_LIMIT);
+  }
+  metrics.bufferedOutcomes = outcomeBuffer.length;
+}
 
 /** Drain buffered prefilter outcomes for durable persistence by the scheduler. */
 export function drainSemanticPrefilterOutcomes(limit = OUTCOME_BUFFER_LIMIT): SemanticPrefilterOutcomeRecord[] {

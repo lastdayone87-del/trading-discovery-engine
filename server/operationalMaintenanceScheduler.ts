@@ -19,7 +19,7 @@ import { runQuerySaturationSweep } from './querySaturationSweep';
 import { reconcileQueryArmOutcomes } from './queryDiscoveryArms';
 import { supersedeConfirmedReviewDebt } from './reviewStore';
 import { runQwenProjectorSweep } from './qwenLane/projector';
-import { drainSemanticPrefilterOutcomes } from './semanticPrefilter';
+import { drainSemanticPrefilterOutcomes, requeueSemanticPrefilterOutcomes } from './semanticPrefilter';
 
 /**
  * Non-claim-critical maintenance cadence. Worker pools still tick every second
@@ -145,6 +145,7 @@ export function createOperationalMaintenanceScheduler(
   let lastQueryArmReconcileMs: number | null = null;
   let lastConfirmedReviewDebtSweepMs: number | null = null;
   let lastQwenProjectorSweepMs: number | null = null;
+  let lastPrefilterFlushMs: number | null = null;
   let ticks = 0;
   let failures = 0;
   let lastTickAt: string | null = null;
@@ -240,25 +241,40 @@ export function createOperationalMaintenanceScheduler(
         }
       });
     }
+    // Prefilter outcome persistence is independent of the Qwen lane gate:
+    // it runs whenever outcomes are buffered (60s throttle, batched insert,
+    // requeue on failure so transient DB errors never silently drop records).
+    if ((lastPrefilterFlushMs === null || nowMs - lastPrefilterFlushMs >= 60_000)) {
+      lastPrefilterFlushMs = nowMs;
+      await isolate('semantic_prefilter_outcomes_flush', async () => {
+        const outcomes = drainSemanticPrefilterOutcomes(500);
+        if (!outcomes.length) return;
+        try {
+          const db = await getDb();
+          const params: unknown[] = [];
+          const values = outcomes.map((outcome, index) => {
+            const base = index * 6;
+            params.push(outcome.provider, outcome.channelId || null, outcome.disposition,
+              JSON.stringify(outcome.reasonCodes), JSON.stringify(outcome.matchedSignals), outcome.mode);
+            return `($${base + 1},$${base + 2},$${base + 3},$${base + 4},$${base + 5},$${base + 6})`;
+          }).join(',');
+          await db.query(
+            `INSERT INTO semantic_prefilter_outcomes(provider, channel_id, disposition, reason_codes, matched_signals, mode) VALUES ${values}`,
+            params,
+          );
+        } catch (error) {
+          requeueSemanticPrefilterOutcomes(outcomes);
+          throw error;
+        }
+      });
+    }
     if (dependencies.runQwenProjectorSweep
       && String(process.env.QWEN_LANE_ENABLED || '').trim().toLowerCase() === 'true'
       && (lastQwenProjectorSweepMs === null
         || nowMs - lastQwenProjectorSweepMs >= 10 * 60_000)) {
       lastQwenProjectorSweepMs = nowMs;
       await isolate('qwen_projector_sweep', () => dependencies.runQwenProjectorSweep!());
-      await isolate('semantic_prefilter_outcomes_flush', async () => {
-        const outcomes = drainSemanticPrefilterOutcomes(500);
-        if (!outcomes.length) return;
-        const db = await getDb();
-        for (const outcome of outcomes) {
-          await db.query(
-            `INSERT INTO semantic_prefilter_outcomes(provider, channel_id, disposition, reason_codes, matched_signals, mode)
-             VALUES ($1,$2,$3,$4,$5,$6)`,
-            [outcome.provider, outcome.channelId || null, outcome.disposition,
-             JSON.stringify(outcome.reasonCodes), JSON.stringify(outcome.matchedSignals), outcome.mode],
-          ).catch(() => undefined);
-        }
-      });
+
     }
     if (dependencies.sweepQuerySaturation
       && (lastQuerySaturationSweepMs === null

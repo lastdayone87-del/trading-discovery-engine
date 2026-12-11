@@ -1,4 +1,4 @@
-import type { SemanticModelClient, SemanticObservabilityContext } from './providers/GeminiSemanticProvider';
+import type { SemanticModelClient, SemanticObservabilityContext, SemanticAttemptBudget } from './providers/GeminiSemanticProvider';
 import { isSemanticResultShape } from './semanticResultShape';
 
 /**
@@ -414,11 +414,28 @@ export class SemanticBatchScheduler {
       return;
     }
 
+    // Global attempt budget propagation: one synthetic budget bounded by the
+    // tightest member budget governs downstream route retries for the batch;
+    // the consumed delta is then applied to every member evaluation.
+    const memberBudgets = pending.map(request => request.observability?.attemptBudget).filter((b): b is SemanticAttemptBudget => Boolean(b));
+    const syntheticBudget: SemanticAttemptBudget | undefined = memberBudgets.length
+      ? { remaining: Math.min(...memberBudgets.map(b => b.remaining)), limit: Math.max(...memberBudgets.map(b => b.limit)) }
+      : undefined;
+    const syntheticBefore = syntheticBudget?.remaining;
+    const batchObservability = (() => {
+      const common = commonObservability(pending, pending.length);
+      const channelIds = [...new Set(pending.map(request => request.observability?.channelId || request.observability?.requestMetadata?.channelId).filter((v): v is string => Boolean(v)))];
+      return {
+        ...(common || { requestMetadata: {} }),
+        ...(channelIds.length === 1 ? { channelId: channelIds[0] } : {}),
+        ...(syntheticBudget ? { attemptBudget: syntheticBudget } : {}),
+      } as SemanticObservabilityContext;
+    })();
     try {
       const response = await pending[0].client.classify(
         buildSemanticBatchPrompt(pending.map(request => request.prompt)),
         pending[0].model,
-        commonObservability(pending, pending.length),
+        batchObservability,
         controller.signal,
         { batchSize: pending.length },
       );
@@ -451,6 +468,12 @@ export class SemanticBatchScheduler {
         if (active.has(request)) request.reject(error);
       }
     } finally {
+      if (syntheticBudget && syntheticBefore !== undefined) {
+        const used = Math.max(0, syntheticBefore - syntheticBudget.remaining);
+        if (used > 0) {
+          for (const budget of memberBudgets) budget.remaining = Math.max(0, budget.remaining - used);
+        }
+      }
       cleanup();
     }
   }

@@ -86,13 +86,14 @@ export function semanticEvaluationBudgetFromInput(input: object): SemanticAttemp
   return (input as Record<symbol, SemanticAttemptBudget | undefined>)[EVALUATION_BUDGET_SYMBOL];
 }
 
-/** Global cap across the whole chain (all providers/routes). Default 6; 0 disables. */
+/** Global cap across the whole chain (all providers/routes). Default 3, max 4; 0 disables. */
 export function semanticGlobalAttemptBudget(env: NodeJS.ProcessEnv = process.env): number {
   const raw = String(env.SEMANTIC_MAX_ATTEMPTS_PER_EVALUATION || '').trim();
   if (raw === '0') return Number.POSITIVE_INFINITY;
   const parsed = Number(raw);
-  if (!Number.isFinite(parsed) || parsed <= 0) return 6;
-  return Math.min(24, Math.max(1, Math.floor(parsed)));
+  if (!Number.isFinite(parsed) || parsed <= 0) return 3;
+  // Hard ceiling: a single evaluation may never burn more than 4 attempts.
+  return Math.min(4, Math.max(1, Math.floor(parsed)));
 }
 
 export function semanticRouteAttemptBudget(env: NodeJS.ProcessEnv = process.env): number {
@@ -124,6 +125,21 @@ export function isSemanticAttemptBudgetError(error: unknown): boolean {
 }
 
 /** True only when the GLOBAL budget is exhausted — the chain must stop. */
+const LOCAL_DEFERRAL_REASONS = new Set([
+  'SEMANTIC_DEFERRED_RATE_PRESSURE',
+  'GEMINI_CAPACITY_DEFERRED',
+  'GEMINI_ORG_TOKEN_BUCKET_EMPTY',
+  'GEMINI_OPERATION_DEFERRED_RATE_PRESSURE',
+]);
+
+/** Errors raised before any upstream HTTP call (local cooldown/capacity deferral). */
+export function isLocalProviderDeferral(error: unknown): boolean {
+  const record = error as Record<string, unknown> | null;
+  if (record && (record.groqCooldownDeferred === true || record.geminiFreeCooldownDeferred === true || record.groqRouteCachedUnauthorized === true)) return true;
+  const reasons = (error as { providerReasons?: unknown })?.providerReasons;
+  return Array.isArray(reasons) && reasons.map(String).some(reason => LOCAL_DEFERRAL_REASONS.has(reason));
+}
+
 export function isSemanticGlobalAttemptBudgetError(error: unknown): boolean {
   const reasons = (error as { providerReasons?: unknown })?.providerReasons;
   if (Array.isArray(reasons) && reasons.map(String).includes(SEMANTIC_ATTEMPT_BUDGET_REASON)) return true;
@@ -340,6 +356,11 @@ export async function runGeminiRouteFailover<T>(
       return await call(route);
     } catch (error) {
       lastError = error;
+      // Local deferrals never reached upstream: refund the attempt slot.
+      if (isLocalProviderDeferral(error)) {
+        attemptsMade -= 1;
+        if (opts?.budget) opts.budget.remaining += 1;
+      }
       // The caller already abandoned this evaluation: retrying another route
       // would spend quota for a result nobody will read.
       if (opts?.signal?.aborted) throw error;

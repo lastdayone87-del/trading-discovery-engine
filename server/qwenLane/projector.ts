@@ -1,5 +1,6 @@
 import { getDb } from '../db';
 import { enqueueQwenClassification } from './worker';
+import { QWEN_MODEL_VERSION_DEFAULT, QWEN_PROMPT_VERSION } from './policy';
 
 const PROJECTOR_INTERVAL_MS = 10 * 60_000;
 let lastProjectorRunMs = 0;
@@ -26,14 +27,23 @@ export async function runQwenProjectorSweep(options: {
   const limit = Math.min(500, Math.max(1, Math.floor(options.limit ?? Number(process.env.QWEN_PROJECTOR_BATCH || '25')) || 25));
   const loadParkedChannels = options.deps?.loadParkedChannels ?? (async (batch: number) => {
     const db = await getDb();
+    // Exclude channels already classified on their current evidence by the
+    // active model/prompt: a result recorded at-or-after the channel's last
+    // update means the stored evidence has not changed since. Without this,
+    // CLOUD/UNCERTAIN results leave the channel UNCERTAIN and the same oldest
+    // batch would be re-classified every day, starving the backlog.
     const res = await db.query(
       `SELECT c.channel_id FROM channels c
        WHERE c.trading_status='UNCERTAIN'
          AND EXISTS (SELECT 1 FROM evidence_documents e
                      WHERE e.channel_id=c.channel_id AND length(coalesce(e.normalized_text,'')) > 0)
+         AND NOT EXISTS (SELECT 1 FROM qwen_classification_results r
+                         WHERE r.channel_id=c.channel_id
+                           AND r.model_version=$2 AND r.prompt_version=$3
+                           AND r.created_at >= c.updated_at)
        ORDER BY c.created_at ASC, c.channel_id ASC
        LIMIT $1`,
-      [batch],
+      [batch, process.env.QWEN_MODEL_VERSION || QWEN_MODEL_VERSION_DEFAULT, QWEN_PROMPT_VERSION],
     );
     return res.rows.map((row: any) => String(row.channel_id));
   });

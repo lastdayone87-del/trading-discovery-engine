@@ -23,8 +23,16 @@ function mulberry32(seed: number) {
 }
 
 function loadHistorical(): any[] {
-  const path = process.env.HISTORICAL_SAMPLE_PATH || '/tmp/opencode/historical_sample_raw.json';
-  if (!existsSync(path)) return [];
+  const sampleArg = process.argv.find(arg => arg.startsWith('--sample='));
+  const candidates = [
+    sampleArg?.slice('--sample='.length),
+    process.env.HISTORICAL_SAMPLE_PATH,
+    'historical_sample.json',
+    'scripts/fixtures/historical_sample.json',
+    '/tmp/opencode/historical_sample_raw.json',
+  ].filter((value): value is string => Boolean(value));
+  const path = candidates.find(candidate => existsSync(candidate));
+  if (!path) return [];
   const raw = readFileSync(path, 'utf8');
   const line = raw.split('\n').find(entry => entry.trim().startsWith('['));
   return line ? JSON.parse(line) : [];
@@ -46,28 +54,47 @@ function toInput(row: any): SemanticPrefilterInput {
 
 function fanoutSimulation() {
   const rand = mulberry32(20261211);
-  const geminiSuccess = 1733 / 10042;
-  const groqSuccess = 517 / 9684;
-  const run = (geminiRoutes: number, groqRoutes: number) => {
+  // Correlated quota model: each org has a per-window attempt quota; attempts
+  // against an exhausted org fail deterministically until the window resets.
+  // (Independent coin flips would overstate success under correlated outages.)
+  const runCorrelated = (geminiRoutes: number, groqRoutes: number) => {
+    const evaluations = 20_000;
+    const windowEvaluations = 2_000;
+    const geminiQuotaPerOrg = 300;
+    const groqQuotaPerOrg = 120;
     let attempts = 0;
     let successes = 0;
-    const evaluations = 100_000;
+    let geminiLeft = new Array(5).fill(geminiQuotaPerOrg);
+    let groqLeft = new Array(7).fill(groqQuotaPerOrg);
     for (let i = 0; i < evaluations; i++) {
+      if (i > 0 && i % windowEvaluations === 0) {
+        geminiLeft = new Array(5).fill(geminiQuotaPerOrg);
+        groqLeft = new Array(7).fill(groqQuotaPerOrg);
+      }
       let ok = false;
-      for (let r = 0; r < geminiRoutes && !ok; r++) { attempts++; ok = rand() < geminiSuccess; }
-      for (let r = 0; r < groqRoutes && !ok; r++) { attempts++; ok = rand() < groqSuccess; }
+      for (let r = 0; r < geminiRoutes && !ok; r++) {
+        attempts++;
+        const org = r % 5;
+        if (geminiLeft[org] > 0) { geminiLeft[org]--; ok = rand() < 0.7; }
+      }
+      for (let r = 0; r < groqRoutes && !ok; r++) {
+        attempts++;
+        const org = r % 7;
+        if (groqLeft[org] > 0) { groqLeft[org]--; ok = rand() < 0.5; }
+      }
       if (ok) successes++;
     }
     return {
-      attemptsPerEvaluation: attempts / evaluations,
-      attemptsPerSuccess: successes ? attempts / successes : Infinity,
-      successRate: successes / evaluations,
+      attemptsPerEvaluation: Number((attempts / evaluations).toFixed(3)),
+      attemptsPerSuccess: successes ? Number((attempts / successes).toFixed(3)) : null,
+      successRate: Number((successes / evaluations).toFixed(3)),
     };
   };
   return {
-    baseline_unbounded_5plus7: run(5, 7),
-    gateway_global6_perProvider3: run(3, 3),
-    note: 'independent-probability simulation from measured ledger rates; real org failures are quota-correlated, so the cap mainly converts wasted attempts into attempt-free deferrals that retry after quota reset — attempts/evaluation is the reliable readout here',
+    correlated_baseline_5plus7: runCorrelated(5, 7),
+    correlated_gateway_global3: runCorrelated(2, 1),
+    correlated_gateway_global4: runCorrelated(2, 2),
+    note: 'correlated per-org quota windows; cap converts wasted attempts into attempt-free deferrals that retry after reset (success within a window understates steady-state success)',
   };
 }
 
@@ -154,11 +181,26 @@ async function main() {
   const pop: Record<string, number> = { TRADING_CONFIRMED: 31890, NON_TRADING: 334, UNCERTAIN: 35717, NEEDS_REVIEW: 4214 };
   const labels = Object.keys(pop);
   const byLabel: Record<string, { n: number; withheld: number }> = {};
+  const byTier: Record<string, Record<string, { n: number; withheld: number }>> = {
+    TIER_A: {}, TIER_B: {}, ABSENCE_STRONG: {}, STALE_OR_LOW: {},
+  };
   for (const row of rows) {
     const bucket = byLabel[row.prod_label] ||= { n: 0, withheld: 0 };
     bucket.n++;
     const decision = evaluateSemanticPrefilter(toInput(row), Date.now(), {});
-    if (decision.disposition === 'WITHHOLD_SEMANTIC') bucket.withheld++;
+    if (decision.disposition === 'WITHHOLD_SEMANTIC') {
+      bucket.withheld++;
+      const tier = decision.reasonCodes.includes('PREFILTER_TIER_A') ? 'TIER_A'
+        : decision.reasonCodes.includes('PREFILTER_TIER_B') ? 'TIER_B'
+        : decision.reasonCodes.includes('PREFILTER_ABSENCE_STRONG') ? 'ABSENCE_STRONG'
+        : 'STALE_OR_LOW';
+      const tierBucket = byTier[tier][row.prod_label] ||= { n: 0, withheld: 0 };
+      tierBucket.withheld++;
+    }
+    for (const tier of Object.keys(byTier)) {
+      const tierBucket = byTier[tier][row.prod_label] ||= { n: 0, withheld: 0 };
+      tierBucket.n = byLabel[row.prod_label].n;
+    }
   }
   let weightedNum = 0; let weightedDen = 0;
   for (const label of labels) {
@@ -172,6 +214,10 @@ async function main() {
         n: b.n, withheld: b.withheld, rate: Number((b.withheld / b.n).toFixed(4)),
       }])),
       populationWeightedWithholdRate: Number((weightedNum / weightedDen).toFixed(4)),
+      byTier: Object.fromEntries(Object.entries(byTier).map(([tier, labels]) => [tier,
+        Object.fromEntries(Object.entries(labels).map(([label, b]) => [label, {
+          withheld: b.withheld, rateOfLabel: Number((b.withheld / Math.max(1, (byLabel[label]?.n || 1))).toFixed(4)),
+        }]))])),
     },
     gatewayFanoutSimulation: fanoutSimulation(),
     concurrentSimulation: await concurrentSimulation(),

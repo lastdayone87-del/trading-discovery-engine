@@ -19,7 +19,7 @@ import { hasCreatorLevelSemanticUnrelatedNegative } from './negativeEvidenceRole
 import type { ContextualCompositionReport } from './contextualComposition';
 import type { RecognitionAssessment } from './recognitionState';
 import { hasMeaningfulCreatorFields } from './creatorText';
-import { evaluateSemanticPrefilter, semanticPrefilterInputFromRaw } from '../semanticPrefilter';
+import { evaluateSemanticPrefilter, semanticPrefilterInputFromRaw, semanticPrefilterMode } from '../semanticPrefilter';
 import { createHash } from 'node:crypto';
 
 /**
@@ -128,7 +128,18 @@ type SemanticChainResult = {
  */
 const semanticChainInFlight = new Map<string, Promise<SemanticChainResult>>();
 
-function semanticChainFlightKey(candidates: EvidenceProvider[], input: RawChannelInput): string {
+function semanticChainFlightKey(
+  candidates: EvidenceProvider[],
+  input: RawChannelInput,
+  options: { deadlineAtMs?: number; attemptTimeoutMs?: number } = {},
+): string {
+  // Every classification-relevant field participates: coalescing evaluations
+  // that [[differ]] in playlists/transcripts/links/languages — or that carry
+  // incompatible deadlines (Stage 0 2.5s vs enrichment 15s) — would return
+  // evidence computed from the wrong inputs under the wrong budget.
+  const deadlineBucket = options.deadlineAtMs != null
+    ? Math.ceil(Math.max(0, options.deadlineAtMs - Date.now()) / 2500)
+    : null;
   return createHash('sha256').update(JSON.stringify([
     candidates.map(provider => provider.name),
     input.channel_id || '',
@@ -136,7 +147,17 @@ function semanticChainFlightKey(candidates: EvidenceProvider[], input: RawChanne
     input.description || '',
     input.video_titles || [],
     input.video_descriptions || [],
+    (input.videos || []).map(video => [video.id || '', video.title || '', video.description || '']),
+    (input.playlists || []).map(playlist => [playlist.name || '', playlist.description || '']),
+    input.pinned_comment || '',
+    (input.transcript_excerpts || []).map(excerpt => excerpt.text || ''),
+    (input.visual_evidence || []).map(visual => visual.description || ''),
+    input.external_links || [],
+    (input.detected_languages || []).map(language => language.language),
+    input.country || '',
     input.enrichment_stage || 0,
+    options.attemptTimeoutMs ?? null,
+    deadlineBucket,
   ])).digest('hex');
 }
 
@@ -152,7 +173,7 @@ export async function executeSemanticChain(
   knowledgeContext: LayeredKnowledgeContext,
   options: { deadlineAtMs?: number; attemptTimeoutMs?: number } = {}
 ): Promise<SemanticChainResult> {
-  const key = semanticChainFlightKey(candidates, input);
+  const key = semanticChainFlightKey(candidates, input, options);
   const existing = semanticChainInFlight.get(key);
   if (existing) {
     const shared = await existing;
@@ -398,6 +419,12 @@ export class EvidenceBasedTradingEngine {
       // terminate without spending semantic quota.
       const prefilterTierA = (() => {
         try {
+          // Mode-gated: Tier-A creator-level coverage is an enforcement effect
+          // and must never apply in off/shadow modes. It also requires real
+          // deterministic negative evidence — a prefilter hit alone is routing,
+          // not evidence of non-trading focus.
+          if (semanticPrefilterMode(process.env) !== 'enforce') return false;
+          if (negativeFields.length === 0) return false;
           const decision = evaluateSemanticPrefilter(semanticPrefilterInputFromRaw(input), Date.now(), process.env);
           return decision.disposition === 'WITHHOLD_SEMANTIC' && decision.reasonCodes.includes('PREFILTER_TIER_A');
         } catch { return false; }

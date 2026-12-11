@@ -437,3 +437,18 @@ test('v3 outcome buffer drains withheld decisions for persistence', async () => 
   const drained = drainSemanticPrefilterOutcomes(10);
   assert.ok(drained.some((record: any) => record.channelId === 'UC-buffer-test' && record.disposition === 'WITHHOLD_SEMANTIC'));
 });
+
+test('v3 requeue restores drained outcomes after a failed flush', async () => {
+  const { drainSemanticPrefilterOutcomes, requeueSemanticPrefilterOutcomes } = await import('./semanticPrefilter');
+  const raw: RawChannelInput = {
+    channel_name: 'Block World',
+    channel_id: 'UC-requeue-test',
+    description: 'Minecraft gameplay walkthrough and speedrun.',
+  };
+  applySemanticPrefilter(raw, 'gemini_semantic', { SEMANTIC_PREFILTER_MODE: 'shadow' } as any);
+  const drained = drainSemanticPrefilterOutcomes(10);
+  assert.ok(drained.some((record: any) => record.channelId === 'UC-requeue-test'));
+  requeueSemanticPrefilterOutcomes(drained);
+  const again = drainSemanticPrefilterOutcomes(10);
+  assert.ok(again.some((record: any) => record.channelId === 'UC-requeue-test'));
+});

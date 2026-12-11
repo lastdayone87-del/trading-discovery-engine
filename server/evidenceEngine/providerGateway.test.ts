@@ -107,10 +107,11 @@ test('admission evidenceToInput threads job/run attribution', () => {
   assert.equal(unattributed.job_id, undefined);
 });
 
-test('semanticGlobalAttemptBudget defaults to 6 and 0 disables', () => {
-  assert.equal(semanticGlobalAttemptBudget({} as any), 6);
+test('semanticGlobalAttemptBudget defaults to 3, clamps to 4, and 0 disables', () => {
+  assert.equal(semanticGlobalAttemptBudget({} as any), 3);
   assert.equal(semanticGlobalAttemptBudget({ SEMANTIC_MAX_ATTEMPTS_PER_EVALUATION: '0' } as any), Number.POSITIVE_INFINITY);
   assert.equal(semanticGlobalAttemptBudget({ SEMANTIC_MAX_ATTEMPTS_PER_EVALUATION: '4' } as any), 4);
+  assert.equal(semanticGlobalAttemptBudget({ SEMANTIC_MAX_ATTEMPTS_PER_EVALUATION: '99' } as any), 4);
 });
 
 test('shared global budget decrements across failovers and stops at zero', async () => {
@@ -177,6 +178,8 @@ test('single-flight coalesces concurrent identical chain evaluations', async () 
 test('tier-A prefilter grants creator-level terminal-negative coverage without semantics', async () => {
   const { EvidenceBasedTradingEngine } = await import('./index');
   const engine = new EvidenceBasedTradingEngine();
+  const previousMode = process.env.SEMANTIC_PREFILTER_MODE;
+  process.env.SEMANTIC_PREFILTER_MODE = 'enforce';
   const input = {
     channel_id: 'UC-tier-a',
     channel_name: 'Block World',
@@ -190,4 +193,106 @@ test('tier-A prefilter grants creator-level terminal-negative coverage without s
   assert.ok(sufficiency, 'expected terminalNegativeSufficiency in evidence collection');
   assert.equal(sufficiency.status, 'SUFFICIENT');
   assert.ok(sufficiency.reasonCodes.includes('PREFILTER_TIER_A_CREATOR_LEVEL_COVERAGE'));
+  if (previousMode === undefined) delete process.env.SEMANTIC_PREFILTER_MODE;
+  else process.env.SEMANTIC_PREFILTER_MODE = previousMode;
+});
+
+test('gemini-free failover participates in the global attempt budget', async () => {
+  const { runGeminiFreeRouteFailover } = await import('./providers/GeminiFreeSemanticProvider');
+  const routes = [
+    { id: 'free-1', key: 'a' },
+    { id: 'free-2', key: 'b' },
+    { id: 'free-3', key: 'c' },
+  ] as any[];
+  let calls = 0;
+  const budget = { remaining: 1, limit: 1 };
+  await assert.rejects(
+    runGeminiFreeRouteFailover(routes, async () => {
+      calls += 1;
+      throw new ProviderCallError('503 unavailable', 'TRANSIENT', true);
+    }, { budget, maxAttempts: 10 }),
+    (err: unknown) => isSemanticGlobalAttemptBudgetError(err),
+  );
+  assert.equal(calls, 1);
+  assert.equal(budget.remaining, 0);
+});
+
+test('single-flight does not coalesce differing playlists or deadlines', async () => {
+  let calls = 0;
+  const provider = {
+    name: 'gemini_semantic',
+    availability: () => ({ availability: 'AVAILABLE' as const }),
+    async collectEvidence() {
+      calls += 1;
+      await new Promise(resolve => setTimeout(resolve, 40));
+      return [];
+    },
+  } as any;
+  const base = { channel_id: 'UC-flight2', channel_name: 'x', description: 'y', video_titles: ['a'] } as any;
+  await Promise.all([
+    executeSemanticChain([provider], { ...base, playlists: [{ name: 'P1' }] } as any, {} as any),
+    executeSemanticChain([provider], { ...base, playlists: [{ name: 'P2' }] } as any, {} as any),
+  ]);
+  assert.equal(calls, 2);
+  calls = 0;
+  await Promise.all([
+    executeSemanticChain([provider], { ...base }, {} as any, { attemptTimeoutMs: 2000 }),
+    executeSemanticChain([provider], { ...base }, {} as any, { attemptTimeoutMs: 10000 }),
+  ]);
+  assert.equal(calls, 2);
+});
+
+test('tier-A coverage is mode-gated and reaches NON_TRADING only in enforce mode', async () => {
+  const { EvidenceBasedTradingEngine } = await import('./index');
+  const engine = new EvidenceBasedTradingEngine();
+  const gaming = () => ({
+    channel_id: `UC-mode-${Math.random()}`,
+    channel_name: 'Block World',
+    description: 'Minecraft gameplay walkthrough and speedrun videos every day.',
+    video_titles: ['Minecraft part 1 gameplay', 'Roblox speedrun walkthrough'],
+    video_descriptions: ['Minecraft gameplay', 'Roblox walkthrough'],
+    country: 'United States',
+  }) as any;
+  const previous = process.env.SEMANTIC_PREFILTER_MODE;
+  try {
+    process.env.SEMANTIC_PREFILTER_MODE = 'off';
+    const offDecision = await engine.evaluateChannel(gaming(), { semanticMode: 'OFF' });
+    const offCodes = (offDecision as any).evidenceCollection?.terminalNegativeSufficiency?.reasonCodes || [];
+    assert.ok(!offCodes.includes('PREFILTER_TIER_A_CREATOR_LEVEL_COVERAGE'), 'off mode must not grant tier-A coverage');
+    process.env.SEMANTIC_PREFILTER_MODE = 'shadow';
+    const shadowDecision = await engine.evaluateChannel(gaming(), { semanticMode: 'OFF' });
+    const shadowCodes = (shadowDecision as any).evidenceCollection?.terminalNegativeSufficiency?.reasonCodes || [];
+    assert.ok(!shadowCodes.includes('PREFILTER_TIER_A_CREATOR_LEVEL_COVERAGE'), 'shadow mode must not grant tier-A coverage');
+    process.env.SEMANTIC_PREFILTER_MODE = 'enforce';
+    const enforced = await engine.evaluateChannel(gaming(), { semanticMode: 'OFF' });
+    const enforcedCodes = (enforced as any).evidenceCollection?.terminalNegativeSufficiency?.reasonCodes || [];
+    assert.ok(enforcedCodes.includes('PREFILTER_TIER_A_CREATOR_LEVEL_COVERAGE'));
+    assert.equal(enforced.status, 'NON_TRADING');
+  } finally {
+    if (previous === undefined) delete process.env.SEMANTIC_PREFILTER_MODE;
+    else process.env.SEMANTIC_PREFILTER_MODE = previous;
+  }
+});
+
+test('tier-A works for religion domain with deterministic negative evidence', async () => {
+  const { EvidenceBasedTradingEngine } = await import('./index');
+  const engine = new EvidenceBasedTradingEngine();
+  const previous = process.env.SEMANTIC_PREFILTER_MODE;
+  try {
+    process.env.SEMANTIC_PREFILTER_MODE = 'enforce';
+    const decision = await engine.evaluateChannel({
+      channel_id: 'UC-religion',
+      channel_name: 'Faith Talks',
+      description: 'Bible study sermon preaching and church service recordings every Sunday for our congregation community.',
+      video_titles: ['Sunday sermon', 'Bible study session'],
+      video_descriptions: ['Church service sermon', 'Bible study preaching'],
+      country: 'United States',
+    } as any, { semanticMode: 'OFF' });
+    const codes = (decision as any).evidenceCollection?.terminalNegativeSufficiency?.reasonCodes || [];
+    assert.ok(codes.includes('PREFILTER_TIER_A_CREATOR_LEVEL_COVERAGE'), JSON.stringify(codes));
+    assert.equal(decision.status, 'NON_TRADING');
+  } finally {
+    if (previous === undefined) delete process.env.SEMANTIC_PREFILTER_MODE;
+    else process.env.SEMANTIC_PREFILTER_MODE = previous;
+  }
 });

@@ -208,15 +208,37 @@ function truncate(value: string, limit: number): string {
 export function buildQwenUserText(evidence: QwenEvidenceSnapshot): string {
   const lines: string[] = [];
   if (evidence.channelName) lines.push(`Channel: ${truncate(evidence.channelName, 200)}`);
-  if (evidence.description) lines.push(`About: ${truncate(evidence.description, 1200)}`);
+  if (evidence.description) lines.push(`About: ${truncate(evidence.description, 1000)}`);
   const titles = (evidence.titles || []).filter(Boolean).slice(0, 12);
-  if (titles.length) lines.push(`Recent video titles:\n${titles.map((title, index) => `${index}: ${truncate(title, 300)}`).join('\n')}`);
-  const descriptions = (evidence.descriptions || []).filter(Boolean).slice(0, 6);
-  if (descriptions.length) lines.push(`Video descriptions:\n${descriptions.map((text, index) => `${index}: ${truncate(text, 500)}`).join('\n')}`);
+  if (titles.length) lines.push(`Recent video titles:\n${titles.map((title, index) => `${index}: ${truncate(title, 200)}`).join('\n')}`);
+  const descriptions = (evidence.descriptions || []).filter(Boolean).slice(0, 3);
+  if (descriptions.length) lines.push(`Video descriptions:\n${descriptions.map((text, index) => `${index}: ${truncate(text, 300)}`).join('\n')}`);
   const playlists = (evidence.playlists || []).filter(Boolean).slice(0, 8);
   if (playlists.length) lines.push(`Playlists: ${playlists.map(title => truncate(title, 120)).join(' | ')}`);
   if (evidence.pinnedComment) lines.push(`Pinned comment: ${truncate(evidence.pinnedComment, 500)}`);
   return lines.join('\n');
+}
+
+export function snapshotFromRawInput(input: {
+  channel_name?: string; description?: string; country?: string;
+  video_titles?: string[]; video_descriptions?: string[];
+  videos?: Array<{ title?: string; description?: string }>;
+  playlists?: Array<{ name?: string; description?: string }> | string[];
+  pinned_comment?: string; detected_languages?: Array<{ language: string }>;
+  external_links?: string[];
+}): QwenEvidenceSnapshot {
+  const titles = (input.video_titles?.length ? input.video_titles : (input.videos || []).map(video => video.title || '')).filter(Boolean);
+  const descriptions = (input.video_descriptions?.length ? input.video_descriptions : (input.videos || []).map(video => video.description || '')).filter(Boolean);
+  const playlists = (input.playlists || []).map(playlist => typeof playlist === 'string' ? playlist : (playlist.name || playlist.description || '')).filter(Boolean);
+  return {
+    channelName: input.channel_name,
+    description: input.description || '',
+    titles,
+    descriptions,
+    playlists,
+    pinnedComment: input.pinned_comment,
+    languages: (input.detected_languages || []).map(language => language.language).filter(Boolean),
+  };
 }
 
 export function qwenEvidenceChecksum(evidence: QwenEvidenceSnapshot): string {

@@ -10,7 +10,14 @@
  */
 import { existsSync, readFileSync } from 'node:fs';
 
-const SAMPLE_PATH = process.env.SEMANTIC_BATCH_PARITY_SAMPLE_PATH || '/tmp/opencode/historical_sample_raw.json';
+const sampleArg = process.argv.find(arg => arg.startsWith('--sample='));
+const SAMPLE_CANDIDATES = [
+  sampleArg?.slice('--sample='.length),
+  process.env.SEMANTIC_BATCH_PARITY_SAMPLE_PATH,
+  'historical_sample.json',
+  'scripts/fixtures/historical_sample.json',
+].filter((value): value is string => Boolean(value));
+const SAMPLE_PATH = SAMPLE_CANDIDATES.find(candidate => existsSync(candidate)) || SAMPLE_CANDIDATES[0];
 const live = String(process.env.SEMANTIC_BATCH_PARITY_LIVE || '').trim().toLowerCase() === 'true';
 const sampleCap = Math.min(200, Math.max(1, Number(process.env.SEMANTIC_BATCH_PARITY_SAMPLE || '50') || 50));
 
@@ -55,7 +62,7 @@ async function main(): Promise<void> {
     return;
   }
   if (!sample.length) {
-    console.error(`No historical sample at ${SAMPLE_PATH}; export one first (see target architecture §8.1).`);
+    console.error(`No historical sample found (tried ${SAMPLE_CANDIDATES.join(', ')}); export one first and pass --sample=<path>.`);
     process.exitCode = 1;
     return;
   }
@@ -90,6 +97,32 @@ async function main(): Promise<void> {
     const items = await provider.collectEvidence(toInput(row), {} as any).catch(() => []);
     batched.set(row.channel_id, labelOf(items as any[]));
   }));
+  // Citation leakage: a batched item must only cite its own channel's
+  // documents. Flag any item whose fact/rawMatches reference a sibling
+  // sample channel's title, or whose field indices exceed its own evidence.
+  let leakageViolations = 0;
+  const batchedItems = new Map<string, any[]>();
+  await Promise.all(sample.map(async (row) => {
+    const items = await provider.collectEvidence(toInput(row), {} as any).catch(() => []);
+    batchedItems.set(row.channel_id, items as any[]);
+  }));
+  const siblingTitles = sample.flatMap(row => (row.titles || []).slice(0, 3));
+  for (const row of sample) {
+    const ownTitles = new Set((row.titles || []).slice(0, 3));
+    for (const item of batchedItems.get(row.channel_id) || []) {
+      const haystack = [item?.fact || '', ...((item?.rawMatches || []) as string[])].join(' ');
+      if (siblingTitles.some(title => title && !ownTitles.has(title) && title.length > 12 && haystack.includes(title))) {
+        leakageViolations++;
+      }
+      const fields = item?.provenance?.fields || [];
+      for (const field of fields) {
+        const limit = field.field === 'video_title' ? (row.titles || []).length
+          : field.field === 'channel_bio' ? 1
+          : Number.MAX_SAFE_INTEGER;
+        if (typeof field.index === 'number' && field.index >= limit) leakageViolations++;
+      }
+    }
+  }
   let agree = 0;
   for (const row of sample) {
     if (single.get(row.channel_id) === batched.get(row.channel_id)) agree += 1;
@@ -98,9 +131,10 @@ async function main(): Promise<void> {
   console.log(JSON.stringify({
     compared: sample.length,
     exactAgreement: agreement,
-    gate: agreement >= 0.98 ? 'PASS — batching may be enabled' : 'FAIL — batching stays disabled',
+    citationLeakageViolations: leakageViolations,
+    gate: agreement >= 0.98 && leakageViolations === 0 ? 'PASS — batching may be enabled' : 'FAIL — batching stays disabled',
   }, null, 2));
-  if (agreement < 0.98) process.exitCode = 2;
+  if (agreement < 0.98 || leakageViolations > 0) process.exitCode = 2;
 }
 
 main().catch(error => {

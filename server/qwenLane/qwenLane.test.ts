@@ -143,3 +143,58 @@ test('direct classification builder emits governed decision without cloud', () =
   assert.equal(built.decision.positiveEvidence[0].source, 'qwen_semantic');
   assert.equal(built.decision.evidenceCollection?.providers?.[0]?.provider, 'qwen_semantic');
 });
+
+test('direct decision validation rejects stale checksum, old version, and revoked stratum', async () => {
+  const { validateDirectQwenRow } = await import('./worker');
+  const row = {
+    status: 'TRADING_CONFIRMED', stratum_key: 'en|rich|education',
+    model_version: 'qwen3-4b-instruct-2507-q4_k_m', prompt_version: 'qwen-classify-v2',
+    evidence_checksum: 'abc123',
+  };
+  const matrix = { 'en|rich|education': { tcPrecision: 0.97, tcSample: 100 } };
+  assert.equal(validateDirectQwenRow(row, { evidenceChecksum: 'abc123', matrix, modelVersion: row.model_version, promptVersion: row.prompt_version }), true);
+  assert.equal(validateDirectQwenRow(row, { evidenceChecksum: 'changed', matrix, modelVersion: row.model_version, promptVersion: row.prompt_version }), false);
+  assert.equal(validateDirectQwenRow(row, { evidenceChecksum: 'abc123', matrix, modelVersion: 'newer-model', promptVersion: row.prompt_version }), false);
+  assert.equal(validateDirectQwenRow(row, { evidenceChecksum: 'abc123', matrix: {}, modelVersion: row.model_version, promptVersion: row.prompt_version }), false);
+});
+
+test('batch scheduler propagates member attempt budgets into the batched call', async () => {
+  const { SemanticBatchScheduler } = await import('../evidenceEngine/semanticBatch');
+  const seenBudgets: Array<{ remaining: number } | undefined> = [];
+  const client = {
+    batchGroup: 'test',
+    classify: async (_prompt: string, _model: string, observability: any) => {
+      seenBudgets.push(observability?.attemptBudget);
+      if (observability?.requestMetadata?.semanticBatchSize === '2') {
+        // Simulate one upstream route attempt consuming the synthetic budget.
+        if (observability.attemptBudget) observability.attemptBudget.remaining -= 1;
+        const member = (label: string) => ({
+          label, confidence: 88, supportedLanguage: true, reasonCodes: ['TEST'],
+          explanation: 'ok', concepts: [], languages: [], citations: [{ field: 'channel_title', index: 0 }],
+        });
+        return { results: [member('ACTIVE_TRADING'), member('UNRELATED')] } as any;
+      }
+      return {
+        label: 'ACTIVE_TRADING', confidence: 88, supportedLanguage: true, reasonCodes: ['TEST'],
+        explanation: 'ok', concepts: [], languages: [], citations: [{ field: 'channel_title', index: 0 }],
+      } as any;
+    },
+  } as any;
+  const scheduler = new SemanticBatchScheduler({
+    config: { enabled: true, maxSize: 8, windowMs: 1, maxPromptChars: 120_000 },
+  });
+  const budgetA = { remaining: 3, limit: 3 };
+  const budgetB = { remaining: 2, limit: 3 };
+  const results = await Promise.all([
+    scheduler.submit({ client, prompt: '{"task":"CANDIDATE"}', model: 'm', observability: { attemptBudget: budgetA, requestMetadata: { channelId: 'UC-a' } } as any }),
+    scheduler.submit({ client, prompt: '{"task":"CANDIDATE"}', model: 'm', observability: { attemptBudget: budgetB, requestMetadata: { channelId: 'UC-b' } } as any }),
+  ]);
+  assert.equal(results.length, 2);
+  // Budget propagation lands in the scheduler's finally, which can settle
+  // after the member promises resolve; let it run before asserting.
+  await new Promise(resolve => setTimeout(resolve, 0));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.ok(seenBudgets.some(budget => budget && (budget as any).limit === 3), 'batched call must receive a synthetic attempt budget');
+  assert.equal(budgetA.remaining, 2);
+  assert.equal(budgetB.remaining, 1);
+});

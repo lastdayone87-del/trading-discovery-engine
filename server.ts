@@ -61,6 +61,7 @@ import {
   processNextSearchJob,
   executeFullManualSearch,
   startSearchWorkers,
+  stopQwenLane,
   auditExistingChannelsWithExclusionEngine,
   enqueueRelationshipCanaryRun
 } from './server/queueManager';
@@ -929,6 +930,7 @@ async function startServer() {
       if (shuttingDown) return;
       shuttingDown = true;
       console.log(`[Shutdown] ${signal} received; draining HTTP server.`);
+      stopQwenLane();
       const force = setTimeout(() => process.exit(0), 10_000);
       force.unref?.();
       httpServer.close(() => { clearTimeout(force); process.exit(0); });

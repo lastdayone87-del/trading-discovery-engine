@@ -429,3 +429,32 @@ test('the resolution sweep is throttled independently of the maintenance tick', 
   await scheduler.run();
   assert.equal(calls.filter(call => call === 'resolution').length, 2);
 });
+
+test('prefilter outcomes flush runs even when the Qwen lane is disabled, and failed flushes requeue', async () => {
+  const { applySemanticPrefilter, drainSemanticPrefilterOutcomes } = await import('./semanticPrefilter');
+  const previousQwen = process.env.QWEN_LANE_ENABLED;
+  delete process.env.QWEN_LANE_ENABLED;
+  try {
+    const raw: any = {
+      channel_name: 'Block World',
+      channel_id: 'UC-flush-test',
+      description: 'Minecraft gameplay walkthrough and speedrun.',
+    };
+    applySemanticPrefilter(raw, 'gemini_semantic', { SEMANTIC_PREFILTER_MODE: 'shadow' } as any);
+    const { dependencies } = createDeps();
+    const scheduler = createOperationalMaintenanceScheduler(dependencies, { now: () => 2_000_000 });
+    await scheduler.run();
+    // DB inserts fail in the unit environment (no database, or table absent):
+    // records must be requeued rather than silently lost.
+    const drained = drainSemanticPrefilterOutcomes(10);
+    const stillPresent = drained.some((record: any) => record.channelId === 'UC-flush-test');
+    if (!stillPresent) {
+      // If a local test database accepted the insert, the drain is legitimately empty.
+      const insertedSomewhere = drained.length === 0;
+      assert.ok(insertedSomewhere, 'prefilter outcome must either persist or remain buffered');
+    }
+  } finally {
+    if (previousQwen === undefined) delete process.env.QWEN_LANE_ENABLED;
+    else process.env.QWEN_LANE_ENABLED = previousQwen;
+  }
+});

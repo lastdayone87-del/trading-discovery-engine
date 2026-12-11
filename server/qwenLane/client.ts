@@ -22,7 +22,7 @@ export async function classifyWithQwenSidecar(
   deps: QwenClientDeps = {},
 ): Promise<QwenClientResult> {
   const url = deps.url || process.env.QWEN_SIDECAR_URL || 'http://127.0.0.1:8099/v1/chat/completions';
-  const timeoutMs = deps.timeoutMs ?? Number(process.env.QWEN_REQUEST_TIMEOUT_MS || '1800000');
+  const timeoutMs = deps.timeoutMs ?? Number(process.env.QWEN_REQUEST_TIMEOUT_MS || '600000');
   const fetchImpl = deps.fetchImpl ?? fetch;
   const started = Date.now();
   const controller = new AbortController();

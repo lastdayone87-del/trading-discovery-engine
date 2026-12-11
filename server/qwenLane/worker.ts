@@ -53,6 +53,17 @@ export interface QwenResultRecord {
   loadAtCall?: number;
 }
 
+function dominantScriptLanguage(texts: string[]): string | undefined {
+  const sample = texts.join(' ').slice(0, 4000);
+  const ranges: Array<[string, RegExp]> = [
+    ['ar', /[\u0600-\u06FF]/u], ['ru', /[\u0400-\u04FF]/u], ['zh', /[\u4E00-\u9FFF]/u],
+    ['ja', /[\u3040-\u30FF]/u], ['ko', /[\uAC00-\uD7AF]/u], ['th', /[\u0E00-\u0E7F]/u],
+    ['he', /[\u0590-\u05FF]/u], ['el', /[\u0370-\u03FF]/u], ['hi', /[\u0900-\u097F]/u],
+  ];
+  for (const [code, pattern] of ranges) if (pattern.test(sample)) return code;
+  return /[A-Za-z]/.test(sample) ? 'en' : undefined;
+}
+
 export async function loadQwenEvidence(channelId: string): Promise<QwenEvidenceSnapshot | null> {
   const db = await getDb();
   const channel = await db.query(
@@ -61,24 +72,49 @@ export async function loadQwenEvidence(channelId: string): Promise<QwenEvidenceS
   );
   if (!channel.rowCount) return null;
   const docs = await db.query(
-    `SELECT document_type, normalized_text, language FROM (
-       SELECT document_type, normalized_text, language,
+    `SELECT document_type, normalized_text, language, source_entity_id, observed_at, id FROM (
+       SELECT document_type, normalized_text, language, source_entity_id, observed_at, id,
               ROW_NUMBER() OVER (PARTITION BY document_type ORDER BY observed_at DESC NULLS LAST, id) AS rn
        FROM evidence_documents
        WHERE channel_id=$1 AND length(coalesce(normalized_text,'')) > 0
          AND document_type IN ('CHANNEL_ABOUT','VIDEO_TITLE','VIDEO_DESCRIPTION','PLAYLIST_TITLE','PLAYLIST_DESCRIPTION','PINNED_COMMENT')
-     ) ranked WHERE rn <= 12`,
+     ) ranked WHERE rn <= 24 ORDER BY document_type, observed_at DESC NULLS LAST, id`,
     [channelId],
   );
-  const byType = (type: string) => docs.rows.filter((row: any) => row.document_type === type).map((row: any) => String(row.normalized_text));
+  const byType = (type: string) => docs.rows.filter((row: any) => row.document_type === type);
+  const titlesRows = byType('VIDEO_TITLE').slice(0, 12);
+  const descriptionsByEntity = new Map<string, string>();
+  for (const row of byType('VIDEO_DESCRIPTION')) {
+    if (row.source_entity_id) descriptionsByEntity.set(String(row.source_entity_id), String(row.normalized_text));
+  }
+  // Pair descriptions to their own video by source_entity_id; unpaired
+  // descriptions append afterwards so title index i always matches
+  // description index i for the same video when linkage exists.
+  const pairedDescriptions: string[] = [];
+  const usedEntities = new Set<string>();
+  for (const title of titlesRows) {
+    const entity = title.source_entity_id ? String(title.source_entity_id) : '';
+    const description = entity ? descriptionsByEntity.get(entity) : undefined;
+    if (description) { pairedDescriptions.push(description); usedEntities.add(entity); }
+  }
+  for (const row of byType('VIDEO_DESCRIPTION')) {
+    const entity = row.source_entity_id ? String(row.source_entity_id) : '';
+    if (!entity || !usedEntities.has(entity)) pairedDescriptions.push(String(row.normalized_text));
+    if (pairedDescriptions.length >= 12) break;
+  }
+  const titles = titlesRows.map((row: any) => String(row.normalized_text));
   const languages = [...new Set(docs.rows.map((row: any) => row.language).filter(Boolean))];
+  if (!languages.length) {
+    const inferred = dominantScriptLanguage([channel.rows[0].channel_name, ...titles]);
+    if (inferred) languages.push(inferred);
+  }
   return {
     channelName: channel.rows[0].channel_name,
-    description: byType('CHANNEL_ABOUT')[0] || '',
-    titles: byType('VIDEO_TITLE'),
-    descriptions: byType('VIDEO_DESCRIPTION'),
-    playlists: [...byType('PLAYLIST_TITLE'), ...byType('PLAYLIST_DESCRIPTION')],
-    pinnedComment: byType('PINNED_COMMENT')[0],
+    description: byType('CHANNEL_ABOUT')[0]?.normalized_text || '',
+    titles,
+    descriptions: pairedDescriptions.slice(0, 6),
+    playlists: [...byType('PLAYLIST_TITLE'), ...byType('PLAYLIST_DESCRIPTION')].map((row: any) => String(row.normalized_text)),
+    pinnedComment: byType('PINNED_COMMENT')[0]?.normalized_text,
     languages,
   };
 }
@@ -112,11 +148,47 @@ export interface QwenDirectDecisionRow {
 }
 
 /** Latest validated direct decision for a channel (pipeline seam, flag-gated by caller). */
-export async function findDirectQwenDecision(channelId: string): Promise<QwenDirectDecisionRow | null> {
+export interface FindDirectQwenOptions {
+  evidenceChecksum?: string;
+  modelVersion?: string;
+  promptVersion?: string;
+  matrix?: ReturnType<typeof loadQwenValidationMatrix>;
+}
+
+/**
+ * Latest direct decision, revalidated against current evidence checksum,
+ * model/prompt versions and the live validation matrix. Any mismatch returns
+ * null so a stale or revoked-stratum verdict can never be applied.
+ */
+export interface DirectQwenRowLike {
+  status: string;
+  stratum_key: string;
+  model_version: string;
+  prompt_version: string;
+  evidence_checksum: string;
+}
+
+/** Pure staleness/version/matrix validation for a stored direct decision row. */
+export function validateDirectQwenRow(row: DirectQwenRowLike, options: FindDirectQwenOptions = {}): boolean {
+  const modelVersion = options.modelVersion || process.env.QWEN_MODEL_VERSION || QWEN_MODEL_VERSION_DEFAULT;
+  const promptVersion = options.promptVersion || QWEN_PROMPT_VERSION;
+  if (options.evidenceChecksum && row.evidence_checksum !== options.evidenceChecksum) return false;
+  if (row.model_version !== modelVersion || row.prompt_version !== promptVersion) return false;
+  const matrix = options.matrix ?? loadQwenValidationMatrix();
+  const validation = matrix[row.stratum_key];
+  const precision = row.status === 'TRADING_CONFIRMED' ? validation?.tcPrecision : validation?.ntPrecision;
+  const sample = row.status === 'TRADING_CONFIRMED' ? validation?.tcSample : validation?.ntSample;
+  return (precision ?? 0) >= 0.95 && (sample ?? 0) >= 30;
+}
+
+export async function findDirectQwenDecision(
+  channelId: string,
+  options: FindDirectQwenOptions = {},
+): Promise<QwenDirectDecisionRow | null> {
   const db = await getDb();
   const res = await db.query(
-    `SELECT status, stratum_key, model_version, primary_focus, finance_signals,
-            counter_signals, cited_refs, raw_confidence
+    `SELECT status, stratum_key, model_version, prompt_version, evidence_checksum,
+            primary_focus, finance_signals, counter_signals, cited_refs, raw_confidence
      FROM qwen_classification_results
      WHERE channel_id=$1 AND route_action IN ('DIRECT_TRADING','DIRECT_NON_TRADING')
      ORDER BY created_at DESC LIMIT 1`,
@@ -124,6 +196,7 @@ export async function findDirectQwenDecision(channelId: string): Promise<QwenDir
   );
   if (!res.rowCount) return null;
   const row = res.rows[0];
+  if (!validateDirectQwenRow(row, options)) return null;
   return {
     status: row.status,
     stratumKey: row.stratum_key,
@@ -226,25 +299,53 @@ async function discoveryPendingCount(): Promise<number> {
   return Number(res.rows[0]?.n || 0);
 }
 
+let qwenLaneStopped = false;
+
+export function stopQwenLane(): void {
+  qwenLaneStopped = true;
+}
+
+async function sidecarHealthy(): Promise<boolean> {
+  const base = (process.env.QWEN_SIDECAR_URL || 'http://127.0.0.1:8099/v1/chat/completions').replace(/\/v1\/chat\/completions$/, '');
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3000);
+    try {
+      const response = await fetch(`${base}/health`, { signal: controller.signal });
+      return response.ok;
+    } finally { clearTimeout(timer); }
+  } catch {
+    return false;
+  }
+}
+
 export function startQwenLane(): boolean {
   if (String(process.env.QWEN_LANE_ENABLED || '').trim().toLowerCase() !== 'true') return false;
   const workerId = `qwen-lane-${process.pid}`;
-  let stopped = false;
   const tick = async (): Promise<void> => {
-    if (stopped) return;
+    if (qwenLaneStopped) return;
     try {
       const gate = qwenCpuGate({ load1: readLoad1(), discoveryPending: await discoveryPendingCount() });
       if (!gate.allow) {
         console.log(`[QwenLane] CPU gate deferred claim: ${gate.reasons.join(',')}`);
+      } else if (!(await sidecarHealthy())) {
+        console.log('[QwenLane] sidecar unhealthy; deferring claim.');
       } else {
         const job = await claimNextJob(workerId, [QWEN_CLASSIFY_JOB_TYPE]);
         if (job) {
           const heartbeat = setInterval(() => { heartbeatJob(job.id, workerId).catch(() => undefined); }, 60_000);
           try {
-            await processQwenClassifyJob(job);
+            await processQwenClassifyJob(job, { loadAtCall: readLoad1() });
             await completeJob(job.id);
           } catch (error) {
-            await failJob(job.id, error).catch(() => undefined);
+            const message = error instanceof Error ? error.message : String(error);
+            if (/QWEN_SIDECAR|QWEN_REQUEST_TIMEOUT|fetch failed|ECONNREFUSED|ECONNRESET/i.test(message)) {
+              // Sidecar unavailable/stalled: park attempt-free for a minute
+              // instead of burning the job's retry budget or failing it.
+              await rescheduleJob(job.id, new Date(Date.now() + 60_000).toISOString(), `QWEN_SIDECAR_UNAVAILABLE: ${message.slice(0, 200)}`, { workerId }).catch(() => undefined);
+            } else {
+              await failJob(job.id, error).catch(() => undefined);
+            }
           } finally {
             clearInterval(heartbeat);
           }
@@ -253,7 +354,7 @@ export function startQwenLane(): boolean {
     } catch (error) {
       console.warn('[QwenLane] tick failed:', error instanceof Error ? error.message : String(error));
     }
-    if (!stopped) setTimeout(() => { void tick(); }, 5000).unref?.();
+    if (!qwenLaneStopped) setTimeout(() => { void tick(); }, 5000).unref?.();
   };
   void tick();
   return true;

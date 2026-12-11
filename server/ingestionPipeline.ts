@@ -45,6 +45,7 @@ import { CANDIDATE_TRIAGE_POLICY_VERSION, hasIndependentTradingHypothesis, triag
 import { buildAdmissionConfirmedClassification } from './channelAdmission/confirmedTrading';
 import { buildQwenDirectClassification } from './qwenLane/directClassification';
 import { findDirectQwenDecision } from './qwenLane/worker';
+import { loadQwenValidationMatrix, qwenEvidenceChecksum, snapshotFromRawInput, QWEN_PROMPT_VERSION } from './qwenLane/policy';
 import { getAdmissionMode } from './channelAdmission/store';
 import { ADMISSION_CONFIRMATION_MIN_CONFIDENCE } from './channelAdmission/confidence';
 import { evaluateLowAudienceGate, parseSubscriberCountNumber, shouldReclassifyPreservedCompletedChannel } from './lowAudienceGate';
@@ -1401,7 +1402,11 @@ async function processChannelThroughPipelineInContext(
   // classification stands through the decision policy with no cloud call.
   // Default off until per-stratum precision gates pass (§6 of the target plan).
   const qwenDirect = !admissionShortcut && String(process.env.QWEN_DIRECT_APPLY_ENABLED || '').trim().toLowerCase() === 'true'
-    ? await findDirectQwenDecision(candidate.channelId).catch(() => null)
+    ? await findDirectQwenDecision(candidate.channelId, {
+      evidenceChecksum: qwenEvidenceChecksum(snapshotFromRawInput(classifierInput)),
+      promptVersion: QWEN_PROMPT_VERSION,
+      matrix: loadQwenValidationMatrix(),
+    }).catch(() => null)
     : null;
   const productionClassification = admissionShortcut
     ? buildAdmissionConfirmedClassification(classifierInput, candidate)
