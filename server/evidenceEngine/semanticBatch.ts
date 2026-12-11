@@ -406,6 +406,8 @@ export class SemanticBatchScheduler {
     for (const request of activePending) {
       const budget = request.observability?.attemptBudget;
       if (budget && budget.remaining <= 0) {
+        active.delete(request);
+        request.removeAbortListener();
         request.reject(semanticAttemptBudgetError('global'));
       } else {
         pending.push(request);

@@ -273,3 +273,40 @@ test('sidecar client surfaces HTTP, network, and timeout failures distinctly', a
     /QWEN_REQUEST_TIMEOUT/,
   );
 });
+
+test('handoff retries a FAILED terminal job under a fresh key', async () => {
+  const { enqueueQwenCloudHandoff } = await import('./worker');
+  const keys: string[] = [];
+  let calls = 0;
+  const result = await enqueueQwenCloudHandoff('UC1', 'qwenjob1', {
+    loadChannelRow: async () => ({
+      channel_id: 'UC1', channel_name: 'Desk', youtube_url: 'https://youtube.com/@desk',
+      discovery_source: 'search', quota_origin: 'NORMAL', subscriber_count: 10, channel_thumbnail_url: null,
+    }),
+    loadTargetCountry: async () => 'US',
+    loadSnapshot: async () => rich,
+    enqueueAtomic: async (_channelId: string, _payload: any, opts: any) => {
+      keys.push(opts.idempotencyKey);
+      calls++;
+      return calls === 1
+        ? { id: 'job-failed', status: 'FAILED' }
+        : { id: 'job-pending', status: 'PENDING' };
+    },
+  });
+  assert.equal(result, 'job-pending');
+  assert.equal(calls, 2);
+  assert.ok(keys[1].includes(':retry-'), `expected retry key, got ${keys[1]}`);
+});
+
+test('handoff propagates evidence-load failure as unavailable', async () => {
+  const { enqueueQwenCloudHandoff } = await import('./worker');
+  await assert.rejects(
+    enqueueQwenCloudHandoff('UC1', 'qwenjob1', {
+      loadChannelRow: async () => ({ channel_id: 'UC1', channel_name: 'Desk', youtube_url: '', quota_origin: 'NORMAL' }),
+      loadTargetCountry: async () => 'US',
+      loadSnapshot: async () => { throw new Error('db exploded'); },
+      enqueueAtomic: async () => ({ id: 'never', status: 'PENDING' }),
+    }),
+    /QWEN_HANDOFF_UNAVAILABLE: evidence snapshot load failed: db exploded/,
+  );
+});

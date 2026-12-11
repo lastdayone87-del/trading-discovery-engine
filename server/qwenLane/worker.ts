@@ -400,32 +400,52 @@ export function startQwenLane(): boolean {
   return true;
 }
 
-export async function enqueueQwenCloudHandoff(channelId: string, qwenJobId?: string): Promise<string | null> {
+export interface QwenHandoffDeps {
+  loadChannelRow?: (channelId: string) => Promise<any | null>;
+  loadTargetCountry?: (channelId: string) => Promise<string>;
+  loadSnapshot?: (channelId: string) => Promise<QwenEvidenceSnapshot | null>;
+  enqueueAtomic?: (channelId: string, payload: any, opts: any) => Promise<any | null>;
+}
+
+export async function enqueueQwenCloudHandoff(
+  channelId: string,
+  qwenJobId?: string,
+  deps: QwenHandoffDeps = {},
+): Promise<string | null> {
   if (!channelId) return null;
-  const db = await getDb();
-  const channelRes = await db.query(
-    `SELECT channel_id, channel_name, youtube_url, country, country_status,
-            discovery_source, quota_origin, subscriber_count, channel_thumbnail_url
-     FROM channels WHERE channel_id=$1`,
-    [channelId],
-  );
-  if (!channelRes.rowCount) throw new Error(`QWEN_HANDOFF_UNAVAILABLE: channel ${channelId} not found`);
-  const row = channelRes.rows[0];
+  const loadChannelRow = deps.loadChannelRow ?? (async (id: string) => {
+    const db = await getDb();
+    const res = await db.query(
+      `SELECT channel_id, channel_name, youtube_url, country, country_status,
+              discovery_source, quota_origin, subscriber_count, channel_thumbnail_url
+       FROM channels WHERE channel_id=$1`,
+      [id],
+    );
+    return res.rowCount ? res.rows[0] : null;
+  });
+  const loadTargetCountry = deps.loadTargetCountry ?? (async (id: string) => {
+    const db = await getDb();
+    const sighting = await db.query(
+      `SELECT metadata->>'targetCountry' AS target_country
+       FROM channel_sightings
+       WHERE channel_id=$1 AND metadata->>'targetCountry' IS NOT NULL
+       ORDER BY observed_at DESC LIMIT 1`,
+      [id],
+    );
+    return String(sighting.rows[0]?.target_country || '').trim();
+  });
+  const loadSnapshot = deps.loadSnapshot ?? loadQwenEvidence;
+  const enqueueAtomic = deps.enqueueAtomic ?? enqueueClassificationJobAtomic;
+  const row = await loadChannelRow(channelId);
+  if (!row) throw new Error(`QWEN_HANDOFF_UNAVAILABLE: channel ${channelId} not found`);
   // targetCountry is retrieval scope, never creator evidence: reconstruct it
   // from the latest sighting, exactly like discord-evidence reclassification.
   // Without a recorded target we cannot safely reconstruct the scope.
-  const sighting = await db.query(
-    `SELECT metadata->>'targetCountry' AS target_country
-     FROM channel_sightings
-     WHERE channel_id=$1 AND metadata->>'targetCountry' IS NOT NULL
-     ORDER BY observed_at DESC LIMIT 1`,
-    [channelId],
-  );
-  const targetCountry = String(sighting.rows[0]?.target_country || '').trim();
+  const targetCountry = String(await loadTargetCountry(channelId) || '').trim();
   if (!targetCountry) throw new Error(`QWEN_HANDOFF_UNAVAILABLE: no recorded target country for ${channelId}`);
   // The cloud classifier must see the same evidence Qwen classified: build the
   // candidate from the stored snapshot (forceExtraction does not supply titles).
-  const snapshot = await loadQwenEvidence(channelId).catch(error => {
+  const snapshot = await loadSnapshot(channelId).catch(error => {
     throw new Error(`QWEN_HANDOFF_UNAVAILABLE: evidence snapshot load failed: ${error instanceof Error ? error.message : String(error)}`);
   });
   const candidate = {
@@ -455,7 +475,7 @@ export async function enqueueQwenCloudHandoff(channelId: string, qwenJobId?: str
   // handoff from an earlier attempt of this same job) must not suppress the
   // forced reclassification this handoff exists to run.
   const baseKey = `qwen-handoff-classify:${channelId}:${day}:${qwenJobId || 'manual'}`;
-  let queued = await enqueueClassificationJobAtomic(channelId, payload, {
+  let queued = await enqueueAtomic(channelId, payload, {
     priority: 21,
     maxAttempts: 4,
     idempotencyKey: baseKey,
@@ -468,7 +488,7 @@ export async function enqueueQwenCloudHandoff(channelId: string, qwenJobId?: str
     // A terminal FAILED job is not a satisfied handoff: retry once under a
     // fresh key so the cloud classification actually runs.
     console.warn(`[QwenLane] handoff job ${queued.id} for ${channelId} is FAILED; retrying with a fresh key.`);
-    queued = await enqueueClassificationJobAtomic(channelId, payload, {
+    queued = await enqueueAtomic(channelId, payload, {
       priority: 21,
       maxAttempts: 4,
       idempotencyKey: `${baseKey}:retry-${Date.now()}`,
