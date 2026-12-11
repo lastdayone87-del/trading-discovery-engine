@@ -315,7 +315,7 @@ def run_ladder_row(row, args, waited):
         ladder_parsed = parse_ladder_row(parsed)
         if ladder_parsed and ladder_parsed["status"] == "TRADING_CONFIRMED" and ladder_parsed["signals"] and _has_narrow_text(ladder_user_text(row, "L0")):
             signals = ladder_parsed["signals"]
-            return _ladder_record(row, args, status, tier_reached, signals, total_prompt, total_completion, round(time.time() - started, 1), waited)
+            return _ladder_record(row, args, "TRADING_CONFIRMED", tier_reached, signals, total_prompt, total_completion, round(time.time() - started, 1), waited)
         if ladder_parsed and ladder_parsed["status"] == "NON_TRADING":
             status = "NON_TRADING"
             signals = ladder_parsed["signals"]
