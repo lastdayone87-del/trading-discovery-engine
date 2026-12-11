@@ -391,7 +391,8 @@ export async function runGroqRouteFailover<T>(
   for (const route of ordered) {
     if (tried.has(route)) continue;
     if (attemptsMade >= maxAttempts || providerAttemptsUsed(opts?.budget, 'groq') >= maxAttempts) {
-      throw semanticAttemptBudgetError('provider', lastError);
+      const globalExhausted = !!(opts?.budget && opts.budget.remaining <= 0);
+      throw semanticAttemptBudgetError(globalExhausted ? 'global' : 'provider', lastError);
     }
     if (opts?.budget && opts.budget.remaining <= 0) throw semanticAttemptBudgetError('global', lastError);
     if (opts?.signal?.aborted) {

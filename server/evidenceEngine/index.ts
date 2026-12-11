@@ -126,7 +126,7 @@ type SemanticChainResult = {
  * provider is tried. Never throws: total provider outage degrades to empty
  * evidence with FAILED reports, exactly as a single-provider failure does.
  */
-const semanticChainInFlight = new Map<string, Promise<SemanticChainResult>>();
+const semanticChainInFlight = new Map<string, { promise: Promise<SemanticChainResult>; deadlineAtMs?: number }>();
 
 function semanticChainFlightKey(
   candidates: EvidenceProvider[],
@@ -193,16 +193,22 @@ export async function executeSemanticChain(
 ): Promise<SemanticChainResult> {
   const key = semanticChainFlightKey(candidates, input, options);
   const existing = semanticChainInFlight.get(key);
-  if (existing) {
-    const shared = await withCallerDeadline(existing, options.deadlineAtMs);
+  // Skip joining when the in-flight run's deadline differs materially from
+  // this caller's: the shared run would abort at the earlier deadline.
+  const deadlinesCompatible = !existing
+    || (existing.deadlineAtMs == null && options.deadlineAtMs == null)
+    || (existing.deadlineAtMs != null && options.deadlineAtMs != null
+      && Math.abs(existing.deadlineAtMs - options.deadlineAtMs) <= 250);
+  if (existing && deadlinesCompatible) {
+    const shared = await withCallerDeadline(existing.promise, options.deadlineAtMs);
     return structuredClone(shared);
   }
   const pending = executeSemanticChainInternal(candidates, input, knowledgeContext, options);
-  semanticChainInFlight.set(key, pending);
+  if (!existing) semanticChainInFlight.set(key, { promise: pending, deadlineAtMs: options.deadlineAtMs });
   try {
     return await pending;
   } finally {
-    if (semanticChainInFlight.get(key) === pending) semanticChainInFlight.delete(key);
+    if (semanticChainInFlight.get(key)?.promise === pending) semanticChainInFlight.delete(key);
   }
 }
 

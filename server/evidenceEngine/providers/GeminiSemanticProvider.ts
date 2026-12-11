@@ -380,7 +380,8 @@ export async function runGeminiRouteFailover<T>(
     // Provider scope first: with equal defaults both caps trip together, and
     // the provider error is the one that can arm the brief credential park.
     if (attemptsMade >= maxAttempts || providerAttemptsUsed(opts?.budget, 'gemini') >= maxAttempts) {
-      const budgetError = semanticAttemptBudgetError('provider', lastError);
+      const globalExhausted = !!(opts?.budget && opts.budget.remaining <= 0);
+      const budgetError = semanticAttemptBudgetError(globalExhausted ? 'global' : 'provider', lastError);
       // Every tried route was credential-rejected: park briefly for retry
       // scheduling. allRoutesUnauthorized (pool block) is only armed by the
       // classify-level handler when every configured route was tested.

@@ -255,6 +255,16 @@ export function evaluateSemanticPrefilter(
   const narrowFinanceSignals = NARROW_FINANCE_SIGNALS
     .filter(([, pattern]) => financeTexts.some(text => pattern.test(text)))
     .map(([name]) => name);
+  // Standalone instrument topics ("Options Basics", "Futures 101") count as
+  // narrow evidence only with finance context somewhere in the texts — bare
+  // everyday uses of "future"/"options" in unrelated channels do not veto.
+  if (!narrowFinanceSignals.includes('NARROW_STANDALONE_INSTRUMENT')) {
+    const joinedFinanceText = financeTexts.join(' | ');
+    if (/\b(?:options?|futures?)\b/i.test(joinedFinanceText)
+      && /\b(?:trading|trader|investing|investor|markets?|stocks?|shares?|chart|broker)\b/i.test(joinedFinanceText)) {
+      narrowFinanceSignals.push('NARROW_STANDALONE_INSTRUMENT');
+    }
+  }
   const unrelatedSignals = UNRELATED_DOMAIN_SIGNALS
     .filter(([, pattern]) => pattern.test(creatorText))
     .map(([name]) => name);

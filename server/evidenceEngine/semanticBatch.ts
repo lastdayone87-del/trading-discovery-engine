@@ -1,4 +1,5 @@
 import type { SemanticModelClient, SemanticObservabilityContext, SemanticAttemptBudget } from './providers/GeminiSemanticProvider';
+import { semanticAttemptBudgetError } from './providers/GeminiSemanticProvider';
 import { isSemanticResultShape } from './semanticResultShape';
 
 /**
@@ -398,7 +399,18 @@ export class SemanticBatchScheduler {
       for (const [request, listener] of abortListeners) request.signal?.removeEventListener('abort', listener);
     };
 
-    const pending = chunk.filter(request => active.has(request));
+    const activePending = chunk.filter(request => active.has(request));
+    // Members whose global budget is already exhausted never join the batch:
+    // the synthetic reserve must not recreate a token for them.
+    const pending: PendingRequest[] = [];
+    for (const request of activePending) {
+      const budget = request.observability?.attemptBudget;
+      if (budget && budget.remaining <= 0) {
+        request.reject(semanticAttemptBudgetError('global'));
+      } else {
+        pending.push(request);
+      }
+    }
     if (pending.length === 0) {
       cleanup();
       return;

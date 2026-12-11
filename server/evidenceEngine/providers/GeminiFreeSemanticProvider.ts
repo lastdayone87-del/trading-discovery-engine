@@ -176,7 +176,8 @@ export async function runGeminiFreeRouteFailover<T>(routes: GeminiFreeRoute[], c
   let attemptsMade = 0;
   for (const route of routes) {
     if (attemptsMade >= maxAttempts || providerAttemptsUsed(opts?.budget, 'gemini_free') >= maxAttempts) {
-      const budgetError = semanticAttemptBudgetError('provider', lastError);
+      const globalExhausted = !!(opts?.budget && opts.budget.remaining <= 0);
+      const budgetError = semanticAttemptBudgetError(globalExhausted ? 'global' : 'provider', lastError);
       // Capped partial pool: park briefly for retry scheduling, but do NOT arm
       // the 24h in-process credential block — untried keys may still be valid.
       // The 24h block is reserved for all-routes-tested exhaustion below.

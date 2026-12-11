@@ -425,7 +425,9 @@ export async function enqueueQwenCloudHandoff(channelId: string, qwenJobId?: str
   if (!targetCountry) throw new Error(`QWEN_HANDOFF_UNAVAILABLE: no recorded target country for ${channelId}`);
   // The cloud classifier must see the same evidence Qwen classified: build the
   // candidate from the stored snapshot (forceExtraction does not supply titles).
-  const snapshot = await loadQwenEvidence(channelId).catch(() => null);
+  const snapshot = await loadQwenEvidence(channelId).catch(error => {
+    throw new Error(`QWEN_HANDOFF_UNAVAILABLE: evidence snapshot load failed: ${error instanceof Error ? error.message : String(error)}`);
+  });
   const candidate = {
     channelId: String(row.channel_id),
     channelName: String(row.channel_name || ''),
@@ -452,17 +454,30 @@ export async function enqueueQwenCloudHandoff(channelId: string, qwenJobId?: str
   // Unique per Qwen job: a same-day ordinary classification (or a completed
   // handoff from an earlier attempt of this same job) must not suppress the
   // forced reclassification this handoff exists to run.
-  const queued = await enqueueClassificationJobAtomic(channelId, payload, {
+  const baseKey = `qwen-handoff-classify:${channelId}:${day}:${qwenJobId || 'manual'}`;
+  let queued = await enqueueClassificationJobAtomic(channelId, payload, {
     priority: 21,
     maxAttempts: 4,
-    idempotencyKey: `qwen-handoff-classify:${channelId}:${day}:${qwenJobId || 'manual'}`,
+    idempotencyKey: baseKey,
     preventReopen: true,
   });
   // enqueueClassificationJobAtomic returns null when a classification job is
   // already pending/processing for this channel: the handoff is satisfied.
   if (!queued) return 'already-queued';
-  if (queued.status === 'COMPLETED' || queued.status === 'FAILED') {
-    console.warn(`[QwenLane] handoff for ${channelId} returned terminal job ${queued.id} (${queued.status}); treating as already classified for this Qwen job.`);
+  if (queued.status === 'FAILED') {
+    // A terminal FAILED job is not a satisfied handoff: retry once under a
+    // fresh key so the cloud classification actually runs.
+    console.warn(`[QwenLane] handoff job ${queued.id} for ${channelId} is FAILED; retrying with a fresh key.`);
+    queued = await enqueueClassificationJobAtomic(channelId, payload, {
+      priority: 21,
+      maxAttempts: 4,
+      idempotencyKey: `${baseKey}:retry-${Date.now()}`,
+      preventReopen: true,
+    });
+    if (!queued) return 'already-queued';
+  }
+  if (queued.status === 'COMPLETED') {
+    console.warn(`[QwenLane] handoff for ${channelId} returned completed job ${queued.id}; treating as already classified for this Qwen job.`);
     return 'already-queued';
   }
   return queued.id;

@@ -80,6 +80,8 @@ async function main(): Promise<void> {
   // record every classify call that carried a batchSize>1 option.
   let batchedRows = 0;
   let batchedCalls = 0;
+  let soloFallbackCalls = 0;
+  let inBatchedPhase = false;
   const baseClient = defaultClient();
   const countingClient = baseClient ? {
     ...baseClient,
@@ -88,6 +90,10 @@ async function main(): Promise<void> {
       if (options?.batchSize && options.batchSize > 1) {
         batchedCalls++;
         batchedRows += options.batchSize;
+      } else if (inBatchedPhase) {
+        // Per-item fallback singles during the batched phase were NOT served
+        // by a batch response, even though they were dispatched with the batch.
+        soloFallbackCalls++;
       }
       return (baseClient.classify as any)(...args);
     },
@@ -127,6 +133,7 @@ async function main(): Promise<void> {
   // Bound concurrency to the batch size: launching every row at once would
   // turn provider rate-limit bursts into false parity failures.
   const chunkSize = Math.max(1, Math.min(10, Number(process.env.SEMANTIC_BATCH_MAX_SIZE || '8') || 8));
+  inBatchedPhase = true;
   for (let start = 0; start < sample.length; start += chunkSize) {
     const chunk = sample.slice(start, start + chunkSize);
     await Promise.all(chunk.map(async (row) => {
@@ -191,10 +198,12 @@ async function main(): Promise<void> {
     phaseFailures,
     batchedRows,
     batchedCalls,
+    soloFallbackCalls,
+    batchedServedRows: Math.max(0, batchedRows - soloFallbackCalls),
     batchedShare: sample.length ? Number((batchedRows / sample.length).toFixed(3)) : 0,
-    gate: agreement >= 0.98 && leakageViolations === 0 && phaseFailures === 0 && compared === sample.length && batchedRows >= Math.ceil(sample.length * 0.8) ? 'PASS — batching may be enabled' : 'FAIL — batching stays disabled (agreement, leakage, failures, or batched-share gate failed)',
+    gate: agreement >= 0.98 && leakageViolations === 0 && phaseFailures === 0 && compared === sample.length && (batchedRows - soloFallbackCalls) >= Math.ceil(sample.length * 0.8) ? 'PASS — batching may be enabled' : 'FAIL — batching stays disabled (agreement, leakage, failures, or batched-share gate failed)',
   }, null, 2));
-  if (agreement < 0.98 || leakageViolations > 0 || phaseFailures > 0 || compared !== sample.length || batchedRows < Math.ceil(sample.length * 0.8)) process.exitCode = 2;
+  if (agreement < 0.98 || leakageViolations > 0 || phaseFailures > 0 || compared !== sample.length || (batchedRows - soloFallbackCalls) < Math.ceil(sample.length * 0.8)) process.exitCode = 2;
 }
 
 main().catch(error => {

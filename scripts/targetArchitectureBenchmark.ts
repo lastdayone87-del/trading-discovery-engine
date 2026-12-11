@@ -121,9 +121,10 @@ function fanoutSimulation() {
   };
   return {
     independent_measured_rates_baseline: runIndependentMeasured(12, 99),
-    independent_measured_rates_gateway_defaults_only: runIndependentMeasured(semanticGlobalAttemptBudget(process.env), semanticRouteAttemptBudget(process.env)),
+    independent_measured_rates_gateway: runIndependentMeasured(semanticGlobalAttemptBudget(process.env), semanticRouteAttemptBudget(process.env)),
     correlated_baseline_unbounded: runCorrelated('baseline'),
-    correlated_gateway_global_cap_defaults_only: runCorrelated('gateway'),
+    correlated_gateway_global_cap: runCorrelated('gateway'),
+    resolvedCaps: { global: semanticGlobalAttemptBudget(process.env), perProvider: semanticRouteAttemptBudget(process.env) },
     note: 'correlated per-org quota windows; cap converts wasted attempts into attempt-free deferrals that retry after reset (success within a window understates steady-state success)',
   };
 }
