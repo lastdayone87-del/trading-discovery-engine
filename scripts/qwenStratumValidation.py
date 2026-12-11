@@ -49,7 +49,9 @@ NARROW_WORDS = ["trading", "trader", "forex", "futures", "options trading", "tec
                 "หุ้น", "เทรด", "ट्रेडिंग", "शेयर"]
 UNRELATED_WORDS = ["minecraft", "gameplay", "walkthrough", "roblox", "fortnite", "recipe",
                    "cooking", "music video", "lyrics", "makeup", "vlog", "unboxing", "prank",
-                   "anime", "manga", "sermon", "bible", "budgeting", "passive income"]
+                   "anime", "manga", "sermon", "bible", "budgeting", "passive income",
+                "سياحة", "سفر", "طعام", "طبخ", "رياضة", "موسيقى", "أزياء",
+                "tourisme", "voyage", "cuisine", "turismo", "viaje", "cocina", "tourismus", "reisen", "kochen"]
 
 
 def _signal_score(text):

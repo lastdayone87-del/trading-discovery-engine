@@ -382,3 +382,27 @@ test('ladder evidence selection picks the most informative video and playlist', 
   assert.ok(text.includes('order flow and futures trading analysis'));
   assert.ok(!text.includes('Stock trading course'));
 });
+
+test('ladder plan: arabic multi-topic bio is conflicting and escalates', async () => {
+  const { planLadderBio } = await import('./policy');
+  const plan = planLadderBio({
+    channelName: 'Multi Topic',
+    description: 'هذه القناة تتكلم عن: اولا الاسهم ثانيا تداول الفوركس ثالثا الاغذية رابعا السياحة خامسا انشاء المباني',
+  });
+  assert.equal(plan.hasNarrowSignal, true);
+  assert.equal(plan.hasUnrelatedSignal, true);
+  assert.equal(plan.usable, false);
+  assert.ok(plan.reasons.includes('BIO_CONFLICTING'));
+});
+
+test('ladder route: TC without narrow signal in tier evidence escalates', async () => {
+  const { routeLadderDecision } = await import('./policy');
+  const route = routeLadderDecision({
+    tier: 'L0',
+    parsed: { verdict: 'TC', signals: ['investing'] },
+    languageGroup: 'en', sufficiencyTier: 'medium', matrix: {},
+    hasNarrowSignal: false, hasUnrelatedSignal: false,
+  });
+  assert.equal(route.action, 'ESCALATE');
+  assert.ok(route.reasons.includes('STRUCTURAL_SIGNAL_MISSING'));
+});

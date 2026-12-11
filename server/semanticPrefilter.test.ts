@@ -452,3 +452,25 @@ test('v3 requeue restores drained outcomes after a failed flush', async () => {
   const again = drainSemanticPrefilterOutcomes(10);
   assert.ok(again.some((record: any) => record.channelId === 'UC-requeue-test'));
 });
+
+test('v3 arabic multi-topic bio is conflicting, not tier-A decisive', () => {
+  const decision = evaluateSemanticPrefilter({
+    channelName: 'Multi Topic',
+    description: 'هذه القناة تتكلم عن: اولا الاسهم ثانيا تداول الفوركس ثالثا الاغذية رابعا السياحة خامسا انشاء المباني',
+    videoTitles: ['رحلة الى دبي', 'وصفات طبخ منزلية'],
+  }, NOW);
+  // Narrow Arabic finance signals present AND Arabic unrelated signals present:
+  // the narrow veto passes it to CLASSIFY (never withheld), and ladder planning
+  // must treat it as conflicting rather than bio-decisive.
+  assert.equal(decision.disposition, 'CLASSIFY');
+});
+
+test('v3 arabic pure-trading bio retains narrow protection', () => {
+  const decision = evaluateSemanticPrefilter({
+    channelName: 'متداول الأسهم',
+    description: 'قناة متخصصة في تداول الأسهم وتحليل فني للبورصة مع إدارة مخاطر وخطط تداول يومية للمبتدئين والمحترفين.',
+    videoTitles: ['تحليل فني للأسهم اليوم', 'تداول الفوركس للمبتدئين'],
+  }, NOW);
+  assert.equal(decision.disposition, 'CLASSIFY');
+  assert.ok(decision.reasonCodes.includes('FINANCE_SIGNAL_PRESENT'));
+});

@@ -123,6 +123,9 @@ export const UNRELATED_DOMAIN_SIGNALS: Array<[string, RegExp]> = [
   ['RELIGION', /(?<![\p{L}\p{N}])(bible\s*study|sermon|preaching|聖書|説教|설교|성경|خطبة|درس\s*ديني)(?![\p{L}\p{N}])/iu],
   ['PARENTING_FAMILY', /(?<![\p{L}\p{N}])(mom\s*life|parenting\s*tips|baby\s*routine|toddler|family\s*vlog|maternidad|육아|育児|تربية\s*الأطفال)(?![\p{L}\p{N}])/iu],
   ['AUTOMOTIVE', /(?<![\p{L}\p{N}])(car\s*review|car\s*vlog|motorcycle\s*vlog|car\s*meet|drifting|自動車|자동차|سيارة|مراجعة\s*سيارة)(?![\p{L}\p{N}])/iu],
+  ['ARABIC_UNRELATED', /(سياحة|سفر|رحلات|طعام|طبخ|مأكولات|رياضة|كرة قدم|موسيقى|أغاني|أزياء|موضة|أغذية)/u],
+  ['ROMANCE_UNRELATED', /(?<![\p{L}\p{N}])(tourisme|voyage|cuisine|recette|musique|chanson|football|turismo|viaje|cocina|receta|música|deportes|fútbol|moda|beleza)/iu],
+  ['GERMAN_UNRELATED', /(?<![\p{L}\p{N}])(tourismus|reisen|kochen|rezept|musik|fußball|mode|garten)/iu],
   ['DIY_HOME', /(?<![\p{L}\p{N}])(home\s*renovation|interior\s*design\s*tour|house\s*tour|room\s*makeover|리모델링|تجديد\s*منزل)(?![\p{L}\p{N}])/iu],
 ];
 
