@@ -443,7 +443,10 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
         db.query(`SELECT count(*)::int AS n FROM jobs WHERE type='SEARCH_YOUTUBE' AND status='COMPLETED' AND completed_at>now()-interval '1 hour' AND payload->>'source'='automated_query'`),
         db.query(`SELECT count(*)::int AS n FROM jobs WHERE type='VERIFY_CHANNEL_ADMISSION' AND status='PENDING'`),
         db.query(`SELECT count(*)::int AS n FROM jobs WHERE type='CLASSIFY_DISCOVERED_CHANNEL' AND status='PENDING'`),
-        db.query(`SELECT COALESCE(EXTRACT(EPOCH FROM (now()-min(COALESCE(first_enqueued_at, created_at))))/60, 0)::int AS age_minutes FROM jobs WHERE type='VERIFY_CHANNEL_ADMISSION' AND status='PENDING'`),
+        // Age guard input: age of the 25th-oldest *runnable* admission job.
+        // Deferred jobs (run_after in the future) are scheduled capacity, not
+        // backlog, and a single stuck job must not freeze fresh discovery.
+        db.query(`SELECT COALESCE(MAX(age_minutes), 0)::int AS age_minutes FROM (SELECT EXTRACT(EPOCH FROM (now()-COALESCE(first_enqueued_at, created_at)))/60 AS age_minutes FROM jobs WHERE type='VERIFY_CHANNEL_ADMISSION' AND status='PENDING' AND run_after<=now() ORDER BY COALESCE(first_enqueued_at, created_at) ASC OFFSET 24 LIMIT 1) aged`),
       ]);
       const explicitBatchSetting = String(await getAppSetting('discovery_batch_size', '').catch(() => '') || '').trim() || String(process.env.DISCOVERY_BATCH_SIZE || '').trim();
       // Configurable emergency-breaker thresholds (app settings, env fallback):

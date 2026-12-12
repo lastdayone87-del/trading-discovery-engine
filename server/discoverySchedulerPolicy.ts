@@ -89,6 +89,7 @@ export interface AdaptiveDiscoverySizingInput {
   /** Configurable backpressure thresholds (defaults: admission 5000, classification 1000, age 360m). */
   admissionMax?: number;
   classificationMax?: number;
+  /** Age (minutes) of the 25th-oldest runnable admission job; 0 when fewer than 25 are runnable. */
   admissionOldestAgeMinutes?: number;
   admissionAgeMaxMinutes?: number;
 }
