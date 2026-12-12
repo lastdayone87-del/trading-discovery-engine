@@ -1375,7 +1375,222 @@ export async function fetchRecentVideoDescriptionsFromAPI(channelId: string): Pr
  * the same uploads) merge by video instead of by exact text. Quota, rotation,
  * retry, and error semantics are identical — this is the same code path.
  */
-export async function fetchRecentVideoDescriptionsWithIds(channelId: string): Promise<RecentVideoDescription[]> {
+export type RecentVideoDescriptionMethod = 'rss' | 'uploads' | 'search';
+
+export interface RecentVideoDescriptionsDetailed {
+  items: RecentVideoDescription[];
+  method: RecentVideoDescriptionMethod;
+  cacheHits: number;
+  fetchedVideoIds: number;
+}
+
+/** Parse video IDs from a YouTube channel RSS/Atom uploads feed, in feed order. */
+export function parseRssVideoIds(xml: string, limit = 15): string[] {
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const match of String(xml || '').matchAll(/<yt:videoId>([^<]+)<\/yt:videoId>/g)) {
+    const id = match[1].trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    ids.push(id);
+    if (ids.length >= limit) break;
+  }
+  return ids;
+}
+
+/**
+ * Coverage gate for the cheap recent-video methods: a method only counts as
+ * successful when at least half of its candidate IDs produced a substantive
+ * description (>20 chars). Otherwise the caller falls through to the next
+ * method instead of silently accepting incomplete enrichment.
+ */
+export function assessRecentDescriptionsCoverage(
+  items: RecentVideoDescription[],
+  candidateIds: number,
+): { withDescription: number; coverageOk: boolean } {
+  const withDescription = items.filter(item => (item.description || '').length > 20).length;
+  return {
+    withDescription,
+    coverageOk: candidateIds > 0 && withDescription >= Math.max(1, Math.ceil(candidateIds * 0.5)),
+  };
+}
+
+async function fetchRssVideoIds(channelId: string): Promise<string[]> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8_000);
+  try {
+    const res = await fetch(`https://www.youtube.com/feeds/videos.xml?channel_id=${encodeURIComponent(channelId)}`, {
+      signal: controller.signal,
+      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/122.0.0.0 Safari/537.36' },
+    });
+    if (!res.ok) return [];
+    return parseRssVideoIds(await res.text());
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function cachedDescriptionsByVideoId(channelId: string, videoIds: string[]): Promise<Map<string, string>> {
+  const found = new Map<string, string>();
+  if (!videoIds.length) return found;
+  try {
+    const db = await getDb();
+    const res = await db.query(
+      `SELECT source_entity_id, normalized_text FROM evidence_documents
+       WHERE channel_id=$1 AND document_type='VIDEO_DESCRIPTION' AND source_entity_id = ANY($2::text[])
+       ORDER BY observed_at DESC`,
+      [channelId, videoIds],
+    );
+    for (const row of res.rows || []) {
+      const id = String(row.source_entity_id || '');
+      const text = String(row.normalized_text || '');
+      if (id && text && !found.has(id)) found.set(id, text);
+    }
+  } catch {
+    // Cache is best-effort: misses fall through to videos.list below.
+  }
+  return found;
+}
+
+async function fetchJsonViaKeyRotation(
+  buildUrl: (apiKey: string) => string,
+  operation: string,
+  units: number,
+): Promise<any> {
+  const keyPool = getYouTubeKeyPool();
+  if (!keyPool.length) throw new Error(`${operation} unavailable: no provider is configured.`);
+  const acquisition = youtubePoolBackoff.beginAcquisition();
+  try {
+    const providerIndexes = await availableKeyIndexes(keyPool, units);
+    let lastError: unknown;
+    for (let attempt = 0; attempt < providerIndexes.length; attempt++) {
+      const apiKey = keyPool[providerIndexes[attempt]];
+      try {
+        const res = await youtubeFetch(buildUrl(apiKey), operation, units, attempt + 1, acquisition, 'enrichment', apiKey);
+        if (!res.ok) throw new Error(`${operation} HTTP ${res.status}`);
+        await accountYouTubeQuotaResponse(res, units);
+        return await readYouTubeJsonObject(res, operation);
+      } catch (e) {
+        if (isYouTubeQuotaAccountingError(e) || isProbeQuotaControlError(e) || isYouTubePermanentInputError(e)) throw e;
+        recordProviderFailure(apiKey, e);
+        lastError = e;
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error(`${operation} failed for every configured provider.`);
+  } finally {
+    acquisition.release();
+  }
+}
+
+async function fetchUploadsVideoIds(channelId: string): Promise<string[]> {
+  try {
+    const channel = await fetchJsonViaKeyRotation(
+      key => buildYouTubeApiUrl('channels', key, { part: 'contentDetails', id: channelId }),
+      'channel-details',
+      1,
+    );
+    const playlistId = channel.items?.[0]?.contentDetails?.relatedPlaylists?.uploads;
+    if (!playlistId) return [];
+    const playlist = await fetchJsonViaKeyRotation(
+      key => buildYouTubeApiUrl('playlistItems', key, { part: 'snippet,contentDetails', playlistId, maxResults: '15' }),
+      'channel-uploads',
+      1,
+    );
+    const ids: string[] = (playlist.items || []).map((item: any) => String(item.contentDetails?.videoId || '')).filter(Boolean);
+    return [...new Set(ids)].slice(0, 15);
+  } catch {
+    return [];
+  }
+}
+
+async function resolveRecentDescriptions(
+  channelId: string,
+  videoIds: string[],
+): Promise<{ items: RecentVideoDescription[]; cacheHits: number; fetchedVideoIds: number }> {
+  const cached = await cachedDescriptionsByVideoId(channelId, videoIds);
+  const missing = videoIds.filter(id => !cached.has(id));
+  let fetched = new Map<string, string>();
+  if (missing.length) {
+    try {
+      const snippets = await fetchVideoSnippetsByIds(missing);
+      fetched = new Map(snippets.filter(snippet => snippet.description).map(snippet => [snippet.videoId, snippet.description]));
+    } catch {
+      fetched = new Map();
+    }
+  }
+  const items: RecentVideoDescription[] = [];
+  for (const id of videoIds) {
+    const description = cached.get(id) || fetched.get(id) || '';
+    if (description) items.push({ videoId: id, description });
+  }
+  return { items, cacheHits: videoIds.length - missing.length, fetchedVideoIds: missing.length };
+}
+
+/**
+ * Recent-video descriptions via the cheapest reliable source first:
+ * RSS IDs (0 units) -> evidence-document cache (0 units) -> videos.list for
+ * missing IDs only (1 unit per ≤50 IDs) -> uploads playlist (2 units) ->
+ * the legacy search.list path (101 units) as final fallback. A method whose
+ * coverage gate fails falls through automatically; the winning method is
+ * reported back via onMethod / the detailed result instead of silently
+ * accepting incomplete enrichment.
+ */
+export async function fetchRecentVideoDescriptionsDetailed(
+  channelId: string,
+): Promise<RecentVideoDescriptionsDetailed> {
+  assertOfficialYouTubeQuotaOriginKnown('fetchRecentVideoDescriptionsWithIds');
+  if (!channelId) return { items: [], method: 'search', cacheHits: 0, fetchedVideoIds: 0 };
+  const keyPool = getYouTubeKeyPool();
+  if (keyPool.length === 0) throw new Error('Recent-video description API is unavailable because no provider is configured.');
+  await throwIfYouTubeInputQuarantined('recent-videos-search', {
+    channelId,
+    signature: youtubeRequestSignature('youtube', 'recent-videos-search', {
+      part: 'snippet', channelId, order: 'date', type: 'video',
+    }),
+  });
+
+  let best: RecentVideoDescriptionsDetailed | null = null;
+  const attempts: Array<{ method: 'rss' | 'uploads'; loadIds: () => Promise<string[]> }> = [
+    { method: 'rss', loadIds: () => fetchRssVideoIds(channelId) },
+    { method: 'uploads', loadIds: () => fetchUploadsVideoIds(channelId) },
+  ];
+  for (const attempt of attempts) {
+    const videoIds = await attempt.loadIds().catch(() => [] as string[]);
+    if (!videoIds.length) continue;
+    const resolved = await resolveRecentDescriptions(channelId, videoIds);
+    const coverage = assessRecentDescriptionsCoverage(resolved.items, videoIds.length);
+    const detailed: RecentVideoDescriptionsDetailed = {
+      items: resolved.items,
+      method: attempt.method,
+      cacheHits: resolved.cacheHits,
+      fetchedVideoIds: resolved.fetchedVideoIds,
+    };
+    if (!best || resolved.items.length > best.items.length) best = detailed;
+    if (coverage.coverageOk) return detailed;
+  }
+
+  try {
+    const items = await fetchRecentViaSearchListWithIds(channelId);
+    if (items.length) return { items, method: 'search', cacheHits: 0, fetchedVideoIds: 0 };
+  } catch (error) {
+    if (best && best.items.length) return best;
+    throw error;
+  }
+  return best ?? { items: [], method: 'search', cacheHits: 0, fetchedVideoIds: 0 };
+}
+
+export async function fetchRecentVideoDescriptionsWithIds(
+  channelId: string,
+  onMethod?: (method: RecentVideoDescriptionMethod) => void,
+): Promise<RecentVideoDescription[]> {
+  const detailed = await fetchRecentVideoDescriptionsDetailed(channelId);
+  onMethod?.(detailed.method);
+  return detailed.items;
+}
+
+async function fetchRecentViaSearchListWithIds(channelId: string): Promise<RecentVideoDescription[]> {
   assertOfficialYouTubeQuotaOriginKnown('fetchRecentVideoDescriptionsWithIds');
   const keyPool = getYouTubeKeyPool();
   if (!channelId) return [];
@@ -1468,7 +1683,10 @@ export async function fetchRecentVideoDescriptionsWithIds(channelId: string): Pr
   } finally { acquisition.release(); }
 }
 
-/** Fetches full snippet fields for up to ten known video IDs (1 quota unit). */
+/** Maximum video IDs per videos.list request (API limit is 50; 1 quota unit per call). */
+export const VIDEO_SNIPPETS_MAX_IDS = 50;
+
+/** Fetches full snippet fields for up to fifty known video IDs (1 quota unit). */
 export async function fetchVideoSnippetsByIds(videoIds: string[]): Promise<Array<{
   videoId: string;
   title: string;
@@ -1476,7 +1694,7 @@ export async function fetchVideoSnippetsByIds(videoIds: string[]): Promise<Array
   publishedAt?: string;
   language?: string;
 }>> {
-  const ids = [...new Set(videoIds.map(String).filter(Boolean))].slice(0, 10);
+  const ids = [...new Set(videoIds.map(String).filter(Boolean))].slice(0, VIDEO_SNIPPETS_MAX_IDS);
   if (!ids.length) return [];
   assertOfficialYouTubeQuotaOriginKnown('fetchVideoSnippetsByIds');
   const keyPool = getYouTubeKeyPool();

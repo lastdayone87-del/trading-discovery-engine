@@ -62,3 +62,42 @@ test('every near-miss remains queue-capped and cannot use the Brave exception', 
     assert.equal(calculateDiscoveryCapacity(fullQueue, nearMiss), 0);
   }
 });
+
+test('adaptive sizing scales target depth with measured throughput within hard bounds', async () => {
+  const { resolveAdaptiveDiscoverySizing } = await import('./discoverySchedulerPolicy');
+  // Cold system: floor applies.
+  assert.deepEqual(
+    resolveAdaptiveDiscoverySizing({ completionsLastHour: 0, currentQueueDepth: 0, configuredBatchSize: 5, admissionPending: 0, classificationPending: 0 }),
+    { targetQueueDepth: 60, batchSize: 50, backpressured: false, throughputPerHour: 0 },
+  );
+  // ~400 completions/hour => ~200 target (30 min buffer), batch capped at 50.
+  const mid = resolveAdaptiveDiscoverySizing({ completionsLastHour: 400, currentQueueDepth: 10, configuredBatchSize: 5, admissionPending: 0, classificationPending: 0 });
+  assert.equal(mid.targetQueueDepth, 200);
+  assert.equal(mid.batchSize, 50);
+  // Very high throughput: hard cap 500 holds.
+  const hot = resolveAdaptiveDiscoverySizing({ completionsLastHour: 100_000, currentQueueDepth: 0, configuredBatchSize: 5, admissionPending: 0, classificationPending: 0 });
+  assert.equal(hot.targetQueueDepth, 500);
+  assert.equal(hot.batchSize, 50);
+  // Queue already above target: batch falls back to configured floor logic via headroom 0 -> max(configured,0) clamped.
+  const full = resolveAdaptiveDiscoverySizing({ completionsLastHour: 400, currentQueueDepth: 250, configuredBatchSize: 5, admissionPending: 0, classificationPending: 0 });
+  assert.equal(full.batchSize, 5);
+});
+
+test('adaptive sizing backpressures on downstream admission/classification backlog', async () => {
+  const { resolveAdaptiveDiscoverySizing } = await import('./discoverySchedulerPolicy');
+  const byAdmission = resolveAdaptiveDiscoverySizing({ completionsLastHour: 400, currentQueueDepth: 42, configuredBatchSize: 5, admissionPending: 2_000, classificationPending: 0 });
+  assert.equal(byAdmission.backpressured, true);
+  assert.equal(byAdmission.batchSize, 0);
+  assert.equal(byAdmission.targetQueueDepth, 42);
+  const byClassification = resolveAdaptiveDiscoverySizing({ completionsLastHour: 400, currentQueueDepth: 7, configuredBatchSize: 5, admissionPending: 0, classificationPending: 1_000 });
+  assert.equal(byClassification.backpressured, true);
+  assert.equal(byClassification.batchSize, 0);
+});
+
+test('adaptive interval is 1 minute when starved and clamped to [1,2] minutes otherwise', async () => {
+  const { resolveAdaptiveIntervalMs } = await import('./discoverySchedulerPolicy');
+  assert.equal(resolveAdaptiveIntervalMs({ queueDepth: 0, targetQueueDepth: 200, configuredMinutes: 5 }), 60_000);
+  assert.equal(resolveAdaptiveIntervalMs({ queueDepth: 150, targetQueueDepth: 200, configuredMinutes: 5 }), 120_000);
+  assert.equal(resolveAdaptiveIntervalMs({ queueDepth: 150, targetQueueDepth: 200, configuredMinutes: 1 }), 60_000);
+  assert.equal(resolveAdaptiveIntervalMs({ queueDepth: 150, targetQueueDepth: 200, configuredMinutes: 45 }), 120_000);
+});

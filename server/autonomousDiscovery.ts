@@ -24,7 +24,7 @@ import {
   type SelectionExperimentObservation,
   type SelectionExperimentRequest,
 } from './querySelectionExperiments';
-import { calculateDiscoveryCapacity } from './discoverySchedulerPolicy';
+import { calculateDiscoveryCapacity, resolveAdaptiveDiscoverySizing, resolveAdaptiveIntervalMs, type AdaptiveDiscoverySizing } from './discoverySchedulerPolicy';
 import { getAllocatedResearchQuery, markResearchActionQueued, rejectResearchAction } from './persistentResearch';
 import { sweepRelationshipCanarySeeds } from './relationshipCanarySeeds';
 import { materializeGeneratedQueryProposalsForCountry } from './discoveryProposalGenerators';
@@ -97,6 +97,8 @@ let currentCountryIndex = 0;
 let isCycleRunning = false;
 let lastRunTime: string | undefined;
 let nextScheduledTime: string | undefined;
+let lastAdaptiveTargetQueueDepth: number | undefined;
+let lastAdaptiveSizing: AdaptiveDiscoverySizing | undefined;
 let lastReport: DiscoveryProducerReport | undefined;
 
 async function numericSetting(key: string, envKey: string, fallback: number, min: number, max: number): Promise<number> {
@@ -420,6 +422,35 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
     // is the starting point; successful resumptions are added, and a failed
     // sweep refreshes it because enqueues commit incrementally before a throw.
     let queueDepth = snapshot.queueDepth;
+    // Adaptive sizing: measured search throughput + downstream backpressure.
+    // Falls back to the configured legacy values on any measurement failure.
+    let adaptiveSizing: AdaptiveDiscoverySizing = {
+      targetQueueDepth: config.targetQueueDepth,
+      batchSize: config.batchSize,
+      backpressured: false,
+      throughputPerHour: 0,
+    };
+    try {
+      const db = await getDb();
+      const [throughputResult, admissionResult, classificationResult] = await Promise.all([
+        db.query(`SELECT count(*)::int AS n FROM jobs WHERE type='SEARCH_YOUTUBE' AND status='COMPLETED' AND completed_at>now()-interval '1 hour'`),
+        db.query(`SELECT count(*)::int AS n FROM jobs WHERE type='VERIFY_CHANNEL_ADMISSION' AND status='PENDING'`),
+        db.query(`SELECT count(*)::int AS n FROM jobs WHERE type='CLASSIFY_DISCOVERED_CHANNEL' AND status='PENDING'`),
+      ]);
+      adaptiveSizing = resolveAdaptiveDiscoverySizing({
+        completionsLastHour: Number(throughputResult.rows[0]?.n || 0),
+        currentQueueDepth: queueDepth,
+        configuredBatchSize: config.batchSize,
+        admissionPending: Number(admissionResult.rows[0]?.n || 0),
+        classificationPending: Number(classificationResult.rows[0]?.n || 0),
+      });
+    } catch (sizingError) {
+      console.warn('[Autonomous Producer] Adaptive sizing measurement failed; using configured legacy sizing:', sizingError);
+    }
+    lastAdaptiveSizing = adaptiveSizing;
+    lastAdaptiveTargetQueueDepth = adaptiveSizing.targetQueueDepth;
+    const effectiveTargetQueueDepth = adaptiveSizing.targetQueueDepth;
+    const effectiveBatchSize = adaptiveSizing.batchSize;
     let continuationSweepFailed = false;
     let queueDepthRefreshFailed = false;
     if (!targetCountry) {
@@ -428,7 +459,7 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
         // Forced recovery must respect the same target queue depth as new
         // queries; otherwise a single sweep can enqueue up to 50 pages into a
         // queue that is already full.
-        const headroom = Math.max(0, config.targetQueueDepth - queueDepth);
+        const headroom = Math.max(0, effectiveTargetQueueDepth - queueDepth);
         const resumed = await resumeOrphanedAutonomousPages({ force: true, maxEnqueued: headroom });
         resumedPages = resumed.enqueued;
         queueDepth += resumedPages;
@@ -449,15 +480,15 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
           // full instead of scheduling fresh queries past the watermark.
           console.warn('[Autonomous Producer] Queue depth refresh failed; skipping fresh-query scheduling this cycle:', refreshError);
           queueDepthRefreshFailed = true;
-          queueDepth = Math.max(snapshot.queueDepth, config.targetQueueDepth);
+          queueDepth = Math.max(snapshot.queueDepth, effectiveTargetQueueDepth);
           resumedPages = 0;
         }
       }
     }
 
     const calculatedCapacity = calculateDiscoveryCapacity({
-      batchSize: config.batchSize,
-      targetQueueDepth: config.targetQueueDepth,
+      batchSize: effectiveBatchSize,
+      targetQueueDepth: effectiveTargetQueueDepth,
       currentQueueDepth: queueDepth,
       dailyBudget: config.dailyQuotaBudget,
       allocationPercent: config.autonomousQuotaPercent,
@@ -984,7 +1015,7 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
       qualityCreatorsCount: 0, performanceScore: 0, newCollection: 'PENDING',
       queuedCount: scheduled.length, queueDepth: queueDepth + scheduled.length,
       remainingAutonomousQuota: Math.max(0, Math.floor(config.dailyQuotaBudget * config.autonomousQuotaPercent / 100) - snapshot.autonomousUnitsUsed - snapshot.autonomousUnitsReserved - scheduled.length * 100),
-      summary: `Scheduled ${scheduled.length} diverse durable search job(s); workers own all YouTube execution.`,
+      summary: `Scheduled ${scheduled.length} diverse durable search job(s); workers own all YouTube execution. Adaptive sizing: throughput=${adaptiveSizing.throughputPerHour}/h targetDepth=${adaptiveSizing.targetQueueDepth} batch=${adaptiveSizing.batchSize} backpressured=${adaptiveSizing.backpressured}.`,
       diagnostics
     };
     log(lastReport.summary);
@@ -1032,8 +1063,13 @@ export function startAutonomousDiscoveryScheduler(): void {
             console.error('[Autonomous Producer] Configuration unavailable; using retry interval:', error);
             return 5;
           });
-        console.log(`[Autonomous Producer] Next wake scheduled in ${intervalMinutes} minute(s).`);
-        void schedule(intervalMinutes * 60_000);
+        const delayMs = resolveAdaptiveIntervalMs({
+          queueDepth: lastReport?.queueDepth ?? 0,
+          targetQueueDepth: lastAdaptiveTargetQueueDepth ?? 60,
+          configuredMinutes: intervalMinutes,
+        });
+        console.log(`[Autonomous Producer] Next wake scheduled in ${delayMs / 60_000} minute(s).`);
+        void schedule(delayMs);
       }
     }, delayMs);
   };
