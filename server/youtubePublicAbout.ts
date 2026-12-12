@@ -25,6 +25,15 @@ export interface PublicYouTubeChannelAbout {
   fetchLog?: string;
   /** True when the source page exceeded the bounded-response cap. */
   truncated?: boolean;
+  /**
+   * External links may be missing because the About surface (the only
+   * carrier of channelExternalLinkViewModel links) was unavailable or a
+   * page was truncated. Callers must not treat zero links as authoritative
+   * empty evidence while this is set.
+   */
+  externalLinksIncomplete?: boolean;
+  /** Both surfaces definitively absent (HTTP 404/410): authoritative empty. */
+  aboutDefinitiveNotFound?: boolean;
 }
 
 let publicAboutCooldownUntilMs = 0;
@@ -241,9 +250,20 @@ export async function fetchPublicYouTubePage(
  * silently losing every channelExternalLinkViewModel link after it.
  */
 function extractYtInitialDataJson(html: string): string | null {
-  const assignment = html.search(/ytInitialData\s*=\s*\{/);
-  if (assignment < 0) return null;
-  const braceStart = html.indexOf('{', assignment);
+  // Require a script assignment context: earlier page text (meta tags,
+  // descriptions) can contain assignment-like substrings that are not the
+  // payload. A candidate counts only when the nearest preceding tag open
+  // is an unclosed <script>.
+  const assignmentPattern = /ytInitialData\s*=\s*\{/g;
+  let braceStart = -1;
+  let match: RegExpExecArray | null;
+  while ((match = assignmentPattern.exec(html)) !== null) {
+    const before = html.slice(Math.max(0, match.index - 300), match.index);
+    if (before.lastIndexOf('<script') > before.lastIndexOf('</script')) {
+      braceStart = match.index + match[0].length - 1;
+      break;
+    }
+  }
   if (braceStart < 0) return null;
   let depth = 0;
   let inString = false;
@@ -443,24 +463,36 @@ export async function fetchLiveYouTubeChannelData(
   if (!youtubeUrl || !youtubeUrl.startsWith('http')) return null;
   try {
     const aboutUrl = youtubeChannelAboutUrl(youtubeUrl);
-    // About-first, sequential: the /about surface carries the external
-    // links; the root page is only a fallback (header CTA / bio) when About
-    // is unavailable or yields neither bio nor links. Fetching both in
-    // parallel doubled timeout exposure under load for no extra evidence
-    // on the overwhelmingly common path. About pages are ~1.8MB, so the
-    // timeout is 20s rather than the generic 10s page budget.
-    const aboutPage = await fetchPublicYouTubePage(aboutUrl, 0, fetchImpl, 20_000);
+    // Sequential About-then-root (never parallel): About carries the
+    // external links, root is an independent evidence surface (header CTA,
+    // root bio) that must not be skipped when About happens to be usable.
+    // Sequencing removes the doubled concurrent timeout exposure under load
+    // while preserving the full merged evidence. About pages are ~1.8MB,
+    // so the timeout is 20s rather than the generic 10s page budget.
+    // Detailed fetches distinguish definitive 404/410 (authoritative empty)
+    // from transient failures (retryable), which the null-returning wrapper
+    // cannot express.
+    const aboutFetch = await fetchPublicYouTubePageDetailed(aboutUrl, 0, fetchImpl, 20_000);
+    const rootFetch = aboutUrl === youtubeUrl
+      ? null
+      : await fetchPublicYouTubePageDetailed(youtubeUrl, 0, fetchImpl, 20_000);
+    const aboutPage = aboutFetch.status === 'AVAILABLE' && aboutFetch.html
+      ? { html: aboutFetch.html, finalUrl: aboutFetch.finalUrl || aboutUrl, truncated: Boolean(aboutFetch.truncated) }
+      : null;
+    const rootPage = rootFetch?.status === 'AVAILABLE' && rootFetch.html
+      ? { html: rootFetch.html, finalUrl: rootFetch.finalUrl || youtubeUrl, truncated: Boolean(rootFetch.truncated) }
+      : null;
+    if (!aboutPage && !rootPage) {
+      const bothNotFound = aboutFetch.status === 'NOT_FOUND'
+        && (rootFetch === null || rootFetch.status === 'NOT_FOUND');
+      return bothNotFound ? { aboutDefinitiveNotFound: true } : null;
+    }
     const aboutParsed = aboutPage
       ? parseYouTubeChannelAboutFromHtml(aboutPage.html, { enableDebug, finalUrl: aboutPage.finalUrl })
       : null;
-    const aboutUsable = Boolean(aboutParsed?.bio?.trim() || aboutParsed?.channelLinks?.length);
-    const rootPage = aboutUsable || aboutUrl === youtubeUrl
-      ? null
-      : await fetchPublicYouTubePage(youtubeUrl, 0, fetchImpl, 20_000);
     const rootParsed = rootPage
       ? parseYouTubeChannelAboutFromHtml(rootPage.html, { enableDebug, finalUrl: rootPage.finalUrl })
       : null;
-    if (!aboutPage && !rootPage) return null;
     const bioSource = aboutParsed?.bio?.trim() ? aboutParsed : rootParsed;
     const bio = bioSource?.bio;
     const subscriberCountText = aboutParsed?.subscriberCountText || rootParsed?.subscriberCountText;
@@ -473,9 +505,11 @@ export async function fetchLiveYouTubeChannelData(
     // a definitive empty About page: return null so callers record
     // ATTEMPTED_FAILED (retryable) instead of ATTEMPTED_EMPTY (terminal).
     if (truncated && !bio?.trim() && channelLinks.length === 0) return null;
+    const externalLinksIncomplete = (!aboutPage || truncated) && channelLinks.length === 0;
     return {
       ...(bio?.trim() ? { bio } : {}),
       ...(channelLinks.length ? { channelLinks } : {}),
+      ...(externalLinksIncomplete ? { externalLinksIncomplete: true } : {}),
       thumbnailUrl: aboutParsed?.thumbnailUrl || rootParsed?.thumbnailUrl,
       ...(subscriberCountText ? { subscriberCountText } : {}),
       // Debug HTML/log must describe the surface that supplied the selected
@@ -509,14 +543,10 @@ export async function fetchPublicAboutEvidence(
     return { status: 'RATE_LIMITED', reason: `COOLDOWN_${cooldownRemaining}MS` };
   }
   const aboutUrl = youtubeChannelAboutUrl(youtubeUrl);
-  // Sequential About-first (see fetchLiveYouTubeChannelData): root is a
-  // fallback only when About is unavailable or yields no usable metadata.
+  // Sequential About-then-root (see fetchLiveYouTubeChannelData): root is an
+  // independent evidence surface and is always fetched, one at a time.
   const aboutPage = await fetchPublicYouTubePageDetailed(aboutUrl, 0, fetchImpl, 20_000);
-  const aboutParsedPreview = aboutPage?.status === 'AVAILABLE' && aboutPage.html
-    ? parseYouTubeChannelAboutFromHtml(aboutPage.html, { finalUrl: aboutPage.finalUrl })
-    : null;
-  const aboutUsable = Boolean(aboutParsedPreview?.bio?.trim() || aboutParsedPreview?.channelLinks?.length || aboutParsedPreview?.subscriberCountText);
-  const rootPage = aboutUsable || aboutUrl === youtubeUrl
+  const rootPage = aboutUrl === youtubeUrl
     ? null
     : await fetchPublicYouTubePageDetailed(youtubeUrl, 0, fetchImpl, 20_000);
   const pageStatuses = [aboutPage?.status, rootPage?.status].filter(Boolean) as string[];
@@ -543,6 +573,7 @@ export async function fetchPublicAboutEvidence(
   const about: PublicYouTubeChannelAbout = {
     ...(bio?.trim() ? { bio } : {}),
     ...(channelLinks.length ? { channelLinks } : {}),
+    ...((failureStatus || truncated) && channelLinks.length === 0 ? { externalLinksIncomplete: true } : {}),
     thumbnailUrl: aboutParsed?.thumbnailUrl || rootParsed?.thumbnailUrl,
     ...(subscriberCountText ? { subscriberCountText } : {}),
     ...(truncated ? { truncated: true } : {}),

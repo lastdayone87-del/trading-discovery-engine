@@ -49,18 +49,49 @@ test('parser extracts scheme-less drawer links even when a string contains the l
   }
 });
 
-test('fetchLiveYouTubeChannelData fetches About first and skips the root page when About is usable', async () => {
+test('fetchLiveYouTubeChannelData fetches About then root sequentially and merges both surfaces', async () => {
   resetPublicAboutPacingForTests();
   const calls: string[] = [];
+  const rootOnlyHtml = (() => {
+    const ytData = {
+      metadata: { channelMetadataRenderer: { description: 'root bio' } },
+      contents: { links: [{ channelExternalLinkViewModel: { title: { content: 'RootOnly' }, link: { content: 'rootonly.example/join' } } }] },
+    };
+    return `<html><body><script>var ytInitialData = ${JSON.stringify(ytData)};</script></body></html>`;
+  })();
   const fetchImpl = (async (input: any) => {
     const url = String(input);
     calls.push(url);
-    return new Response(aboutFixtureHtml(), { status: 200, headers: { 'content-type': 'text/html' } });
+    const body = url.endsWith('/about') ? aboutFixtureHtml() : rootOnlyHtml;
+    return new Response(body, { status: 200, headers: { 'content-type': 'text/html' } });
   }) as typeof fetch;
   const live = await fetchLiveYouTubeChannelData('https://www.youtube.com/channel/UCtest000000000000001', false, fetchImpl);
-  assert.equal(calls.length, 1, `expected only the About fetch, got ${JSON.stringify(calls)}`);
+  assert.equal(calls.length, 2, `expected sequential About then root, got ${JSON.stringify(calls)}`);
   assert.ok(calls[0].endsWith('/about'));
-  assert.ok(live?.channelLinks?.includes('edgeful.com/?via=ray'));
+  assert.ok(!calls[1].endsWith('/about'));
+  assert.ok(live?.channelLinks?.includes('edgeful.com/?via=ray'), 'About links merged');
+  assert.ok(live?.channelLinks?.includes('rootonly.example/join'), 'root-only header link merged');
+});
+
+test('fetchLiveYouTubeChannelData flags incomplete links when About fails but root has a bio', async () => {
+  resetPublicAboutPacingForTests();
+  const fetchImpl = (async (input: any) => {
+    const url = String(input);
+    if (url.endsWith('/about')) return new Response('boom', { status: 500, headers: { 'content-type': 'text/html' } });
+    const ytData = { metadata: { channelMetadataRenderer: { description: 'root bio only' } }, contents: {} };
+    return new Response(`<html><body><script>var ytInitialData = ${JSON.stringify(ytData)};</script></body></html>`, { status: 200, headers: { 'content-type': 'text/html' } });
+  }) as typeof fetch;
+  const live = await fetchLiveYouTubeChannelData('https://www.youtube.com/channel/UCtest000000000000003', false, fetchImpl);
+  assert.equal(live?.bio, 'root bio only');
+  assert.equal(live?.externalLinksIncomplete, true);
+});
+
+test('fetchLiveYouTubeChannelData returns definitive-not-found when both surfaces are 404', async () => {
+  resetPublicAboutPacingForTests();
+  const fetchImpl = (async () => new Response('nope', { status: 404, headers: { 'content-type': 'text/html' } })) as typeof fetch;
+  const live = await fetchLiveYouTubeChannelData('https://www.youtube.com/channel/UCtest000000000000004', false, fetchImpl);
+  assert.equal(live?.aboutDefinitiveNotFound, true);
+  assert.equal(live?.externalLinksIncomplete, undefined);
 });
 
 test('fetchLiveYouTubeChannelData falls back to the root page when About yields nothing', async () => {
@@ -114,6 +145,26 @@ test('authoritatively empty About (fetch ok, zero links) stays a clean negative 
   assert.equal(step2?.status, 'SKIPPED');
   assert.equal(step2?.details, 'No channel links found.');
   assert.equal(result.retryDirective, undefined);
+});
+
+test('incomplete About signal (root bio, About failed) owns a retry when no links were captured', async () => {
+  const result = await runChannelInspection({
+    ...baseInspection,
+    liveChannelDataLoader: async () => ({ bio: 'rootbioonly'.repeat(6), channelLinks: [], externalLinksIncomplete: true }),
+  });
+  assert.ok(result.retryDirective, 'externalLinksIncomplete with zero links must produce a retry directive');
+  const step2 = result.steps.find(step => step.step === 'EXTERNAL_LINKS');
+  assert.match(step2?.details || '', /retry scheduled/);
+});
+
+test('definitive About 404 (removed channel) does not consume community retries', async () => {
+  const result = await runChannelInspection({
+    ...baseInspection,
+    liveChannelDataLoader: async () => ({ aboutDefinitiveNotFound: true }),
+  });
+  assert.equal(result.retryDirective, undefined);
+  assert.ok(!(result.acquisitionOutcomes || []).some(item =>
+    item.surface === 'CHANNEL_EXTERNAL_LINKS' && item.outcome === 'ACQUISITION_FAILED'));
 });
 
 test('truncated About response with zero links is treated as unacquired and owns a retry', async () => {
