@@ -142,7 +142,7 @@ export interface DiscoveryWorkerLanePlan {
 
 export function resolveDiscoveryWorkerLanePlan(env: NodeJS.ProcessEnv = process.env): DiscoveryWorkerLanePlan {
   const lane = (name: string, fallback: number): number => Math.min(20, positiveInt(env[name], fallback));
-  const admission = lane('ADMISSION_WORKER_CONCURRENCY', 4);
+  const admission = lane('ADMISSION_WORKER_CONCURRENCY', 10);
   const classification = lane('CLASSIFICATION_WORKER_CONCURRENCY', 4);
   const process = lane('PROCESS_DISCOVERY_WORKER_CONCURRENCY', 1);
   const enrichment = lane('ENRICHMENT_ONLY_WORKER_CONCURRENCY', 3);
