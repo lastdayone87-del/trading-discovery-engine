@@ -18,6 +18,8 @@ import { enqueueCommunityAcquisitionRetry, enqueueOperationalEnrichmentRecoveryJ
 import { runQuerySaturationSweep } from './querySaturationSweep';
 import { reconcileQueryArmOutcomes } from './queryDiscoveryArms';
 import { supersedeConfirmedReviewDebt } from './reviewStore';
+import { runQwenProjectorSweep } from './qwenLane/projector';
+import { drainSemanticPrefilterOutcomes, requeueSemanticPrefilterOutcomes } from './semanticPrefilter';
 
 /**
  * Non-claim-critical maintenance cadence. Worker pools still tick every second
@@ -57,6 +59,10 @@ export interface OperationalMaintenanceDependencies {
   reconcileQueryArmOutcomes?(): Promise<unknown>;
   /** Retire PENDING review rows whose channel is already TRADING_CONFIRMED. */
   supersedeConfirmedReviewDebt?(): Promise<unknown>;
+  /** Project parked UNCERTAIN channels into the Qwen lane (flag-gated internally). */
+  runQwenProjectorSweep?(): Promise<unknown>;
+  /** Retention prune for prefilter outcomes (30d) and Qwen results (90d). */
+  prunePrefilterAndQwenRetention?(): Promise<unknown>;
 }
 
 export interface OperationalMaintenanceSnapshot {
@@ -104,6 +110,36 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+export async function flushSemanticPrefilterOutcomes(
+  insertOutcomes?: (outcomes: ReturnType<typeof drainSemanticPrefilterOutcomes>) => Promise<void>,
+): Promise<number> {
+  const outcomes = drainSemanticPrefilterOutcomes(500);
+  if (!outcomes.length) return 0;
+  try {
+    if (insertOutcomes) {
+      await insertOutcomes(outcomes);
+    } else {
+      const db = await getDb();
+      const params: unknown[] = [];
+      const values = outcomes.map((outcome, index) => {
+        const base = index * 7;
+        params.push(outcome.provider, outcome.channelId || null, outcome.disposition,
+          JSON.stringify(outcome.reasonCodes), JSON.stringify(outcome.matchedSignals), outcome.mode, outcome.at);
+        return `($${base + 1},$${base + 2},$${base + 3},$${base + 4},$${base + 5},$${base + 6},$${base + 7})`;
+      }).join(',');
+      await db.query(
+        `INSERT INTO semantic_prefilter_outcomes(provider, channel_id, disposition, reason_codes, matched_signals, mode, created_at) VALUES ${values}`,
+        params,
+      );
+
+    }
+    return outcomes.length;
+  } catch (error) {
+    requeueSemanticPrefilterOutcomes(outcomes);
+    throw error;
+  }
+}
+
 export function createOperationalMaintenanceScheduler(
   dependencies: OperationalMaintenanceDependencies,
   options: OperationalMaintenanceSchedulerOptions = {}
@@ -140,6 +176,9 @@ export function createOperationalMaintenanceScheduler(
   let lastQuerySaturationSweepMs: number | null = null;
   let lastQueryArmReconcileMs: number | null = null;
   let lastConfirmedReviewDebtSweepMs: number | null = null;
+  let lastQwenProjectorSweepMs: number | null = null;
+  let lastPrefilterFlushMs: number | null = null;
+  let lastRetentionPruneMs: number | null = null;
   let ticks = 0;
   let failures = 0;
   let lastTickAt: string | null = null;
@@ -234,6 +273,32 @@ export function createOperationalMaintenanceScheduler(
           console.info('[Operational Maintenance] classification resolution recovery', result);
         }
       });
+    }
+    // Prefilter outcome persistence is independent of the Qwen lane gate:
+    // it runs whenever outcomes are buffered (60s throttle, batched insert,
+    // requeue on failure so transient DB errors never silently drop records).
+    if ((lastPrefilterFlushMs === null || nowMs - lastPrefilterFlushMs >= 60_000)) {
+      lastPrefilterFlushMs = nowMs;
+      await isolate('semantic_prefilter_outcomes_flush', () => flushSemanticPrefilterOutcomes());
+    }
+    // Retention runs on its own hourly cadence, independent of prefilter
+    // outcomes being buffered or the Qwen lane being enabled.
+    if (dependencies.prunePrefilterAndQwenRetention
+      && (lastRetentionPruneMs === null || nowMs - lastRetentionPruneMs >= 3_600_000)) {
+      lastRetentionPruneMs = nowMs;
+      await isolate('prefilter_qwen_retention', () => dependencies.prunePrefilterAndQwenRetention!());
+    }
+    if (dependencies.runQwenProjectorSweep
+      && ((String(process.env.QWEN_LANE_ENABLED || '').trim().toLowerCase() === 'true'
+        && String(process.env.QWEN_LOCAL_LANE_DISABLED || '').trim().toLowerCase() !== 'true'
+        && String(process.env.QWEN_LOCAL_LANE_ENABLED || '').trim().toLowerCase() === 'true')
+        || (String(process.env.QWEN_REMOTE_WORKER_ENABLED || '').trim().toLowerCase() === 'true'
+          && String(process.env.QWEN_WORKER_TOKEN || '').trim().length > 0))
+      && (lastQwenProjectorSweepMs === null
+        || nowMs - lastQwenProjectorSweepMs >= 10 * 60_000)) {
+      lastQwenProjectorSweepMs = nowMs;
+      await isolate('qwen_projector_sweep', () => dependencies.runQwenProjectorSweep!());
+
     }
     if (dependencies.sweepQuerySaturation
       && (lastQuerySaturationSweepMs === null
@@ -403,6 +468,16 @@ function createDefaultDependencies(): OperationalMaintenanceDependencies {
     },
     reconcileQueryArmOutcomes: () => reconcileQueryArmOutcomes(50),
     supersedeConfirmedReviewDebt: () => supersedeConfirmedReviewDebt(500),
+    prunePrefilterAndQwenRetention: async () => {
+      const db = await getDb();
+      await db.query(`DELETE FROM semantic_prefilter_outcomes WHERE id IN (SELECT id FROM semantic_prefilter_outcomes WHERE created_at < now()-interval '30 days' LIMIT 1000)`);
+      await db.query(`DELETE FROM qwen_classification_results WHERE id IN (SELECT id FROM qwen_classification_results WHERE created_at < now()-interval '90 days' LIMIT 1000)`);
+    },
+    runQwenProjectorSweep: async () => {
+      const result = await runQwenProjectorSweep({ force: true });
+      if (result.failed > 0) throw new Error(`Qwen projector sweep had ${result.failed} enqueue failure(s); enqueued=${result.enqueued}, skipped=${result.skipped}.`);
+      return result;
+    },
   };
 }
 

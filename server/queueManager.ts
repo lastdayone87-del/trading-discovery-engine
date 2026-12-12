@@ -175,6 +175,8 @@ import {
 import { enqueueAdmissionVerification, getAdmissionMode, hasActiveAdmissionJob, upsertAdmissionCandidate } from './channelAdmission/store';
 import { admissionRediscoveryDisposition, isWaitingAdmissionStatus } from './channelAdmission/types';
 import { ADMISSION_VERIFICATION_JOB_TYPE, processAdmissionVerificationJob } from './channelAdmission/worker';
+import { startQwenLane, stopQwenLane } from './qwenLane/worker';
+export { stopQwenLane };
 import { evaluateQueryAdmissionGuard } from './channelAdmission/queryGuard';
 import { allRoutesCoolingDown, groqFallbackCoolingDown } from './channelAdmission/routeHealth';
 export { allRoutesCoolingDown, groqFallbackCoolingDown, judgeRoutePoolHealthy } from './channelAdmission/routeHealth';
@@ -6698,6 +6700,7 @@ function startWorkerPool(type: 'SEARCH_YOUTUBE' | 'ENRICH_CHANNEL' | 'VERIFY_CHA
   for (let index = 0; index < safeConcurrency; index++) {
     const workerId = `${(workerPrefix || type).toLowerCase()}_${process.pid}_${index}`;
     const tick = async () => {
+      if (discoveryWorkersStopped) return;
       try {
         await processNextSearchJob([type, ...extraClaimableTypes], workerId);
       } catch (error) {
@@ -6855,7 +6858,8 @@ async function startDiscoveryWorkerLanes(): Promise<void> {
     + Math.min(5, positiveWorkers(process.env.COMMUNITY_RETRY_WORKER_CONCURRENCY || process.env.OPERATIONAL_MAINTENANCE_WORKER_CONCURRENCY, 1))
     + 1 // deferred AI adjudication
     + Math.min(4, positiveWorkers(process.env.DEFERRED_ENRICHMENT_BACKFILL_WORKERS, 2))
-    + 4; // corpus pipeline, official recheck, country-boundary recovery, false-negative recovery
+    + 4 // corpus pipeline, official recheck, country-boundary recovery, false-negative recovery
+    + (String(process.env.QWEN_LANE_ENABLED || '').trim().toLowerCase() === 'true' ? 1 : 0); // Qwen lane (shared pool)
   if (plan.total + auxiliaryWorkers > poolMax) {
     console.warn(JSON.stringify({
       event: 'discovery_lane_pool_underprovisioned',
@@ -6876,6 +6880,17 @@ async function startDiscoveryWorkerLanes(): Promise<void> {
   startDedicatedDiscoveryWorkerLanes(plan);
 }
 
+let discoveryWorkersStopped = false;
+
+/** Stop claiming new jobs during HTTP shutdown drain (in-flight jobs finish or recover via stale leases). */
+export function stopDiscoveryWorkers(): void {
+  discoveryWorkersStopped = true;
+}
+
+export function isDiscoveryWorkersStopped(): boolean {
+  return discoveryWorkersStopped;
+}
+
 /**
  * Start the durable queue consumers explicitly, after HTTP readiness. Keeping
  * this idempotent prevents duplicate consumers if startup orchestration is
@@ -6893,4 +6908,7 @@ export function startSearchWorkers(): void {
   // lanes with independent env-sized concurrency. The scale gate no longer
   // throttles discovery-critical work.
   void startDiscoveryWorkerLanes();
+  // Qwen lane: separate idle-only lane, no-op unless QWEN_LANE_ENABLED=true.
+  // It never shares a claim path with discovery or cloud classification.
+  startQwenLane();
 }

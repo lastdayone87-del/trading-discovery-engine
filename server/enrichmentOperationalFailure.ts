@@ -1,4 +1,5 @@
 import type { EvidenceCollectionReport, VerificationDecision } from './evidenceEngine';
+import { SEMANTIC_CLASSIFICATION_SOURCES } from './evidenceEngine/types';
 import { ProviderCallError } from './providerResilience';
 
 const OPERATIONAL_PROVIDER_REASONS = new Set([
@@ -20,7 +21,7 @@ const OPERATIONAL_PROVIDER_REASONS = new Set([
   'GROQ_RATE_LIMITED'
 ]);
 
-const SEMANTIC_PROVIDER_KEYS = new Set(['gemini_semantic', 'groq_semantic', 'gemini_free_semantic']);
+const SEMANTIC_PROVIDER_KEYS = new Set<string>(SEMANTIC_CLASSIFICATION_SOURCES);
 
 /**
  * True when a semantic fallback served this evaluation after an earlier

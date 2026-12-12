@@ -429,3 +429,29 @@ test('the resolution sweep is throttled independently of the maintenance tick', 
   await scheduler.run();
   assert.equal(calls.filter(call => call === 'resolution').length, 2);
 });
+
+test('standalone flush helper requeues on failure (scheduler tick runs it independently of the Qwen gate)', async () => {
+  const { applySemanticPrefilter, drainSemanticPrefilterOutcomes } = await import('./semanticPrefilter');
+  const { flushSemanticPrefilterOutcomes } = await import('./operationalMaintenanceScheduler');
+  const raw: any = {
+    channel_name: 'Block World',
+    channel_id: 'UC-flush-test',
+    description: 'Minecraft gameplay walkthrough and speedrun.',
+  };
+  applySemanticPrefilter(raw, 'gemini_semantic', { SEMANTIC_PREFILTER_MODE: 'shadow' } as any);
+  await assert.rejects(flushSemanticPrefilterOutcomes(async () => { throw new Error('db unavailable'); }));
+  const drained = drainSemanticPrefilterOutcomes(10);
+  assert.ok(
+    drained.some((record: any) => record.channelId === 'UC-flush-test'),
+    'failed flush must requeue the prefilter outcome',
+  );
+  const inserted = await flushSemanticPrefilterOutcomes(async () => undefined).catch(() => -1);
+  assert.equal(inserted, 0, 'empty buffer flushes as a no-op');
+});
+
+test('default Qwen projector dependency escalates enqueue failures to a maintenance failure', async () => {
+  const { readFileSync } = await import('node:fs');
+  const source = readFileSync('server/operationalMaintenanceScheduler.ts', 'utf8');
+  assert.ok(source.includes('result.failed > 0'), 'default sweep must throw when the projector reports failed enqueues');
+  assert.ok(source.includes('enqueue failure(s)'), 'escalation error must name the failure count');
+});

@@ -1,4 +1,5 @@
-import type { SemanticModelClient, SemanticObservabilityContext } from './providers/GeminiSemanticProvider';
+import type { SemanticModelClient, SemanticObservabilityContext, SemanticAttemptBudget } from './providers/GeminiSemanticProvider';
+import { semanticAttemptBudgetError } from './providers/GeminiSemanticProvider';
 import { isSemanticResultShape } from './semanticResultShape';
 
 /**
@@ -398,7 +399,20 @@ export class SemanticBatchScheduler {
       for (const [request, listener] of abortListeners) request.signal?.removeEventListener('abort', listener);
     };
 
-    const pending = chunk.filter(request => active.has(request));
+    const activePending = chunk.filter(request => active.has(request));
+    // Members whose global budget is already exhausted never join the batch:
+    // the synthetic reserve must not recreate a token for them.
+    const pending: PendingRequest[] = [];
+    for (const request of activePending) {
+      const budget = request.observability?.attemptBudget;
+      if (budget && budget.remaining <= 0) {
+        active.delete(request);
+        request.removeAbortListener();
+        request.reject(semanticAttemptBudgetError('global'));
+      } else {
+        pending.push(request);
+      }
+    }
     if (pending.length === 0) {
       cleanup();
       return;
@@ -414,14 +428,71 @@ export class SemanticBatchScheduler {
       return;
     }
 
+    // Global attempt budget propagation: one synthetic budget bounded by the
+    // tightest member budget governs downstream route retries for the batch;
+    // the consumed delta is then applied to every member evaluation.
+    const memberBudgets = pending.map(request => request.observability?.attemptBudget).filter((b): b is SemanticAttemptBudget => Boolean(b));
+    const syntheticProviderAttempts: Record<string, number> = {};
+    for (const budget of memberBudgets) {
+      for (const [providerId, used] of Object.entries(budget.providerAttempts || {})) {
+        syntheticProviderAttempts[providerId] = Math.max(syntheticProviderAttempts[providerId] || 0, used);
+      }
+    }
+    // Reserve one attempt against every member budget at dispatch: a member
+    // that times out mid-batch and falls through to the next provider must
+    // already see the batched attempt debited, not a stale pre-batch budget.
+    const preReserveRemaining = memberBudgets.map(budget => budget.remaining);
+    for (const budget of memberBudgets) budget.remaining = Math.max(0, budget.remaining - 1);
+    const syntheticBudget: SemanticAttemptBudget | undefined = memberBudgets.length
+      ? { remaining: Math.min(...memberBudgets.map(b => b.remaining)) + 1, limit: Math.max(...memberBudgets.map(b => b.limit)), providerAttempts: { ...syntheticProviderAttempts } }
+      : undefined;
+    const syntheticBefore = syntheticBudget?.remaining;
+    let budgetDeltaApplied = false;
+    const applyBatchBudgetDelta = () => {
+      if (budgetDeltaApplied || !syntheticBudget || syntheticBefore === undefined) return;
+      budgetDeltaApplied = true;
+      // First attempt was reserved at dispatch; charge only attempts beyond it.
+      const used = Math.max(0, syntheticBefore - syntheticBudget.remaining);
+      if (used === 0) {
+        // No upstream attempt actually consumed the reserve (e.g. the batched
+        // client deferred locally and refunded the synthetic budget): restore
+        // every member's pre-reserve balance so fallbacks are not starved.
+        memberBudgets.forEach((budget, index) => {
+          budget.remaining = preReserveRemaining[index];
+        });
+        return;
+      }
+      const extra = Math.max(0, used - 1);
+      if (extra > 0) {
+        for (const budget of memberBudgets) budget.remaining = Math.max(0, budget.remaining - extra);
+      }
+      for (const budget of memberBudgets) {
+        budget.providerAttempts = budget.providerAttempts || {};
+        for (const [providerId, nowUsed] of Object.entries(syntheticBudget.providerAttempts || {})) {
+          const before = syntheticProviderAttempts[providerId] || 0;
+          const delta = Math.max(0, nowUsed - before);
+          if (delta > 0) budget.providerAttempts[providerId] = (budget.providerAttempts[providerId] || 0) + delta;
+        }
+      }
+    };
+    const batchObservability = (() => {
+      const common = commonObservability(pending, pending.length);
+      const channelIds = [...new Set(pending.map(request => request.observability?.channelId || request.observability?.requestMetadata?.channelId).filter((v): v is string => Boolean(v)))];
+      return {
+        ...(common || { requestMetadata: {} }),
+        ...(channelIds.length === 1 ? { channelId: channelIds[0] } : {}),
+        ...(syntheticBudget ? { attemptBudget: syntheticBudget } : {}),
+      } as SemanticObservabilityContext;
+    })();
     try {
       const response = await pending[0].client.classify(
         buildSemanticBatchPrompt(pending.map(request => request.prompt)),
         pending[0].model,
-        commonObservability(pending, pending.length),
+        batchObservability,
         controller.signal,
         { batchSize: pending.length },
       );
+      applyBatchBudgetDelta();
       if (!isSemanticBatchContainerUsable(response)) {
         // A malformed container is a whole-batch failure. Per-item fallback
         // here would turn one call into N+1 and consume quota precisely when
@@ -451,6 +522,7 @@ export class SemanticBatchScheduler {
         if (active.has(request)) request.reject(error);
       }
     } finally {
+      applyBatchBudgetDelta();
       cleanup();
     }
   }

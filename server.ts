@@ -61,10 +61,13 @@ import {
   processNextSearchJob,
   executeFullManualSearch,
   startSearchWorkers,
+  stopQwenLane,
+  stopDiscoveryWorkers,
   auditExistingChannelsWithExclusionEngine,
   enqueueRelationshipCanaryRun
 } from './server/queueManager';
 import { sanitizeSearchQuery } from './server/youtube';
+import { createQwenWorkerRouter } from './server/qwenLane/workerApi';
 import { ensureYouTubeSuspensionHydration } from './server/youtubeKeyHealth';
 import {
   runAutonomousDiscoveryCycle,
@@ -131,6 +134,7 @@ async function startServer() {
   const versionInfo = resolveBuildInfo();
 
   app.use(express.json());
+  app.use('/api/qwen-worker', createQwenWorkerRouter());
   app.use('/api', operatorAuthorization(appendOperatorAuditEvent));
 
   app.get('/api/discovery-nominations',async(req,res)=>{try{res.json(await listNominations({limit:Number(req.query.limit||100),offset:Number(req.query.offset||0),channelId:req.query.channel_id as string|undefined,sourceType:req.query.source_type as string|undefined,country:req.query.country as string|undefined,cutoff:req.query.cutoff as string|undefined}));}catch(err:any){sendOperationError(res,err);}});
@@ -919,8 +923,25 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Trading Community Discovery Engine running on http://0.0.0.0:${PORT}`);
+    // Graceful shutdown: stop accepting connections and drain in-flight
+    // requests before exit (10s force). Queue jobs remain durable in Postgres;
+    // PROCESSING leases recover via the existing stale-job path.
+    let shuttingDown = false;
+    const shutdown = (signal: string) => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      console.log(`[Shutdown] ${signal} received; draining HTTP server.`);
+      stopQwenLane();
+      stopDiscoveryWorkers();
+      stopAutonomousDiscoveryScheduler();
+      const force = setTimeout(() => process.exit(0), 10_000);
+      force.unref?.();
+      httpServer.close(() => { clearTimeout(force); process.exit(0); });
+    };
+    process.once('SIGTERM', () => shutdown('SIGTERM'));
+    process.once('SIGINT', () => shutdown('SIGINT'));
     // Queue consumption is core execution, not a diagnostic-readiness task.
     // Start consumers immediately: their first database call already joins the
     // single getDb() initialization promise. Previously these launches lived

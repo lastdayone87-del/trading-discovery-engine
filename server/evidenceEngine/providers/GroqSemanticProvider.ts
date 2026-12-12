@@ -21,6 +21,15 @@ import {
   hasCreatorLevelSemanticContext,
   parseSemanticResult,
   semanticObservabilityFields,
+  semanticRouteAttemptBudget,
+  semanticAttemptBudgetError,
+  semanticEvaluationBudgetFromInput,
+  isLocalProviderDeferral,
+  isSemanticAttemptBudgetError,
+  providerAttemptsUsed,
+  recordProviderAttempt,
+  refundProviderAttempt,
+  type SemanticAttemptBudget,
   SEMANTIC_FEATURE_VERSION,
   SEMANTIC_PROMPT_VERSION,
   type SemanticModelClient,
@@ -323,6 +332,12 @@ export interface GroqRouteFailoverOptions {
    * configured organization in one request.
    */
   maxUnauthorizedFailures?: number;
+  /** Max route calls in this failover; defaults to the gateway attempt budget. */
+  maxAttempts?: number;
+  /** Shared global per-evaluation budget across providers; decremented per call. */
+  budget?: SemanticAttemptBudget;
+  /** True on the classification path: applies the per-provider cap even without a budget object. */
+  classification?: boolean;
 }
 
 const DEFAULT_GROQ_MAX_CONTENT_FAILURES = 2;
@@ -368,7 +383,18 @@ export async function runGroqRouteFailover<T>(
       providerReasons: ['PROVIDER_ROUTE_UNAUTHORIZED'],
     });
   }
+  // Opt-in cap: classification (budget attached or classification:true) is
+  // capped; other callers (vocabulary extraction) keep their existing
+  // route/deadline policy uncapped here.
+  const maxAttempts = opts?.maxAttempts ?? ((opts?.budget || opts?.classification) ? semanticRouteAttemptBudget() : Number.POSITIVE_INFINITY);
+  let attemptsMade = 0;
   for (const route of ordered) {
+    if (tried.has(route)) continue;
+    if (attemptsMade >= maxAttempts || providerAttemptsUsed(opts?.budget, 'groq') >= maxAttempts) {
+      const globalExhausted = !!(opts?.budget && opts.budget.remaining <= 0);
+      throw semanticAttemptBudgetError(globalExhausted ? 'global' : 'provider', lastError);
+    }
+    if (opts?.budget && opts.budget.remaining <= 0) throw semanticAttemptBudgetError('global', lastError);
     if (opts?.signal?.aborted) {
       if (abortedByDeadline(opts.signal)) {
         throw new ProviderCallError('Groq route failover deadline exhausted.', 'TIMEOUT', true, { cause: opts.signal.reason });
@@ -389,14 +415,26 @@ export async function runGroqRouteFailover<T>(
     if (opts?.deadlineAtMs !== undefined && (opts?.nowMs ?? Date.now)() >= opts.deadlineAtMs) {
       throw lastError || new ProviderCallError('Groq route pool aggregate deadline exhausted.', 'TIMEOUT', true);
     }
+    // Count only attempts that actually reach the upstream call below.
+    attemptsMade += 1;
+    recordProviderAttempt(opts?.budget, 'groq');
+    if (opts?.budget) opts.budget.remaining -= 1;
     try {
       return await call(route);
     } catch (error) {
       if ((error as { groqRouteCachedUnauthorized?: unknown } | null)?.groqRouteCachedUnauthorized === true) {
         // A queued call found the credential rejected while it waited for the
         // org pacing slot. Skip it without renewing the cache or counting a
-        // second failure.
+        // second failure. No upstream call happened: refund the attempt slot.
+        attemptsMade -= 1;
+        refundProviderAttempt(opts?.budget, 'groq');
+        if (opts?.budget) opts.budget.remaining += 1;
         continue;
+      }
+      if (isLocalProviderDeferral(error)) {
+        attemptsMade -= 1;
+        refundProviderAttempt(opts?.budget, 'groq');
+        if (opts?.budget) opts.budget.remaining += 1;
       }
       lastError = error;
       // Caller cancellation is terminal: keep retries for provider timeouts,
@@ -1429,6 +1467,8 @@ export function defaultClient(
     }, {
       isOrgCooling: orgId => groqOrgCooldownRemainingMs(orgId) > 0,
       signal,
+      budget: observability?.attemptBudget,
+      classification: true,
       maxContentFailures: Math.max(1, Math.floor(Number(process.env.GROQ_JSON_VALIDATION_MAX_ROUTES || '2')) || 2),
     }).catch(async (error: unknown) => {
       // Every configured key rejected is a pool-wide credential outage, not a
@@ -1461,8 +1501,12 @@ export function defaultClient(
       // Only a capacity-class final error may inherit an earlier route's
       // reset. A transient 5xx must follow the normal retry path, not park
       // behind an unrelated credential block.
+      const budgetReasons = error instanceof ProviderCallError ? (error.providerReasons || []) : [];
       const capacityClassError = error instanceof ProviderCallError
-        && (error.errorClass === 'RATE_LIMIT' || error.errorClass === 'CREDENTIALS_EXHAUSTED');
+        && (error.errorClass === 'RATE_LIMIT' || error.errorClass === 'CREDENTIALS_EXHAUSTED'
+          || (isSemanticAttemptBudgetError(error) && routeFailureResets.length > 0
+            && ((error as any).providerCapacityExhausted === true
+              || budgetReasons.some(reason => /RATE_LIMIT|CAPACITY|QUOTA/.test(String(reason))))));
       if (capacityClassError && routeFailureResets.length && error && typeof error === 'object') {
         Object.assign(error, {
           retryAt: Math.min(...routeFailureResets),
@@ -1605,6 +1649,8 @@ export class GroqSemanticProvider implements EvidenceProvider {
     const observability = {
       jobId: input.job_id,
       runId: input.run_id,
+      channelId: input.channel_id,
+      attemptBudget: semanticEvaluationBudgetFromInput(input),
       requestMetadata: {
         channelId: input.channel_id,
         evidenceChecksum: cacheIdentityKeys.inputChecksum,

@@ -22,9 +22,18 @@
     "CRAWLEE_MEMORY_MBYTES": "3072"
   },
   "secretGroups": [
-    { "kind": "youtube", "minimum": 58 },
-    { "kind": "gemini", "minimum": 5 },
-    { "kind": "groq", "minimum": 7 }
+    {
+      "kind": "youtube",
+      "minimum": 58
+    },
+    {
+      "kind": "gemini",
+      "minimum": 5
+    },
+    {
+      "kind": "groq",
+      "minimum": 7
+    }
   ],
   "requiredSecrets": [
     "DATABASE_URL",

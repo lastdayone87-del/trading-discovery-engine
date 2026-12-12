@@ -22,6 +22,14 @@ import {
   hasCreatorLevelSemanticContext,
   parseSemanticResult,
   semanticObservabilityFields,
+  semanticRouteAttemptBudget,
+  semanticAttemptBudgetError,
+  semanticEvaluationBudgetFromInput,
+  isLocalProviderDeferral,
+  providerAttemptsUsed,
+  recordProviderAttempt,
+  refundProviderAttempt,
+  type SemanticAttemptBudget,
   SEMANTIC_FEATURE_VERSION,
   SEMANTIC_PROMPT_VERSION,
   type SemanticModelClient,
@@ -151,6 +159,10 @@ export function geminiFreeFailureMetadata(typed: ProviderCallError, deferred: bo
 export interface GeminiFreeRouteFailoverOptions {
   /** Caller cancellation: no route may start after this signal aborts. */
   signal?: AbortSignal;
+  /** Max route calls in this failover; defaults to the gateway attempt budget. */
+  maxAttempts?: number;
+  /** Shared global per-evaluation budget across providers; decremented per call. */
+  budget?: SemanticAttemptBudget;
 }
 
 function geminiFreeFailoverCancelled(signal?: AbortSignal): ProviderCallError {
@@ -160,13 +172,30 @@ function geminiFreeFailoverCancelled(signal?: AbortSignal): ProviderCallError {
 export async function runGeminiFreeRouteFailover<T>(routes: GeminiFreeRoute[], call: (route: GeminiFreeRoute) => Promise<T>, opts?: GeminiFreeRouteFailoverOptions): Promise<T> {
   let lastError: unknown;
   let unauthorizedFailures = 0;
+  const maxAttempts = opts?.maxAttempts ?? semanticRouteAttemptBudget();
+  let attemptsMade = 0;
   for (const route of routes) {
+    if (attemptsMade >= maxAttempts || providerAttemptsUsed(opts?.budget, 'gemini_free') >= maxAttempts) {
+      const globalExhausted = !!(opts?.budget && opts.budget.remaining <= 0);
+      const budgetError = semanticAttemptBudgetError(globalExhausted ? 'global' : 'provider', lastError);
+      // Capped partial pool: park briefly for retry scheduling, but do NOT arm
+      // the 24h in-process credential block — untried keys may still be valid.
+      // The 24h block is reserved for all-routes-tested exhaustion below.
+      if (attemptsMade > 0 && unauthorizedFailures >= attemptsMade) {
+        Object.assign(budgetError, { providerCapacityExhausted: true, retryAt: Date.now() + 90_000 });
+      }
+      throw budgetError;
+    }
+    if (opts?.budget && opts.budget.remaining <= 0) throw semanticAttemptBudgetError('global', lastError);
     if (opts?.signal?.aborted) {
       if (abortedByDeadline(opts.signal)) {
         throw new ProviderCallError('Free Gemini route failover deadline exhausted.', 'TIMEOUT', true, { cause: opts.signal.reason });
       }
       throw geminiFreeFailoverCancelled(opts.signal);
     }
+    attemptsMade += 1;
+    recordProviderAttempt(opts?.budget, 'gemini_free');
+    if (opts?.budget) opts.budget.remaining -= 1;
     try {
       const result = await call(route);
       // A successful call proves the credentials work again; clear the
@@ -175,6 +204,11 @@ export async function runGeminiFreeRouteFailover<T>(routes: GeminiFreeRoute[], c
       return result;
     } catch (error) {
       lastError = error;
+      if (isLocalProviderDeferral(error)) {
+        attemptsMade -= 1;
+        refundProviderAttempt(opts?.budget, 'gemini_free');
+        if (opts?.budget) opts.budget.remaining += 1;
+      }
       // The caller already abandoned this evaluation; do not advance to
       // another key (or emit further timeout telemetry) for it.
       if (opts?.signal?.aborted) throw error;
@@ -194,7 +228,7 @@ export async function runGeminiFreeRouteFailover<T>(routes: GeminiFreeRoute[], c
   // Every configured free key rejected its credential. Block the fallback in
   // this process and mark the error so the job parks instead of consuming a
   // retry attempt.
-  if (unauthorizedFailures >= routes.length) {
+  if (unauthorizedFailures >= routes.length && routes.length > 0) {
     const credentialBlockUntil = Date.now() + 24 * 60 * 60_000;
     geminiFreeCredentialExhaustedUntilMs = Math.max(geminiFreeCredentialExhaustedUntilMs, credentialBlockUntil);
     if (lastError && typeof lastError === 'object') {
@@ -395,7 +429,7 @@ export function defaultClient(
           if (timer) clearTimeout(timer);
           signal?.removeEventListener('abort', abortFromCaller);
         }
-      }, { signal });
+      }, { signal, budget: observability?.attemptBudget });
       return response;
     },
   };
@@ -453,6 +487,8 @@ export class GeminiFreeSemanticProvider implements EvidenceProvider {
     const observability = {
       jobId: input.job_id,
       runId: input.run_id,
+      channelId: input.channel_id,
+      attemptBudget: semanticEvaluationBudgetFromInput(input),
       requestMetadata: {
         channelId: input.channel_id,
         evidenceChecksum: cacheIdentityKeys.inputChecksum,

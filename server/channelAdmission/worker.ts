@@ -77,6 +77,8 @@ export async function processAdmissionVerificationJob(job: DurableJob, overrides
   const result = await verifyAdmissionCandidate(input, {
     row,
     existingChannel,
+    jobId: job.id,
+    runId: input.queryRunId,
     archiveRejectedExistingChannel: legacyRevalidation,
     evidenceOverride: overrides.evidenceOverride,
   });

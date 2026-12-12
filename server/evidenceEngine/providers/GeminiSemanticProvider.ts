@@ -34,12 +34,16 @@ export interface SemanticObservabilityContext {
   /** Provider-ledger attribution; never part of the prompt. */
   jobId?: string;
   runId?: string;
+  /** Channel being classified; recorded as requestMetadata.channelId. */
+  channelId?: string;
+  /** Shared global per-evaluation attempt budget (see below); not serialized. */
+  attemptBudget?: SemanticAttemptBudget;
   /** Extra bounded, non-secret ledger labels (for example semanticBatchSize). */
   requestMetadata?: Record<string, string>;
 }
 
 /** Shared attribution fields for every semantic provider ledger event. Keeping
- * this in one place means a writer cannot silently drop jobId/runId. */
+ * this in one place means a writer cannot silently drop jobId/runId/channelId. */
 export function semanticObservabilityFields(
   observability?: SemanticObservabilityContext,
 ): { jobId?: string; runId?: string; requestMetadata?: Record<string, string> } {
@@ -47,7 +51,139 @@ export function semanticObservabilityFields(
   if (observability?.jobId) fields.jobId = observability.jobId;
   if (observability?.runId) fields.runId = observability.runId;
   if (observability?.requestMetadata) fields.requestMetadata = { ...observability.requestMetadata };
+  if (observability?.channelId && !fields.requestMetadata?.channelId) {
+    fields.requestMetadata = { ...(fields.requestMetadata || {}), channelId: observability.channelId };
+  }
   return fields;
+}
+
+/**
+ * Per-evaluation provider attempt budget (gateway, Step 1 of the target
+ * architecture). Without a cap, route failover inside one provider tries every
+ * configured org/key sequentially, and the chain then tries the next provider —
+ * the measured 19,721 attempts / 2,250 successes amplification. `0` disables
+ * the cap (rollback); default 3 per provider.
+ */
+export const SEMANTIC_ATTEMPT_BUDGET_REASON = 'SEMANTIC_ATTEMPT_BUDGET_EXHAUSTED';
+export const SEMANTIC_PROVIDER_BUDGET_REASON = 'SEMANTIC_PROVIDER_ATTEMPT_BUDGET_EXHAUSTED';
+
+/** Mutable counter shared across every provider in one chain evaluation. */
+export interface SemanticAttemptBudget {
+  remaining: number;
+  limit: number;
+  /** Per-provider attempts already spent in this evaluation (keyed by provider id). */
+  providerAttempts?: Record<string, number>;
+}
+
+const EVALUATION_BUDGET_SYMBOL = Symbol.for('trading-discovery-engine.semantic-evaluation-budget');
+
+export function attachSemanticEvaluationBudget(input: object, budget: SemanticAttemptBudget): void {
+  try {
+    Object.defineProperty(input, EVALUATION_BUDGET_SYMBOL, {
+      value: budget, enumerable: false, configurable: true, writable: true,
+    });
+  } catch {
+    (input as Record<symbol, unknown>)[EVALUATION_BUDGET_SYMBOL] = budget;
+  }
+}
+
+export function semanticEvaluationBudgetFromInput(input: object): SemanticAttemptBudget | undefined {
+  return (input as Record<symbol, SemanticAttemptBudget | undefined>)[EVALUATION_BUDGET_SYMBOL];
+}
+
+/** Global cap across the whole chain (all providers/routes). Default 3, max 4; 0 disables. */
+export function semanticGlobalAttemptBudget(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = String(env.SEMANTIC_MAX_ATTEMPTS_PER_EVALUATION || '').trim();
+  if (raw === '0') return Number.POSITIVE_INFINITY;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) return 3;
+  // Hard ceiling: a single evaluation may never burn more than 4 attempts.
+  return Math.min(4, Math.max(1, Math.floor(parsed)));
+}
+
+export function semanticRouteAttemptBudget(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = String(env.SEMANTIC_MAX_ROUTE_ATTEMPTS_PER_PROVIDER || '').trim();
+  if (raw === '0') return Number.POSITIVE_INFINITY;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) return 3;
+  return Math.min(12, Math.max(1, Math.floor(parsed)));
+}
+
+export function semanticAttemptBudgetError(scope: 'global' | 'provider' = 'global', cause?: unknown): ProviderCallError {
+  const causeRecord = (cause || {}) as Record<string, unknown>;
+  const causeReasons = Array.isArray(causeRecord.providerReasons) ? causeRecord.providerReasons.map(String) : [];
+  const reasons = [...new Set([
+    scope === 'global' ? SEMANTIC_ATTEMPT_BUDGET_REASON : SEMANTIC_PROVIDER_BUDGET_REASON,
+    ...causeReasons,
+  ])];
+  const error = new ProviderCallError(
+    scope === 'global'
+      ? 'Semantic evaluation attempt budget exhausted.'
+      : 'Semantic provider attempt budget exhausted.',
+    'TRANSIENT',
+    true,
+    { providerReasons: reasons },
+  );
+  // Preserve actionable capacity metadata from the failure that consumed the
+  // budget (org, retry time, capacity-park marking) so job retry scheduling
+  // still waits for provider recovery instead of taking a generic retry path.
+  for (const field of ['geminiOrg', 'groqOrg', 'geminiRoute', 'groqRoute'] as const) {
+    if (causeRecord[field] !== undefined) (error as unknown as Record<string, unknown>)[field] = causeRecord[field];
+  }
+  if (causeRecord.providerCapacityExhausted === true) (error as unknown as Record<string, unknown>).providerCapacityExhausted = true;
+  const retryAt = Number(causeRecord.retryAt);
+  if (Number.isFinite(retryAt) && retryAt > 0) (error as unknown as Record<string, unknown>).retryAt = retryAt;
+  const retryAfterMs = Number(causeRecord.retryAfterMs);
+  if (Number.isFinite(retryAfterMs) && retryAfterMs > 0) (error as unknown as Record<string, unknown>).retryAfterMs = retryAfterMs;
+  return error;
+}
+
+/** Per-provider attempts already spent in this evaluation (shared across passes). */
+export function providerAttemptsUsed(budget: SemanticAttemptBudget | undefined, providerId: string): number {
+  return budget?.providerAttempts?.[providerId] || 0;
+}
+
+export function recordProviderAttempt(budget: SemanticAttemptBudget | undefined, providerId: string): void {
+  if (!budget) return;
+  budget.providerAttempts = budget.providerAttempts || {};
+  budget.providerAttempts[providerId] = (budget.providerAttempts[providerId] || 0) + 1;
+}
+
+export function refundProviderAttempt(budget: SemanticAttemptBudget | undefined, providerId: string): void {
+  if (!budget?.providerAttempts) return;
+  budget.providerAttempts[providerId] = Math.max(0, (budget.providerAttempts[providerId] || 0) - 1);
+}
+
+export function isSemanticAttemptBudgetError(error: unknown): boolean {
+  const reasons = (error as { providerReasons?: unknown })?.providerReasons;
+  if (Array.isArray(reasons)) {
+    const list = reasons.map(String);
+    if (list.includes(SEMANTIC_ATTEMPT_BUDGET_REASON) || list.includes(SEMANTIC_PROVIDER_BUDGET_REASON)) return true;
+  }
+  return /attempt budget exhausted/i.test(String((error as { message?: unknown })?.message || error || ''));
+}
+
+/** True only when the GLOBAL budget is exhausted — the chain must stop. */
+const LOCAL_DEFERRAL_REASONS = new Set([
+  'SEMANTIC_DEFERRED_RATE_PRESSURE',
+  'GEMINI_CAPACITY_DEFERRED',
+  'GEMINI_ORG_TOKEN_BUCKET_EMPTY',
+  'GEMINI_OPERATION_DEFERRED_RATE_PRESSURE',
+  'GROQ_PROMPT_BUDGET_EXCEEDED',
+]);
+
+/** Errors raised before any upstream HTTP call (local cooldown/capacity deferral). */
+export function isLocalProviderDeferral(error: unknown): boolean {
+  const record = error as Record<string, unknown> | null;
+  if (record && (record.groqCooldownDeferred === true || record.geminiFreeCooldownDeferred === true || record.groqRouteCachedUnauthorized === true)) return true;
+  const reasons = (error as { providerReasons?: unknown })?.providerReasons;
+  return Array.isArray(reasons) && reasons.map(String).some(reason => LOCAL_DEFERRAL_REASONS.has(reason));
+}
+
+export function isSemanticGlobalAttemptBudgetError(error: unknown): boolean {
+  const reasons = (error as { providerReasons?: unknown })?.providerReasons;
+  if (Array.isArray(reasons) && reasons.map(String).includes(SEMANTIC_ATTEMPT_BUDGET_REASON)) return true;
+  return /evaluation attempt budget exhausted/i.test(String((error as { message?: unknown })?.message || error || ''));
 }
 
 /** Stable per-call key for spreading routes without changing retry identity. */
@@ -184,6 +320,10 @@ export interface GeminiRouteFailoverOptions {
    * failover starts at the configured order (legacy behavior).
    */
   rotationKey?: string;
+  /** Max route calls in this failover; defaults to the gateway attempt budget. */
+  maxAttempts?: number;
+  /** Shared global per-evaluation budget across providers; decremented per call. */
+  budget?: SemanticAttemptBudget;
 }
 
 /** Deterministic spread across independent accounts for concurrent jobs. */
@@ -234,7 +374,24 @@ export async function runGeminiRouteFailover<T>(
         ...[...orgs.slice(start), ...orgs.slice(0, start)].flatMap(org => healthyByOrg.get(org) || []),
         ...cooling,
       ];
+  const maxAttempts = opts?.maxAttempts ?? semanticRouteAttemptBudget();
+  let attemptsMade = 0;
   for (const route of ordered) {
+    if (tried.has(route)) continue;
+    // Provider scope first: with equal defaults both caps trip together, and
+    // the provider error is the one that can arm the brief credential park.
+    if (attemptsMade >= maxAttempts || providerAttemptsUsed(opts?.budget, 'gemini') >= maxAttempts) {
+      const globalExhausted = !!(opts?.budget && opts.budget.remaining <= 0);
+      const budgetError = semanticAttemptBudgetError(globalExhausted ? 'global' : 'provider', lastError);
+      // Every tried route was credential-rejected: park briefly for retry
+      // scheduling. allRoutesUnauthorized (pool block) is only armed by the
+      // classify-level handler when every configured route was tested.
+      if (attemptsMade > 0 && unauthorizedFailures >= attemptsMade) {
+        Object.assign(budgetError, { providerCapacityExhausted: true, retryAt: Date.now() + 90_000 });
+      }
+      throw budgetError;
+    }
+    if (opts?.budget && opts.budget.remaining <= 0) throw semanticAttemptBudgetError('global', lastError);
     if (opts?.signal?.aborted) {
       if (abortedByDeadline(opts.signal)) {
         throw new ProviderCallError('Gemini route failover deadline exhausted.', 'TIMEOUT', true, { cause: opts.signal.reason });
@@ -246,10 +403,19 @@ export async function runGeminiRouteFailover<T>(
     // same-account sibling of an exhausted account is never retried.
     if (tried.has(route)) continue;
     tried.add(route);
+    attemptsMade += 1;
+    recordProviderAttempt(opts?.budget, 'gemini');
+    if (opts?.budget) opts.budget.remaining -= 1;
     try {
       return await call(route);
     } catch (error) {
       lastError = error;
+      // Local deferrals never reached upstream: refund the attempt slot.
+      if (isLocalProviderDeferral(error)) {
+        attemptsMade -= 1;
+        refundProviderAttempt(opts?.budget, 'gemini');
+        if (opts?.budget) opts.budget.remaining += 1;
+      }
       // The caller already abandoned this evaluation: retrying another route
       // would spend quota for a result nobody will read.
       if (opts?.signal?.aborted) throw error;
@@ -364,6 +530,7 @@ export function defaultClient(): SemanticModelClient | undefined {
       isOrgCooling: orgId => coolingOrgs.has(orgId),
       signal,
       rotationKey: geminiRotationKey(observability),
+      budget: observability?.attemptBudget,
     }).catch(async (error: unknown) => {
       // Single-key rejection is route-scoped and handled by failover. When
       // every configured key is rejected, block each configured account so
@@ -506,6 +673,8 @@ export class GeminiSemanticProvider implements EvidenceProvider {
     const observability = {
       jobId: input.job_id,
       runId: input.run_id,
+      channelId: input.channel_id,
+      attemptBudget: semanticEvaluationBudgetFromInput(input),
       requestMetadata: {
         channelId: input.channel_id,
         evidenceChecksum: cacheIdentityKeys.inputChecksum,

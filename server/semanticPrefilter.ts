@@ -21,7 +21,7 @@ import { creatorOwnedEvidenceCorpus } from './evidenceEngine/canonicalEvidencePl
  * at full length; the 4,000-character projection limit only applies to the
  * unrelated-domain heuristic, never to the veto.
  */
-export const SEMANTIC_PREFILTER_POLICY_VERSION = 'semantic-prefilter-v2';
+export const SEMANTIC_PREFILTER_POLICY_VERSION = 'semantic-prefilter-v3';
 
 export type SemanticPrefilterDisposition = 'CLASSIFY' | 'WITHHOLD_SEMANTIC';
 export type SemanticPrefilterMode = 'off' | 'shadow' | 'enforce';
@@ -64,7 +64,7 @@ export interface SemanticPrefilterDecision {
  * would silently miss them.
  */
 const FINANCE_SIGNALS: Array<[string, RegExp]> = [
-  ['TRADING_LITERAL', /(?<![\p{L}\p{N}])(trading|trader|day\s*trading|swing\s*trading|scalping|forex|fx|futures?|options?|cfd|stocks?|equities|shares?|investing|investor|portfolio|market\s*analysis|technical\s*analysis|price\s*action|order\s*flow|crypto|bitcoin|ethereum|blockchain|prop\s*firm|broker)(?![\p{L}\p{N}])/iu],
+  ['TRADING_LITERAL', /(?<![\p{L}\p{N}])(trading|traders?|day\s*trading|swing\s*trading|scalping|forex|fx|futures?|options?|cfd|stocks?|equities|shares?|investing|investor|portfolio|market\s*analysis|technical\s*analysis|price\s*action|order\s*flow|crypto|bitcoin|ethereum|blockchain|prop\s*firm|broker)(?![\p{L}\p{N}])/iu],
   ['SPANISH_PORTUGUESE_FINANCE', /(?<![\p{L}\p{N}])(bolsa|acciones|mercado|inversi[oó]n|inversiones|inversor|divisas|trading|criptomonedas|a[cç][oõ]es|investimento|mercado\s*financeiro)(?![\p{L}\p{N}])/iu],
   ['FRENCH_FINANCE', /(?<![\p{L}\p{N}])(bourse|march[eé]|investissement|investisseur|actions?|devises|trading|analyse\s*technique|crypto)(?![\p{L}\p{N}])/iu],
   ['GERMAN_DUTCH_FINANCE', /(?<![\p{L}\p{N}])(b[oö]rse|aktien?|finanzen|investment|anleger|handel|trading|beleggen|aandelen|beurs|analyse\s*technique)(?![\p{L}\p{N}])/iu],
@@ -83,14 +83,64 @@ const FINANCE_SIGNALS: Array<[string, RegExp]> = [
   ['FINANCE_LINK', /(?<![\p{L}\p{N}])(tradingview\.com|forexfactory\.com|myfxbook\.com|broker|propfirm|investing\.com)(?![\p{L}\p{N}])/iu],
 ];
 
+/**
+ * Narrow, trading-specific finance veto (v3). Generic finance words
+ * (`investor`, `portfolio`, `money`, `business`) are NOT in this list: in the
+ * historical replay they protected consumer-finance and unrelated channels
+ * from withholding without protecting real trading creators, who almost
+ * always carry instrument/ticker/exchange/method vocabulary. A narrow hit
+ * always vetoes withholding; absence of a narrow hit only matters when an
+ * explicit unrelated domain (Tier A) or consumer-finance domain (Tier B) is
+ * present with sufficient evidence.
+ */
+export const NARROW_FINANCE_SIGNALS: Array<[string, RegExp]> = [
+  ['NARROW_TRADING_LITERAL', /(?<![\p{L}\p{N}])(trading|traders?|day\s*trading|swing\s*trading|market\s*analysis|scalping|forex|futures\s+(contract|trading|market|price)s?|options?\s*(trading|strategy|greeks?)|cfd|derivatives?|short\s*selling|technical\s*analysis|price\s*action|order\s*flow|candlestick|chart\s*patterns?|support\s*(and|&)\s*resistance|trendline|breakout|macd|vwap|bollinger|ichimoku|prop\s*firm|tradingview|live\s*trading|trading\s*signals?|intraday)(?![\p{L}\p{N}])/iu],
+  ['NARROW_INSTRUMENTS', /(?<![\p{L}\p{N}])(\$[A-Z]{1,6}\b|[A-Z]{2,5}\s*(USD|USDT|EUR|GBP|JPY)\b|btc\/usdt|eth\/usdt|xauusd|xagusd|eurusd|gbpusd|usdjpy|nifty|banknifty|sensex|nasdaq|nyse|amex|tsx|s&p\s*500|dow\s*jones|ftse|nikkei|hang\s*seng|dax|perpetual\s*futures)(?![\p{L}\p{N}])/iu],
+  ['NARROW_MARKET_NOUNS', /(?<![\p{L}\p{N}])(stocks?|equities|cryptocurrency|crypto|bitcoin|ethereum|aktien|börse|beurs|aandelen|acciones|bolsa\s*de\s*valores|akcje|giełda|börs|aktier|hisseler|saham|chứng\s*khoán|cổ\s*phiếu|marché\s*(boursier|financier)|bourse)(?![\p{L}\p{N}])/iu],
+  ['NARROW_NONLATIN', /(трейдинг|акции|биржа|форекс|криптовалюта|تداول|أسهم|بورصة|فوركس|تحليل\s*فني|หุ้น|ตลาดหุ้น|เทรด|ฟอเร็กซ์|株式|先物|為替|テクニカル|チャート|주식|선물|외환|차트|코스피|코스닥|股票|期货|外汇|技术分析|炒股|ट्रेडिंग|शेयर)/u],
+  ['NARROW_PLATFORM', /(?<![\p{L}\p{N}])(tradingview\.com|forexfactory\.com|myfxbook\.com|investing\.com|binance\.com|bybit\.com)(?![\p{L}\p{N}])/iu],
+];
+
+/** Tier-B domains: finance-adjacent creator focus with no narrow market signal. */
+const TIER_B_DOMAIN_SIGNALS: Array<[string, RegExp]> = [
+  ['CONSUMER_FINANCE', /(?<![\p{L}\p{N}])(budgeting|pay\s*off\s*debt|debt\s*payoff|credit\s*card\s*tips|savings\s*hacks|personal\s*finance|how\s*to\s*save\s*money|finanzas\s*personales|educa[cç][aã]o\s*financeira|presupuesto\s*familiar|ميزانية|الديون|家計|貯金|가계부|빚\s*갚기)(?![\p{L}\p{N}])/iu],
+  ['MAKE_MONEY_ONLINE', /(?<![\p{L}\p{N}])(make\s*money\s*online|passive\s*income|side\s*hustle|ganar\s*dinero|como\s*ganhar\s*dinheiro|rendimento\s*extra|在宅ワーク|부업|الربح\s*من\s*الإنترنت)(?![\p{L}\p{N}])/iu],
+  ['BUSINESS_NEWS_MARKETING', /(?<![\p{L}\p{N}])(business\s*news|digital\s*marketing|social\s*media\s*marketing|marketing\s*tips|startup\s*advice|entrepreneur\s*tips|noticias\s*de\s*negocios|أخبار\s*اقتصادية)(?![\p{L}\p{N}])/iu],
+];
+
 /** Strong unrelated-domain cues. Only a match with no finance signal can withhold. */
-const UNRELATED_DOMAIN_SIGNALS: Array<[string, RegExp]> = [
+export const UNRELATED_DOMAIN_SIGNALS: Array<[string, RegExp]> = [
   ['GAMING', /(?<![\p{L}\p{N}])(gameplay|walkthrough|playthrough|minecraft|roblox|fortnite|valorant|league\s*of\s*legends|gta\s*v|gta\s*5|call\s*of\s*duty|pokemon|pokémon|genshin|esports?|speedrun)(?![\p{L}\p{N}])/iu],
   ['COOKING', /(?<![\p{L}\p{N}])(recipe|recipes|cooking|kitchen|bake|baking|chef|cuisine|mukbang|street\s*food)(?![\p{L}\p{N}])/iu],
   ['MUSIC', /(?<![\p{L}\p{N}])(official\s*music\s*video|music\s*video|official\s*audio|lyrics?|lyric\s*video|album|singer|songwriter|record\s*label|clip\s*officiel|chanson)(?![\p{L}\p{N}])/iu],
   ['BEAUTY_ENTERTAINMENT', /(?<![\p{L}\p{N}])(celebrity\s*gossip|makeup\s*tutorial|beauty\s*vlog|toy\s*review|prank|unboxing)(?![\p{L}\p{N}])/iu],
   ['SPORTS', /(?<![\p{L}\p{N}])(highlights|match\s*replay|full\s*game|nba|nfl|premier\s*league|world\s*cup|football\s*skills)(?![\p{L}\p{N}])/iu],
   ['LIFESTYLE_TRAVEL', /(?<![\p{L}\p{N}])(travel\s*vlog|daily\s*vlog|food\s*vlog|fitness\s*routine|workout\s*plan)(?![\p{L}\p{N}])/iu],
+  ['TECH_REVIEW', /(?<![\p{L}\p{N}])(unboxing|iphone\s*review|samsung\s*review|laptop\s*review|gadget\s*review|tech\s*review|開封|언박싱)(?![\p{L}\p{N}])/iu],
+  ['COMEDY_ENTERTAINMENT', /(?<![\p{L}\p{N}])(prank|pranks|funny\s*moments|comedy\s*sketch|fail\s*compilation|try\s*not\s*to\s*laugh|pegadinha|broma|お笑い|개그)(?![\p{L}\p{N}])/iu],
+  ['ANIME_MANGA', /(?<![\p{L}\p{N}])(anime|manga|アニメ|애니|أنمي)(?![\p{L}\p{N}])/iu],
+  ['GENERAL_EDUCATION', /(?<![\p{L}\p{N}])(learn\s*english|english\s*grammar|spanish\s*lessons|math\s*tutorial|history\s*documentary|aprende\s*inglés|englisch\s*lernen|英語学習|영어\s*공부|تعلم\s*الإنجليزية)(?![\p{L}\p{N}])/iu],
+  ['RELIGION', /(?<![\p{L}\p{N}])(bible\s*study|sermon|preaching|聖書|説教|설교|성경|خطبة|درس\s*ديني)(?![\p{L}\p{N}])/iu],
+  ['PARENTING_FAMILY', /(?<![\p{L}\p{N}])(mom\s*life|parenting\s*tips|baby\s*routine|toddler|family\s*vlog|maternidad|육아|育児|تربية\s*الأطفال)(?![\p{L}\p{N}])/iu],
+  ['AUTOMOTIVE', /(?<![\p{L}\p{N}])(car\s*review|car\s*vlog|motorcycle\s*vlog|car\s*meet|drifting|自動車|자동차|سيارة|مراجعة\s*سيارة)(?![\p{L}\p{N}])/iu],
+  ['ARABIC_UNRELATED', /(سياحة|سفر|رحلات|طعام|طبخ|مأكولات|رياضة|كرة قدم|موسيقى|أغاني|أزياء|موضة|أغذية)/u],
+  ['ROMANCE_UNRELATED', /(?<![\p{L}\p{N}])(tourisme|voyages?|cuisine|recettes?|musique|chanson|football|turismo|viajes?|cocina|recetas?|música|deportes|fútbol|moda|beleza)(?![\p{L}\p{N}])/iu],
+  ['GERMAN_UNRELATED', /(?<![\p{L}\p{N}])(tourismus|reisen|kochen|rezept|musik|fußball|modetrends|garten)(?![\p{L}\p{N}])/iu],
+  ['ITALIAN_UNRELATED', /(?<![\p{L}\p{N}])(turismo|viaggi|viaggio|cucina|ricette|ricetta|musica|canzone|calcio|moda|bellezza)(?![\p{L}\p{N}])/iu],
+  ['DUTCH_UNRELATED', /(?<![\p{L}\p{N}])(toerisme|reizen|koken|recept|muziek|voetbal|tuin)(?![\p{L}\p{N}])/iu],
+  ['POLISH_UNRELATED', /(?<![\p{L}\p{N}])(turystyka|podróż|kuchnia|przepis|muzyka|moda|ogród)(?![\p{L}\p{N}])/iu],
+  ['NORDIC_UNRELATED', /(?<![\p{L}\p{N}])(turisme|rejser|resor|madlavning|opskrift|musik|fodbold|fotboll|turism)(?![\p{L}\p{N}])/iu],
+  ['JAPANESE_UNRELATED', /(旅行|料理|レシピ|音楽|スポーツ|サッカー|ファッション|美容)/u],
+  ['KOREAN_UNRELATED', /(여행|요리|레시피|음악|스포츠|축구|패션|뷰티)/u],
+  ['CHINESE_UNRELATED', /(旅游|旅行|烹饪|菜谱|音乐|体育|足球|时尚|美容)/u],
+  ['RUSSIAN_UNRELATED', /(?<![\p{L}\p{N}])(туризм|путешествия|кулинария|рецепты|музыка|спорт|футбол|мода)/iu],
+  ['HINDI_UNRELATED', /(पर्यटन|यात्रा|खाना|व्यंजन|संगीत|खेल|फुटबॉल|फैशन)/u],
+  ['TURKISH_UNRELATED', /(?<![\p{L}\p{N}])(turizm|seyahat|yemek|tarif|müzik|spor|futbol|moda)(?![\p{L}\p{N}])/iu],
+  ['INDONESIAN_UNRELATED', /(?<![\p{L}\p{N}])(wisata|perjalanan|memasak|resep|musik|olahraga|sepak bola|fesyen)(?![\p{L}\p{N}])/iu],
+  ['THAI_UNRELATED', /(ท่องเที่ยว|การเดินทาง|อาหาร|สูตรอาหาร|ดนตรี|กีฬา|ฟุตบอล|แฟชั่น)/u],
+  ['VIETNAMESE_UNRELATED', /(?<![\p{L}\p{N}])(du lịch|nấu ăn|âm nhạc|thể thao|bóng đá|thời trang)(?![\p{L}\p{N}])/iu],
+  ['PORTUGUESE_UNRELATED', /(?<![\p{L}\p{N}])(turismo|viagens|viagem|cozinha|receitas?|música|esporte|futebol|moda)(?![\p{L}\p{N}])/iu],
+  ['DIY_HOME', /(?<![\p{L}\p{N}])(home\s*renovation|interior\s*design\s*tour|house\s*tour|room\s*makeover|리모델링|تجديد\s*منزل)(?![\p{L}\p{N}])/iu],
 ];
 
 const FINANCE_LANGUAGE_CODES = new Set([
@@ -219,33 +269,56 @@ export function evaluateSemanticPrefilter(
   const financeSignals = FINANCE_SIGNALS
     .filter(([, pattern]) => financeTexts.some(text => pattern.test(text)))
     .map(([name]) => name);
+  const narrowFinanceSignals = NARROW_FINANCE_SIGNALS
+    .filter(([, pattern]) => financeTexts.some(text => pattern.test(text)))
+    .map(([name]) => name);
+  // Standalone instrument topics ("Options Basics", "Futures 101") count as
+  // narrow evidence only with finance context somewhere in the texts — bare
+  // everyday uses of "future"/"options" in unrelated channels do not veto.
+  if (!narrowFinanceSignals.includes('NARROW_STANDALONE_INSTRUMENT')) {
+    const joinedFinanceText = financeTexts.join(' | ');
+    if (/\b(?:options?|futures?)\b/i.test(joinedFinanceText)
+      && /\b(?:trading|trader|investing|investor|markets?|stocks?|shares?|chart|broker)\b/i.test(joinedFinanceText)) {
+      narrowFinanceSignals.push('NARROW_STANDALONE_INSTRUMENT');
+    }
+  }
   const unrelatedSignals = UNRELATED_DOMAIN_SIGNALS
     .filter(([, pattern]) => pattern.test(creatorText))
     .map(([name]) => name);
+  const tierBSignals = TIER_B_DOMAIN_SIGNALS
+    .filter(([, pattern]) => pattern.test(creatorText))
+    .map(([name]) => name);
 
-  // A finance signal always wins. The only exception is when the channel text
-  // is entirely empty, which the provider-level creator-context gate already
-  // handles as NOT_APPLICABLE.
-  if (financeSignals.length > 0 || creatorText.length === 0) {
+  // Empty creator surface is handled by the provider-level gate, never the prefilter.
+  if (creatorText.length === 0) {
     return {
       disposition: 'CLASSIFY',
-      reasonCodes: [
-        creatorText.length === 0 ? 'NO_CREATOR_CONTEXT' : 'FINANCE_SIGNAL_PRESENT',
-        'SEMANTIC_CLASSIFICATION_RETAINED',
-      ],
-      matchedSignals: financeSignals,
+      reasonCodes: ['NO_CREATOR_CONTEXT', 'SEMANTIC_CLASSIFICATION_RETAINED'],
+      matchedSignals: [],
       policyVersion: SEMANTIC_PREFILTER_POLICY_VERSION,
     };
   }
 
-  // A language the cheap lexicon does not model needs semantics regardless of
-  // an English unrelated cue in the title. Any unmodeled language in a mixed
-  // hint list vetoes withholding: the finance content may live in that
-  // language. Check this before every withhold rule so a non-lexicon finance
-  // creator is never filtered out.
+  // Narrow trading-specific evidence always vetoes withholding (v3). matchedSignals
+  // carries the broad names too so downstream consumers keep their vocabulary.
+  if (narrowFinanceSignals.length > 0) {
+    return {
+      disposition: 'CLASSIFY',
+      reasonCodes: ['FINANCE_SIGNAL_PRESENT', 'SEMANTIC_CLASSIFICATION_RETAINED'],
+      matchedSignals: [...narrowFinanceSignals, ...financeSignals.filter(name => !narrowFinanceSignals.includes(name))],
+      policyVersion: SEMANTIC_PREFILTER_POLICY_VERSION,
+    };
+  }
+
+  // A language the cheap lexicon does not model needs semantics regardless of an
+  // unrelated cue. Any unmodeled language vetoes withholding.
   const unmodeledLanguage = (input.detectedLanguages || []).length > 0 &&
     (input.detectedLanguages || []).some(code => !FINANCE_LANGUAGE_CODES.has(String(code || '').toLowerCase().split(/[-_]/)[0]));
-  if (unmodeledLanguage) {
+  // No language metadata at all: scripts outside the cheap lexicon still veto
+  // withholding (the finance vocabulary may live in that script).
+  const unmodeledScript = (input.detectedLanguages || []).length === 0 &&
+    ((creatorText.match(/[\u0370-\u03FF\u0590-\u05FF\u0530-\u058F\u10A0-\u10FF\u0D80-\u0DFF\u1780-\u17FF\u0E80-\u0EFF\u1200-\u137F\u0980-\u09FF\u0B80-\u0BFF\u0C00-\u0C7F\u0C80-\u0CFF\u0A80-\u0AFF\u0A00-\u0A7F\u1000-\u109F\u1800-\u18AF]/gu) || []).length >= 3);
+  if (unmodeledLanguage || unmodeledScript) {
     return {
       disposition: 'CLASSIFY',
       reasonCodes: ['UNMODELED_LANGUAGE_NEEDS_SEMANTICS', 'SEMANTIC_CLASSIFICATION_RETAINED'],
@@ -254,19 +327,67 @@ export function evaluateSemanticPrefilter(
     };
   }
 
-  if (unrelatedSignals.length > 0) {
+  // Sufficiency: an explicit domain cue in the bio/name is itself strong evidence;
+  // otherwise require at least 2 titles or a substantial description before any
+  // absence/domain-based withholding (sparse channels always reach semantics).
+  const domainInBio = [...UNRELATED_DOMAIN_SIGNALS, ...TIER_B_DOMAIN_SIGNALS]
+    .some(([, pattern]) => pattern.test(`${input.channelName || ''} ${input.description || ''}`));
+  const sufficientEvidence = (input.videoTitles || []).filter(title => String(title || '').trim().length > 0).length >= 2
+    || clean(input.description).length >= 150
+    || domainInBio;
+
+  if (sufficientEvidence && unrelatedSignals.length > 0) {
     return {
       disposition: 'WITHHOLD_SEMANTIC',
       reasonCodes: [
         'EXPLICIT_UNRELATED_DOMAIN_DETECTED',
         'NO_FINANCE_SIGNAL',
         'DO_NOT_SPEND_SEMANTIC_QUOTA',
+        'PREFILTER_TIER_A',
       ],
       matchedSignals: unrelatedSignals,
       policyVersion: SEMANTIC_PREFILTER_POLICY_VERSION,
     };
   }
 
+  if (sufficientEvidence && tierBSignals.length > 0) {
+    const tierBReason = tierBSignals.includes('CONSUMER_FINANCE') ? 'CONSUMER_FINANCE_DOMAIN_DETECTED'
+      : tierBSignals.includes('MAKE_MONEY_ONLINE') ? 'MAKE_MONEY_DOMAIN_DETECTED'
+      : 'BUSINESS_DOMAIN_DETECTED';
+    return {
+      disposition: 'WITHHOLD_SEMANTIC',
+      reasonCodes: [
+        tierBReason,
+        'NO_NARROW_FINANCE_SIGNAL',
+        'DO_NOT_SPEND_SEMANTIC_QUOTA',
+        'PREFILTER_TIER_B',
+      ],
+      matchedSignals: tierBSignals,
+      policyVersion: SEMANTIC_PREFILTER_POLICY_VERSION,
+    };
+  }
+
+  // Absence-strong: rich evidence, no narrow signal, no domain hit. Withheld
+  // only when SEMANTIC_PREFILTER_ABSENCE_ENFORCE=true (enforced in
+  // decisionForPrefilter); counted in shadow until then.
+  if (narrowFinanceSignals.length === 0 && (input.videoTitles || []).filter(title => String(title || '').trim().length > 0).length >= 8 && clean(input.description).length >= 300
+    && unrelatedSignals.length === 0 && tierBSignals.length === 0) {
+    return {
+      disposition: 'WITHHOLD_SEMANTIC',
+      reasonCodes: [
+        'NO_NARROW_FINANCE_SIGNAL',
+        'DO_NOT_SPEND_SEMANTIC_QUOTA',
+        'PREFILTER_ABSENCE_STRONG',
+      ],
+      matchedSignals: ['ABSENCE_STRONG_EVIDENCE'],
+      policyVersion: SEMANTIC_PREFILTER_POLICY_VERSION,
+    };
+  }
+
+  // Stale/low-audience rules intentionally keep the BROAD finance set (v2
+  // semantics): dormant or thin-surface creators are precision-first cases
+  // where any finance vocabulary protects them, unlike Tier A/B which
+  // require an explicit domain signal before withholding.
   const daysSinceUpload = staleDays(input.latestUploadAt, nowMs);
   const noRecentUploads = input.uploadsLast365Days !== undefined && input.uploadsLast365Days <= 0;
   const configuredStaleDays = envNumber(env, 'SEMANTIC_PREFILTER_STALE_DAYS', 730);
@@ -280,7 +401,7 @@ export function evaluateSemanticPrefilter(
     clean(input.description).length < 40 &&
     (input.externalLinks || []).length === 0;
 
-  if (daysSinceUpload !== undefined && daysSinceUpload > staleThresholdDays && noRecentUploads) {
+  if (financeSignals.length === 0 && daysSinceUpload !== undefined && daysSinceUpload > staleThresholdDays && noRecentUploads) {
     return {
       disposition: 'WITHHOLD_SEMANTIC',
       reasonCodes: [
@@ -293,7 +414,7 @@ export function evaluateSemanticPrefilter(
     };
   }
 
-  if (lowAudience) {
+  if (financeSignals.length === 0 && lowAudience) {
     return {
       disposition: 'WITHHOLD_SEMANTIC',
       reasonCodes: [
@@ -309,7 +430,7 @@ export function evaluateSemanticPrefilter(
   return {
     disposition: 'CLASSIFY',
     reasonCodes: ['NO_CONFIDENT_PREFILTER_SKIP', 'SEMANTIC_CLASSIFICATION_RETAINED'],
-    matchedSignals: [],
+    matchedSignals: financeSignals,
     policyVersion: SEMANTIC_PREFILTER_POLICY_VERSION,
   };
 }
@@ -331,6 +452,20 @@ export interface SemanticPrefilterMetrics {
   recentFalseNegatives: SemanticPrefilterFalseNegativeSample[];
   reasonCounts: Record<string, number>;
   providerCounts: Record<string, number>;
+  tierCounts: Record<string, number>;
+  /** Outcomes buffered for durable persistence (drained by the scheduler). */
+  bufferedOutcomes: number;
+  droppedOutcomes: number;
+}
+
+export interface SemanticPrefilterOutcomeRecord {
+  provider: string;
+  channelId?: string;
+  disposition: SemanticPrefilterDisposition;
+  reasonCodes: string[];
+  matchedSignals: string[];
+  mode: SemanticPrefilterMode;
+  at: string;
 }
 
 export interface SemanticPrefilterFalseNegativeSample {
@@ -357,18 +492,59 @@ let metrics: SemanticPrefilterMetrics = {
   recentFalseNegatives: [],
   reasonCounts: {},
   providerCounts: {},
+  tierCounts: {},
+  bufferedOutcomes: 0,
+  droppedOutcomes: 0,
 };
 
-function recordPrefilter(decision: SemanticPrefilterDecision, provider: string, mode: SemanticPrefilterMode): void {
+const OUTCOME_BUFFER_LIMIT = 5000;
+const outcomeBuffer: SemanticPrefilterOutcomeRecord[] = [];
+
+/** Return drained outcomes to the front of the buffer after a failed flush. */
+export function requeueSemanticPrefilterOutcomes(records: SemanticPrefilterOutcomeRecord[]): void {
+  outcomeBuffer.unshift(...records);
+  if (outcomeBuffer.length > OUTCOME_BUFFER_LIMIT) {
+    // Same overflow policy as recordPrefilter: drop oldest, counted.
+    const dropped = outcomeBuffer.length - OUTCOME_BUFFER_LIMIT;
+    outcomeBuffer.splice(0, dropped);
+    metrics.droppedOutcomes += dropped;
+  }
+  metrics.bufferedOutcomes = outcomeBuffer.length;
+}
+
+/** Drain buffered prefilter outcomes for durable persistence by the scheduler. */
+export function drainSemanticPrefilterOutcomes(limit = OUTCOME_BUFFER_LIMIT): SemanticPrefilterOutcomeRecord[] {
+  return outcomeBuffer.splice(0, Math.max(0, Math.min(limit, outcomeBuffer.length)));
+}
+
+function recordPrefilter(decision: SemanticPrefilterDecision, provider: string, mode: SemanticPrefilterMode, channelId?: string, skipped = false): void {
   metrics.mode = mode;
   metrics.evaluations += 1;
   metrics.providerCounts[provider] = (metrics.providerCounts[provider] || 0) + 1;
   if (decision.disposition === 'WITHHOLD_SEMANTIC') {
     metrics.withheld += 1;
-    if (mode === 'enforce') metrics.enforcedWithholds += 1;
+    if (skipped) metrics.enforcedWithholds += 1;
     for (const reason of decision.reasonCodes) {
       metrics.reasonCounts[reason] = (metrics.reasonCounts[reason] || 0) + 1;
+      if (reason.startsWith('PREFILTER_')) {
+        metrics.tierCounts[reason] = (metrics.tierCounts[reason] || 0) + 1;
+      }
     }
+    outcomeBuffer.push({
+      provider,
+      ...(channelId ? { channelId } : {}),
+      disposition: decision.disposition,
+      reasonCodes: [...decision.reasonCodes],
+      matchedSignals: [...decision.matchedSignals],
+      mode,
+      at: new Date().toISOString(),
+    });
+    if (outcomeBuffer.length > OUTCOME_BUFFER_LIMIT) {
+      const dropped = outcomeBuffer.length - OUTCOME_BUFFER_LIMIT;
+      outcomeBuffer.splice(0, dropped);
+      metrics.droppedOutcomes += dropped;
+    }
+    metrics.bufferedOutcomes = outcomeBuffer.length;
   }
 }
 
@@ -380,18 +556,23 @@ function decisionForPrefilter(
 ): { skip: boolean; decision?: SemanticPrefilterDecision } {
   const mode = semanticPrefilterMode(env);
   if (mode === 'off') return { skip: false };
-  const key = `${provider}|${mode}`;
+  const key = `${provider}|${mode}|absence:${String(env.SEMANTIC_PREFILTER_ABSENCE_ENFORCE || '').trim().toLowerCase()}`;
   let byProvider = evaluationCache.get(input);
   const cached = byProvider?.get(key);
   if (cached) return { skip: cached.skip, decision: cached.decision };
   const decision = evaluateSemanticPrefilter(semanticPrefilterInputFromRaw(input), Date.now(), env);
-  const result = { skip: mode === 'enforce' && decision.disposition === 'WITHHOLD_SEMANTIC', decision };
+  const absenceStrong = decision.reasonCodes.includes('PREFILTER_ABSENCE_STRONG');
+  const absenceEnforced = String(env.SEMANTIC_PREFILTER_ABSENCE_ENFORCE || '').trim().toLowerCase() === 'true';
+  const result = {
+    skip: mode === 'enforce' && decision.disposition === 'WITHHOLD_SEMANTIC' && (!absenceStrong || absenceEnforced),
+    decision,
+  };
   if (!byProvider) {
     byProvider = new Map();
     evaluationCache.set(input, byProvider);
   }
   byProvider.set(key, { mode, ...result });
-  if (record) recordPrefilter(decision, provider, mode);
+  if (record) recordPrefilter(decision, provider, mode, input.channel_id, result.skip);
   return result;
 }
 
@@ -448,6 +629,8 @@ export function semanticPrefilterSnapshot(): SemanticPrefilterMetrics {
     recentFalseNegatives: metrics.recentFalseNegatives.map(sample => ({ ...sample })),
     reasonCounts: { ...metrics.reasonCounts },
     providerCounts: { ...metrics.providerCounts },
+    tierCounts: { ...metrics.tierCounts },
+    bufferedOutcomes: outcomeBuffer.length,
   };
 }
 
@@ -464,5 +647,9 @@ export function resetSemanticPrefilterMetricsForTests(env: NodeJS.ProcessEnv = p
     recentFalseNegatives: [],
     reasonCounts: {},
     providerCounts: {},
+    tierCounts: {},
+    bufferedOutcomes: 0,
+    droppedOutcomes: 0,
   };
+  outcomeBuffer.length = 0;
 }

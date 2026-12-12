@@ -43,6 +43,9 @@ import { evaluateReviewEligibilityV2, resolveReviewProviderDegraded } from './re
 import { isPermanentTradingConfirmation, shouldBypassPreservationForDiscordEvidence, shouldPreserveExistingChannel, shouldPreserveResolvedCountry, shouldRevalidateConfirmedCountry, terminalScanStatusForConfirmedRediscovery } from './terminalPreservationPolicy';
 import { CANDIDATE_TRIAGE_POLICY_VERSION, hasIndependentTradingHypothesis, triageAutonomousSearchCandidate } from './candidateTriage';
 import { buildAdmissionConfirmedClassification } from './channelAdmission/confirmedTrading';
+import { buildQwenDirectClassification } from './qwenLane/directClassification';
+import { buildDirectLookupCandidates, directDecisionFromRow, getLatestQwenResultRow } from './qwenLane/worker';
+import { loadQwenValidationMatrix, qwenEvidenceChecksum, snapshotFromRawInput, QWEN_PROMPT_VERSION } from './qwenLane/policy';
 import { getAdmissionMode } from './channelAdmission/store';
 import { ADMISSION_CONFIRMATION_MIN_CONFIDENCE } from './channelAdmission/confidence';
 import { evaluateLowAudienceGate, parseSubscriberCountNumber, shouldReclassifyPreservedCompletedChannel } from './lowAudienceGate';
@@ -1395,9 +1398,23 @@ async function processChannelThroughPipelineInContext(
   // content category and composition safeguards. An undefined source or low
   // confidence also falls through to the full classifier.
   const admissionShortcut = admissionShortcutEligible(candidate, await getAdmissionMode());
+  // Validated direct Qwen decisions (flag-gated): a stratum-validated local
+  // classification stands through the decision policy with no cloud call.
+  // Default off until per-stratum precision gates pass (§6 of the target plan).
+  // Lookup is per-tier against the LIVE candidate snapshot: canonical
+  // checksums must match the content the stored verdict actually classified.
+  const qwenDirect = !admissionShortcut && String(process.env.QWEN_DIRECT_APPLY_ENABLED || '').trim().toLowerCase() === 'true'
+    ? await (async () => {
+      const liveSnapshot = snapshotFromRawInput(classifierInput);
+      const latestRow = await getLatestQwenResultRow(candidate.channelId);
+      return directDecisionFromRow(latestRow, buildDirectLookupCandidates(liveSnapshot));
+    })().catch(error => { console.warn(`[QwenLane] direct decision lookup failed for ${candidate.channelId}:`, error instanceof Error ? error.message : String(error)); return null; })
+    : null;
   const productionClassification = admissionShortcut
     ? buildAdmissionConfirmedClassification(classifierInput, candidate)
-    : await classifyTradingRelevanceDetailed(classifierInput);
+    : qwenDirect
+      ? buildQwenDirectClassification(classifierInput, qwenDirect)
+      : await classifyTradingRelevanceDetailed(classifierInput);
   const classificationRouting = productionClassification.decision.deterministicRouting;
   const routingActive = resolveClassificationRoutingMode() === 'ACTIVE';
   const deterministicReview = routingActive && classificationRouting?.humanReview === true;

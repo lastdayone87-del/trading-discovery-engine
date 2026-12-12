@@ -49,9 +49,16 @@ export function isFinanceAdjacentWithoutActiveTrading(text: string): boolean {
   return FINANCE_ADJACENT_EVIDENCE.test(value) && !ACTIVE_TRADING_EVIDENCE.test(value);
 }
 
-export function evidenceToInput(evidence: AdmissionEvidence): RawChannelInput {
+export function evidenceToInput(
+  evidence: AdmissionEvidence,
+  attribution?: { jobId?: string; runId?: string },
+): RawChannelInput {
   return {
     channel_id: evidence.channelId,
+    // Observability-only: admission jobs previously left provider ledger rows
+    // unattributed (no job_id), hiding most inline semantic spend.
+    ...(attribution?.jobId ? { job_id: attribution.jobId } : {}),
+    ...(attribution?.runId ? { run_id: attribution.runId } : {}),
     channel_name: evidence.channelName,
     description: evidence.description,
     // The target country is retrieval context, not creator evidence. Using it
