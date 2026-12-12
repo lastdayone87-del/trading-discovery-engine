@@ -13,18 +13,45 @@ Configuration (environment):
   QWEN_WORKER_TOKEN      shared secret (required)
   QWEN_WORKER_ID         this worker's lease identity (default: hostname)
   QWEN_SIDECAR_URL       llama-server chat completions URL (default loopback)
+  QWEN_SSL_CERT_FILE     optional pinned CA/cert PEM for the backend TLS cert
 """
 import hashlib
 import unicodedata
 import json
 import os
 import socket
+import ssl
 import threading
 import time
 import urllib.error
 import urllib.request
 
 import qwenStratumValidation as V
+
+def _ssl_context():
+    """TLS context honoring an optional pinned cert (prod Traefik presents a
+    self-signed default cert for its sslip.io hostname, so pin that exact
+    cert via QWEN_SSL_CERT_FILE or ./traefik-default-cert.pem). Falls back to
+    the system bundle; never disables verification."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    pinned = [os.environ.get("QWEN_SSL_CERT_FILE"),
+              os.path.join(here, "traefik-default-cert.pem")]
+    for path in pinned:
+        if path and os.path.exists(path):
+            # Pinning: verify the chain against this exact cert. Hostname
+            # checking is disabled because the Traefik default cert carries
+            # no SAN for the sslip.io hostname; the pinned anchor itself is
+            # the trust decision, and any other cert fails verification.
+            ctx = ssl.create_default_context(cafile=path)
+            ctx.check_hostname = False
+            return ctx
+    system_bundle = "/etc/ssl/certs/ca-certificates.crt"
+    if os.path.exists(system_bundle):
+        return ssl.create_default_context(cafile=system_bundle)
+    return ssl.create_default_context()
+
+
+SSL_CONTEXT = _ssl_context()
 
 BACKEND = os.environ.get("QWEN_BACKEND_URL", "").rstrip("/")
 TOKEN = os.environ.get("QWEN_WORKER_TOKEN", "")
@@ -68,7 +95,10 @@ def canonical_checksum(evidence):
         "pinnedComment": canon(evidence.get("pinnedComment")),
         "languages": languages,
     }
-    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+    # Byte-identical to TS JSON.stringify in qwenEvidenceChecksum: insertion
+    # order (channelName, description, titles, descriptions, playlists,
+    # pinnedComment, languages), compact separators, raw UTF-8 (no \u escapes).
+    return hashlib.sha256(json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
 def api(path, body=None, method="POST"):
@@ -82,7 +112,7 @@ def api(path, body=None, method="POST"):
         },
         method=method,
     )
-    with urllib.request.urlopen(req, timeout=120) as resp:
+    with urllib.request.urlopen(req, timeout=120, context=SSL_CONTEXT) as resp:
         return json.loads(resp.read().decode())
 
 
