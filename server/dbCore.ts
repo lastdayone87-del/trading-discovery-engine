@@ -1127,6 +1127,45 @@ async function ensurePhase4ScaleIndexes(client: { query: (text: string, values?:
 }
 
 /**
+ * Terminal-jobs retention index (migration 215): supports the batched
+ * 30-day prune of COMPLETED/FAILED jobs without scanning the hot queue.
+ */
+async function ensureTerminalJobsRetentionIndex(client: { query: (text: string, values?: unknown[]) => Promise<{ rows: any[]; rowCount?: number | null }> }): Promise<void> {
+  await ensureConcurrentIndex(client,
+    'idx_jobs_terminal_completed_at',
+    'jobs',
+    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_jobs_terminal_completed_at ON public.jobs ((COALESCE(completed_at, updated_at))) WHERE status IN ('COMPLETED','FAILED')`,
+  );
+  // Child-side job_id indexes so the retention prune's RESTRICT-reference
+  // exclusions are index lookups, not per-batch child-table scans.
+  for (const [name, table] of [
+    ['idx_query_runs_job_id', 'query_runs'],
+    ['idx_ext_provider_runs_job', 'external_provider_runs'],
+    ['idx_adapter_runs_job', 'acquisition_adapter_runs'],
+    ['idx_disc_action_links_job', 'discovery_action_execution_links'],
+    ['idx_evidence_outcomes_job', 'evidence_acquisition_outcomes'],
+    ['idx_creator_playlist_links_job', 'creator_playlist_canary_execution_links'],
+    ['idx_creator_featured_links_job', 'creator_featured_channel_canary_execution_links'],
+    ['idx_terminology_assignments_job', 'terminology_assignments'],
+    ['idx_decision_events_job', 'decision_events'],
+    ['idx_outcome_events_job', 'outcome_events'],
+    ['idx_discovery_nominations_job', 'discovery_nominations'],
+    ['idx_classification_diagnostics_job', 'production_classification_diagnostics'],
+  ] as const) {
+    await ensureConcurrentIndex(client, name, table,
+      `CREATE INDEX CONCURRENTLY IF NOT EXISTS ${name} ON public.${table} (job_id)`);
+  }
+  await ensureConcurrentIndex(client, 'idx_frontier_actions_source_job', 'frontier_actions',
+    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_frontier_actions_source_job ON public.frontier_actions (source_job_id)`);
+  await ensureConcurrentIndex(client, 'idx_frontier_action_attempts_source_job', 'frontier_action_attempts',
+    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_frontier_action_attempts_source_job ON public.frontier_action_attempts (source_job_id)`);
+  await ensureConcurrentIndex(client, 'idx_research_shadow_failures_source_job', 'research_shadow_write_failures',
+    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_research_shadow_failures_source_job ON public.research_shadow_write_failures (source_job_id)`);
+  await ensureConcurrentIndex(client, 'idx_candidate_staging_resolution_job', 'discovery_candidate_staging',
+    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_candidate_staging_resolution_job ON public.discovery_candidate_staging (resolution_job_id)`);
+}
+
+/**
  * Migration 214 indexes (adaptive discovery scheduler measurements + video
  * description cache lookups). Built concurrently before the transactional
  * migration loop; the migration itself only adopts or verifies.
@@ -1181,6 +1220,11 @@ export async function runMigrations(): Promise<Array<{ version: number; name: st
     // verified (and rebuilt if dropped/invalid) on every migration pass so
     // scheduler measurements and video-cache lookups cannot silently degrade.
     await ensureSearchCapacityIndexes(client);
+    // Retention indexes follow the standard one-time pre-build pattern:
+    // building a dozen concurrent indexes on every pass races parallel
+    // migration runners on shared test databases (deadlock detected).
+    const migration215 = await client.query('SELECT 1 FROM schema_migrations WHERE version=215');
+    if (!migration215.rowCount) await ensureTerminalJobsRetentionIndex(client);
     const migration185 = await client.query('SELECT 1 FROM schema_migrations WHERE version=185');
     if (!migration185.rowCount) await ensureQuerySaturationIndexes(client);
     const migration206 = await client.query('SELECT 1 FROM schema_migrations WHERE version=206');

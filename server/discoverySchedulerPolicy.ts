@@ -28,8 +28,8 @@ export function isBoundedBraveCanaryTarget(target?: BoundedBraveCanaryTarget): b
 
 export function calculateDiscoveryCapacity(input: DiscoveryCapacityInput, target?: BoundedBraveCanaryTarget): number {
   const batchSize = Math.max(0, Math.floor(input.batchSize));
-  // A zero batch (e.g. downstream backpressure) freezes every fresh-run
-  // path, including the bounded canary: `batchSize || 1` must not resurrect it.
+  // A zero batch freezes every fresh-run path, including the bounded
+  // canary: `batchSize || 1` must not resurrect it.
   if (batchSize === 0) return 0;
   if (isBoundedBraveCanaryTarget(target)) return Math.min(1, batchSize || 1);
   const queueCapacity = Math.max(0, Math.floor(input.targetQueueDepth - input.currentQueueDepth));
@@ -42,12 +42,15 @@ export function calculateDiscoveryCapacity(input: DiscoveryCapacityInput, target
 /**
  * Adaptive discovery sizing (search-capacity scale-up).
  *
+ * Continuous-discovery invariant: downstream backlog (admission or
+ * classification depth/age) never reduces fresh scheduling. Only the
+ * search queue's own adaptive target paces fresh runs.
+ *
  * The scheduler maintains roughly 30 minutes of queued search work ahead of
  * the workers, scaled from *measured* completions in the last hour, with hard
  * safety bounds so a measurement spike or outage cannot produce unbounded
- * backlog. Downstream backpressure (admission/classification pending counts)
- * freezes fresh scheduling entirely: search depth must never outrun the
- * stages that consume discovered channels.
+ * backlog. Downstream stages drain from the durable queue at their own
+ * pace; discovery is paced only by search capacity itself.
  */
 export const ADAPTIVE_DISCOVERY_LIMITS = {
   /** Hard upper bound on pending+processing SEARCH_YOUTUBE depth. */
@@ -56,25 +59,6 @@ export const ADAPTIVE_DISCOVERY_LIMITS = {
   targetQueueDepthMin: 60,
   /** Hard upper bound on fresh runs scheduled per cycle. */
   batchSizeMax: 50,
-  /**
-   * Emergency circuit breaker only: freeze fresh scheduling at/above this
-   * admission backlog (~24h of demonstrated drain). Routine operation must
-   * stay well below it; continuous discovery is the goal.
-   */
-  backpressureAdmissionMax: 5_000,
-  /** Freeze fresh scheduling at/above this classification backlog (separate knob). */
-  backpressureClassificationMax: 1_000,
-  /**
-   * Freeze fresh scheduling when the 25th-oldest *runnable* admission job
-   * (run_after<=now, durable queue clock) exceeds this age. Deferred jobs
-   * (future run_after) and lone stuck jobs cannot trip it. This staleness
-   * guard is the primary breaker in steady state
-   * (at ~200 admissions/hour it trips around ~1,200 pending, well before the
-   * 5,000 count): the count limit is the burst backstop for young-job surges.
-   * Both are emergency stopgaps, not routine pacing — normal operation
-   * should stay far below either.
-   */
-  backpressureAdmissionAgeMaxMinutes: 360,
 } as const;
 
 export interface AdaptiveDiscoverySizingInput {
@@ -82,27 +66,18 @@ export interface AdaptiveDiscoverySizingInput {
   completionsLastHour: number;
   currentQueueDepth: number;
   configuredBatchSize: number;
-  admissionPending: number;
-  classificationPending: number;
   /** Operator ceiling when discovery_batch_size is explicitly set (default: hard max 50). */
   batchSizeMax?: number;
   /** Batch floor (default: configuredBatchSize). Explicit operator settings lower this to 1 so growth below the ceiling is adaptive. */
   batchSizeFloor?: number;
-  /** Configurable backpressure thresholds (defaults: admission 5000, classification 1000, age 360m). */
-  admissionMax?: number;
-  classificationMax?: number;
-  /** Age (minutes) of the 25th-oldest runnable admission job; 0 when fewer than 25 are runnable. */
-  admissionOldestAgeMinutes?: number;
-  admissionAgeMaxMinutes?: number;
 }
 
 export interface AdaptiveDiscoverySizing {
   targetQueueDepth: number;
-  /** Continuation-sweep target: unaffected by fresh-run backpressure, so
-   * deferred pages keep their recovery headroom while fresh runs freeze. */
+  /** Continuation-sweep target (same adaptive target; continuations are
+   * never frozen by downstream state). */
   continuationTargetQueueDepth: number;
   batchSize: number;
-  backpressured: boolean;
   throughputPerHour: number;
 }
 
@@ -113,32 +88,25 @@ function clampInt(value: number, min: number, max: number): number {
 export function resolveAdaptiveDiscoverySizing(input: AdaptiveDiscoverySizingInput): AdaptiveDiscoverySizing {
   const throughputPerHour = Math.max(0, Math.floor(input.completionsLastHour) || 0);
   const currentQueueDepth = Math.max(0, Math.floor(input.currentQueueDepth) || 0);
-  const backpressured = input.admissionPending >= (input.admissionMax ?? ADAPTIVE_DISCOVERY_LIMITS.backpressureAdmissionMax)
-    || input.classificationPending >= (input.classificationMax ?? ADAPTIVE_DISCOVERY_LIMITS.backpressureClassificationMax)
-    || (input.admissionOldestAgeMinutes ?? 0) >= (input.admissionAgeMaxMinutes ?? ADAPTIVE_DISCOVERY_LIMITS.backpressureAdmissionAgeMaxMinutes);
-  // ~30 minutes of buffer at measured throughput, within hard bounds.
-  const desiredTargetQueueDepth = clampInt(
+  // Continuous discovery by design: downstream admission/classification
+  // backlogs NEVER freeze fresh scheduling. The durable queue absorbs
+  // downstream lag safely (atomic claiming, idempotency keys, attempt
+  // budgets); the adaptive SEARCH depth target below is the only routine
+  // pacing mechanism, sized to search-worker capacity. Genuine
+  // infrastructure failures (DB/pool/disk) fail closed through their own
+  // paths, not through backlog thresholds.
+  const targetQueueDepth = clampInt(
     Math.round(throughputPerHour * 0.5),
     ADAPTIVE_DISCOVERY_LIMITS.targetQueueDepthMin,
     ADAPTIVE_DISCOVERY_LIMITS.targetQueueDepthMax,
   );
-  if (backpressured) {
-    return {
-      targetQueueDepth: currentQueueDepth,
-      continuationTargetQueueDepth: desiredTargetQueueDepth,
-      batchSize: 0,
-      backpressured: true,
-      throughputPerHour,
-    };
-  }
-  const targetQueueDepth = desiredTargetQueueDepth;
   const headroom = Math.max(0, targetQueueDepth - currentQueueDepth);
   const batchSize = clampInt(
     Math.max(input.batchSizeFloor ?? input.configuredBatchSize, headroom),
     1,
     Math.min(ADAPTIVE_DISCOVERY_LIMITS.batchSizeMax, Math.max(1, Math.floor(input.batchSizeMax ?? ADAPTIVE_DISCOVERY_LIMITS.batchSizeMax))),
   );
-  return { targetQueueDepth, continuationTargetQueueDepth: targetQueueDepth, batchSize, backpressured: false, throughputPerHour };
+  return { targetQueueDepth, continuationTargetQueueDepth: targetQueueDepth, batchSize, throughputPerHour };
 }
 
 /**
