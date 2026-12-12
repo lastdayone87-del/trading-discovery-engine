@@ -1636,10 +1636,13 @@ function recordRecentSearchFallback(channelId: string): void {
 /**
  * Recent-video descriptions via the cheapest reliable source first:
  * RSS entries (0 units; media:description is byte-identical to
- * videos.list) -> evidence-document cache (0 units) -> videos.list for
- * missing IDs only (1 unit per ≤50 IDs) -> uploads playlist entries
- * (2 units; snippet descriptions likewise verified identical) -> the
- * legacy search.list path (101 units, cooldown-bound) as final fallback.
+ * videos.list) -> evidence-document cache fills empty entry descriptions
+ * (0 units, 30-day freshness) -> uploads playlist entries (2 units;
+ * snippet descriptions likewise verified identical) -> the legacy
+ * search.list path (101 units, cooldown-bound) as final fallback.
+ * Entry IDs are authoritative metadata records: they are never
+ * detail-fetched via videos.list, and fetchedVideoIds is therefore
+ * always 0 for the rss/uploads methods (kept for reporting symmetry).
  * Coverage is authoritative-metadata based (>=50% of candidate IDs
  * observed), so legitimately short/empty descriptions (Shorts creators)
  * do not trigger redundant fallbacks. A failed final search propagates
