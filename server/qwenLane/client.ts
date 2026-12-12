@@ -63,7 +63,7 @@ export async function classifyWithQwenSidecar(
       payload = await response.json();
     } catch (error) {
       if (controller.signal.aborted) throw new Error('QWEN_REQUEST_TIMEOUT');
-      if (error instanceof SyntaxError) throw error;
+      if (error instanceof SyntaxError) throw new Error('QWEN_SIDECAR_UNAVAILABLE: malformed sidecar response');
       const message = error instanceof Error ? error.message : String(error);
       throw new Error(`QWEN_SIDECAR_UNAVAILABLE: ${message.slice(0, 160)}`);
     }

@@ -22,8 +22,16 @@ import {
 } from '../server/qwenLane/policy';
 import { buildL2aUserText, buildL2bUserText, selectMinimalEvidence } from '../server/qwenLane/ladderEvidence';
 
-const sampleArg = process.argv.find(arg => arg.startsWith('--sample='));
-const limit = Math.min(120, Math.max(1, Number(process.env.QWEN_LADDER_BENCH_LIMIT || '24') || 24));
+function argvValue(flag: string): string | undefined {
+  const eq = process.argv.find(arg => arg.startsWith(`${flag}=`));
+  if (eq) return eq.slice(flag.length + 1);
+  const index = process.argv.indexOf(flag);
+  return index >= 0 ? process.argv[index + 1] : undefined;
+}
+const sampleArgValue = argvValue('--sample');
+const limitArgValue = argvValue('--limit');
+const sampleArg = sampleArgValue ? `--sample=${sampleArgValue}` : undefined;
+const limit = Math.min(120, Math.max(1, Number(limitArgValue || process.env.QWEN_LADDER_BENCH_LIMIT || '24') || 24));
 const candidates = [
   sampleArg?.slice('--sample='.length),
   process.env.HISTORICAL_SAMPLE_PATH,
@@ -142,7 +150,7 @@ async function runLadder(snapshot: QwenEvidenceSnapshot, prodLabel: string, chan
     if (parsed?.verdict === 'TC') return { channelId, prodLabel, status: 'TRADING_CONFIRMED', tierReached, promptTokens, completionTokens, latencyMs, escalated: false };
     if (parsed?.verdict === 'NT') status = 'NON_TRADING';
   }
-  return { channelId, prodLabel, status, tierReached, promptTokens, completionTokens, latencyMs, escalated: true };
+  return { channelId, prodLabel, status: status ?? 'UNCERTAIN', tierReached, promptTokens, completionTokens, latencyMs, escalated: true };
 }
 
 function summarize(label: string, results: ArmResult[]) {
@@ -162,7 +170,7 @@ function summarize(label: string, results: ArmResult[]) {
     latencyP95S: Number(p95.toFixed(1)),
     classificationsPerHour: totalSec > 0 ? Math.round(results.length / totalSec * 3600) : 0,
     exactVsProdLabel: withStatus.length ? `${exact}/${withStatus.length}` : '0/0',
-    escalatedToCloud: results.filter(r => r.escalated).length,
+    wouldEscalateToCloud: results.filter(r => r.escalated).length,
     tierDistribution: results.reduce<Record<string, number>>((acc, r) => { acc[r.tierReached] = (acc[r.tierReached] || 0) + 1; return acc; }, {}),
   };
 }

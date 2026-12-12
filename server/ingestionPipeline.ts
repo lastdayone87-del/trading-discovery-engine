@@ -44,7 +44,7 @@ import { isPermanentTradingConfirmation, shouldBypassPreservationForDiscordEvide
 import { CANDIDATE_TRIAGE_POLICY_VERSION, hasIndependentTradingHypothesis, triageAutonomousSearchCandidate } from './candidateTriage';
 import { buildAdmissionConfirmedClassification } from './channelAdmission/confirmedTrading';
 import { buildQwenDirectClassification } from './qwenLane/directClassification';
-import { findDirectQwenDecision, loadQwenEvidence } from './qwenLane/worker';
+import { buildDirectLookupCandidates, findDirectQwenDecision } from './qwenLane/worker';
 import { loadQwenValidationMatrix, qwenEvidenceChecksum, snapshotFromRawInput, QWEN_PROMPT_VERSION } from './qwenLane/policy';
 import { getAdmissionMode } from './channelAdmission/store';
 import { ADMISSION_CONFIRMATION_MIN_CONFIDENCE } from './channelAdmission/confidence';
@@ -1401,19 +1401,16 @@ async function processChannelThroughPipelineInContext(
   // Validated direct Qwen decisions (flag-gated): a stratum-validated local
   // classification stands through the decision policy with no cloud call.
   // Default off until per-stratum precision gates pass (§6 of the target plan).
-  // Checksum from the SAME DB-loaded snapshot the worker hashed: the
-  // in-memory candidate differs in ordering/normalization and would almost
-  // always mismatch. Fall back to the candidate snapshot only if the stored
-  // evidence cannot be loaded (in which case no stored verdict can match).
+  // Lookup is per-tier against the LIVE candidate snapshot: canonical
+  // checksums must match the content the stored verdict actually classified.
   const qwenDirect = !admissionShortcut && String(process.env.QWEN_DIRECT_APPLY_ENABLED || '').trim().toLowerCase() === 'true'
     ? await (async () => {
-      const storedSnapshot = await loadQwenEvidence(candidate.channelId).catch(error => { console.warn(`[QwenLane] evidence snapshot load failed for ${candidate.channelId}:`, error instanceof Error ? error.message : String(error)); return null; });
-      const snapshot = storedSnapshot ?? snapshotFromRawInput(classifierInput);
-      return findDirectQwenDecision(candidate.channelId, {
-        evidenceChecksum: qwenEvidenceChecksum(snapshot),
-        promptVersion: QWEN_PROMPT_VERSION,
-        matrix: loadQwenValidationMatrix(),
-      });
+      const liveSnapshot = snapshotFromRawInput(classifierInput);
+      for (const lookup of buildDirectLookupCandidates(liveSnapshot)) {
+        const found = await findDirectQwenDecision(candidate.channelId, lookup).catch(() => null);
+        if (found) return found;
+      }
+      return null;
     })().catch(error => { console.warn(`[QwenLane] direct decision lookup failed for ${candidate.channelId}:`, error instanceof Error ? error.message : String(error)); return null; })
     : null;
   const productionClassification = admissionShortcut

@@ -218,6 +218,37 @@ export function validateDirectQwenRow(row: DirectQwenRowLike, options: FindDirec
  * model/prompt versions and the live validation matrix. Any mismatch returns
  * null so a stale or revoked-stratum verdict can never be applied.
  */
+export interface DirectLookupCandidate {
+  evidenceChecksum: string;
+  promptVersion: string;
+  matrix: ReturnType<typeof loadQwenValidationMatrix>;
+}
+
+/**
+ * Per-tier canonical checksums computed from the LIVE candidate snapshot, so
+ * a stored verdict only applies when the live content still matches the
+ * content that tier actually classified (canonical = order/normalization
+ * insensitive, but content changes alter the hash).
+ */
+export function buildDirectLookupCandidates(live: QwenEvidenceSnapshot): DirectLookupCandidate[] {
+  const ladderMatrix = loadQwenLadderMatrix();
+  const fullMatrix = loadQwenValidationMatrix();
+  const l0: QwenEvidenceSnapshot = { ...live, titles: [], descriptions: [], playlists: [] };
+  const l1: QwenEvidenceSnapshot = { ...live, titles: (live.titles || []).slice(0, 6), descriptions: [], playlists: [] };
+  const l2: QwenEvidenceSnapshot = {
+    ...live,
+    titles: (live.titles || []).slice(0, 6),
+    descriptions: (live.descriptions || []).slice(0, 3),
+    playlists: (live.playlists || []).slice(0, 4),
+  };
+  return [
+    { evidenceChecksum: qwenEvidenceChecksum(l0), promptVersion: QWEN_LADDER_PROMPT_VERSION, matrix: ladderMatrix },
+    { evidenceChecksum: qwenEvidenceChecksum(l1), promptVersion: QWEN_LADDER_PROMPT_VERSION, matrix: ladderMatrix },
+    { evidenceChecksum: qwenEvidenceChecksum(l2), promptVersion: QWEN_LADDER_PROMPT_VERSION, matrix: ladderMatrix },
+    { evidenceChecksum: qwenEvidenceChecksum(live), promptVersion: QWEN_PROMPT_VERSION, matrix: fullMatrix },
+  ];
+}
+
 export async function findDirectQwenDecision(
   channelId: string,
   options: FindDirectQwenOptions = {},
@@ -339,8 +370,8 @@ export async function loadQwenMinimalEvidence(channelId: string): Promise<QwenEv
   const channel = await db.query(`SELECT channel_name FROM channels WHERE channel_id=$1`, [channelId]);
   if (!channel.rowCount) return null;
   const docs = await db.query(
-    `SELECT document_type, normalized_text, language FROM (
-       SELECT document_type, normalized_text, language,
+    `SELECT document_type, normalized_text, language, observed_at, id, source_entity_id FROM (
+       SELECT document_type, normalized_text, language, observed_at, id, source_entity_id,
               ROW_NUMBER() OVER (PARTITION BY document_type ORDER BY observed_at DESC NULLS LAST, id) AS rn
        FROM evidence_documents
        WHERE channel_id=$1 AND length(coalesce(normalized_text,'')) > 0
@@ -349,11 +380,30 @@ export async function loadQwenMinimalEvidence(channelId: string): Promise<QwenEv
     [channelId],
   );
   const byType = (type: string) => docs.rows.filter((row: any) => row.document_type === type).map((row: any) => String(row.normalized_text));
+  const titleRows = docs.rows.filter((row: any) => row.document_type === 'VIDEO_TITLE').slice(0, 6);
+  const descriptionsByEntity = new Map<string, string>();
+  for (const row of docs.rows.filter((row: any) => row.document_type === 'VIDEO_DESCRIPTION')) {
+    const entity = row.source_entity_id ? String(row.source_entity_id) : '';
+    if (entity && !descriptionsByEntity.has(entity)) descriptionsByEntity.set(entity, String(row.normalized_text));
+  }
+  const distinctTitleEntities = new Set(titleRows.map((row: any) => row.source_entity_id ? String(row.source_entity_id) : '').filter(Boolean)).size;
+  const pairedDescriptions: string[] = [];
+  if (distinctTitleEntities > 1) {
+    for (const title of titleRows) {
+      const description = title.source_entity_id ? descriptionsByEntity.get(String(title.source_entity_id)) : undefined;
+      if (description) pairedDescriptions.push(description);
+      if (pairedDescriptions.length >= 3) break;
+    }
+  }
+  for (const text of byType('VIDEO_DESCRIPTION')) {
+    if (pairedDescriptions.length >= 3) break;
+    if (!pairedDescriptions.includes(text)) pairedDescriptions.push(text);
+  }
   return {
     channelName: channel.rows[0].channel_name,
     description: byType('CHANNEL_ABOUT')[0] || '',
-    titles: byType('VIDEO_TITLE').slice(0, 6),
-    descriptions: byType('VIDEO_DESCRIPTION').slice(0, 3),
+    titles: titleRows.map((row: any) => String(row.normalized_text)),
+    descriptions: pairedDescriptions.slice(0, 3),
     playlists: byType('PLAYLIST_TITLE').slice(0, 4),
     languages: [...new Set(docs.rows.map((row: any) => row.language).filter(Boolean))],
   };
@@ -418,7 +468,7 @@ export async function processQwenLadderJob(
       primaryFocus: null,
       financeSignals: parsed?.verdict === 'TC' ? parsed.signals : [],
       counterSignals: parsed?.verdict === 'NT' ? parsed.signals : [],
-      citedRefs: parsed && parsed.signals.length ? [0] : [],
+      citedRefs: [],
       stratumKey: route.stratumKey,
       routeAction: route.action === 'ESCALATE' ? 'ESCALATE' as QwenRouteAction : route.action,
       latencyMs: result.latencyMs, promptTokens: result.promptTokens, completionTokens: result.completionTokens,
@@ -431,7 +481,7 @@ export async function processQwenLadderJob(
 
   // L1: titles only, fetched only now that L0 proved insufficient.
   tierReached = 'L1';
-  const titles = await loadTitles(channelId).catch(() => []);
+  const titles = await loadTitles(channelId);
   currentSnapshot = { ...bioSnapshot, titles };
   {
     const sufficiency = assessQwenSufficiency(currentSnapshot);
@@ -449,7 +499,7 @@ export async function processQwenLadderJob(
       primaryFocus: null,
       financeSignals: parsed?.verdict === 'TC' ? parsed.signals : [],
       counterSignals: parsed?.verdict === 'NT' ? parsed.signals : [],
-      citedRefs: parsed && parsed.signals.length ? [0] : [],
+      citedRefs: [],
       stratumKey: route.stratumKey,
       routeAction: route.action === 'ESCALATE' ? 'ESCALATE' as QwenRouteAction : route.action,
       latencyMs: result.latencyMs, promptTokens: result.promptTokens, completionTokens: result.completionTokens,
@@ -481,6 +531,7 @@ export async function processQwenLadderJob(
     const route = routeLadderDecision({
       tier: 'L2', parsed,
       languageGroup, sufficiencyTier: sufficiency.tier, matrix: ladderMatrix,
+      ...ladderStructuralSignals(l2Evidence),
     });
     await record({
       ...ladderRecordBase(channelId, job.id, l2Evidence, 'L2', deps),
@@ -488,8 +539,8 @@ export async function processQwenLadderJob(
       primaryFocus: null,
       financeSignals: parsed?.verdict === 'TC' ? parsed.signals : [],
       counterSignals: parsed?.verdict === 'NT' ? parsed.signals : [],
-      citedRefs: parsed && parsed.signals.length ? [0] : [],
-      stratumKey: `${step.label}|${route.stratumKey}`,
+      citedRefs: [],
+      stratumKey: route.stratumKey,
       routeAction: route.action === 'ESCALATE' ? 'ESCALATE' as QwenRouteAction : route.action,
       latencyMs: result.latencyMs, promptTokens: result.promptTokens, completionTokens: result.completionTokens,
     });

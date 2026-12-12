@@ -347,6 +347,9 @@ export function planLadderBio(snapshot: Pick<QwenEvidenceSnapshot, 'channelName'
   if (String(snapshot.description || '').trim().length < 40 && !hasNarrowSignal && !hasUnrelatedSignal) {
     reasons.push('BIO_TOO_SHORT');
   }
+  if (!hasNarrowSignal && !hasUnrelatedSignal && String(snapshot.description || '').trim().length < 100) {
+    reasons.push('BIO_LOW_INFORMATION');
+  }
   if (hasNarrowSignal && hasUnrelatedSignal) reasons.push('BIO_CONFLICTING');
   const usable = reasons.length === 0 && (String(snapshot.description || '').trim().length >= 40 || hasNarrowSignal || hasUnrelatedSignal);
   if (!usable && !reasons.length) reasons.push('BIO_INSUFFICIENT');
@@ -397,10 +400,15 @@ export function parseLadderOutput(raw: string): LadderParsed | null {
   };
   const verdict = aliases[rawVerdict];
   if (!verdict) return null;
-  const signalText = String(record.s ?? record.signals ?? '');
-  const signals = signalText.split(/[,;|]/).map(item => item.trim().toLowerCase()).filter(Boolean).slice(0, 3);
-  const listSignals = Array.isArray(record.s) ? (record.s as unknown[]).filter(item => typeof item === 'string').map(item => String(item).trim().toLowerCase()).slice(0, 3) : signals;
-  return { verdict, signals: listSignals };
+  const rawSignals = record.s ?? record.signals;
+  let signals: string[] = [];
+  if (typeof rawSignals === 'string') {
+    signals = rawSignals.split(/[,;|]/).map(item => item.trim().toLowerCase()).filter(Boolean).slice(0, 3);
+  } else if (Array.isArray(rawSignals)) {
+    signals = rawSignals.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      .map(item => item.trim().toLowerCase()).slice(0, 3);
+  }
+  return { verdict, signals };
 }
 
 export function ladderStratumKey(tier: LadderTier, languageGroup: string, sufficiencyTier: string): string {

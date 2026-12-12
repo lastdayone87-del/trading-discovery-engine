@@ -474,3 +474,28 @@ test('v3 arabic pure-trading bio retains narrow protection', () => {
   assert.equal(decision.disposition, 'CLASSIFY');
   assert.ok(decision.reasonCodes.includes('FINANCE_SIGNAL_PRESENT'));
 });
+
+test('v3 arabic unrelated domain withholds as tier A when no narrow signal', () => {
+  const decision = evaluateSemanticPrefilter({
+    channelName: 'طبخات أم سامي',
+    description: 'قناة طبخ وأكلات منزلية ووصفات سهلة للمطبخ العربي الأصيل مع نصائح للسياحة والسفر أحياناً.',
+    videoTitles: ['وصفة طبخ اليوم', 'رحلة سياحية'],
+  }, NOW);
+  assert.equal(decision.disposition, 'WITHHOLD_SEMANTIC');
+  assert.ok(decision.reasonCodes.includes('PREFILTER_TIER_A'));
+});
+
+test('v3 german mode-word does not create an unrelated signal; Geldbörse is not börse', () => {
+  const wallet = evaluateSemanticPrefilter({
+    channelName: 'Meine Geldbörse',
+    description: 'Ich ordne meine Finanzen und strukturiere meine Ausgaben mit System und Ruhe jeden Monat neu.',
+    videoTitles: ['Budget Ordnung', 'Finanzen sortieren'],
+  }, NOW);
+  assert.notEqual(wallet.disposition, 'WITHHOLD_SEMANTIC');
+  const trading = evaluateSemanticPrefilter({
+    channelName: 'Börse Daily',
+    description: 'Tägliche Börse Analyse mit Aktien, Trading Signalen und Risikomanagement für Trader.',
+    videoTitles: ['Aktien Analyse heute'],
+  }, NOW);
+  assert.equal(trading.disposition, 'CLASSIFY');
+});

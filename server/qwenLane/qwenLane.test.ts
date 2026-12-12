@@ -334,12 +334,13 @@ test('ladder L0: decisive short bio does not fetch titles', async () => {
 test('ladder: ambiguous bio escalates to titles, then minimal L2 video', async () => {
   const { processQwenLadderJob } = await import('./worker');
   const texts: string[] = [];
+  let titlesFetched = false;
   let call = 0;
   const result = await processQwenLadderJob(
     { id: 'job-l2', payload: { channelId: 'UC2' }, attempts: 1 } as any,
     {
       loadBio: async () => ({ channelName: 'Creator', description: 'Welcome to my channel, new videos every week about my life and hobbies and daily adventures with friends.', titles: [], descriptions: [], languages: ['en'] }),
-      loadTitles: async () => ['Day trading futures live', 'Morning vlog'],
+      loadTitles: async () => { titlesFetched = true; return ['Day trading futures live', 'Morning vlog']; },
       loadMinimal: async () => ({
         channelName: 'Creator',
         description: 'Welcome to my channel, new videos every week about my life and hobbies and daily adventures with friends.',
@@ -362,7 +363,10 @@ test('ladder: ambiguous bio escalates to titles, then minimal L2 video', async (
   );
   assert.equal(result.tierReached, 'L2');
   assert.equal(result.action, 'CLOUD');
+  assert.equal(titlesFetched, true, 'L1 must fetch titles after L0 ambiguity');
+  assert.ok(texts[1].includes('Day trading futures live'), 'L1 prompt must contain fetched titles');
   assert.ok(texts[2].includes('Live futures trading breakdown'), 'L2a must include only the selected description');
+  assert.ok(!texts[2].includes('a day in my life'), 'L2a must exclude unselected descriptions');
   assert.ok(!texts[2].includes('Trading course'), 'L2a must not include playlists before L2b is needed');
 });
 

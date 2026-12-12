@@ -34,7 +34,9 @@ export function selectMinimalEvidence(snapshot: QwenEvidenceSnapshot): MinimalEv
   const playlists = snapshot.playlists || [];
   let videoIndex = -1;
   let bestScore = -1;
-  const pairCount = Math.max(titles.length, descriptions.length);
+  // Only indices that actually carry a description can be picked: the pick is
+  // used to fetch that one description, so a title-only index adds nothing.
+  const pairCount = descriptions.length;
   for (let i = 0; i < pairCount; i++) {
     const score = signalScore(`${titles[i] || ''} ${descriptions[i] || ''}`);
     if (score > bestScore) { bestScore = score; videoIndex = i; }

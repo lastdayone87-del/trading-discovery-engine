@@ -169,6 +169,7 @@ const LOCAL_DEFERRAL_REASONS = new Set([
   'GEMINI_CAPACITY_DEFERRED',
   'GEMINI_ORG_TOKEN_BUCKET_EMPTY',
   'GEMINI_OPERATION_DEFERRED_RATE_PRESSURE',
+  'GROQ_PROMPT_BUDGET_EXCEEDED',
 ]);
 
 /** Errors raised before any upstream HTTP call (local cooldown/capacity deferral). */

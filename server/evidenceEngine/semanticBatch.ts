@@ -441,6 +441,7 @@ export class SemanticBatchScheduler {
     // Reserve one attempt against every member budget at dispatch: a member
     // that times out mid-batch and falls through to the next provider must
     // already see the batched attempt debited, not a stale pre-batch budget.
+    const preReserveRemaining = memberBudgets.map(budget => budget.remaining);
     for (const budget of memberBudgets) budget.remaining = Math.max(0, budget.remaining - 1);
     const syntheticBudget: SemanticAttemptBudget | undefined = memberBudgets.length
       ? { remaining: Math.min(...memberBudgets.map(b => b.remaining)) + 1, limit: Math.max(...memberBudgets.map(b => b.limit)), providerAttempts: { ...syntheticProviderAttempts } }
@@ -452,6 +453,15 @@ export class SemanticBatchScheduler {
       budgetDeltaApplied = true;
       // First attempt was reserved at dispatch; charge only attempts beyond it.
       const used = Math.max(0, syntheticBefore - syntheticBudget.remaining);
+      if (used === 0) {
+        // No upstream attempt actually consumed the reserve (e.g. the batched
+        // client deferred locally and refunded the synthetic budget): restore
+        // every member's pre-reserve balance so fallbacks are not starved.
+        memberBudgets.forEach((budget, index) => {
+          budget.remaining = preReserveRemaining[index];
+        });
+        return;
+      }
       const extra = Math.max(0, used - 1);
       if (extra > 0) {
         for (const budget of memberBudgets) budget.remaining = Math.max(0, budget.remaining - extra);

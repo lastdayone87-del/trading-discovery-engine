@@ -246,7 +246,7 @@ async function main() {
       byLabel: Object.fromEntries(Object.entries(byLabel).map(([label, b]) => [label, {
         n: b.n, withheld: b.withheld, rate: Number((b.withheld / b.n).toFixed(4)),
       }])),
-      populationWeightedWithholdRate: Number((weightedNum / weightedDen).toFixed(4)),
+      populationWeightedWithholdRate: labels.every(label => Boolean(byLabel[label])) ? Number((weightedNum / weightedDen).toFixed(4)) : null,
       missingLabels: labels.filter(label => !byLabel[label]),
       coverageComplete: labels.every(label => Boolean(byLabel[label])),
       byTier: Object.fromEntries(Object.entries(byTier).map(([tier, labels]) => [tier,
