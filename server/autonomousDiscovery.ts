@@ -104,6 +104,7 @@ let lastRunTime: string | undefined;
 let nextScheduledTime: string | undefined;
 let lastAdaptiveTargetQueueDepth: number | undefined;
 let lastAdaptiveSizing: AdaptiveDiscoverySizing | undefined;
+let lastValidBackpressureThresholds: { admissionMax: number; classificationMax: number; admissionAgeMaxMinutes: number } | undefined;
 let lastReport: DiscoveryProducerReport | undefined;
 
 async function numericSetting(key: string, envKey: string, fallback: number, min: number, max: number): Promise<number> {
@@ -442,29 +443,39 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
         db.query(`SELECT count(*)::int AS n FROM jobs WHERE type='SEARCH_YOUTUBE' AND status='COMPLETED' AND completed_at>now()-interval '1 hour' AND payload->>'source'='automated_query'`),
         db.query(`SELECT count(*)::int AS n FROM jobs WHERE type='VERIFY_CHANNEL_ADMISSION' AND status='PENDING'`),
         db.query(`SELECT count(*)::int AS n FROM jobs WHERE type='CLASSIFY_DISCOVERED_CHANNEL' AND status='PENDING'`),
-        db.query(`SELECT COALESCE(EXTRACT(EPOCH FROM (now()-min(created_at)))/60, 0)::int AS age_minutes FROM jobs WHERE type='VERIFY_CHANNEL_ADMISSION' AND status='PENDING'`),
+        db.query(`SELECT COALESCE(EXTRACT(EPOCH FROM (now()-min(COALESCE(first_enqueued_at, created_at))))/60, 0)::int AS age_minutes FROM jobs WHERE type='VERIFY_CHANNEL_ADMISSION' AND status='PENDING'`),
       ]);
-      const explicitBatchSetting = String(await getAppSetting('discovery_batch_size', '') || '').trim();
+      const explicitBatchSetting = String(await getAppSetting('discovery_batch_size', '').catch(() => '') || '').trim() || String(process.env.DISCOVERY_BATCH_SIZE || '').trim();
       // Configurable emergency-breaker thresholds (app settings, env fallback):
       // routine operation stays well below them; they exist to protect the
       // system during downstream outages, not to pace normal discovery.
       const parseThresholdSetting = async (settingKey: string, envValue: string | undefined, fallback: number, min: number, max: number): Promise<number> => {
-        const raw = String(await getAppSetting(settingKey, '').catch(() => '') || '').trim() || String(envValue || '').trim();
+        let raw = '';
+        try {
+          raw = String(await getAppSetting(settingKey, '') || '').trim() || String(envValue || '').trim();
+        } catch {
+          raw = '';
+        }
         const parsed = Number(raw);
-        return Number.isFinite(parsed) && parsed > 0 ? Math.min(max, Math.max(min, Math.floor(parsed))) : fallback;
+        if (Number.isFinite(parsed) && parsed > 0) return Math.min(max, Math.max(min, Math.floor(parsed)));
+        // A failed/absent read must not silently widen the breaker: keep the
+        // last validated value for this cycle when one exists.
+        return lastValidBackpressureThresholds?.[settingKey as 'admissionMax' | 'classificationMax' | 'admissionAgeMaxMinutes'] ?? fallback;
       };
       const admissionMax = await parseThresholdSetting('discovery_backpressure_admission_max', process.env.DISCOVERY_BACKPRESSURE_ADMISSION_MAX, 5_000, 500, 20_000);
       const classificationMax = await parseThresholdSetting('discovery_backpressure_classification_max', process.env.DISCOVERY_BACKPRESSURE_CLASSIFICATION_MAX, 1_000, 200, 10_000);
       const admissionAgeMaxMinutes = await parseThresholdSetting('discovery_backpressure_admission_age_minutes', process.env.DISCOVERY_BACKPRESSURE_ADMISSION_AGE_MINUTES, 360, 30, 1_440);
+      lastValidBackpressureThresholds = { admissionMax, classificationMax, admissionAgeMaxMinutes };
       adaptiveSizing = resolveAdaptiveDiscoverySizing({
         completionsLastHour: Number(throughputResult.rows[0]?.n || 0),
         currentQueueDepth: queueDepth,
         configuredBatchSize: config.batchSize,
         admissionPending: Number(admissionResult.rows[0]?.n || 0),
         classificationPending: Number(classificationResult.rows[0]?.n || 0),
-        // An operator-set discovery_batch_size is a ceiling, not a floor:
-        // adaptive growth may use headroom only up to that explicit cap.
-        ...(explicitBatchSetting ? { batchSizeMax: config.batchSize } : {}),
+        // An operator-set discovery_batch_size (DB setting or env) is a
+        // ceiling, not a floor: adaptive growth may use headroom up to that
+        // explicit cap, starting from a floor of 1.
+        ...(explicitBatchSetting ? { batchSizeMax: config.batchSize, batchSizeFloor: 1 } : {}),
         admissionMax,
         classificationMax,
         admissionOldestAgeMinutes: Number(oldestAdmissionResult.rows[0]?.age_minutes || 0),

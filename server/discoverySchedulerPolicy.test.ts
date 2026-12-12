@@ -149,3 +149,13 @@ test('backpressure defaults: admission 5000 is an emergency breaker, age guard t
   const custom = resolveAdaptiveDiscoverySizing({ completionsLastHour: 400, currentQueueDepth: 10, configuredBatchSize: 5, admissionPending: 900, classificationPending: 0, admissionMax: 800 });
   assert.equal(custom.backpressured, true);
 });
+
+test('explicit batch setting acts as ceiling with adaptive growth below it', async () => {
+  const { resolveAdaptiveDiscoverySizing } = await import('./discoverySchedulerPolicy');
+  // Explicit cap 5 + floor 1: small headroom schedules only the headroom.
+  const small = resolveAdaptiveDiscoverySizing({ completionsLastHour: 120, currentQueueDepth: 57, configuredBatchSize: 5, admissionPending: 0, classificationPending: 0, batchSizeMax: 5, batchSizeFloor: 1 });
+  assert.equal(small.batchSize, 3);
+  // Large headroom grows to the explicit ceiling, never above.
+  const grown = resolveAdaptiveDiscoverySizing({ completionsLastHour: 400, currentQueueDepth: 0, configuredBatchSize: 5, admissionPending: 0, classificationPending: 0, batchSizeMax: 5, batchSizeFloor: 1 });
+  assert.equal(grown.batchSize, 5);
+});

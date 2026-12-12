@@ -92,6 +92,8 @@ test('chain: authoritative short descriptions pass coverage without fallback bur
         { videoId: 's4', description: '' },
       ],
       uploadsEntries: async () => { throw new Error('uploads must not be reached'); },
+      cachedDescriptions: async () => new Map(),
+      fetchSnippets: async (ids) => ids.map(id => ({ videoId: id, description: '' })),
       searchFallback: async () => { searchCalls++; return [{ videoId: 'x', description: desc('search') }]; },
     }));
   assert.equal(detailed.method, 'rss');
@@ -156,12 +158,13 @@ test('chain: snippets fetched under RSS are reused for overlapping uploads IDs',
         return ids.map(id => ({ videoId: id, description: desc('live ' + id) }));
       },
     }));
-  // RSS attempt: metadata acquired for all 4 entries (authoritative), so it
-  // wins immediately despite only one substantive description — the shared
-  // map assertion below therefore only applies if uploads is reached; here
-  // RSS wins and uploads is never consulted.
-  assert.equal(detailed.method, 'rss');
+  // RSS: entry 'a' resolved from the feed; b/c/d fetch returns no records
+  // for them, so they are NOT acquired and coverage fails -> uploads.
+  // Snippet for 'a' fetched during the RSS attempt lands in the shared map;
+  // the uploads attempt must not refetch it (only e/f/g are requested).
+  assert.equal(detailed.method, 'uploads');
   assert.deepEqual(fetchArgs[0], ['b', 'c', 'd']);
+  assert.deepEqual(fetchArgs[1], ['e', 'f', 'g']);
 });
 
 test('chain: failed final search propagates instead of returning a partial sample as success', async () => {

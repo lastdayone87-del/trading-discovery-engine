@@ -1126,6 +1126,29 @@ async function ensurePhase4ScaleIndexes(client: { query: (text: string, values?:
   await client.query(`DROP INDEX CONCURRENTLY IF EXISTS public.idx_semantic_cache_created_at`);
 }
 
+/**
+ * Migration 214 indexes (adaptive discovery scheduler measurements + video
+ * description cache lookups). Built concurrently before the transactional
+ * migration loop; the migration itself only adopts or verifies.
+ */
+async function ensureSearchCapacityIndexes(client: { query: (text: string, values?: unknown[]) => Promise<{ rows: any[]; rowCount?: number | null }> }): Promise<void> {
+  await ensureConcurrentIndex(client,
+    'idx_jobs_search_completed_at',
+    'jobs',
+    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_jobs_search_completed_at ON public.jobs (completed_at) WHERE type='SEARCH_YOUTUBE' AND status='COMPLETED'`,
+  );
+  await ensureConcurrentIndex(client,
+    'idx_jobs_pending_type',
+    'jobs',
+    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_jobs_pending_type ON public.jobs (type) WHERE status='PENDING'`,
+  );
+  await ensureConcurrentIndex(client,
+    'idx_evidence_docs_video_native',
+    'evidence_documents',
+    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_evidence_docs_video_native ON public.evidence_documents (channel_id, provider_native_id, observed_at DESC) WHERE document_type='VIDEO_DESCRIPTION'`,
+  );
+}
+
 export async function runMigrations(): Promise<Array<{ version: number; name: string; applied_at: string }>> {
   const db = pool || new Pool({ connectionString: requireDatabaseUrl(), ssl: process.env.PGSSL === 'disable' ? false : process.env.NODE_ENV === 'production' ? { rejectUnauthorized: false } : undefined });
   const client = await db.connect();
@@ -1154,6 +1177,8 @@ export async function runMigrations(): Promise<Array<{ version: number; name: st
     // transactional loop; the migration itself only adopts or verifies.
     const migration170 = await client.query('SELECT 1 FROM schema_migrations WHERE version=170');
     if (!migration170.rowCount) await ensurePhase4ScaleIndexes(client);
+    const migration214 = await client.query('SELECT 1 FROM schema_migrations WHERE version=214');
+    if (!migration214.rowCount) await ensureSearchCapacityIndexes(client);
     const migration185 = await client.query('SELECT 1 FROM schema_migrations WHERE version=185');
     if (!migration185.rowCount) await ensureQuerySaturationIndexes(client);
     const migration206 = await client.query('SELECT 1 FROM schema_migrations WHERE version=206');

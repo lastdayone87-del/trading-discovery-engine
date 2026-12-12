@@ -1585,11 +1585,18 @@ async function resolveRecentDescriptions(
 ): Promise<{ items: RecentVideoDescription[]; cacheHits: number; fetchedVideoIds: number; metadataAcquired: number }> {
   const videoIds = entries.map(entry => entry.videoId);
   const resolved = new Map<string, string>();
+  const acquired = new Set<string>();
   for (const entry of entries) {
-    if (entry.description) resolved.set(entry.videoId, entry.description);
+    if (entry.description) {
+      resolved.set(entry.videoId, entry.description);
+      acquired.add(entry.videoId);
+    }
   }
   for (const [id, text] of sharedFetched) {
-    if (!resolved.has(id) && videoIds.includes(id)) resolved.set(id, text);
+    if (videoIds.includes(id) && text && !resolved.has(id)) {
+      resolved.set(id, text);
+      acquired.add(id);
+    }
   }
   let cacheHits = 0;
   const stillMissing = videoIds.filter(id => !resolved.has(id));
@@ -1599,7 +1606,7 @@ async function resolveRecentDescriptions(
       : await cachedDescriptionsByVideoId(channelId, stillMissing);
     for (const id of stillMissing) {
       const text = cached.get(id);
-      if (text) { resolved.set(id, text); cacheHits++; }
+      if (text) { resolved.set(id, text); acquired.add(id); cacheHits++; }
     }
   }
   const missing = videoIds.filter(id => !resolved.has(id));
@@ -1611,8 +1618,13 @@ async function resolveRecentDescriptions(
         : await fetchVideoSnippetsByIds(missing);
       fetchedCount = snippets.length;
       for (const snippet of snippets) {
-        if (snippet.description) sharedFetched.set(snippet.videoId, snippet.description);
-        if (snippet.description) resolved.set(snippet.videoId, snippet.description);
+        // A returned record (even with an empty description) is authoritative
+        // metadata for that ID; a failed/absent record is not acquired.
+        acquired.add(snippet.videoId);
+        if (snippet.description) {
+          sharedFetched.set(snippet.videoId, snippet.description);
+          resolved.set(snippet.videoId, snippet.description);
+        }
       }
     } catch (e) {
       // Terminal provider/accounting failures must surface; only ordinary
@@ -1626,9 +1638,12 @@ async function resolveRecentDescriptions(
     const description = resolved.get(id) || '';
     if (description) items.push({ videoId: id, description });
   }
-  // Every entry is itself an authoritative metadata record from RSS or the
-  // uploads playlist, so metadata coverage is the entry count.
-  return { items, cacheHits, fetchedVideoIds: fetchedCount, metadataAcquired: videoIds.length };
+  return {
+    items,
+    cacheHits,
+    fetchedVideoIds: fetchedCount,
+    metadataAcquired: videoIds.filter(id => acquired.has(id)).length,
+  };
 }
 
 /** Last-resort search.list attempts per channel (cooldown bound, see detailed). */

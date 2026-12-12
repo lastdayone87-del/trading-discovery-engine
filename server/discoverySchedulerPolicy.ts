@@ -77,6 +77,8 @@ export interface AdaptiveDiscoverySizingInput {
   classificationPending: number;
   /** Operator ceiling when discovery_batch_size is explicitly set (default: hard max 50). */
   batchSizeMax?: number;
+  /** Batch floor (default: configuredBatchSize). Explicit operator settings lower this to 1 so growth below the ceiling is adaptive. */
+  batchSizeFloor?: number;
   /** Configurable backpressure thresholds (defaults: admission 5000, classification 1000, age 360m). */
   admissionMax?: number;
   classificationMax?: number;
@@ -122,7 +124,7 @@ export function resolveAdaptiveDiscoverySizing(input: AdaptiveDiscoverySizingInp
   const targetQueueDepth = desiredTargetQueueDepth;
   const headroom = Math.max(0, targetQueueDepth - currentQueueDepth);
   const batchSize = clampInt(
-    Math.max(input.configuredBatchSize, headroom),
+    Math.max(input.batchSizeFloor ?? input.configuredBatchSize, headroom),
     1,
     Math.min(ADAPTIVE_DISCOVERY_LIMITS.batchSizeMax, Math.max(1, Math.floor(input.batchSizeMax ?? ADAPTIVE_DISCOVERY_LIMITS.batchSizeMax))),
   );
