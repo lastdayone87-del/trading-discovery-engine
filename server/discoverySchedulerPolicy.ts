@@ -134,6 +134,6 @@ export function resolveAdaptiveIntervalMs(input: {
   if (input.paused) return clampInt(Math.round(input.configuredMinutes) || 5, 1, 60) * 60_000;
   const configuredMs = clampInt(Math.round(input.configuredMinutes) || 2, 1, 2) * 60_000;
   const target = Math.max(1, Math.floor(input.targetQueueDepth) || 60);
-  const starved = Math.max(0, Math.floor(input.queueDepth) || 0) < Math.floor(target / 2);
+  const starved = Math.max(0, Math.floor(input.queueDepth) || 0) * 2 < target;
   return starved ? Math.min(configuredMs, 60_000) : configuredMs;
 }

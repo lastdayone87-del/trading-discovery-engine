@@ -126,3 +126,10 @@ test('explicit operator batch cap bounds adaptive growth', async () => {
   const uncapped = resolveAdaptiveDiscoverySizing({ completionsLastHour: 400, currentQueueDepth: 0, configuredBatchSize: 5, admissionPending: 0, classificationPending: 0 });
   assert.equal(uncapped.batchSize, 50);
 });
+
+test('adaptive interval treats exactly-below-half depth as starved (odd targets)', async () => {
+  const { resolveAdaptiveIntervalMs } = await import('./discoverySchedulerPolicy');
+  // target 61: depth 30 is below half (30.5) => starved => 1 minute.
+  assert.equal(resolveAdaptiveIntervalMs({ queueDepth: 30, targetQueueDepth: 61, configuredMinutes: 2 }), 60_000);
+  assert.equal(resolveAdaptiveIntervalMs({ queueDepth: 31, targetQueueDepth: 61, configuredMinutes: 2 }), 120_000);
+});
