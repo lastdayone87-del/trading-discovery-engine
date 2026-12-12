@@ -87,7 +87,7 @@ test('dedicated discovery lanes keep admission, classification, process, and enr
   assert.deepEqual(dedicatedDiscoveryWorkerLanes(plan), [
     {
       type: 'VERIFY_CHANNEL_ADMISSION',
-      concurrency: 4,
+      concurrency: 10,
       extraClaimableTypes: [],
       workerPrefix: 'enrich_channel_admission',
     },

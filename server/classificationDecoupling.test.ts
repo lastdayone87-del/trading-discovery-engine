@@ -79,11 +79,11 @@ test('caps, priority, and attempts clamp to safe positives', () => {
 
 test('dedicated discovery lanes are independently sized and default to the staged allocation', () => {
   assert.deepEqual(resolveDiscoveryWorkerLanePlan(env()), {
-    admission: 4,
+    admission: 10,
     classification: 4,
     process: 1,
     enrichment: 3,
-    total: 12,
+    total: 18,
   });
   assert.deepEqual(resolveDiscoveryWorkerLanePlan(env({
     ADMISSION_WORKER_CONCURRENCY: '6',
@@ -103,11 +103,11 @@ test('dedicated discovery lanes are independently sized and default to the stage
     PROCESS_DISCOVERY_WORKER_CONCURRENCY: '-4',
     ENRICHMENT_ONLY_WORKER_CONCURRENCY: '999',
   })), {
-    admission: 4,
+    admission: 10,
     classification: 4,
     process: 1,
     enrichment: 20,
-    total: 29,
+    total: 35,
   });
 });
 

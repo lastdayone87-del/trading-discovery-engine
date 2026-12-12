@@ -38,7 +38,7 @@ enrichment/classification scale gate:
 
 | Env | Default | Lane |
 |---|---:|---|
-| `ADMISSION_WORKER_CONCURRENCY` | 4 | admission verification |
+| `ADMISSION_WORKER_CONCURRENCY` | 10 | admission verification |
 | `CLASSIFICATION_WORKER_CONCURRENCY` | 4 | classification |
 | `PROCESS_DISCOVERY_WORKER_CONCURRENCY` | 1 | process/ingestion |
 | `ENRICHMENT_ONLY_WORKER_CONCURRENCY` | 3 | generic ENRICH backfill |
@@ -50,7 +50,7 @@ and legacy backfill policy but no longer reduces startup capacity for the four
 lanes above. Raise lanes in production one step at a time while watching Gemini
 success, pacing, provider latency and heartbeat failures.
 
-`DATABASE_POOL_MAX` defaults to `30` (hard maximum 50) and should be raised
+`DATABASE_POOL_MAX` defaults to `40` (hard maximum 50) and should be raised
 before adding many workers; the historical node-postgres default of 10 was below
 the combined lane count. Heartbeats use a dedicated two-connection pool, `DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_MS`
 defaults to 60s, and claim-time stale recovery is throttled
