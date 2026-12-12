@@ -65,8 +65,10 @@ export const ADAPTIVE_DISCOVERY_LIMITS = {
   /** Freeze fresh scheduling at/above this classification backlog (separate knob). */
   backpressureClassificationMax: 1_000,
   /**
-   * Freeze fresh scheduling when the oldest pending admission job exceeds
-   * this age. This staleness guard is the primary breaker in steady state
+   * Freeze fresh scheduling when the 25th-oldest *runnable* admission job
+   * (run_after<=now, durable queue clock) exceeds this age. Deferred jobs
+   * (future run_after) and lone stuck jobs cannot trip it. This staleness
+   * guard is the primary breaker in steady state
    * (at ~200 admissions/hour it trips around ~1,200 pending, well before the
    * 5,000 count): the count limit is the burst backstop for young-job surges.
    * Both are emergency stopgaps, not routine pacing — normal operation
@@ -89,6 +91,7 @@ export interface AdaptiveDiscoverySizingInput {
   /** Configurable backpressure thresholds (defaults: admission 5000, classification 1000, age 360m). */
   admissionMax?: number;
   classificationMax?: number;
+  /** Age (minutes) of the 25th-oldest runnable admission job; 0 when fewer than 25 are runnable. */
   admissionOldestAgeMinutes?: number;
   admissionAgeMaxMinutes?: number;
 }

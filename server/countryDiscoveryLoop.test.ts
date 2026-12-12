@@ -2224,6 +2224,9 @@ test('Q2: a deferred continuation is scheduled before a new query', () => {
   assert.ok(snapshotAt > 0 && resumeAt > snapshotAt && capacityAt > resumeAt,
     'the reconciled snapshot precedes the resume sweep, which precedes capacity');
   assert.match(producer, /const headroom = Math\.max\(0, effectiveContinuationTargetQueueDepth - queueDepth\)/);
+  // Age guard measures the 25th-oldest runnable job only: future-dated
+  // (deferred) admission jobs and lone stuck jobs must not freeze fresh runs.
+  assert.match(producer, /run_after<=now\(\) ORDER BY COALESCE\(first_enqueued_at, created_at\) ASC OFFSET 24 LIMIT 1/);
   // Resumed pages must count toward the queue watermark used by capacity, or
   // a full continuation sweep could still be crowded out by fresh queries.
   assert.match(producer, /currentQueueDepth: queueDepth/);
