@@ -182,3 +182,34 @@ test('remote route computation never directs L1 trading or bio-only non-trading'
   if (previousLadderFlag === undefined) delete process.env.QWEN_EVIDENCE_LADDER_ENABLED;
   else process.env.QWEN_EVIDENCE_LADDER_ENABLED = previousLadderFlag;
 });
+
+test('claim query respects the job attempt budget (poison jobs cannot loop forever)', async () => {
+  const { db } = fakeDb([pendingJob()]);
+  const client: any = await (db as any).connect();
+  const sqls: string[] = [];
+  const original = client.query.bind(client);
+  client.query = async (sql: string, params: any[] = []) => { sqls.push(sql); return original(sql, params); };
+  await claimQwenJob(db as any, 'worker-1', { loadEvidence: async () => evidence as any });
+  assert.ok(sqls.some(sql => sql.includes('FROM jobs') && sql.includes('attempts < max_attempts')), sqls.join('\n'));
+});
+
+test('result submission defers an unavailable handoff instead of failing the job', async () => {
+  const { db, jobs, results } = fakeDb([pendingJob()]);
+  await claimQwenJob(db as any, 'worker-1', { loadEvidence: async () => evidence as any });
+  const previousLadderFlag = process.env.QWEN_EVIDENCE_LADDER_ENABLED;
+  process.env.QWEN_EVIDENCE_LADDER_ENABLED = 'true';
+  try {
+    const outcome = await submitQwenWorkerResult(db as any, { ...resultInput }, {
+      matrices: { ladder: {}, full: {} },
+      handoff: async () => { throw new Error('QWEN_HANDOFF_UNAVAILABLE: no recorded target country for UC1'); },
+    });
+    assert.equal(outcome.handoffDeferred, true);
+    assert.equal(outcome.handoffJobId, null);
+    assert.equal(outcome.routeAction, 'CLOUD');
+    assert.equal(jobs.get('job-1').status, 'COMPLETED');
+    assert.equal(results.length, 1);
+  } finally {
+    if (previousLadderFlag === undefined) delete process.env.QWEN_EVIDENCE_LADDER_ENABLED;
+    else process.env.QWEN_EVIDENCE_LADDER_ENABLED = previousLadderFlag;
+  }
+});

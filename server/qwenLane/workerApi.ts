@@ -64,7 +64,7 @@ export async function claimQwenJob(
     await client.query('BEGIN');
     const selected = await client.query(
       `SELECT id, payload, attempts FROM jobs
-       WHERE type=$1 AND status='PENDING' AND run_after<=now()
+       WHERE type=$1 AND status='PENDING' AND run_after<=now() AND attempts < max_attempts
        ORDER BY priority DESC, created_at ASC, id ASC
        LIMIT 1 FOR UPDATE SKIP LOCKED`,
       [QWEN_JOB_TYPE],
@@ -151,6 +151,36 @@ export interface QwenWorkerResultOutcome {
   routeAction: QwenRouteAction;
   stratumKey: string;
   handoffJobId: string | null;
+  /** True when the durable result was stored but the classification handoff
+   * could not be enqueued yet (QWEN_HANDOFF_UNAVAILABLE). The Qwen job still
+   * completes; the handoff is deferred instead of looping the lease. */
+  handoffDeferred?: boolean;
+}
+
+type QwenHandoffFn = (channelId: string, qwenJobId: string) => Promise<string | null>;
+
+/**
+ * Enqueue the classification handoff, deferring (not failing) when the
+ * channel cannot be handed off yet. Without this, a channel with no
+ * recorded target-country sighting made every submission retry the same
+ * job forever: the result committed, the handoff threw, the worker
+ * retried, and the lease looped (observed attempts=18 on max_attempts=2).
+ */
+async function handoffOrDefer(
+  handoffFn: QwenHandoffFn,
+  channelId: string,
+  jobId: string,
+): Promise<{ handoffJobId: string | null; handoffDeferred: boolean }> {
+  try {
+    return { handoffJobId: await handoffFn(channelId, jobId), handoffDeferred: false };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (/QWEN_HANDOFF_UNAVAILABLE/.test(message)) {
+      console.warn(`[QwenWorker] handoff deferred for channel ${channelId} job ${jobId}: ${message.slice(0, 200)}`);
+      return { handoffJobId: null, handoffDeferred: true };
+    }
+    throw error;
+  }
 }
 
 function structuralSignals(text: string): { hasNarrowSignal: boolean; hasUnrelatedSignal: boolean } {
@@ -287,9 +317,10 @@ export async function submitQwenWorkerResult(
       await client.query('COMMIT');
       const ownsLease = job.status === 'PROCESSING' && String(job.locked_by || '') === input.workerId;
       let handoffJobId: string | null = null;
+      let handoffDeferred = false;
       if (ownsLease) {
         const handoff = deps.handoff ?? enqueueQwenCloudHandoff;
-        handoffJobId = await handoff(channelId, input.jobId);
+        ({ handoffJobId, handoffDeferred } = await handoffOrDefer(handoff, channelId, input.jobId));
         await completeQwenJob(db, input.jobId, input.workerId, input.attemptNumber ?? Number(job.attempts));
       }
       return {
@@ -297,6 +328,7 @@ export async function submitQwenWorkerResult(
         routeAction: existing.rows[0].route_action,
         stratumKey: existing.rows[0].stratum_key,
         handoffJobId,
+        ...(handoffDeferred ? { handoffDeferred: true } : {}),
       };
     }
     if (job.status !== 'PROCESSING' || String(job.locked_by || '') !== input.workerId) {
@@ -329,9 +361,9 @@ export async function submitQwenWorkerResult(
   }
   void leaseOwnedJob;
   const handoff = deps.handoff ?? enqueueQwenCloudHandoff;
-  const handoffJobId = await handoff(channelId, input.jobId);
+  const { handoffJobId, handoffDeferred } = await handoffOrDefer(handoff, channelId, input.jobId);
   await completeQwenJob(db, input.jobId, input.workerId, input.attemptNumber);
-  return { duplicate: false, routeAction: computed.routeAction, stratumKey: computed.stratumKey, handoffJobId };
+  return { duplicate: false, routeAction: computed.routeAction, stratumKey: computed.stratumKey, handoffJobId, ...(handoffDeferred ? { handoffDeferred: true } : {}) };
 }
 
 function tokenValid(provided: string, expected: string): boolean {
