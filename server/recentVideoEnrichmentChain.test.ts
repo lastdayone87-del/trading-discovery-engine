@@ -45,8 +45,7 @@ import { runWithOfficialYouTubeQuotaOrigin } from './officialYouTubeQuotaFence';
 const desc = (text: string) => text.repeat(8);
 const noQuarantine = async () => {};
 
-test('chain: RSS media:description wins at zero quota cost without videos.list', async () => {
-  let snippetCalls = 0;
+test('chain: RSS media:description wins at zero quota cost', async () => {
   const detailed = await runWithOfficialYouTubeQuotaOrigin('NORMAL', 'chain-test', () =>
     fetchRecentVideoDescriptionsDetailed('UCtestchain1', {
       quarantineCheck: noQuarantine,
@@ -55,15 +54,13 @@ test('chain: RSS media:description wins at zero quota cost without videos.list',
         { videoId: 'v2', description: desc('two') },
         { videoId: 'v3', description: desc('three') },
       ],
-      fetchSnippets: async () => { snippetCalls++; return []; },
     }));
   assert.equal(detailed.method, 'rss');
   assert.equal(detailed.items.length, 3);
-  assert.equal(snippetCalls, 0, 'RSS descriptions must not trigger videos.list');
+  assert.equal(detailed.fetchedVideoIds, 0);
 });
 
-test('chain: RSS cache hits win at zero fetch cost', async () => {
-  let snippetCalls = 0;
+test('chain: RSS cache hits fill empty feed descriptions at zero quota cost', async () => {
   const detailed = await runWithOfficialYouTubeQuotaOrigin('NORMAL', 'chain-test', () =>
     fetchRecentVideoDescriptionsDetailed('UCtestchain1b', {
       quarantineCheck: noQuarantine,
@@ -73,11 +70,10 @@ test('chain: RSS cache hits win at zero fetch cost', async () => {
         { videoId: 'v3', description: '' },
       ],
       cachedDescriptions: async () => new Map([['v1', desc('one')], ['v2', desc('two')], ['v3', desc('three')]]),
-      fetchSnippets: async () => { snippetCalls++; return []; },
     }));
   assert.equal(detailed.method, 'rss');
   assert.equal(detailed.cacheHits, 3);
-  assert.equal(snippetCalls, 0);
+  assert.equal(detailed.fetchedVideoIds, 0);
 });
 
 test('chain: authoritative short descriptions pass coverage without fallback burn', async () => {
@@ -93,23 +89,22 @@ test('chain: authoritative short descriptions pass coverage without fallback bur
       ],
       uploadsEntries: async () => { throw new Error('uploads must not be reached'); },
       cachedDescriptions: async () => new Map(),
-      fetchSnippets: async (ids) => ids.map(id => ({ videoId: id, description: '' })),
       searchFallback: async () => { searchCalls++; return [{ videoId: 'x', description: desc('search') }]; },
     }));
   assert.equal(detailed.method, 'rss');
+  assert.equal(detailed.items.length, 2);
   assert.equal(searchCalls, 0, 'metadata-acquired short descriptions are authoritative; no 100-unit fallback');
 });
 
-test('chain: quota-accounting failure from videos.list propagates and blocks fallback', async () => {
+test('chain: quota-accounting failure from uploads propagates and blocks fallback', async () => {
   const { YouTubeQuotaAccountingError } = await import('./youtubeKeyHealth');
   let searchCalls = 0;
   await assert.rejects(
     runWithOfficialYouTubeQuotaOrigin('NORMAL', 'chain-test', () =>
       fetchRecentVideoDescriptionsDetailed('UCtestchainacct', {
         quarantineCheck: noQuarantine,
-        rssEntries: async () => [{ videoId: 'v1', description: '' }],
-        uploadsEntries: async () => [],
-        fetchSnippets: async () => { throw new YouTubeQuotaAccountingError(1, 'test-key', { cause: new Error('ledger down') }); },
+        rssEntries: async () => [],
+        uploadsEntries: async () => { throw new YouTubeQuotaAccountingError(1, 'test-key', { cause: new Error('ledger down') }); },
         searchFallback: async () => { searchCalls++; return []; },
       })),
     /quota/i,
@@ -117,7 +112,7 @@ test('chain: quota-accounting failure from videos.list propagates and blocks fal
   assert.equal(searchCalls, 0);
 });
 
-test('chain: RSS coverage failure falls through to uploads and records the winning method', async () => {
+test('chain: RSS failure falls through to uploads and records the winning method', async () => {
   const detailed = await runWithOfficialYouTubeQuotaOrigin('NORMAL', 'chain-test', () =>
     fetchRecentVideoDescriptionsDetailed('UCtestchain2', {
       quarantineCheck: noQuarantine,
@@ -127,44 +122,28 @@ test('chain: RSS coverage failure falls through to uploads and records the winni
         { videoId: 'v10', description: desc('ten') },
       ],
       cachedDescriptions: async () => new Map(),
-      // videos.list fails for the RSS-missing IDs; uploads entries carry descriptions directly.
-      fetchSnippets: async () => [],
     }));
   assert.equal(detailed.method, 'uploads');
   assert.equal(detailed.items.length, 2);
 });
 
-test('chain: snippets fetched under RSS are reused for overlapping uploads IDs', async () => {
-  const fetchArgs: string[][] = [];
+test('chain: cache fills empty uploads-entry descriptions at zero cost', async () => {
   const detailed = await runWithOfficialYouTubeQuotaOrigin('NORMAL', 'chain-test', () =>
     fetchRecentVideoDescriptionsDetailed('UCtestchain3', {
       quarantineCheck: noQuarantine,
-      rssEntries: async () => [
-        { videoId: 'a', description: desc('only a') },
-        { videoId: 'b', description: '' },
-        { videoId: 'c', description: '' },
-        { videoId: 'd', description: '' },
-      ],
+      rssEntries: async () => { throw new Error('rss down'); },
       uploadsEntries: async () => [
         { videoId: 'a', description: '' },
-        { videoId: 'e', description: '' },
-        { videoId: 'f', description: '' },
-        { videoId: 'g', description: '' },
+        { videoId: 'e', description: desc('live e') },
+        { videoId: 'f', description: desc('live f') },
+        { videoId: 'g', description: desc('live g') },
       ],
-      cachedDescriptions: async () => new Map(),
-      fetchSnippets: async (ids) => {
-        fetchArgs.push([...ids]);
-        if (ids.includes('b')) return [{ videoId: 'a', description: desc('only a') }];
-        return ids.map(id => ({ videoId: id, description: desc('live ' + id) }));
-      },
+      cachedDescriptions: async (_cid, ids) => new Map(ids.filter(id => id === 'a').map(id => [id, desc('cached a')])),
     }));
-  // RSS: entry 'a' resolved from the feed; b/c/d fetch returns no records
-  // for them, so they are NOT acquired and coverage fails -> uploads.
-  // Snippet for 'a' fetched during the RSS attempt lands in the shared map;
-  // the uploads attempt must not refetch it (only e/f/g are requested).
   assert.equal(detailed.method, 'uploads');
-  assert.deepEqual(fetchArgs[0], ['b', 'c', 'd']);
-  assert.deepEqual(fetchArgs[1], ['e', 'f', 'g']);
+  assert.equal(detailed.cacheHits, 1);
+  assert.equal(detailed.items.length, 4);
+  assert.equal(detailed.fetchedVideoIds, 0, 'entry IDs are authoritative records; no videos.list detail fetch');
 });
 
 test('chain: failed final search propagates instead of returning a partial sample as success', async () => {
@@ -175,7 +154,6 @@ test('chain: failed final search propagates instead of returning a partial sampl
         rssEntries: async () => { throw new Error('rss down'); },
         uploadsEntries: async () => [],
         cachedDescriptions: async () => new Map(),
-        fetchSnippets: async () => [],
         searchFallback: async () => { throw new Error('search provider down'); },
       })),
     /search provider down/,

@@ -1566,7 +1566,6 @@ export interface RecentDescriptionsDeps {
   uploadsEntries?: (channelId: string) => Promise<Array<{ videoId: string; description: string }>>;
   searchFallback?: (channelId: string) => Promise<RecentVideoDescription[]>;
   cachedDescriptions?: (channelId: string, videoIds: string[]) => Promise<Map<string, string>>;
-  fetchSnippets?: (videoIds: string[]) => Promise<Array<{ videoId: string; description: string }>>;
 }
 
 function isTerminalEnrichmentError(error: unknown): boolean {
@@ -1585,18 +1584,16 @@ async function resolveRecentDescriptions(
 ): Promise<{ items: RecentVideoDescription[]; cacheHits: number; fetchedVideoIds: number; metadataAcquired: number }> {
   const videoIds = entries.map(entry => entry.videoId);
   const resolved = new Map<string, string>();
-  const acquired = new Set<string>();
+  // RSS media:description and playlistItems snippet descriptions are
+  // byte-identical to videos.list output (verified in production), and an
+  // empty description in either source is authoritative for that video:
+  // entry IDs are therefore never detail-fetched. The evidence cache only
+  // fills gaps at zero quota cost, bounded by the 30-day freshness window.
   for (const entry of entries) {
-    if (entry.description) {
-      resolved.set(entry.videoId, entry.description);
-      acquired.add(entry.videoId);
-    }
+    if (entry.description) resolved.set(entry.videoId, entry.description);
   }
   for (const [id, text] of sharedFetched) {
-    if (videoIds.includes(id) && text && !resolved.has(id)) {
-      resolved.set(id, text);
-      acquired.add(id);
-    }
+    if (videoIds.includes(id) && text && !resolved.has(id)) resolved.set(id, text);
   }
   let cacheHits = 0;
   const stillMissing = videoIds.filter(id => !resolved.has(id));
@@ -1606,31 +1603,7 @@ async function resolveRecentDescriptions(
       : await cachedDescriptionsByVideoId(channelId, stillMissing);
     for (const id of stillMissing) {
       const text = cached.get(id);
-      if (text) { resolved.set(id, text); acquired.add(id); cacheHits++; }
-    }
-  }
-  const missing = videoIds.filter(id => !resolved.has(id));
-  let fetchedCount = 0;
-  if (missing.length) {
-    try {
-      const snippets = deps.fetchSnippets
-        ? await deps.fetchSnippets(missing)
-        : await fetchVideoSnippetsByIds(missing);
-      fetchedCount = snippets.length;
-      for (const snippet of snippets) {
-        // A returned record (even with an empty description) is authoritative
-        // metadata for that ID; a failed/absent record is not acquired.
-        acquired.add(snippet.videoId);
-        if (snippet.description) {
-          sharedFetched.set(snippet.videoId, snippet.description);
-          resolved.set(snippet.videoId, snippet.description);
-        }
-      }
-    } catch (e) {
-      // Terminal provider/accounting failures must surface; only ordinary
-      // provider failures degrade to entry/cache-only coverage this attempt.
-      if (isTerminalEnrichmentError(e)) throw e;
-      fetchedCount = 0;
+      if (text) { resolved.set(id, text); sharedFetched.set(id, text); cacheHits++; }
     }
   }
   const items: RecentVideoDescription[] = [];
@@ -1638,12 +1611,9 @@ async function resolveRecentDescriptions(
     const description = resolved.get(id) || '';
     if (description) items.push({ videoId: id, description });
   }
-  return {
-    items,
-    cacheHits,
-    fetchedVideoIds: fetchedCount,
-    metadataAcquired: videoIds.filter(id => acquired.has(id)).length,
-  };
+  // Every entry is itself an authoritative metadata record from RSS or the
+  // uploads playlist, so metadata coverage is the entry count.
+  return { items, cacheHits, fetchedVideoIds: 0, metadataAcquired: videoIds.length };
 }
 
 /** Last-resort search.list attempts per channel (cooldown bound, see detailed). */

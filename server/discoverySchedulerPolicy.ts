@@ -64,7 +64,14 @@ export const ADAPTIVE_DISCOVERY_LIMITS = {
   backpressureAdmissionMax: 5_000,
   /** Freeze fresh scheduling at/above this classification backlog (separate knob). */
   backpressureClassificationMax: 1_000,
-  /** Freeze fresh scheduling when the oldest pending admission job exceeds this age. */
+  /**
+   * Freeze fresh scheduling when the oldest pending admission job exceeds
+   * this age. This staleness guard is the primary breaker in steady state
+   * (at ~200 admissions/hour it trips around ~1,200 pending, well before the
+   * 5,000 count): the count limit is the burst backstop for young-job surges.
+   * Both are emergency stopgaps, not routine pacing — normal operation
+   * should stay far below either.
+   */
   backpressureAdmissionAgeMaxMinutes: 360,
 } as const;
 
