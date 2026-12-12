@@ -28,6 +28,9 @@ export function isBoundedBraveCanaryTarget(target?: BoundedBraveCanaryTarget): b
 
 export function calculateDiscoveryCapacity(input: DiscoveryCapacityInput, target?: BoundedBraveCanaryTarget): number {
   const batchSize = Math.max(0, Math.floor(input.batchSize));
+  // A zero batch (e.g. downstream backpressure) freezes every fresh-run
+  // path, including the bounded canary: `batchSize || 1` must not resurrect it.
+  if (batchSize === 0) return 0;
   if (isBoundedBraveCanaryTarget(target)) return Math.min(1, batchSize || 1);
   const queueCapacity = Math.max(0, Math.floor(input.targetQueueDepth - input.currentQueueDepth));
   // Workers own the authoritative, race-safe shared-pool reservation directly
@@ -66,10 +69,15 @@ export interface AdaptiveDiscoverySizingInput {
   configuredBatchSize: number;
   admissionPending: number;
   classificationPending: number;
+  /** Operator ceiling when discovery_batch_size is explicitly set (default: hard max 50). */
+  batchSizeMax?: number;
 }
 
 export interface AdaptiveDiscoverySizing {
   targetQueueDepth: number;
+  /** Continuation-sweep target: unaffected by fresh-run backpressure, so
+   * deferred pages keep their recovery headroom while fresh runs freeze. */
+  continuationTargetQueueDepth: number;
   batchSize: number;
   backpressured: boolean;
   throughputPerHour: number;
@@ -84,22 +92,29 @@ export function resolveAdaptiveDiscoverySizing(input: AdaptiveDiscoverySizingInp
   const currentQueueDepth = Math.max(0, Math.floor(input.currentQueueDepth) || 0);
   const backpressured = input.admissionPending >= ADAPTIVE_DISCOVERY_LIMITS.backpressureAdmissionMax
     || input.classificationPending >= ADAPTIVE_DISCOVERY_LIMITS.backpressureClassificationMax;
-  if (backpressured) {
-    return { targetQueueDepth: currentQueueDepth, batchSize: 0, backpressured: true, throughputPerHour };
-  }
   // ~30 minutes of buffer at measured throughput, within hard bounds.
-  const targetQueueDepth = clampInt(
+  const desiredTargetQueueDepth = clampInt(
     Math.round(throughputPerHour * 0.5),
     ADAPTIVE_DISCOVERY_LIMITS.targetQueueDepthMin,
     ADAPTIVE_DISCOVERY_LIMITS.targetQueueDepthMax,
   );
+  if (backpressured) {
+    return {
+      targetQueueDepth: currentQueueDepth,
+      continuationTargetQueueDepth: desiredTargetQueueDepth,
+      batchSize: 0,
+      backpressured: true,
+      throughputPerHour,
+    };
+  }
+  const targetQueueDepth = desiredTargetQueueDepth;
   const headroom = Math.max(0, targetQueueDepth - currentQueueDepth);
   const batchSize = clampInt(
     Math.max(input.configuredBatchSize, headroom),
     1,
-    ADAPTIVE_DISCOVERY_LIMITS.batchSizeMax,
+    Math.min(ADAPTIVE_DISCOVERY_LIMITS.batchSizeMax, Math.max(1, Math.floor(input.batchSizeMax ?? ADAPTIVE_DISCOVERY_LIMITS.batchSizeMax))),
   );
-  return { targetQueueDepth, batchSize, backpressured: false, throughputPerHour };
+  return { targetQueueDepth, continuationTargetQueueDepth: targetQueueDepth, batchSize, backpressured: false, throughputPerHour };
 }
 
 /**
@@ -112,7 +127,11 @@ export function resolveAdaptiveIntervalMs(input: {
   queueDepth: number;
   targetQueueDepth: number;
   configuredMinutes: number;
+  paused?: boolean;
 }): number {
+  // While paused there is nothing to accelerate: wake at the configured
+  // interval (clamped to the sane [1,60] range) instead of busy-polling.
+  if (input.paused) return clampInt(Math.round(input.configuredMinutes) || 5, 1, 60) * 60_000;
   const configuredMs = clampInt(Math.round(input.configuredMinutes) || 2, 1, 2) * 60_000;
   const target = Math.max(1, Math.floor(input.targetQueueDepth) || 60);
   const starved = Math.max(0, Math.floor(input.queueDepth) || 0) < Math.floor(target / 2);

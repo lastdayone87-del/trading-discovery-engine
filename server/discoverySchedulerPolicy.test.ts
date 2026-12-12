@@ -68,7 +68,7 @@ test('adaptive sizing scales target depth with measured throughput within hard b
   // Cold system: floor applies.
   assert.deepEqual(
     resolveAdaptiveDiscoverySizing({ completionsLastHour: 0, currentQueueDepth: 0, configuredBatchSize: 5, admissionPending: 0, classificationPending: 0 }),
-    { targetQueueDepth: 60, batchSize: 50, backpressured: false, throughputPerHour: 0 },
+    { targetQueueDepth: 60, continuationTargetQueueDepth: 60, batchSize: 50, backpressured: false, throughputPerHour: 0 },
   );
   // ~400 completions/hour => ~200 target (30 min buffer), batch capped at 50.
   const mid = resolveAdaptiveDiscoverySizing({ completionsLastHour: 400, currentQueueDepth: 10, configuredBatchSize: 5, admissionPending: 0, classificationPending: 0 });
@@ -89,6 +89,8 @@ test('adaptive sizing backpressures on downstream admission/classification backl
   assert.equal(byAdmission.backpressured, true);
   assert.equal(byAdmission.batchSize, 0);
   assert.equal(byAdmission.targetQueueDepth, 42);
+  // Continuations keep recovery headroom under backpressure.
+  assert.equal(byAdmission.continuationTargetQueueDepth, 200);
   const byClassification = resolveAdaptiveDiscoverySizing({ completionsLastHour: 400, currentQueueDepth: 7, configuredBatchSize: 5, admissionPending: 0, classificationPending: 1_000 });
   assert.equal(byClassification.backpressured, true);
   assert.equal(byClassification.batchSize, 0);
@@ -100,4 +102,27 @@ test('adaptive interval is 1 minute when starved and clamped to [1,2] minutes ot
   assert.equal(resolveAdaptiveIntervalMs({ queueDepth: 150, targetQueueDepth: 200, configuredMinutes: 5 }), 120_000);
   assert.equal(resolveAdaptiveIntervalMs({ queueDepth: 150, targetQueueDepth: 200, configuredMinutes: 1 }), 60_000);
   assert.equal(resolveAdaptiveIntervalMs({ queueDepth: 150, targetQueueDepth: 200, configuredMinutes: 45 }), 120_000);
+});
+
+test('zero batch freezes even the bounded brave canary path', async () => {
+  const { calculateDiscoveryCapacity } = await import('./discoverySchedulerPolicy');
+  assert.equal(calculateDiscoveryCapacity({
+    batchSize: 0, targetQueueDepth: 100, currentQueueDepth: 0,
+    dailyBudget: 9000, allocationPercent: 70, unitsUsed: 0,
+    unitsReserved: 0, minutesSinceUtcMidnight: 0,
+  }, { targetProviderKey: 'brave-search', requiredCapability: 'SEARCH_BRAVE_DIRECT', allocationType: 'FRONTIER_CANARY', maxRuns: 1, allowShadowProvider: true }), 0);
+});
+
+test('adaptive interval does not accelerate while paused', async () => {
+  const { resolveAdaptiveIntervalMs } = await import('./discoverySchedulerPolicy');
+  assert.equal(resolveAdaptiveIntervalMs({ queueDepth: 0, targetQueueDepth: 200, configuredMinutes: 5, paused: true }), 300_000);
+  assert.equal(resolveAdaptiveIntervalMs({ queueDepth: 0, targetQueueDepth: 200, configuredMinutes: 45, paused: true }), 2_700_000);
+});
+
+test('explicit operator batch cap bounds adaptive growth', async () => {
+  const { resolveAdaptiveDiscoverySizing } = await import('./discoverySchedulerPolicy');
+  const capped = resolveAdaptiveDiscoverySizing({ completionsLastHour: 400, currentQueueDepth: 0, configuredBatchSize: 5, admissionPending: 0, classificationPending: 0, batchSizeMax: 5 });
+  assert.equal(capped.batchSize, 5);
+  const uncapped = resolveAdaptiveDiscoverySizing({ completionsLastHour: 400, currentQueueDepth: 0, configuredBatchSize: 5, admissionPending: 0, classificationPending: 0 });
+  assert.equal(uncapped.batchSize, 50);
 });

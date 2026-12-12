@@ -2223,7 +2223,7 @@ test('Q2: a deferred continuation is scheduled before a new query', () => {
   const capacityAt = producer.indexOf('const calculatedCapacity = calculateDiscoveryCapacity({');
   assert.ok(snapshotAt > 0 && resumeAt > snapshotAt && capacityAt > resumeAt,
     'the reconciled snapshot precedes the resume sweep, which precedes capacity');
-  assert.match(producer, /const headroom = Math\.max\(0, config\.targetQueueDepth - queueDepth\)/);
+  assert.match(producer, /const headroom = Math\.max\(0, effectiveContinuationTargetQueueDepth - queueDepth\)/);
   // Resumed pages must count toward the queue watermark used by capacity, or
   // a full continuation sweep could still be crowded out by fresh queries.
   assert.match(producer, /currentQueueDepth: queueDepth/);

@@ -1399,23 +1399,55 @@ export function parseRssVideoIds(xml: string, limit = 15): string[] {
 }
 
 /**
- * Coverage gate for the cheap recent-video methods: a method only counts as
- * successful when at least half of its candidate IDs produced a substantive
- * description (>20 chars). Otherwise the caller falls through to the next
- * method instead of silently accepting incomplete enrichment.
+ * Coverage gate for the cheap recent-video methods. Success means the
+ * channel's recent videos were *authoritatively observed* (metadata acquired
+ * for at least half the candidate IDs), regardless of description length:
+ * Shorts/sparse creators legitimately have short or empty descriptions, and
+ * re-fetching the same videos via the next method would only re-discover
+ * that. Missing metadata (fetch failures, gaps) still falls through.
  */
 export function assessRecentDescriptionsCoverage(
   items: RecentVideoDescription[],
   candidateIds: number,
-): { withDescription: number; coverageOk: boolean } {
+  metadataAcquired?: number,
+): { withDescription: number; metadataAcquired: number; coverageOk: boolean } {
   const withDescription = items.filter(item => (item.description || '').length > 20).length;
+  const acquired = metadataAcquired ?? items.length;
   return {
     withDescription,
-    coverageOk: candidateIds > 0 && withDescription >= Math.max(1, Math.ceil(candidateIds * 0.5)),
+    metadataAcquired: acquired,
+    coverageOk: candidateIds > 0 && acquired >= Math.max(1, Math.ceil(candidateIds * 0.5)),
   };
 }
 
-async function fetchRssVideoIds(channelId: string): Promise<string[]> {
+function decodeXmlEntities(text: string): string {
+  return String(text || '')
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex) => String.fromCodePoint(Number.parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_m, dec) => String.fromCodePoint(Number.parseInt(dec, 10)))
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+}
+
+/** Parse RSS/Atom entries: video ID paired with its media:description. */
+export function parseRssEntries(xml: string, limit = 15): Array<{ videoId: string; description: string }> {
+  const entries: Array<{ videoId: string; description: string }> = [];
+  const seen = new Set<string>();
+  for (const match of String(xml || '').matchAll(/<entry>([\s\S]*?)<\/entry>/g)) {
+    const body = match[1];
+    const videoId = body.match(/<yt:videoId>([^<]+)<\/yt:videoId>/)?.[1]?.trim() || '';
+    if (!videoId || seen.has(videoId)) continue;
+    seen.add(videoId);
+    const rawDescription = body.match(/<media:description>([\s\S]*?)<\/media:description>/)?.[1] || '';
+    entries.push({ videoId, description: decodeXmlEntities(rawDescription) });
+    if (entries.length >= limit) break;
+  }
+  return entries;
+}
+
+async function fetchRssEntries(channelId: string): Promise<Array<{ videoId: string; description: string }>> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8_000);
   try {
@@ -1424,7 +1456,7 @@ async function fetchRssVideoIds(channelId: string): Promise<string[]> {
       headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/122.0.0.0 Safari/537.36' },
     });
     if (!res.ok) return [];
-    return parseRssVideoIds(await res.text());
+    return parseRssEntries(await res.text());
   } catch {
     return [];
   } finally {
@@ -1438,13 +1470,14 @@ async function cachedDescriptionsByVideoId(channelId: string, videoIds: string[]
   try {
     const db = await getDb();
     const res = await db.query(
-      `SELECT source_entity_id, normalized_text FROM evidence_documents
-       WHERE channel_id=$1 AND document_type='VIDEO_DESCRIPTION' AND source_entity_id = ANY($2::text[])
+      `SELECT provider_native_id, normalized_text FROM evidence_documents
+       WHERE channel_id=$1 AND document_type='VIDEO_DESCRIPTION' AND provider_native_id = ANY($2::text[])
+         AND observed_at > now() - interval '30 days'
        ORDER BY observed_at DESC`,
       [channelId, videoIds],
     );
     for (const row of res.rows || []) {
-      const id = String(row.source_entity_id || '');
+      const id = String(row.provider_native_id || '');
       const text = String(row.normalized_text || '');
       if (id && text && !found.has(id)) found.set(id, text);
     }
@@ -1467,25 +1500,36 @@ async function fetchJsonViaKeyRotation(
     let lastError: unknown;
     for (let attempt = 0; attempt < providerIndexes.length; attempt++) {
       const apiKey = keyPool[providerIndexes[attempt]];
+      let accounted = false;
       try {
         const res = await youtubeFetch(buildUrl(apiKey), operation, units, attempt + 1, acquisition, 'enrichment', apiKey);
-        if (!res.ok) throw new Error(`${operation} HTTP ${res.status}`);
+        // Settle the dispatched unit before parsing (house pattern from
+        // fetchVideoSnippetsByIds): a malformed successful response must
+        // not rotate to another key and charge twice.
         await accountYouTubeQuotaResponse(res, units);
+        accounted = true;
+        if (!res.ok) throw new Error(`${operation} HTTP ${res.status}`);
         return await readYouTubeJsonObject(res, operation);
       } catch (e) {
+        if (accounted) throw e;
         if (isYouTubeQuotaAccountingError(e) || isProbeQuotaControlError(e) || isYouTubePermanentInputError(e)) throw e;
         recordProviderFailure(apiKey, e);
         lastError = e;
       }
     }
+    acquisition.providerFailed('INDETERMINATE');
+    throwIfAllProvidersCoolingDown(keyPool);
     throw lastError instanceof Error ? lastError : new Error(`${operation} failed for every configured provider.`);
   } finally {
     acquisition.release();
   }
 }
 
-async function fetchUploadsVideoIds(channelId: string): Promise<string[]> {
+async function fetchUploadsEntries(channelId: string): Promise<Array<{ videoId: string; description: string }>> {
   try {
+    const signature = youtubeRequestSignature('youtube', 'channel-details', { id: channelId, part: 'contentDetails' });
+    const quarantined = await isYouTubeInputQuarantined('youtube', 'channelId', normalizeYouTubeQuarantineInput('channelId', channelId), 'channel-details', signature).catch(() => false);
+    if (quarantined) return [];
     const channel = await fetchJsonViaKeyRotation(
       key => buildYouTubeApiUrl('channels', key, { part: 'contentDetails', id: channelId }),
       'channel-details',
@@ -1498,87 +1542,197 @@ async function fetchUploadsVideoIds(channelId: string): Promise<string[]> {
       'channel-uploads',
       1,
     );
-    const ids: string[] = (playlist.items || []).map((item: any) => String(item.contentDetails?.videoId || '')).filter(Boolean);
-    return [...new Set(ids)].slice(0, 15);
-  } catch {
+    const entries: Array<{ videoId: string; description: string }> = [];
+    const seen = new Set<string>();
+    for (const item of playlist.items || []) {
+      const videoId = String(item.contentDetails?.videoId || '');
+      if (!videoId || seen.has(videoId)) continue;
+      seen.add(videoId);
+      entries.push({ videoId, description: String(item.snippet?.description || '') });
+      if (entries.length >= 15) break;
+    }
+    return entries;
+  } catch (e) {
+    // Unsettled charges and probe-control refusals must surface, not be
+    // swallowed into a silent fallback that spends again.
+    if (isYouTubeQuotaAccountingError(e) || isProbeQuotaControlError(e)) throw e;
     return [];
   }
 }
 
+export interface RecentDescriptionsDeps {
+  quarantineCheck?: (channelId: string) => Promise<void>;
+  rssEntries?: (channelId: string) => Promise<Array<{ videoId: string; description: string }>>;
+  uploadsEntries?: (channelId: string) => Promise<Array<{ videoId: string; description: string }>>;
+  searchFallback?: (channelId: string) => Promise<RecentVideoDescription[]>;
+  cachedDescriptions?: (channelId: string, videoIds: string[]) => Promise<Map<string, string>>;
+  fetchSnippets?: (videoIds: string[]) => Promise<Array<{ videoId: string; description: string }>>;
+}
+
+function isTerminalEnrichmentError(error: unknown): boolean {
+  return isYouTubeQuotaAccountingError(error)
+    || isProbeQuotaControlError(error)
+    || isYouTubePermanentInputError(error)
+    || isYouTubeKeyCapError(error)
+    || (error as { name?: string } | null)?.name === 'YouTubeProvidersCoolingDownError';
+}
+
 async function resolveRecentDescriptions(
   channelId: string,
-  videoIds: string[],
-): Promise<{ items: RecentVideoDescription[]; cacheHits: number; fetchedVideoIds: number }> {
-  const cached = await cachedDescriptionsByVideoId(channelId, videoIds);
-  const missing = videoIds.filter(id => !cached.has(id));
-  let fetched = new Map<string, string>();
+  entries: Array<{ videoId: string; description: string }>,
+  deps: RecentDescriptionsDeps,
+  sharedFetched: Map<string, string>,
+): Promise<{ items: RecentVideoDescription[]; cacheHits: number; fetchedVideoIds: number; metadataAcquired: number }> {
+  const videoIds = entries.map(entry => entry.videoId);
+  const resolved = new Map<string, string>();
+  for (const entry of entries) {
+    if (entry.description) resolved.set(entry.videoId, entry.description);
+  }
+  for (const [id, text] of sharedFetched) {
+    if (!resolved.has(id) && videoIds.includes(id)) resolved.set(id, text);
+  }
+  let cacheHits = 0;
+  const stillMissing = videoIds.filter(id => !resolved.has(id));
+  if (stillMissing.length) {
+    const cached = deps.cachedDescriptions
+      ? await deps.cachedDescriptions(channelId, stillMissing).catch(() => new Map<string, string>())
+      : await cachedDescriptionsByVideoId(channelId, stillMissing);
+    for (const id of stillMissing) {
+      const text = cached.get(id);
+      if (text) { resolved.set(id, text); cacheHits++; }
+    }
+  }
+  const missing = videoIds.filter(id => !resolved.has(id));
+  let fetchedCount = 0;
   if (missing.length) {
     try {
-      const snippets = await fetchVideoSnippetsByIds(missing);
-      fetched = new Map(snippets.filter(snippet => snippet.description).map(snippet => [snippet.videoId, snippet.description]));
-    } catch {
-      fetched = new Map();
+      const snippets = deps.fetchSnippets
+        ? await deps.fetchSnippets(missing)
+        : await fetchVideoSnippetsByIds(missing);
+      fetchedCount = snippets.length;
+      for (const snippet of snippets) {
+        if (snippet.description) sharedFetched.set(snippet.videoId, snippet.description);
+        if (snippet.description) resolved.set(snippet.videoId, snippet.description);
+      }
+    } catch (e) {
+      // Terminal provider/accounting failures must surface; only ordinary
+      // provider failures degrade to entry/cache-only coverage this attempt.
+      if (isTerminalEnrichmentError(e)) throw e;
+      fetchedCount = 0;
     }
   }
   const items: RecentVideoDescription[] = [];
   for (const id of videoIds) {
-    const description = cached.get(id) || fetched.get(id) || '';
+    const description = resolved.get(id) || '';
     if (description) items.push({ videoId: id, description });
   }
-  return { items, cacheHits: videoIds.length - missing.length, fetchedVideoIds: missing.length };
+  // Every entry is itself an authoritative metadata record from RSS or the
+  // uploads playlist, so metadata coverage is the entry count.
+  return { items, cacheHits, fetchedVideoIds: fetchedCount, metadataAcquired: videoIds.length };
+}
+
+/** Last-resort search.list attempts per channel (cooldown bound, see detailed). */
+const recentSearchFallbackAt = new Map<string, number>();
+const RECENT_SEARCH_FALLBACK_COOLDOWN_MS = 10 * 60_000;
+
+function recentSearchFallbackCoolingDown(channelId: string): boolean {
+  const at = recentSearchFallbackAt.get(channelId);
+  return at !== undefined && Date.now() - at < RECENT_SEARCH_FALLBACK_COOLDOWN_MS;
+}
+
+function recordRecentSearchFallback(channelId: string): void {
+  if (recentSearchFallbackAt.size > 5_000) {
+    const oldest = [...recentSearchFallbackAt.entries()].sort((a, b) => a[1] - b[1]).slice(0, 1_000);
+    for (const [id] of oldest) recentSearchFallbackAt.delete(id);
+  }
+  recentSearchFallbackAt.set(channelId, Date.now());
 }
 
 /**
  * Recent-video descriptions via the cheapest reliable source first:
- * RSS IDs (0 units) -> evidence-document cache (0 units) -> videos.list for
- * missing IDs only (1 unit per ≤50 IDs) -> uploads playlist (2 units) ->
- * the legacy search.list path (101 units) as final fallback. A method whose
- * coverage gate fails falls through automatically; the winning method is
- * reported back via onMethod / the detailed result instead of silently
- * accepting incomplete enrichment.
+ * RSS entries (0 units; media:description is byte-identical to
+ * videos.list) -> evidence-document cache (0 units) -> videos.list for
+ * missing IDs only (1 unit per ≤50 IDs) -> uploads playlist entries
+ * (2 units; snippet descriptions likewise verified identical) -> the
+ * legacy search.list path (101 units, cooldown-bound) as final fallback.
+ * Coverage is authoritative-metadata based (>=50% of candidate IDs
+ * observed), so legitimately short/empty descriptions (Shorts creators)
+ * do not trigger redundant fallbacks. A failed final search propagates
+ * instead of returning a partial sample as success; terminal
+ * quota/accounting/probe/permanent/cooling errors always propagate.
  */
 export async function fetchRecentVideoDescriptionsDetailed(
   channelId: string,
+  deps: RecentDescriptionsDeps = {},
 ): Promise<RecentVideoDescriptionsDetailed> {
   assertOfficialYouTubeQuotaOriginKnown('fetchRecentVideoDescriptionsWithIds');
   if (!channelId) return { items: [], method: 'search', cacheHits: 0, fetchedVideoIds: 0 };
-  const keyPool = getYouTubeKeyPool();
-  if (keyPool.length === 0) throw new Error('Recent-video description API is unavailable because no provider is configured.');
-  await throwIfYouTubeInputQuarantined('recent-videos-search', {
-    channelId,
-    signature: youtubeRequestSignature('youtube', 'recent-videos-search', {
-      part: 'snippet', channelId, order: 'date', type: 'video',
-    }),
-  });
+  if (deps.quarantineCheck) {
+    await deps.quarantineCheck(channelId);
+  } else {
+    await throwIfYouTubeInputQuarantined('recent-videos-search', {
+      channelId,
+      signature: youtubeRequestSignature('youtube', 'recent-videos-search', {
+        part: 'snippet', channelId, order: 'date', type: 'video',
+      }),
+    });
+  }
+  // No upfront no-provider throw: RSS + evidence cache can legitimately
+  // produce a full sample with zero configured keys. Provider-needing
+  // stages fail individually below and fall through in order.
 
-  let best: RecentVideoDescriptionsDetailed | null = null;
-  const attempts: Array<{ method: 'rss' | 'uploads'; loadIds: () => Promise<string[]> }> = [
-    { method: 'rss', loadIds: () => fetchRssVideoIds(channelId) },
-    { method: 'uploads', loadIds: () => fetchUploadsVideoIds(channelId) },
+  let best: (RecentVideoDescriptionsDetailed & { _coverage: ReturnType<typeof assessRecentDescriptionsCoverage> }) | null = null;
+  const sharedFetched = new Map<string, string>();
+  const attempts: Array<{ method: 'rss' | 'uploads'; loadEntries: () => Promise<Array<{ videoId: string; description: string }>> }> = [
+    { method: 'rss', loadEntries: () => (deps.rssEntries ? deps.rssEntries(channelId) : fetchRssEntries(channelId)) },
+    { method: 'uploads', loadEntries: () => (deps.uploadsEntries ? deps.uploadsEntries(channelId) : fetchUploadsEntries(channelId)) },
   ];
   for (const attempt of attempts) {
-    const videoIds = await attempt.loadIds().catch(() => [] as string[]);
-    if (!videoIds.length) continue;
-    const resolved = await resolveRecentDescriptions(channelId, videoIds);
-    const coverage = assessRecentDescriptionsCoverage(resolved.items, videoIds.length);
-    const detailed: RecentVideoDescriptionsDetailed = {
+    let entries: Array<{ videoId: string; description: string }>;
+    try {
+      entries = await attempt.loadEntries();
+    } catch (e) {
+      if (isTerminalEnrichmentError(e)) throw e;
+      continue;
+    }
+    if (!entries.length) continue;
+    const resolved = await resolveRecentDescriptions(channelId, entries, deps, sharedFetched);
+    const coverage = assessRecentDescriptionsCoverage(resolved.items, entries.length, resolved.metadataAcquired);
+    const detailed: RecentVideoDescriptionsDetailed & { _coverage: typeof coverage } = {
       items: resolved.items,
       method: attempt.method,
       cacheHits: resolved.cacheHits,
       fetchedVideoIds: resolved.fetchedVideoIds,
+      _coverage: coverage,
     };
-    if (!best || resolved.items.length > best.items.length) best = detailed;
-    if (coverage.coverageOk) return detailed;
+    if (!best || coverage.metadataAcquired > best._coverage.metadataAcquired
+      || (coverage.metadataAcquired === best._coverage.metadataAcquired && coverage.withDescription > best._coverage.withDescription)) {
+      best = detailed;
+    }
+    if (coverage.coverageOk) {
+      const { _coverage, ...result } = detailed;
+      return result;
+    }
   }
 
-  try {
-    const items = await fetchRecentViaSearchListWithIds(channelId);
-    if (items.length) return { items, method: 'search', cacheHits: 0, fetchedVideoIds: 0 };
-  } catch (error) {
-    if (best && best.items.length) return best;
-    throw error;
+  // Final fallback: legacy search.list (101 units). Cooldown-bound when a
+  // partial sample already exists, so repeated incomplete cheap attempts do
+  // not pay 100 units per inspection; a failed search propagates instead of
+  // returning the partial sample as a completed acquisition.
+  if (best && best.items.length && recentSearchFallbackCoolingDown(channelId)) {
+    const { _coverage, ...result } = best;
+    return result;
   }
-  return best ?? { items: [], method: 'search', cacheHits: 0, fetchedVideoIds: 0 };
+  recordRecentSearchFallback(channelId);
+  const searchItems = deps.searchFallback
+    ? await deps.searchFallback(channelId)
+    : await fetchRecentViaSearchListWithIds(channelId);
+  if (searchItems.length) return { items: searchItems, method: 'search', cacheHits: 0, fetchedVideoIds: 0 };
+  if (best) {
+    const { _coverage, ...result } = best;
+    return result;
+  }
+  return { items: [], method: 'search', cacheHits: 0, fetchedVideoIds: 0 };
 }
 
 export async function fetchRecentVideoDescriptionsWithIds(

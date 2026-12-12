@@ -65,6 +65,7 @@ interface DiscoveryProducerReport {
   summary: string;
   queuedCount?: number;
   queries?: string[];
+  isPaused?: boolean;
   queueDepth?: number;
   remainingAutonomousQuota?: number;
   diagnostics?: DiscoveryCycleDiagnostics;
@@ -82,6 +83,10 @@ interface DiscoveryCycleStatus {
   batchSize: number;
   targetQueueDepth: number;
   dailyQuotaBudget: number;
+  /** Effective wake interval after adaptive clamping (minutes). */
+  effectiveSchedulerIntervalMinutes?: number;
+  /** Last computed adaptive sizing (throughput/backpressure snapshot). */
+  adaptiveSizing?: AdaptiveDiscoverySizing;
 }
 
 interface DiscoveryConfig {
@@ -426,6 +431,7 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
     // Falls back to the configured legacy values on any measurement failure.
     let adaptiveSizing: AdaptiveDiscoverySizing = {
       targetQueueDepth: config.targetQueueDepth,
+      continuationTargetQueueDepth: config.targetQueueDepth,
       batchSize: config.batchSize,
       backpressured: false,
       throughputPerHour: 0,
@@ -433,16 +439,20 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
     try {
       const db = await getDb();
       const [throughputResult, admissionResult, classificationResult] = await Promise.all([
-        db.query(`SELECT count(*)::int AS n FROM jobs WHERE type='SEARCH_YOUTUBE' AND status='COMPLETED' AND completed_at>now()-interval '1 hour'`),
+        db.query(`SELECT count(*)::int AS n FROM jobs WHERE type='SEARCH_YOUTUBE' AND status='COMPLETED' AND completed_at>now()-interval '1 hour' AND payload->>'source'='automated_query'`),
         db.query(`SELECT count(*)::int AS n FROM jobs WHERE type='VERIFY_CHANNEL_ADMISSION' AND status='PENDING'`),
         db.query(`SELECT count(*)::int AS n FROM jobs WHERE type='CLASSIFY_DISCOVERED_CHANNEL' AND status='PENDING'`),
       ]);
+      const explicitBatchSetting = String(await getAppSetting('discovery_batch_size', '') || '').trim();
       adaptiveSizing = resolveAdaptiveDiscoverySizing({
         completionsLastHour: Number(throughputResult.rows[0]?.n || 0),
         currentQueueDepth: queueDepth,
         configuredBatchSize: config.batchSize,
         admissionPending: Number(admissionResult.rows[0]?.n || 0),
         classificationPending: Number(classificationResult.rows[0]?.n || 0),
+        // An operator-set discovery_batch_size is a ceiling, not a floor:
+        // adaptive growth may use headroom only up to that explicit cap.
+        ...(explicitBatchSetting ? { batchSizeMax: config.batchSize } : {}),
       });
     } catch (sizingError) {
       console.warn('[Autonomous Producer] Adaptive sizing measurement failed; using configured legacy sizing:', sizingError);
@@ -450,6 +460,7 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
     lastAdaptiveSizing = adaptiveSizing;
     lastAdaptiveTargetQueueDepth = adaptiveSizing.targetQueueDepth;
     const effectiveTargetQueueDepth = adaptiveSizing.targetQueueDepth;
+    const effectiveContinuationTargetQueueDepth = adaptiveSizing.continuationTargetQueueDepth;
     const effectiveBatchSize = adaptiveSizing.batchSize;
     let continuationSweepFailed = false;
     let queueDepthRefreshFailed = false;
@@ -459,7 +470,7 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
         // Forced recovery must respect the same target queue depth as new
         // queries; otherwise a single sweep can enqueue up to 50 pages into a
         // queue that is already full.
-        const headroom = Math.max(0, effectiveTargetQueueDepth - queueDepth);
+        const headroom = Math.max(0, effectiveContinuationTargetQueueDepth - queueDepth);
         const resumed = await resumeOrphanedAutonomousPages({ force: true, maxEnqueued: headroom });
         resumedPages = resumed.enqueued;
         queueDepth += resumedPages;
@@ -516,7 +527,9 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
         // query text only.
         queuedCount: 0, queueDepth,
         remainingAutonomousQuota: Math.max(0, Math.floor(config.dailyQuotaBudget * config.autonomousQuotaPercent / 100) - snapshot.autonomousUnitsUsed - snapshot.autonomousUnitsReserved),
-        summary: continuationSweepFailed
+        summary: adaptiveSizing.backpressured
+          ? `No fresh work scheduled: downstream backpressure (admission/classification backlog at or above limits; throughput ${adaptiveSizing.throughputPerHour}/h). Continuations still recover within their own target.`
+          : continuationSweepFailed
           ? queueDepthRefreshFailed
             ? 'No fresh work scheduled: the continuation sweep failed and queue occupancy could not be refreshed, so the cycle was conservatively treated as full.'
             : 'No fresh work scheduled: the continuation sweep failed and the refreshed queue/quota capacity is exhausted.'
@@ -1040,8 +1053,15 @@ export async function getAutonomousDiscoveryStatus(): Promise<DiscoveryCycleStat
     nextScheduledTime: nextScheduledTime || persisted?.next_run_at?.toISOString?.() || persisted?.next_run_at,
     lastReport: lastReport || persisted?.last_report,
     schedulerIntervalMinutes: config.intervalMinutes,
+    effectiveSchedulerIntervalMinutes: resolveAdaptiveIntervalMs({
+      queueDepth: lastReport?.queueDepth ?? 999,
+      paused: lastReport?.isPaused === true,
+      targetQueueDepth: lastAdaptiveTargetQueueDepth ?? config.targetQueueDepth,
+      configuredMinutes: config.intervalMinutes,
+    }) / 60_000,
     batchSize: config.batchSize,
-    targetQueueDepth: config.targetQueueDepth,
+    targetQueueDepth: lastAdaptiveTargetQueueDepth ?? config.targetQueueDepth,
+    adaptiveSizing: lastAdaptiveSizing,
     dailyQuotaBudget: config.dailyQuotaBudget
   };
 }
@@ -1063,10 +1083,12 @@ export function startAutonomousDiscoveryScheduler(): void {
             console.error('[Autonomous Producer] Configuration unavailable; using retry interval:', error);
             return 5;
           });
+        const pausedNow = lastReport?.isPaused === true || await isQueryIntelligencePaused().catch(() => false);
         const delayMs = resolveAdaptiveIntervalMs({
-          queueDepth: lastReport?.queueDepth ?? 0,
+          queueDepth: lastReport?.queueDepth ?? 999,
           targetQueueDepth: lastAdaptiveTargetQueueDepth ?? 60,
           configuredMinutes: intervalMinutes,
+          paused: pausedNow,
         });
         console.log(`[Autonomous Producer] Next wake scheduled in ${delayMs / 60_000} minute(s).`);
         void schedule(delayMs);
