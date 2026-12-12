@@ -8,3 +8,6 @@ coverage/
 .env*
 !.env.example
 config/production.env.generated
+
+__pycache__/
+*.pyc

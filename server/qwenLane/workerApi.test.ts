@@ -9,8 +9,20 @@ function fakeDb(initialJobs: any[]) {
   const client = {
     async query(sql: string, params: any[] = []) {
       if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rows: [], rowCount: 0 };
+      if (sql.includes('FROM jobs') && sql.includes('attempts>=max_attempts')) {
+        const exhausted = [...jobs.values()].filter(job => job.status === 'PENDING' && job.attempts >= (job.max_attempts ?? Number.POSITIVE_INFINITY));
+        return { rows: exhausted.slice(0, 1).map(job => ({ id: job.id })), rowCount: Math.min(1, exhausted.length) };
+      }
+      if (sql.includes("UPDATE jobs SET status='FAILED'")) {
+        const job = jobs.get(params[0]);
+        const ok = job && job.status === 'PENDING';
+        if (ok) job.status = 'FAILED';
+        return { rows: [], rowCount: ok ? 1 : 0 };
+      }
       if (sql.includes('FROM jobs') && sql.includes('FOR UPDATE SKIP LOCKED')) {
-        const pending = [...jobs.values()].filter(job => job.status === 'PENDING').sort((a: any, b: any) => (Number(b.priority || 0) - Number(a.priority || 0)) || String(a.created_at || '').localeCompare(String(b.created_at || '')));
+        const pending = [...jobs.values()]
+          .filter(job => job.status === 'PENDING' && (!sql.includes('attempts < max_attempts') || job.attempts < (job.max_attempts ?? Number.POSITIVE_INFINITY)))
+          .sort((a: any, b: any) => (Number(b.priority || 0) - Number(a.priority || 0)) || String(a.created_at || '').localeCompare(String(b.created_at || '')));
         return { rows: pending.slice(0, 1).map(job => ({ id: job.id, payload: job.payload, attempts: job.attempts })), rowCount: Math.min(1, pending.length) };
       }
       if (sql.includes("UPDATE jobs SET status='PROCESSING'")) {
@@ -64,7 +76,7 @@ function fakeDb(initialJobs: any[]) {
 }
 
 const pendingJob = () => ({
-  id: 'job-1', status: 'PENDING', locked_by: null, attempts: 0,
+  id: 'job-1', status: 'PENDING', locked_by: null, attempts: 0, max_attempts: 2,
   payload: { channelId: 'UC1' },
 });
 
@@ -181,4 +193,47 @@ test('remote route computation never directs L1 trading or bio-only non-trading'
   assert.equal(l0tc.routeAction, 'DIRECT_TRADING');
   if (previousLadderFlag === undefined) delete process.env.QWEN_EVIDENCE_LADDER_ENABLED;
   else process.env.QWEN_EVIDENCE_LADDER_ENABLED = previousLadderFlag;
+});
+
+test('claim query respects the job attempt budget (poison jobs cannot loop forever)', async () => {
+  const exhausted = { ...pendingJob(), id: 'job-exhausted', attempts: 2, max_attempts: 2, payload: { channelId: 'UC-poison' } };
+  const { db, jobs } = fakeDb([exhausted, pendingJob()]);
+  const client: any = await (db as any).connect();
+  const sqls: string[] = [];
+  const original = client.query.bind(client);
+  client.query = async (sql: string, params: any[] = []) => { sqls.push(sql); return original(sql, params); };
+  const claim = await claimQwenJob(db as any, 'worker-1', { loadEvidence: async () => evidence as any });
+  assert.ok(sqls.some(sql => sql.includes('FROM jobs') && sql.includes('attempts < max_attempts')), sqls.join('\n'));
+  assert.equal(claim?.jobId, 'job-1', 'exhausted job must not be claimed');
+  assert.equal(jobs.get('job-exhausted').status, 'FAILED', 'exhausted PENDING job must transition terminally so projection unblocks');
+});
+
+test('claim returns null (and fails the exhausted row) when only an exhausted job exists', async () => {
+  const exhausted = { ...pendingJob(), attempts: 5, max_attempts: 2 };
+  const { db, jobs } = fakeDb([exhausted]);
+  const claim = await claimQwenJob(db as any, 'worker-1', { loadEvidence: async () => evidence as any });
+  assert.equal(claim, null);
+  assert.equal(jobs.get('job-1').status, 'FAILED');
+});
+
+test('result submission defers an unavailable handoff instead of failing the job', async () => {
+  resultInput.evidenceChecksum = qwenEvidenceChecksum({ ...evidence, titles: [], descriptions: [], playlists: [] });
+  const { db, jobs, results } = fakeDb([pendingJob()]);
+  await claimQwenJob(db as any, 'worker-1', { loadEvidence: async () => evidence as any });
+  const previousLadderFlag = process.env.QWEN_EVIDENCE_LADDER_ENABLED;
+  process.env.QWEN_EVIDENCE_LADDER_ENABLED = 'true';
+  try {
+    const outcome = await submitQwenWorkerResult(db as any, { ...resultInput }, {
+      matrices: { ladder: {}, full: {} },
+      handoff: async () => { throw new Error('QWEN_HANDOFF_UNAVAILABLE: no recorded target country for UC1'); },
+    });
+    assert.equal(outcome.handoffDeferred, true);
+    assert.equal(outcome.handoffJobId, null);
+    assert.equal(outcome.routeAction, 'CLOUD');
+    assert.equal(jobs.get('job-1').status, 'COMPLETED');
+    assert.equal(results.length, 1);
+  } finally {
+    if (previousLadderFlag === undefined) delete process.env.QWEN_EVIDENCE_LADDER_ENABLED;
+    else process.env.QWEN_EVIDENCE_LADDER_ENABLED = previousLadderFlag;
+  }
 });

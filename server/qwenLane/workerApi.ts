@@ -18,7 +18,8 @@ import {
   type QwenValidationMatrix,
 } from './policy';
 import { NARROW_FINANCE_SIGNALS, UNRELATED_DOMAIN_SIGNALS } from '../semanticPrefilter';
-import { enqueueQwenCloudHandoff, loadQwenEvidence } from './worker';
+import { enqueueQwenCloudHandoff, loadQwenEvidence, QWEN_CLASSIFY_PRIORITY } from './worker';
+import { enqueueJob } from '../dbCore';
 
 /**
  * Remote Qwen worker interface (Lightning).
@@ -62,9 +63,32 @@ export async function claimQwenJob(
   const client = await db.connect();
   try {
     await client.query('BEGIN');
+    // Exhausted rows (stale recovery requeues regardless of attempts) are
+    // terminally failed here: left PENDING they would be unclaimable yet
+    // still block the projector from enqueueing replacement work.
+    const exhausted = await client.query(
+      `SELECT id FROM jobs
+       WHERE type=$1 AND status='PENDING' AND attempts>=max_attempts
+       ORDER BY created_at ASC
+       LIMIT 1 FOR UPDATE SKIP LOCKED`,
+      [QWEN_JOB_TYPE],
+    );
+    if (exhausted.rows?.length) {
+      const exhaustedId = exhausted.rows[0].id;
+      await client.query(
+        `UPDATE jobs SET status='FAILED', completed_at=now(), locked_by=NULL, locked_at=NULL, last_error='QWEN_ATTEMPTS_EXHAUSTED', updated_at=now()
+         WHERE id=$1 AND status='PENDING'`,
+        [exhaustedId],
+      );
+      await client.query(
+        `UPDATE job_attempts SET status='FAILED', finished_at=now(), error='QWEN_ATTEMPTS_EXHAUSTED'
+         WHERE job_id=$1 AND finished_at IS NULL`,
+        [exhaustedId],
+      );
+    }
     const selected = await client.query(
       `SELECT id, payload, attempts FROM jobs
-       WHERE type=$1 AND status='PENDING' AND run_after<=now()
+       WHERE type=$1 AND status='PENDING' AND run_after<=now() AND attempts < max_attempts
        ORDER BY priority DESC, created_at ASC, id ASC
        LIMIT 1 FOR UPDATE SKIP LOCKED`,
       [QWEN_JOB_TYPE],
@@ -151,6 +175,53 @@ export interface QwenWorkerResultOutcome {
   routeAction: QwenRouteAction;
   stratumKey: string;
   handoffJobId: string | null;
+  /** True when the durable result was stored but the classification handoff
+   * could not be enqueued yet (QWEN_HANDOFF_UNAVAILABLE). The Qwen job still
+   * completes; the handoff is deferred instead of looping the lease. */
+  handoffDeferred?: boolean;
+}
+
+type QwenHandoffFn = (channelId: string, qwenJobId: string) => Promise<string | null>;
+
+/**
+ * Enqueue the classification handoff, deferring (not failing) when the
+ * channel cannot be handed off yet. Without this, a channel with no
+ * recorded target-country sighting made every submission retry the same
+ * job forever: the result committed, the handoff threw, the worker
+ * retried, and the lease looped (observed attempts=18 on max_attempts=2).
+ */
+async function handoffOrDefer(
+  handoffFn: QwenHandoffFn,
+  channelId: string,
+  jobId: string,
+): Promise<{ handoffJobId: string | null; handoffDeferred: boolean }> {
+  try {
+    return { handoffJobId: await handoffFn(channelId, jobId), handoffDeferred: false };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (/QWEN_HANDOFF_UNAVAILABLE/.test(message)) {
+      console.warn(`[QwenWorker] handoff deferred for channel ${channelId} job ${jobId}: ${message.slice(0, 200)}`);
+      // Durable retry: requeue classification of this channel after a delay
+      // under a per-source-job idempotency key. The retry re-runs the worker
+      // ladder and re-attempts the handoff; bounded by the job attempt
+      // budget, and its PENDING row also suppresses duplicate projection
+      // until it resolves. Scheduling failure must not fail the submit —
+      // the result is already durable.
+      try {
+        await enqueueJob(QWEN_JOB_TYPE, { channelId, reason: 'qwen_handoff_deferred_retry', sourceJobId: jobId }, {
+          priority: QWEN_CLASSIFY_PRIORITY,
+          maxAttempts: 2,
+          runAfter: new Date(Date.now() + 3_600_000).toISOString(),
+          idempotencyKey: `qwen-handoff-retry:${jobId}`,
+          preventReopen: true,
+        });
+      } catch (scheduleError) {
+        console.warn(`[QwenWorker] deferred-handoff retry scheduling failed for job ${jobId}: ${scheduleError instanceof Error ? scheduleError.message : String(scheduleError)}`);
+      }
+      return { handoffJobId: null, handoffDeferred: true };
+    }
+    throw error;
+  }
 }
 
 function structuralSignals(text: string): { hasNarrowSignal: boolean; hasUnrelatedSignal: boolean } {
@@ -287,9 +358,10 @@ export async function submitQwenWorkerResult(
       await client.query('COMMIT');
       const ownsLease = job.status === 'PROCESSING' && String(job.locked_by || '') === input.workerId;
       let handoffJobId: string | null = null;
+      let handoffDeferred = false;
       if (ownsLease) {
         const handoff = deps.handoff ?? enqueueQwenCloudHandoff;
-        handoffJobId = await handoff(channelId, input.jobId);
+        ({ handoffJobId, handoffDeferred } = await handoffOrDefer(handoff, channelId, input.jobId));
         await completeQwenJob(db, input.jobId, input.workerId, input.attemptNumber ?? Number(job.attempts));
       }
       return {
@@ -297,6 +369,7 @@ export async function submitQwenWorkerResult(
         routeAction: existing.rows[0].route_action,
         stratumKey: existing.rows[0].stratum_key,
         handoffJobId,
+        ...(handoffDeferred ? { handoffDeferred: true } : {}),
       };
     }
     if (job.status !== 'PROCESSING' || String(job.locked_by || '') !== input.workerId) {
@@ -329,9 +402,9 @@ export async function submitQwenWorkerResult(
   }
   void leaseOwnedJob;
   const handoff = deps.handoff ?? enqueueQwenCloudHandoff;
-  const handoffJobId = await handoff(channelId, input.jobId);
+  const { handoffJobId, handoffDeferred } = await handoffOrDefer(handoff, channelId, input.jobId);
   await completeQwenJob(db, input.jobId, input.workerId, input.attemptNumber);
-  return { duplicate: false, routeAction: computed.routeAction, stratumKey: computed.stratumKey, handoffJobId };
+  return { duplicate: false, routeAction: computed.routeAction, stratumKey: computed.stratumKey, handoffJobId, ...(handoffDeferred ? { handoffDeferred: true } : {}) };
 }
 
 function tokenValid(provided: string, expected: string): boolean {
