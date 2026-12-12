@@ -215,7 +215,7 @@ export function computeRemoteRouteAction(
     verdict: input.status === 'TRADING_CONFIRMED' ? 'TC' : input.status === 'NON_TRADING' ? 'NT' : 'U',
     signals: input.status === 'TRADING_CONFIRMED' ? financeSignals : counterSignals,
   } : null;
-  const ladderTier = input.tierReached === 'L2a' || input.tierReached === 'L2b' ? 'L2' : input.tierReached;
+  const ladderTier = input.tierReached; // L2a/L2b preserved: validation strata are per-step
   const route = routeLadderDecision({
     tier: ladderTier,
     parsed,

@@ -1501,9 +1501,12 @@ export function defaultClient(
       // Only a capacity-class final error may inherit an earlier route's
       // reset. A transient 5xx must follow the normal retry path, not park
       // behind an unrelated credential block.
+      const budgetReasons = error instanceof ProviderCallError ? (error.providerReasons || []) : [];
       const capacityClassError = error instanceof ProviderCallError
         && (error.errorClass === 'RATE_LIMIT' || error.errorClass === 'CREDENTIALS_EXHAUSTED'
-          || (isSemanticAttemptBudgetError(error) && routeFailureResets.length > 0));
+          || (isSemanticAttemptBudgetError(error) && routeFailureResets.length > 0
+            && ((error as any).providerCapacityExhausted === true
+              || budgetReasons.some(reason => /RATE_LIMIT|CAPACITY|QUOTA/.test(String(reason))))));
       if (capacityClassError && routeFailureResets.length && error && typeof error === 'object') {
         Object.assign(error, {
           retryAt: Math.min(...routeFailureResets),

@@ -325,7 +325,7 @@ export function qwenCpuGate(state: QwenCpuState, env: NodeJS.ProcessEnv = proces
 import { NARROW_FINANCE_SIGNALS, UNRELATED_DOMAIN_SIGNALS } from '../semanticPrefilter';
 
 export const QWEN_LADDER_PROMPT_VERSION = 'qwen-ladder-v1';
-export type LadderTier = 'L0' | 'L1' | 'L2';
+export type LadderTier = 'L0' | 'L1' | 'L2a' | 'L2b';
 export type LadderVerdict = 'TC' | 'NT' | 'U';
 
 export interface LadderBioPlan {
@@ -417,6 +417,25 @@ export function ladderStratumKey(tier: LadderTier, languageGroup: string, suffic
   return `ladder:${tier}|${languageGroup}|${sufficiencyTier}`;
 }
 
+/**
+ * Ladder matrix lookup: exact stratum first, then single/double wildcard
+ * fallbacks (``ladder:L0|en|*``, ``ladder:L0|*|medium``, ``ladder:L0|*|*``).
+ * Wildcard entries exist only where the operator explicitly approved a
+ * pooled route (currently L0 TC); exact entries always win.
+ */
+export function lookupLadderValidation(
+  matrix: QwenValidationMatrix,
+  key: string,
+): QwenStratumValidation | undefined {
+  if (matrix[key]) return matrix[key];
+  const parts = key.split('|');
+  if (parts.length !== 3 || !parts[0].startsWith('ladder:')) return undefined;
+  const [tierPart, languageGroup, sufficiencyTier] = parts;
+  return matrix[`${tierPart}|${languageGroup}|*`]
+    || matrix[`${tierPart}|*|${sufficiencyTier}`]
+    || matrix[`${tierPart}|*|*`];
+}
+
 export interface LadderRouteResult {
   action: 'DIRECT_TRADING' | 'DIRECT_NON_TRADING' | 'ESCALATE';
   stratumKey: string;
@@ -430,7 +449,7 @@ export interface LadderRouteResult {
  * in the ladder validation matrix for that exact stratum.
  */
 export function routeLadderDecision(input: {
-  tier: 'L0' | 'L1' | 'L2';
+  tier: LadderTier;
   parsed: LadderParsed | null;
   languageGroup: string;
   sufficiencyTier: string;
@@ -450,8 +469,8 @@ export function routeLadderDecision(input: {
   if (input.parsed.verdict === 'NT') {
     // Bio/title-only NT is never direct. At L2 (one selective video, then one
     // playlist) NT may be direct only when that L2 stratum itself validates.
-    if (input.tier === 'L2') {
-      const validation = input.matrix[key];
+    if (input.tier === 'L2a' || input.tier === 'L2b') {
+      const validation = lookupLadderValidation(input.matrix, key);
       if ((validation?.ntPrecision ?? 0) >= DIRECT_PRECISION_MIN && (validation?.ntSample ?? 0) >= DIRECT_SAMPLE_MIN
         && input.parsed.signals.length > 0) {
         return { action: 'DIRECT_NON_TRADING', stratumKey: key, reasons: ['STRATUM_NT_VALIDATED'] };
@@ -466,7 +485,7 @@ export function routeLadderDecision(input: {
   if (input.parsed.verdict === 'TC' && (input.hasNarrowSignal !== true || input.hasUnrelatedSignal === true)) {
     return { action: 'ESCALATE', stratumKey: key, reasons: ['STRUCTURAL_SIGNAL_MISSING'] };
   }
-  const validation = input.matrix[key];
+  const validation = lookupLadderValidation(input.matrix, key);
   if ((validation?.tcPrecision ?? 0) >= DIRECT_PRECISION_MIN && (validation?.tcSample ?? 0) >= DIRECT_SAMPLE_MIN) {
     return { action: 'DIRECT_TRADING', stratumKey: key, reasons: ['STRATUM_TC_VALIDATED'] };
   }

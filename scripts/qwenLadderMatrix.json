@@ -1,4 +1,8 @@
 {
+  "ladder:L0|*|*": {
+    "tcPrecision": 0.9692,
+    "tcSample": 65
+  },
   "ladder:L2a|mixed|rich": {
     "ntPrecision": 1.0,
     "ntSample": 30

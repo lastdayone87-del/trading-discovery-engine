@@ -409,7 +409,7 @@ function ladderRecordBase(
     promptVersion: QWEN_LADDER_PROMPT_VERSION,
     sufficiencyTier: sufficiency.tier,
     languageGroup: languageGroupOf(evidence.languages),
-    contentType: tier === 'L2' ? 'other' : 'other',
+    contentType: 'other',
     loadAtCall: deps.loadAtCall,
   };
 }
@@ -571,7 +571,7 @@ export async function processQwenLadderJob(
   // single most informative video (title+description); L2b adds the single
   // most informative playlist only if L2a still cannot resolve. If neither
   // resolves, the verdict is UNCERTAIN and the cloud path decides.
-  tierReached = 'L2';
+  tierReached = 'L2a';
   const loadMinimal = deps.loadMinimal ?? loadQwenMinimalEvidence;
   const minimalSnapshot = await loadMinimal(channelId).catch(() => null);
   const l2Evidence = minimalSnapshot ?? currentSnapshot;
@@ -586,8 +586,9 @@ export async function processQwenLadderJob(
     const languageGroup = languageGroupOf(l2Evidence.languages);
     const result = await classifyText(buildLadderSystemPrompt(), step.text, 64);
     const parsed = parseLadderOutput(result.raw);
+    tierReached = step.label;
     const route = routeLadderDecision({
-      tier: 'L2', parsed,
+      tier: step.label, parsed,
       languageGroup, sufficiencyTier: sufficiency.tier, matrix: ladderMatrix,
       ...ladderStructuralSignals(l2Evidence),
     });
@@ -595,7 +596,7 @@ export async function processQwenLadderJob(
       ? { ...l2Evidence, descriptions: pick.videoIndex >= 0 && l2Evidence.descriptions?.[pick.videoIndex] ? [l2Evidence.descriptions[pick.videoIndex]] : [], playlists: [] }
       : { ...l2Evidence, descriptions: pick.videoIndex >= 0 && l2Evidence.descriptions?.[pick.videoIndex] ? [l2Evidence.descriptions[pick.videoIndex]] : [], playlists: pick.playlistIndex >= 0 && l2Evidence.playlists?.[pick.playlistIndex] ? [l2Evidence.playlists[pick.playlistIndex]] : [] };
     await record({
-      ...ladderRecordBase(channelId, job.id, l2Evidence, 'L2', deps),
+      ...ladderRecordBase(channelId, job.id, l2Evidence, step.label, deps),
       evidenceChecksum: qwenEvidenceChecksum(stepSnapshot),
       status: parsed?.verdict === 'TC' ? 'TRADING_CONFIRMED' : parsed?.verdict === 'NT' ? 'NON_TRADING' : 'UNCERTAIN',
       primaryFocus: null,
@@ -614,7 +615,7 @@ export async function processQwenLadderJob(
   return {
     action: 'CLOUD',
     tierReached,
-    stratumKey: finalRoute?.stratumKey || ladderStratumKey('L2', languageGroupOf(l2Evidence.languages), assessQwenSufficiency(l2Evidence).tier),
+    stratumKey: finalRoute?.stratumKey || ladderStratumKey(tierReached, languageGroupOf(l2Evidence.languages), assessQwenSufficiency(l2Evidence).tier),
     reasons: finalRoute?.reasons || ['L2_UNRESOLVED'],
   };
 }
@@ -720,13 +721,20 @@ async function sidecarHealthy(): Promise<boolean> {
 
 export function startQwenLane(): boolean {
   // Production policy: Qwen inference never runs on the VPS. The local lane
-  // stays off unless explicitly enabled in a dev/test context; Lightning is
-  // the only Qwen worker in production (remote claim path below the API).
+  // requires BOTH QWEN_LANE_ENABLED=true and the explicit local opt-in
+  // QWEN_LOCAL_LANE_ENABLED=true (dev/test only); Lightning is the only
+  // Qwen worker in production (remote claim path below the API).
   if (String(process.env.QWEN_LOCAL_LANE_DISABLED || '').trim().toLowerCase() === 'true') {
     console.log('[QwenLane] local lane explicitly disabled (QWEN_LOCAL_LANE_DISABLED=true); skipping in-process claiming.');
     return false;
   }
   if (String(process.env.QWEN_LANE_ENABLED || '').trim().toLowerCase() !== 'true') return false;
+  // In-process claiming additionally requires the explicit local opt-in;
+  // production runs remote-only (Lightning) with the local lane off.
+  if (String(process.env.QWEN_LOCAL_LANE_ENABLED || '').trim().toLowerCase() !== 'true') {
+    console.log('[QwenLane] local lane opt-in not set (QWEN_LOCAL_LANE_ENABLED); skipping in-process claiming.');
+    return false;
+  }
   if (String(process.env.QWEN_REMOTE_WORKER_ENABLED || '').trim().toLowerCase() === 'true') {
     console.log('[QwenLane] remote worker enabled; in-process claiming disabled (jobs flow through /api/qwen-worker).');
     return false;

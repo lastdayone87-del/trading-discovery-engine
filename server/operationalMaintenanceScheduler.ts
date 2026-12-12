@@ -289,7 +289,11 @@ export function createOperationalMaintenanceScheduler(
       await isolate('prefilter_qwen_retention', () => dependencies.prunePrefilterAndQwenRetention!());
     }
     if (dependencies.runQwenProjectorSweep
-      && String(process.env.QWEN_LANE_ENABLED || '').trim().toLowerCase() === 'true'
+      && ((String(process.env.QWEN_LANE_ENABLED || '').trim().toLowerCase() === 'true'
+        && String(process.env.QWEN_LOCAL_LANE_DISABLED || '').trim().toLowerCase() !== 'true'
+        && String(process.env.QWEN_LOCAL_LANE_ENABLED || '').trim().toLowerCase() === 'true')
+        || (String(process.env.QWEN_REMOTE_WORKER_ENABLED || '').trim().toLowerCase() === 'true'
+          && String(process.env.QWEN_WORKER_TOKEN || '').trim().length > 0))
       && (lastQwenProjectorSweepMs === null
         || nowMs - lastQwenProjectorSweepMs >= 10 * 60_000)) {
       lastQwenProjectorSweepMs = nowMs;

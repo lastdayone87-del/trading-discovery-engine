@@ -361,7 +361,7 @@ test('ladder: ambiguous bio escalates to titles, then minimal L2 video', async (
       fullMatrix: {},
     },
   );
-  assert.equal(result.tierReached, 'L2');
+  assert.equal(result.tierReached, 'L2b');
   assert.equal(result.action, 'CLOUD');
   assert.equal(titlesFetched, true, 'L1 must fetch titles after L0 ambiguity');
   assert.ok(texts[1].includes('Day trading futures live'), 'L1 prompt must contain fetched titles');
@@ -445,11 +445,54 @@ test('local lane guard: QWEN_LOCAL_LANE_DISABLED wins over QWEN_LANE_ENABLED', a
   const prevEnabled = process.env.QWEN_LANE_ENABLED;
   const prevDisabled = process.env.QWEN_LOCAL_LANE_DISABLED;
   process.env.QWEN_LANE_ENABLED = 'true';
+  process.env.QWEN_LOCAL_LANE_ENABLED = 'true';
+  process.env.QWEN_REMOTE_WORKER_ENABLED = 'false';
   process.env.QWEN_LOCAL_LANE_DISABLED = 'true';
   try {
     assert.equal(startQwenLane(), false);
   } finally {
     if (prevEnabled === undefined) delete process.env.QWEN_LANE_ENABLED; else process.env.QWEN_LANE_ENABLED = prevEnabled;
     if (prevDisabled === undefined) delete process.env.QWEN_LOCAL_LANE_DISABLED; else process.env.QWEN_LOCAL_LANE_DISABLED = prevDisabled;
+    delete process.env.QWEN_LOCAL_LANE_ENABLED;
+    delete process.env.QWEN_REMOTE_WORKER_ENABLED;
   }
+});
+
+test('ladder route: pooled L0 wildcard authorizes TC direct across strata', async () => {
+  const { routeLadderDecision } = await import('./policy');
+  const route = routeLadderDecision({
+    tier: 'L0',
+    parsed: { verdict: 'TC', signals: ['futures'] },
+    languageGroup: 'ar', sufficiencyTier: 'medium',
+    matrix: { 'ladder:L0|*|*': { tcPrecision: 0.9692, tcSample: 65 } },
+    hasNarrowSignal: true, hasUnrelatedSignal: false,
+  });
+  assert.equal(route.action, 'DIRECT_TRADING');
+  assert.equal(route.stratumKey, 'ladder:L0|ar|medium');
+});
+
+test('ladder route: L2a NT direct only in its validated exact stratum', async () => {
+  const { routeLadderDecision } = await import('./policy');
+  const matrix = { 'ladder:L2a|mixed|rich': { ntPrecision: 1.0, ntSample: 30 } };
+  const direct = routeLadderDecision({
+    tier: 'L2a',
+    parsed: { verdict: 'NT', signals: ['cooking'] },
+    languageGroup: 'mixed', sufficiencyTier: 'rich', matrix,
+    hasNarrowSignal: false, hasUnrelatedSignal: true,
+  });
+  assert.equal(direct.action, 'DIRECT_NON_TRADING');
+  const otherLang = routeLadderDecision({
+    tier: 'L2a',
+    parsed: { verdict: 'NT', signals: ['cooking'] },
+    languageGroup: 'en', sufficiencyTier: 'rich', matrix,
+    hasNarrowSignal: false, hasUnrelatedSignal: true,
+  });
+  assert.equal(otherLang.action, 'ESCALATE');
+  const l2b = routeLadderDecision({
+    tier: 'L2b',
+    parsed: { verdict: 'NT', signals: ['cooking'] },
+    languageGroup: 'mixed', sufficiencyTier: 'rich', matrix,
+    hasNarrowSignal: false, hasUnrelatedSignal: true,
+  });
+  assert.equal(l2b.action, 'ESCALATE');
 });
