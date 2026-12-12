@@ -1147,10 +1147,22 @@ async function ensureTerminalJobsRetentionIndex(client: { query: (text: string, 
     ['idx_creator_playlist_links_job', 'creator_playlist_canary_execution_links'],
     ['idx_creator_featured_links_job', 'creator_featured_channel_canary_execution_links'],
     ['idx_terminology_assignments_job', 'terminology_assignments'],
+    ['idx_decision_events_job', 'decision_events'],
+    ['idx_outcome_events_job', 'outcome_events'],
+    ['idx_discovery_nominations_job', 'discovery_nominations'],
+    ['idx_classification_diagnostics_job', 'production_classification_diagnostics'],
   ] as const) {
     await ensureConcurrentIndex(client, name, table,
       `CREATE INDEX CONCURRENTLY IF NOT EXISTS ${name} ON public.${table} (job_id)`);
   }
+  await ensureConcurrentIndex(client, 'idx_frontier_actions_source_job', 'frontier_actions',
+    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_frontier_actions_source_job ON public.frontier_actions (source_job_id)`);
+  await ensureConcurrentIndex(client, 'idx_frontier_action_attempts_source_job', 'frontier_action_attempts',
+    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_frontier_action_attempts_source_job ON public.frontier_action_attempts (source_job_id)`);
+  await ensureConcurrentIndex(client, 'idx_research_shadow_failures_source_job', 'research_shadow_write_failures',
+    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_research_shadow_failures_source_job ON public.research_shadow_write_failures (source_job_id)`);
+  await ensureConcurrentIndex(client, 'idx_candidate_staging_resolution_job', 'discovery_candidate_staging',
+    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_candidate_staging_resolution_job ON public.discovery_candidate_staging (resolution_job_id)`);
 }
 
 /**

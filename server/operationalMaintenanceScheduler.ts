@@ -503,6 +503,15 @@ function createDefaultDependencies(): OperationalMaintenanceDependencies {
                 AND NOT EXISTS (SELECT 1 FROM creator_playlist_canary_execution_links l WHERE l.job_id=jobs.id)
                 AND NOT EXISTS (SELECT 1 FROM creator_featured_channel_canary_execution_links l WHERE l.job_id=jobs.id)
                 AND NOT EXISTS (SELECT 1 FROM terminology_assignments t WHERE t.job_id=jobs.id)
+                AND NOT EXISTS (SELECT 1 FROM retry_backlog_triage t WHERE t.job_id=jobs.id)
+                AND NOT EXISTS (SELECT 1 FROM decision_events d WHERE d.job_id=jobs.id)
+                AND NOT EXISTS (SELECT 1 FROM outcome_events o WHERE o.job_id=jobs.id)
+                AND NOT EXISTS (SELECT 1 FROM discovery_nominations n WHERE n.job_id=jobs.id)
+                AND NOT EXISTS (SELECT 1 FROM production_classification_diagnostics d WHERE d.job_id=jobs.id)
+                AND NOT EXISTS (SELECT 1 FROM frontier_actions f WHERE f.source_job_id=jobs.id)
+                AND NOT EXISTS (SELECT 1 FROM frontier_action_attempts f WHERE f.source_job_id=jobs.id)
+                AND NOT EXISTS (SELECT 1 FROM research_shadow_write_failures r WHERE r.source_job_id=jobs.id)
+                AND NOT EXISTS (SELECT 1 FROM discovery_candidate_staging s WHERE s.resolution_job_id=jobs.id)
               ORDER BY COALESCE(completed_at, updated_at) ASC
               LIMIT 2000)
               AND j.type = ANY($1::text[])
@@ -510,10 +519,15 @@ function createDefaultDependencies(): OperationalMaintenanceDependencies {
               AND COALESCE(j.completed_at, j.updated_at) < now()-interval '30 days'`, [pruneTypes]);
           deleted = res.rowCount || 0;
         } catch (error) {
-          // A foreign-key surprise (new RESTRICT reference) must not fail
-          // the hourly retention sweep forever: log and stop this run.
-          console.warn('[Maintenance] terminal jobs prune batch failed; stopping this run:', error instanceof Error ? error.message : String(error));
-          break;
+          // Foreign-key surprises stop this run (known RESTRICT tables are
+          // excluded above; a new one needs adding there). Every other
+          // error propagates so the scheduler health snapshot sees the
+          // retention failure instead of a silent success.
+          if ((error as { code?: string })?.code === '23503') {
+            console.warn('[Maintenance] terminal jobs prune stopped on an FK reference; stopping this run:', error instanceof Error ? error.message : String(error));
+            break;
+          }
+          throw error;
         }
         if (deleted < 2000) break;
       }
