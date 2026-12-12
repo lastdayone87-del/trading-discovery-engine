@@ -143,12 +143,19 @@ def heartbeat_loop(job_id, stop_event):
 def submit_with_retry(payload, attempts=5):
     delay = 5
     last_error = None
-    for _attempt in range(attempts):
+    for attempt in range(attempts):
         try:
             return api("/api/qwen-worker/result", payload)
-        except Exception as exc:  # idempotent server-side: safe to retry
+        except urllib.error.HTTPError as exc:
+            # Only transient statuses are worth retrying; 4xx is a contract
+            # violation that will not fix itself.
+            if exc.code < 500 and exc.code != 429:
+                raise
             last_error = exc
-            print(f"[worker] result submit failed ({exc}); retrying in {delay}s", flush=True)
+        except Exception as exc:  # URLError/timeout: idempotent server-side, safe to retry
+            last_error = exc
+        if attempt < attempts - 1:
+            print(f"[worker] result submit failed ({last_error}); retrying in {delay}s", flush=True)
             time.sleep(delay)
             delay = min(delay * 2, 120)
     raise last_error
@@ -195,8 +202,10 @@ def main():
             print(f"[worker] job {job_id} -> route={result.get('routeAction')} tier={tier} duplicate={result.get('duplicate')}", flush=True)
         except Exception as exc:
             # No submission happened: the lease expires and the job is
-            # reclaimed by stale-job recovery on the backend.
-            print(f"[worker] job {job_id} failed before submission: {exc} (lease will expire)", flush=True)
+            # reclaimed by stale-job recovery on the backend. Back off before
+            # claiming more work so a sidecar outage cannot lease the queue.
+            print(f"[worker] job {job_id} failed before submission: {exc} (lease will expire); backing off 30s", flush=True)
+            time.sleep(30)
         finally:
             stop_event.set()
 

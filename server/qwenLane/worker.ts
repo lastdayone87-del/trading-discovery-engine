@@ -180,7 +180,63 @@ export interface QwenDirectDecisionRow {
   status: 'TRADING_CONFIRMED' | 'NON_TRADING';
   stratumKey: string;
   modelVersion: string;
+  promptVersion: string;
   parsed: QwenParsed;
+}
+
+export interface LatestQwenResultRow {
+  status: string;
+  stratum_key: string;
+  model_version: string;
+  prompt_version: string;
+  evidence_checksum: string;
+  route_action: string;
+  primary_focus: string | null;
+  finance_signals: string[];
+  counter_signals: string[];
+  cited_refs: number[];
+  raw_confidence: number | null;
+}
+
+/** Fetch the latest Qwen result row once for candidate matching. */
+export async function getLatestQwenResultRow(channelId: string): Promise<LatestQwenResultRow | null> {
+  const db = await getDb();
+  const res = await db.query(
+    `SELECT status, stratum_key, model_version, prompt_version, evidence_checksum, route_action,
+            primary_focus, finance_signals, counter_signals, cited_refs, raw_confidence
+     FROM qwen_classification_results
+     WHERE channel_id=$1
+     ORDER BY created_at DESC LIMIT 1`,
+    [channelId],
+  );
+  return res.rows?.[0] || null;
+}
+
+/** Match a pre-fetched latest row against per-tier lookup candidates (no extra DB hits). */
+export function directDecisionFromRow(
+  row: LatestQwenResultRow | null,
+  candidates: DirectLookupCandidate[],
+): QwenDirectDecisionRow | null {
+  if (!row) return null;
+  if (row.route_action !== 'DIRECT_TRADING' && row.route_action !== 'DIRECT_NON_TRADING') return null;
+  for (const candidate of candidates) {
+    if (!validateDirectQwenRow(row, candidate)) continue;
+    return {
+      status: row.status as 'TRADING_CONFIRMED' | 'NON_TRADING',
+      stratumKey: row.stratum_key,
+      modelVersion: row.model_version,
+      promptVersion: row.prompt_version,
+      parsed: {
+        status: row.status as 'TRADING_CONFIRMED' | 'NON_TRADING' | 'UNCERTAIN',
+        primaryFocus: row.primary_focus || 'OTHER',
+        financeSignals: Array.isArray(row.finance_signals) ? row.finance_signals : [],
+        counterSignals: Array.isArray(row.counter_signals) ? row.counter_signals : [],
+        citedRefs: Array.isArray(row.cited_refs) ? row.cited_refs : [],
+        ...(row.raw_confidence != null ? { confidence: Number(row.raw_confidence) } : {}),
+      },
+    };
+  }
+  return null;
 }
 
 /** Latest validated direct decision for a channel (pipeline seam, flag-gated by caller). */
@@ -272,6 +328,7 @@ export async function findDirectQwenDecision(
     status: row.status,
     stratumKey: row.stratum_key,
     modelVersion: row.model_version,
+    promptVersion: row.prompt_version,
     parsed: {
       status: row.status,
       primaryFocus: row.primary_focus || 'OTHER',
@@ -479,7 +536,8 @@ export async function processQwenLadderJob(
     // Unvalidated/uncertain/NT at L0: escalate evidence, do not finalize.
   }
 
-  // L1: titles only, fetched only now that L0 proved insufficient.
+  // L1: titles only, fetched only now that L0 proved insufficient. L1 TC never
+  // finalizes (policy gate) — this tier only ever escalates onward.
   tierReached = 'L1';
   const titles = await loadTitles(channelId);
   currentSnapshot = { ...bioSnapshot, titles };
@@ -533,8 +591,12 @@ export async function processQwenLadderJob(
       languageGroup, sufficiencyTier: sufficiency.tier, matrix: ladderMatrix,
       ...ladderStructuralSignals(l2Evidence),
     });
+    const stepSnapshot: QwenEvidenceSnapshot = step.label === 'L2a'
+      ? { ...l2Evidence, descriptions: pick.videoIndex >= 0 && l2Evidence.descriptions?.[pick.videoIndex] ? [l2Evidence.descriptions[pick.videoIndex]] : [], playlists: [] }
+      : { ...l2Evidence, descriptions: pick.videoIndex >= 0 && l2Evidence.descriptions?.[pick.videoIndex] ? [l2Evidence.descriptions[pick.videoIndex]] : [], playlists: pick.playlistIndex >= 0 && l2Evidence.playlists?.[pick.playlistIndex] ? [l2Evidence.playlists[pick.playlistIndex]] : [] };
     await record({
       ...ladderRecordBase(channelId, job.id, l2Evidence, 'L2', deps),
+      evidenceChecksum: qwenEvidenceChecksum(stepSnapshot),
       status: parsed?.verdict === 'TC' ? 'TRADING_CONFIRMED' : parsed?.verdict === 'NT' ? 'NON_TRADING' : 'UNCERTAIN',
       primaryFocus: null,
       financeSignals: parsed?.verdict === 'TC' ? parsed.signals : [],

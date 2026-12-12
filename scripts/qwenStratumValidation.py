@@ -207,6 +207,15 @@ def call_sidecar(url, prompt_text, timeout_s=900, system_prompt=None, max_tokens
     return parsed, round(time.time() - started, 1), usage
 
 
+FOCUS_CONTENT = {
+    "LIVE_TRADING": "live_trading", "TRADING_EDUCATION": "education",
+    "MARKET_ANALYSIS": "analysis_commentary", "MARKET_NEWS": "analysis_commentary",
+    "SIGNALS_COMMUNITY": "signals_community", "PLATFORM_BROKER": "platform",
+    "INVESTING_EDUCATION": "investing", "PERSONAL_FINANCE": "personal_finance",
+    "BUSINESS_GENERAL": "business_general", "UNRELATED": "unrelated", "OTHER": "other",
+}
+
+
 def stratum_of(row, parsed):
     focus = str((parsed or {}).get("primaryFocus") or "OTHER").upper()
     return f"{language_group(row)}|{sufficiency(row)}|{FOCUS_CONTENT.get(focus, 'other')}"
@@ -225,6 +234,7 @@ def write_matrix(results, matrix_path):
             continue
         # Mirror production policy gates: uncited or signal-free verdicts and
         # self-contradictory focus never count as direct decisions.
+        is_ladder_record = bool(rec.get("tier_reached"))
         rendered = min(rec.get("title_count", 0), 12) + min(rec.get("description_count", 0), 3) + min(rec.get("playlist_count", 0), 8)
         refs = rec.get("citedRefs") or []
         cited_ok = bool(refs) and all(isinstance(r, int) and 0 <= r < max(rendered, 1) for r in refs)
@@ -233,7 +243,6 @@ def write_matrix(results, matrix_path):
             # gate already required signals at record time.
             cited_ok = bool(rec.get("financeSignals") or rec.get("counterSignals"))
         focus = str(rec.get("primaryFocus") or "").upper()
-        is_ladder_record = bool(rec.get("tier_reached"))
         trading_focuses = {"LIVE_TRADING", "TRADING_EDUCATION", "MARKET_ANALYSIS", "MARKET_NEWS", "SIGNALS_COMMUNITY", "PLATFORM_BROKER", "INVESTING_EDUCATION"}
         if rec["status"] == "TRADING_CONFIRMED":
             if not cited_ok or not (rec.get("financeSignals") or []) or (focus not in trading_focuses and not is_ladder_record):

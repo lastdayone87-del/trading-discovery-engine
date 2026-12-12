@@ -6,6 +6,7 @@ export interface QwenDirectRecord {
   status: 'TRADING_CONFIRMED' | 'NON_TRADING';
   stratumKey: string;
   modelVersion: string;
+  promptVersion?: string;
   parsed: QwenParsed;
 }
 
@@ -45,7 +46,7 @@ export function buildQwenDirectClassification(
       sourceRef: `qwen_direct:${record.stratumKey}`,
       semantic: {
         modelVersion: record.modelVersion,
-        promptVersion: QWEN_PROMPT_VERSION,
+        promptVersion: record.promptVersion || QWEN_PROMPT_VERSION,
         featureVersion: versionTag,
         calibrationVersion: versionTag,
         taxonomyLabel: trading ? 'ACTIVE_TRADING' : 'UNRELATED',

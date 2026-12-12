@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { claimQwenJob, heartbeatQwenJob, submitQwenWorkerResult, computeRemoteRouteAction } from './workerApi';
+import { qwenEvidenceChecksum } from './policy';
 
 function fakeDb(initialJobs: any[]) {
   const jobs = new Map<string, any>(initialJobs.map(job => [job.id, { ...job }]));
@@ -9,7 +10,7 @@ function fakeDb(initialJobs: any[]) {
     async query(sql: string, params: any[] = []) {
       if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rows: [], rowCount: 0 };
       if (sql.includes('FROM jobs') && sql.includes('FOR UPDATE SKIP LOCKED')) {
-        const pending = [...jobs.values()].filter(job => job.status === 'PENDING').sort((a, b) => String(a.id).localeCompare(String(b.id)));
+        const pending = [...jobs.values()].filter(job => job.status === 'PENDING').sort((a: any, b: any) => (Number(b.priority || 0) - Number(a.priority || 0)) || String(a.created_at || '').localeCompare(String(b.created_at || '')));
         return { rows: pending.slice(0, 1).map(job => ({ id: job.id, payload: job.payload, attempts: job.attempts })), rowCount: Math.min(1, pending.length) };
       }
       if (sql.includes("UPDATE jobs SET status='PROCESSING'")) {
@@ -20,7 +21,7 @@ function fakeDb(initialJobs: any[]) {
         return { rows: [{ attempts: job.attempts, reopen_generation: 0 }], rowCount: 1 };
       }
       if (sql.includes('INSERT INTO job_attempts')) return { rows: [], rowCount: 1 };
-      if (sql.includes('SELECT id, status, locked_by, payload FROM jobs')) {
+      if (sql.includes('SELECT id, status, locked_by')) {
         const job = jobs.get(params[0]);
         return { rows: job ? [{ id: job.id, status: job.status, locked_by: job.locked_by, payload: job.payload }] : [], rowCount: job ? 1 : 0 };
       }
@@ -75,6 +76,18 @@ const evidence = {
   languages: ['en'],
 };
 
+test('claim leases the highest-priority oldest pending qwen job with evidence attached', async () => {
+  const multi = fakeDb([
+    { id: 'job-low', status: 'PENDING', locked_by: null, attempts: 0, priority: 1, created_at: '2026-01-01T00:00:00Z', payload: { channelId: 'UC-low' } },
+    { id: 'job-high-new', status: 'PENDING', locked_by: null, attempts: 0, priority: 8, created_at: '2026-01-03T00:00:00Z', payload: { channelId: 'UC-high-new' } },
+    { id: 'job-high-old', status: 'PENDING', locked_by: null, attempts: 0, priority: 8, created_at: '2026-01-02T00:00:00Z', payload: { channelId: 'UC-high-old' } },
+  ]);
+  const first = await claimQwenJob(multi.db as any, 'worker-1', { loadEvidence: async () => evidence as any });
+  assert.equal(first?.jobId, 'job-high-old');
+  const second = await claimQwenJob(multi.db as any, 'worker-1', { loadEvidence: async () => evidence as any });
+  assert.equal(second?.jobId, 'job-high-new');
+});
+
 test('claim leases the oldest pending qwen job with evidence attached', async () => {
   const { db, jobs } = fakeDb([pendingJob()]);
   const claim = await claimQwenJob(db as any, 'worker-1', { loadEvidence: async () => evidence as any });
@@ -97,7 +110,8 @@ const resultInput: any = {
   jobId: 'job-1',
   workerId: 'worker-1',
   evidenceText: 'Channel: Desk Bio: I am a stock trader sharing day trading futures setups.',
-  evidenceChecksum: 'sum-1',
+  evidence: evidence,
+  evidenceChecksum: 'placeholder-computed-in-test',
   status: 'TRADING_CONFIRMED',
   tierReached: 'L0',
   financeSignals: ['stocks', 'day trading'],
@@ -109,10 +123,13 @@ const resultInput: any = {
 };
 
 test('result submission recomputes route, is idempotent, and completes via handoff', async () => {
+  resultInput.evidenceChecksum = qwenEvidenceChecksum({ ...evidence, titles: [], descriptions: [], playlists: [] });
   const { db, jobs, results } = fakeDb([pendingJob()]);
   await claimQwenJob(db as any, 'worker-1', { loadEvidence: async () => evidence as any });
   let handoffs = 0;
-  const matrices = { ladder: { 'ladder:L0|en|medium': { tcPrecision: 0.99, tcSample: 200 } }, full: {} };
+  const previousLadderFlag = process.env.QWEN_EVIDENCE_LADDER_ENABLED;
+  process.env.QWEN_EVIDENCE_LADDER_ENABLED = 'true';
+  const matrices = { ladder: { 'ladder:L0|en|sparse': { tcPrecision: 0.99, tcSample: 200 } }, full: {} };
   const first = await submitQwenWorkerResult(db as any, { ...resultInput }, {
     matrices,
     handoff: async () => { handoffs++; return 'handoff-1'; },
@@ -121,14 +138,15 @@ test('result submission recomputes route, is idempotent, and completes via hando
   assert.equal(first.handoffJobId, 'handoff-1');
   assert.equal(jobs.get('job-1').status, 'COMPLETED');
   assert.equal(results.length, 1);
-  // Lease is gone after completion; a duplicate submission from the same
-  // worker now 409s at the lease check before dedupe — assert that contract.
-  await assert.rejects(
-    submitQwenWorkerResult(db as any, { ...resultInput }, { matrices, handoff: async () => { handoffs++; return 'x'; } }),
-    /lease not owned/,
-  );
+  // Retry after a lost first response: dedupe returns the stored outcome
+  // without re-running the handoff or inserting a second row.
+  const retry = await submitQwenWorkerResult(db as any, { ...resultInput }, { matrices, handoff: async () => { handoffs++; return 'x'; } });
+  assert.equal(retry.duplicate, true);
+  assert.equal(retry.routeAction, 'DIRECT_TRADING');
   assert.equal(results.length, 1);
   assert.equal(handoffs, 1);
+  if (previousLadderFlag === undefined) delete process.env.QWEN_EVIDENCE_LADDER_ENABLED;
+  else process.env.QWEN_EVIDENCE_LADDER_ENABLED = previousLadderFlag;
 });
 
 test('result submission by a non-owner worker is rejected', async () => {
@@ -141,20 +159,26 @@ test('result submission by a non-owner worker is rejected', async () => {
 });
 
 test('remote route computation never directs L1 trading or bio-only non-trading', () => {
+  const l1Checksum = qwenEvidenceChecksum({ ...evidence, descriptions: [], playlists: [] });
+  const l0Checksum = qwenEvidenceChecksum({ ...evidence, titles: [], descriptions: [], playlists: [] });
+  const previousLadderFlag = process.env.QWEN_EVIDENCE_LADDER_ENABLED;
+  process.env.QWEN_EVIDENCE_LADDER_ENABLED = 'true';
   const matrices = {
     ladder: {
       'ladder:L1|en|medium': { tcPrecision: 1, tcSample: 500 },
-      'ladder:L0|en|medium': { tcPrecision: 1, tcSample: 500, ntPrecision: 1, ntSample: 500 },
+      'ladder:L0|en|sparse': { tcPrecision: 1, tcSample: 500, ntPrecision: 1, ntSample: 500 },
     },
     full: {},
   };
-  const l1 = computeRemoteRouteAction({ ...resultInput, tierReached: 'L1' }, matrices);
-  assert.equal(l1.routeAction, 'ESCALATE');
+  const l1 = computeRemoteRouteAction({ ...resultInput, tierReached: 'L1', evidenceChecksum: l1Checksum }, matrices);
+  assert.equal(l1.routeAction, 'CLOUD');
   const l0nt = computeRemoteRouteAction({
-    ...resultInput, tierReached: 'L0', status: 'NON_TRADING',
+    ...resultInput, tierReached: 'L0', evidenceChecksum: l0Checksum, status: 'NON_TRADING',
     financeSignals: [], counterSignals: ['cooking'],
   }, matrices);
-  assert.equal(l0nt.routeAction, 'ESCALATE');
-  const l0tc = computeRemoteRouteAction({ ...resultInput, tierReached: 'L0' }, matrices);
+  assert.equal(l0nt.routeAction, 'CLOUD');
+  const l0tc = computeRemoteRouteAction({ ...resultInput, tierReached: 'L0', evidenceChecksum: l0Checksum }, matrices);
   assert.equal(l0tc.routeAction, 'DIRECT_TRADING');
+  if (previousLadderFlag === undefined) delete process.env.QWEN_EVIDENCE_LADDER_ENABLED;
+  else process.env.QWEN_EVIDENCE_LADDER_ENABLED = previousLadderFlag;
 });

@@ -280,7 +280,9 @@ function canonicalContent(value: string): string {
 }
 
 function canonicalSet(values?: string[]): string[] {
-  return [...new Set((values || []).map(canonicalContent).filter(Boolean))].sort();
+  // Multiset (duplicates preserved, order sorted): removing a duplicate
+  // title changes evidence sufficiency, so it must change the checksum.
+  return (values || []).map(canonicalContent).filter(Boolean).sort();
 }
 
 /**
@@ -334,9 +336,9 @@ export interface LadderBioPlan {
 }
 
 /**
- * L0 usability: a bio is usable when it is substantial (>=40 chars) or itself
- * decisive ("I'm a stock trader." is short but unambiguous). Short/generic/
- * conflicting bios plan straight to L1 — the escalation decision is made
+ * L0 usability: a bio is usable when it is substantial (>=100 chars with no
+ * signal, or >=40 chars) or itself decisive ("I'm a stock trader." is short
+ * but unambiguous). Short/generic/conflicting bios plan straight to L1 —
  * BEFORE any title/playlist retrieval.
  */
 export function planLadderBio(snapshot: Pick<QwenEvidenceSnapshot, 'channelName' | 'description'>): LadderBioPlan {
@@ -440,6 +442,11 @@ export function routeLadderDecision(input: {
   const key = ladderStratumKey(input.tier, input.languageGroup, input.sufficiencyTier);
   if (!input.parsed) return { action: 'ESCALATE', stratumKey: key, reasons: ['PARSE_FAILURE'] };
   if (input.parsed.verdict === 'U') return { action: 'ESCALATE', stratumKey: key, reasons: ['MODEL_UNCERTAIN'] };
+  // L1 (titles-only) never finalizes TC — stated once, here, before any
+  // matrix lookup (paired validation: L1 TC precision 11/14).
+  if (input.tier === 'L1' && input.parsed.verdict === 'TC') {
+    return { action: 'ESCALATE', stratumKey: key, reasons: ['L1_TC_NEVER_DIRECT'] };
+  }
   if (input.parsed.verdict === 'NT') {
     // Bio/title-only NT is never direct. At L2 (one selective video, then one
     // playlist) NT may be direct only when that L2 stratum itself validates.
@@ -456,12 +463,6 @@ export function routeLadderDecision(input: {
   // Structural gate: model TC alone is never enough at L0/L1 — the tier
   // evidence itself must carry a narrow trading signal and no unrelated cue.
   // (Adjudicated failures: multi-topic and generic bios overcalled TC.)
-  // L1 (titles-only evidence) NEVER finalizes a trading decision: titles
-  // alone proved too weak in paired validation (TC precision 11/14). It
-  // always escalates to L2, where one selective video must also agree.
-  if (input.tier === 'L1' && input.parsed.verdict === 'TC') {
-    return { action: 'ESCALATE', stratumKey: key, reasons: ['L1_TC_NEVER_DIRECT'] };
-  }
   if (input.parsed.verdict === 'TC' && (input.hasNarrowSignal !== true || input.hasUnrelatedSignal === true)) {
     return { action: 'ESCALATE', stratumKey: key, reasons: ['STRUCTURAL_SIGNAL_MISSING'] };
   }

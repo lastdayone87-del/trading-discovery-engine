@@ -44,7 +44,7 @@ import { isPermanentTradingConfirmation, shouldBypassPreservationForDiscordEvide
 import { CANDIDATE_TRIAGE_POLICY_VERSION, hasIndependentTradingHypothesis, triageAutonomousSearchCandidate } from './candidateTriage';
 import { buildAdmissionConfirmedClassification } from './channelAdmission/confirmedTrading';
 import { buildQwenDirectClassification } from './qwenLane/directClassification';
-import { buildDirectLookupCandidates, findDirectQwenDecision } from './qwenLane/worker';
+import { buildDirectLookupCandidates, directDecisionFromRow, getLatestQwenResultRow } from './qwenLane/worker';
 import { loadQwenValidationMatrix, qwenEvidenceChecksum, snapshotFromRawInput, QWEN_PROMPT_VERSION } from './qwenLane/policy';
 import { getAdmissionMode } from './channelAdmission/store';
 import { ADMISSION_CONFIRMATION_MIN_CONFIDENCE } from './channelAdmission/confidence';
@@ -1406,11 +1406,8 @@ async function processChannelThroughPipelineInContext(
   const qwenDirect = !admissionShortcut && String(process.env.QWEN_DIRECT_APPLY_ENABLED || '').trim().toLowerCase() === 'true'
     ? await (async () => {
       const liveSnapshot = snapshotFromRawInput(classifierInput);
-      for (const lookup of buildDirectLookupCandidates(liveSnapshot)) {
-        const found = await findDirectQwenDecision(candidate.channelId, lookup).catch(() => null);
-        if (found) return found;
-      }
-      return null;
+      const latestRow = await getLatestQwenResultRow(candidate.channelId);
+      return directDecisionFromRow(latestRow, buildDirectLookupCandidates(liveSnapshot));
     })().catch(error => { console.warn(`[QwenLane] direct decision lookup failed for ${candidate.channelId}:`, error instanceof Error ? error.message : String(error)); return null; })
     : null;
   const productionClassification = admissionShortcut

@@ -4,28 +4,31 @@ import { getDb } from '../db';
 import {
   QWEN_LADDER_PROMPT_VERSION,
   QWEN_PROMPT_VERSION,
+  assessQwenSufficiency,
   languageGroupOf,
   loadQwenLadderMatrix,
   loadQwenValidationMatrix,
+  qwenCpuGate,
+  qwenEvidenceChecksum,
   routeLadderDecision,
   routeQwenDecision,
-  assessQwenSufficiency,
   type LadderParsed,
+  type QwenEvidenceSnapshot,
   type QwenRouteAction,
   type QwenValidationMatrix,
 } from './policy';
 import { NARROW_FINANCE_SIGNALS, UNRELATED_DOMAIN_SIGNALS } from '../semanticPrefilter';
 import { enqueueQwenCloudHandoff, loadQwenEvidence } from './worker';
-import type { QwenEvidenceSnapshot } from './policy';
 
 /**
  * Remote Qwen worker interface (Lightning).
  *
  * Production retains ownership of the durable queue, Postgres, and routing:
- * the worker only CLAIMs leased jobs, heartbeats, and submits verdicts.
- * Route actions are RECOMPUTED production-side from the submitted evidence
- * text and the live validation matrices — a worker cannot self-authorize a
- * direct decision. Result submission is idempotent on (job_id, checksum).
+ * the worker only CLAIMs leased jobs, heartbeats, and submits verdicts with
+ * the exact evidence text it classified. Authority is RECOMPUTED
+ * production-side from the submitted snapshot + evidence text and the live
+ * validation matrices — a worker cannot self-authorize a direct decision.
+ * Result submission is idempotent on (job_id, evidence_checksum, stratum).
  */
 
 export const QWEN_JOB_TYPE = 'QWEN_CLASSIFY_CHANNEL';
@@ -71,6 +74,14 @@ export async function claimQwenJob(
       return null;
     }
     const job = selected.rows[0];
+    const channelId = String(job.payload?.channelId || '');
+    // Evidence is loaded BEFORE the PROCESSING transition: a missing snapshot
+    // must not strand the job in PROCESSING until stale recovery.
+    const evidence = channelId ? await (deps.loadEvidence ?? loadQwenEvidence)(channelId).catch(() => null) : null;
+    if (!evidence) {
+      await client.query('ROLLBACK');
+      throw new QwenWorkerHttpError(410, 'claimed job has no stored evidence snapshot');
+    }
     const updated = await client.query(
       `UPDATE jobs SET status='PROCESSING', locked_by=$1, locked_at=now(), attempts=attempts+1, updated_at=now()
        WHERE id=$2 RETURNING attempts, reopen_generation`,
@@ -81,9 +92,6 @@ export async function claimQwenJob(
       [job.id, updated.rows[0].attempts, Number(updated.rows[0].reopen_generation || 0)],
     );
     await client.query('COMMIT');
-    const channelId = String(job.payload?.channelId || '');
-    const evidence = channelId ? await (deps.loadEvidence ?? loadQwenEvidence)(channelId).catch(() => null) : null;
-    if (!evidence) throw new QwenWorkerHttpError(410, 'claimed job has no stored evidence snapshot');
     return {
       jobId: String(job.id),
       channelId,
@@ -100,24 +108,33 @@ export async function claimQwenJob(
 }
 
 export async function heartbeatQwenJob(db: DbHandle, jobId: string, workerId: string): Promise<boolean> {
-  const res = await db.connect().then(client => client.query(
-    `UPDATE jobs SET locked_at=now(), updated_at=now()
-     WHERE id=$1 AND status='PROCESSING' AND locked_by=$2`,
-    [jobId, workerId],
-  ));
-  return (res.rowCount || 0) > 0;
+  const client = await db.connect();
+  try {
+    const res = await client.query(
+      `UPDATE jobs SET locked_at=now(), updated_at=now()
+       WHERE id=$1 AND status='PROCESSING' AND locked_by=$2`,
+      [jobId, workerId],
+    );
+    return (res.rowCount || 0) > 0;
+  } finally {
+    client.release?.();
+  }
 }
 
 export interface QwenWorkerResultInput {
   jobId: string;
   workerId: string;
+  /** Exact user text the worker classified (for production-side structural checks). */
   evidenceText: string;
+  /** Structured snapshot the worker classified from (checksum verification). */
+  evidence: QwenEvidenceSnapshot;
   evidenceChecksum: string;
   status: 'TRADING_CONFIRMED' | 'NON_TRADING' | 'UNCERTAIN' | null;
   tierReached: 'L0' | 'L1' | 'L2a' | 'L2b' | 'FULL';
   financeSignals: string[];
   counterSignals: string[];
   citedRefs: number[];
+  primaryFocus?: string | null;
   rawConfidence?: number;
   languageGroup: string;
   promptVersion: string;
@@ -125,6 +142,8 @@ export interface QwenWorkerResultInput {
   latencyMs?: number;
   promptTokens?: number;
   completionTokens?: number;
+  /** Attempt number returned by claim; completion is scoped to it. */
+  attemptNumber?: number;
 }
 
 export interface QwenWorkerResultOutcome {
@@ -134,52 +153,104 @@ export interface QwenWorkerResultOutcome {
   handoffJobId: string | null;
 }
 
-function structuralSignals(evidenceText: string): { hasNarrowSignal: boolean; hasUnrelatedSignal: boolean } {
+function structuralSignals(text: string): { hasNarrowSignal: boolean; hasUnrelatedSignal: boolean } {
   return {
-    hasNarrowSignal: NARROW_FINANCE_SIGNALS.some(([, pattern]) => pattern.test(evidenceText)),
-    hasUnrelatedSignal: UNRELATED_DOMAIN_SIGNALS.some(([, pattern]) => pattern.test(evidenceText)),
+    hasNarrowSignal: NARROW_FINANCE_SIGNALS.some(([, pattern]) => pattern.test(text)),
+    hasUnrelatedSignal: UNRELATED_DOMAIN_SIGNALS.some(([, pattern]) => pattern.test(text)),
+  };
+}
+
+function tierSnapshot(evidence: QwenEvidenceSnapshot, tierReached: QwenWorkerResultInput['tierReached']): QwenEvidenceSnapshot {
+  if (tierReached === 'FULL') return evidence;
+  if (tierReached === 'L0') return { ...evidence, titles: [], descriptions: [], playlists: [] };
+  if (tierReached === 'L1') return { ...evidence, titles: (evidence.titles || []).slice(0, 6), descriptions: [], playlists: [] };
+  return {
+    ...evidence,
+    titles: (evidence.titles || []).slice(0, 6),
+    descriptions: (evidence.descriptions || []).slice(0, 3),
+    playlists: (evidence.playlists || []).slice(0, 4),
   };
 }
 
 export function computeRemoteRouteAction(
   input: QwenWorkerResultInput,
   matrices: { ladder: QwenValidationMatrix; full: QwenValidationMatrix },
-): { routeAction: QwenRouteAction; stratumKey: string; reasons: string[] } {
-  const signals = input.financeSignals?.length ? input.financeSignals : input.counterSignals || [];
-  const parsed: LadderParsed | null = input.status
-    ? {
-      verdict: input.status === 'TRADING_CONFIRMED' ? 'TC' : input.status === 'NON_TRADING' ? 'NT' : 'U',
-      signals,
-    }
-    : null;
+  env: NodeJS.ProcessEnv = process.env,
+): { routeAction: QwenRouteAction; stratumKey: string; reasons: string[]; sufficiencyTier: string } {
+  const snapshot = tierSnapshot(input.evidence, input.tierReached === 'FULL' ? 'FULL' : input.tierReached);
+  const verifiedChecksum = qwenEvidenceChecksum(snapshot);
+  if (verifiedChecksum !== input.evidenceChecksum) {
+    throw new QwenWorkerHttpError(422, 'evidence checksum mismatch');
+  }
+  const sufficiency = assessQwenSufficiency(snapshot);
+  const languageGroup = input.languageGroup || languageGroupOf(snapshot.languages);
+  const ladderEnabled = String(env.QWEN_EVIDENCE_LADDER_ENABLED || '').trim().toLowerCase() === 'true';
+  if (input.tierReached !== 'FULL' && !ladderEnabled) {
+    return { routeAction: 'CLOUD', stratumKey: `ladder:${input.tierReached}|${languageGroup}|${sufficiency.tier}`, reasons: ['LADDER_FLAG_DISABLED'], sufficiencyTier: sufficiency.tier };
+  }
+  // TC support must come from finance signals only; counter-signals never
+  // justify a trading call (and vice versa below via route policy conflicts).
+  const financeSignals = input.status === 'TRADING_CONFIRMED' ? (input.financeSignals || []) : [];
+  const counterSignals = input.status === 'NON_TRADING' ? (input.counterSignals || []) : [];
   if (input.tierReached === 'FULL') {
-    const sufficiency = assessQwenSufficiency({
-      channelName: '', description: input.evidenceText, titles: [], descriptions: [], languages: [input.languageGroup],
-    });
+    if (input.status === 'TRADING_CONFIRMED' && financeSignals.length === 0) {
+      return { routeAction: 'CLOUD', stratumKey: `full|${languageGroup}|${sufficiency.tier}`, reasons: ['UNCITED_VERDICT'], sufficiencyTier: sufficiency.tier };
+    }
     const route = routeQwenDecision({
-      parsed: parsed ? {
-        status: input.status as 'TRADING_CONFIRMED' | 'NON_TRADING' | 'UNCERTAIN',
-        primaryFocus: 'OTHER',
-        financeSignals: input.financeSignals || [],
-        counterSignals: input.counterSignals || [],
+      parsed: input.status ? {
+        status: input.status,
+        primaryFocus: input.primaryFocus || 'OTHER',
+        financeSignals,
+        counterSignals,
         citedRefs: input.citedRefs || [],
+        ...(input.rawConfidence != null ? { confidence: input.rawConfidence } : {}),
       } : null,
-      sufficiency: { ...sufficiency, sufficient: sufficiency.tier !== 'sparse', renderedItemCount: (input.citedRefs?.length || 0) + 6 },
-      languageGroup: input.languageGroup,
+      sufficiency,
+      languageGroup,
       matrix: matrices.full,
     });
-    return { routeAction: route.action, stratumKey: route.stratumKey, reasons: route.reasons };
+    return { routeAction: route.action, stratumKey: route.stratumKey, reasons: route.reasons, sufficiencyTier: sufficiency.tier };
   }
+  const parsed: LadderParsed | null = input.status ? {
+    verdict: input.status === 'TRADING_CONFIRMED' ? 'TC' : input.status === 'NON_TRADING' ? 'NT' : 'U',
+    signals: input.status === 'TRADING_CONFIRMED' ? financeSignals : counterSignals,
+  } : null;
   const ladderTier = input.tierReached === 'L2a' || input.tierReached === 'L2b' ? 'L2' : input.tierReached;
   const route = routeLadderDecision({
     tier: ladderTier,
     parsed,
-    languageGroup: input.languageGroup,
-    sufficiencyTier: 'medium',
+    languageGroup,
+    sufficiencyTier: sufficiency.tier,
     matrix: matrices.ladder,
     ...structuralSignals(input.evidenceText || ''),
   });
-  return { routeAction: route.action, stratumKey: route.stratumKey, reasons: route.reasons };
+  return {
+    routeAction: route.action === 'ESCALATE' ? 'CLOUD' : route.action,
+    stratumKey: route.stratumKey,
+    reasons: route.reasons,
+    sufficiencyTier: sufficiency.tier,
+  };
+}
+
+async function completeQwenJob(db: DbHandle, jobId: string, workerId: string, attemptNumber?: number): Promise<boolean> {
+  const client = await db.connect();
+  try {
+    const completed = await client.query(
+      `UPDATE jobs SET status='COMPLETED', completed_at=now(), locked_by=NULL, locked_at=NULL, updated_at=now()
+       WHERE id=$1 AND status='PROCESSING' AND locked_by=$2 RETURNING attempts`,
+      [jobId, workerId],
+    );
+    if (!(completed.rowCount || 0)) return false;
+    const attempt = attemptNumber ?? Number(completed.rows?.[0]?.attempts || 0);
+    await client.query(
+      `UPDATE job_attempts SET status='COMPLETED', finished_at=now()
+       WHERE job_id=$1 AND attempt_number=$2 AND status='PROCESSING'`,
+      [jobId, attempt],
+    );
+    return true;
+  } finally {
+    client.release?.();
+  }
 }
 
 export async function submitQwenWorkerResult(
@@ -195,19 +266,18 @@ export async function submitQwenWorkerResult(
   }
   const matrices = deps.matrices || { ladder: loadQwenLadderMatrix(), full: loadQwenValidationMatrix() };
   const computed = computeRemoteRouteAction(input, matrices);
+  let channelId = '';
+  let leaseOwnedJob: { id: string; status: string; attempts: number } | null = null;
   const client = await db.connect();
   try {
     await client.query('BEGIN');
     const jobRes = await client.query(
-      `SELECT id, status, locked_by, payload FROM jobs WHERE id=$1 FOR UPDATE`,
+      `SELECT id, status, locked_by, attempts, payload FROM jobs WHERE id=$1 FOR UPDATE`,
       [input.jobId],
     );
     if (!jobRes.rows?.length) throw new QwenWorkerHttpError(404, 'job not found');
     const job = jobRes.rows[0];
-    if (job.status !== 'PROCESSING' || String(job.locked_by || '') !== input.workerId) {
-      throw new QwenWorkerHttpError(409, 'job lease not owned by this worker');
-    }
-    const channelId = String(job.payload?.channelId || '');
+    channelId = String(job.payload?.channelId || '');
     const existing = await client.query(
       `SELECT route_action, stratum_key FROM qwen_classification_results
        WHERE job_id=$1 AND evidence_checksum=$2 LIMIT 1`,
@@ -215,27 +285,38 @@ export async function submitQwenWorkerResult(
     );
     if (existing.rows?.length) {
       await client.query('COMMIT');
+      const ownsLease = job.status === 'PROCESSING' && String(job.locked_by || '') === input.workerId;
+      let handoffJobId: string | null = null;
+      if (ownsLease) {
+        const handoff = deps.handoff ?? enqueueQwenCloudHandoff;
+        handoffJobId = await handoff(channelId, input.jobId);
+        await completeQwenJob(db, input.jobId, input.workerId, input.attemptNumber ?? Number(job.attempts));
+      }
       return {
         duplicate: true,
         routeAction: existing.rows[0].route_action,
         stratumKey: existing.rows[0].stratum_key,
-        handoffJobId: null,
+        handoffJobId,
       };
     }
+    if (job.status !== 'PROCESSING' || String(job.locked_by || '') !== input.workerId) {
+      throw new QwenWorkerHttpError(409, 'job lease not owned by this worker');
+    }
+    leaseOwnedJob = { id: String(job.id), status: job.status, attempts: Number(job.attempts) };
     await client.query(
       `INSERT INTO qwen_classification_results
          (channel_id, job_id, evidence_checksum, model_version, prompt_version, status,
           primary_focus, finance_signals, counter_signals, cited_refs, raw_confidence,
           sufficiency_tier, language_group, content_type, stratum_key, route_action,
           latency_ms, prompt_tokens, completion_tokens, load_at_call)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`,
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
+       ON CONFLICT (job_id, evidence_checksum, stratum_key) WHERE job_id IS NOT NULL DO NOTHING`,
       [
         channelId, input.jobId, input.evidenceChecksum, input.modelVersion, input.promptVersion,
-        input.status || 'UNCERTAIN', null,
+        input.status || 'UNCERTAIN', input.primaryFocus || null,
         JSON.stringify(input.financeSignals || []), JSON.stringify(input.counterSignals || []),
         JSON.stringify(input.citedRefs || []), input.rawConfidence ?? null,
-        input.tierReached === 'FULL' ? 'full' : input.tierReached.toLowerCase(),
-        input.languageGroup, 'other', computed.stratumKey, computed.routeAction,
+        computed.sufficiencyTier, input.languageGroup, 'other', computed.stratumKey, computed.routeAction,
         input.latencyMs ?? null, input.promptTokens ?? null, input.completionTokens ?? null, null,
       ],
     );
@@ -246,26 +327,10 @@ export async function submitQwenWorkerResult(
   } finally {
     client.release?.();
   }
-  // Handoff (direct seam or cloud classification) is durable BEFORE the Qwen
-  // job completes; if it throws, the worker retries submission and the
-  // idempotency check above returns the stored route without duplicating rows.
+  void leaseOwnedJob;
   const handoff = deps.handoff ?? enqueueQwenCloudHandoff;
-  const channelId = String((await db.connect().then(c => c.query(`SELECT payload FROM jobs WHERE id=$1`, [input.jobId]))).rows?.[0]?.payload?.channelId || '');
   const handoffJobId = await handoff(channelId, input.jobId);
-  const completeClient = await db.connect();
-  try {
-    await completeClient.query(
-      `UPDATE jobs SET status='COMPLETED', completed_at=now(), locked_by=NULL, locked_at=NULL, updated_at=now()
-       WHERE id=$1 AND status='PROCESSING' AND locked_by=$2`,
-      [input.jobId, input.workerId],
-    );
-    await completeClient.query(
-      `UPDATE job_attempts SET status='COMPLETED', finished_at=now() WHERE job_id=$1 AND finished_at IS NULL`,
-      [input.jobId],
-    );
-  } finally {
-    completeClient.release?.();
-  }
+  await completeQwenJob(db, input.jobId, input.workerId, input.attemptNumber);
   return { duplicate: false, routeAction: computed.routeAction, stratumKey: computed.stratumKey, handoffJobId };
 }
 
@@ -292,25 +357,64 @@ export function qwenWorkerAuth(env: NodeJS.ProcessEnv = process.env) {
   };
 }
 
+export function remoteWorkerEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return String(env.QWEN_REMOTE_WORKER_ENABLED || '').trim().toLowerCase() === 'true';
+}
+
 export function createQwenWorkerRouter(deps: { db?: DbHandle } = {}): Router {
   const router = Router();
-  const db: DbHandle = deps.db || (getDb() as unknown as DbHandle);
+  const resolveDb = async (): Promise<DbHandle> => deps.db || (await getDb() as unknown as DbHandle);
   router.get('/health', (_req, res) => {
-    res.json({ ok: true, remoteEnabled: String(process.env.QWEN_REMOTE_WORKER_ENABLED || '').trim().toLowerCase() === 'true' });
+    res.json({ ok: true, remoteEnabled: remoteWorkerEnabled() });
   });
   router.use(qwenWorkerAuth());
+  router.use((req, res, next) => {
+    if (!remoteWorkerEnabled()) {
+      res.status(503).json({ error: 'remote qwen worker disabled' });
+      return;
+    }
+    next();
+  });
   router.post('/claim', async (req, res) => {
     try {
       const workerId = String(req.body?.workerId || req.header('x-qwen-worker-id') || '');
       if (!workerId) { res.status(400).json({ error: 'workerId required' }); return; }
+      const db = await resolveDb();
+      // Discovery protection: do not lease Qwen work while the host is loaded
+      // or discovery/admission backlog is beyond the configured ceilings.
+      const gateClient = await db.connect();
+      let load1 = 0;
+      let discoveryPending = 0;
+      try {
+        const pending = await gateClient.query(
+          `SELECT count(*)::int AS n FROM jobs WHERE status='PENDING' AND type IN ('SEARCH_YOUTUBE','VERIFY_CHANNEL_ADMISSION')`,
+        );
+        discoveryPending = Number(pending.rows?.[0]?.n || 0);
+      } finally {
+        gateClient.release?.();
+      }
+      try {
+        const { readFileSync } = await import('node:fs');
+        load1 = Number(String(readFileSync('/proc/loadavg', 'utf8')).split(/\s+/)[0] || 0);
+      } catch { load1 = 0; }
+      const gate = qwenCpuGate({ load1, discoveryPending });
+      if (!gate.allow) {
+        res.json({ claim: null, deferred: true, reasons: gate.reasons });
+        return;
+      }
       const claim = await claimQwenJob(db, workerId);
       res.json({ claim });
     } catch (error) {
+      if (error instanceof QwenWorkerHttpError) {
+        res.status(error.statusCode).json({ error: error.message });
+        return;
+      }
       res.status(500).json({ error: error instanceof Error ? error.message : String(error) });
     }
   });
   router.post('/heartbeat', async (req, res) => {
     try {
+      const db = await resolveDb();
       const ok = await heartbeatQwenJob(db, String(req.body?.jobId || ''), String(req.body?.workerId || ''));
       res.status(ok ? 200 : 404).json({ ok });
     } catch (error) {
@@ -319,6 +423,7 @@ export function createQwenWorkerRouter(deps: { db?: DbHandle } = {}): Router {
   });
   router.post('/result', async (req, res) => {
     try {
+      const db = await resolveDb();
       const outcome = await submitQwenWorkerResult(db, req.body as QwenWorkerResultInput);
       res.json(outcome);
     } catch (error) {
