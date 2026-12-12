@@ -25,6 +25,15 @@ export interface PublicYouTubeChannelAbout {
   fetchLog?: string;
   /** True when the source page exceeded the bounded-response cap. */
   truncated?: boolean;
+  /**
+   * External links may be missing because the About surface (the only
+   * carrier of channelExternalLinkViewModel links) was unavailable or a
+   * page was truncated. Callers must not treat zero links as authoritative
+   * empty evidence while this is set.
+   */
+  externalLinksIncomplete?: boolean;
+  /** Both surfaces definitively absent (HTTP 404/410): authoritative empty. */
+  aboutDefinitiveNotFound?: boolean;
 }
 
 let publicAboutCooldownUntilMs = 0;
@@ -146,6 +155,7 @@ export async function fetchPublicYouTubePageDetailed(
   url: string,
   depth = 0,
   fetchImpl: typeof fetch = fetch,
+  timeoutMs = 10_000,
 ): Promise<PublicAboutPageFetch> {
   if (depth > 2) return { status: 'TEMPORARY_FAILURE', reason: 'REDIRECT_DEPTH' };
   await pacePublicAboutRequest();
@@ -157,7 +167,7 @@ export async function fetchPublicYouTubePageDetailed(
     return { status: 'RATE_LIMITED', reason: `COOLDOWN_${cooldownRemaining}MS` };
   }
   const controller = new AbortController();
-  const id = setTimeout(() => controller.abort(), 10_000);
+  const id = setTimeout(() => controller.abort(), Math.max(1_000, timeoutMs));
   try {
     const res = await fetchImpl(url, {
       signal: controller.signal,
@@ -217,9 +227,10 @@ export async function fetchPublicYouTubePageDetailed(
 export async function fetchPublicYouTubePage(
   url: string,
   depth = 0,
-  fetchImpl: typeof fetch = fetch
+  fetchImpl: typeof fetch = fetch,
+  timeoutMs = 10_000
 ): Promise<{ html: string; finalUrl: string; truncated: boolean } | null> {
-  const fetched = await fetchPublicYouTubePageDetailed(url, depth, fetchImpl);
+  const fetched = await fetchPublicYouTubePageDetailed(url, depth, fetchImpl, timeoutMs);
   if (fetched.status !== 'AVAILABLE' || !fetched.html) return null;
   return { html: fetched.html, finalUrl: fetched.finalUrl || url, truncated: Boolean(fetched.truncated) };
 }
@@ -232,6 +243,52 @@ export async function fetchPublicYouTubePage(
  * of the full page and are detached before they escape; ytInitialData values
  * come from JSON.parse and are already independent strings.
  */
+/**
+ * Extract the ytInitialData JSON object with a balanced-brace scan that
+ * respects JSON strings. The previous lazy regex stopped at the first
+ * `;</script>` even when that sequence appeared inside a string value,
+ * silently losing every channelExternalLinkViewModel link after it.
+ */
+function extractYtInitialDataJson(html: string): string | null {
+  // Require a script assignment context: earlier page text (meta tags,
+  // descriptions) can contain assignment-like substrings that are not the
+  // payload. A candidate counts only when the nearest preceding tag open
+  // is an unclosed <script>.
+  const assignmentPattern = /ytInitialData\s*=\s*\{/g;
+  let braceStart = -1;
+  let match: RegExpExecArray | null;
+  while ((match = assignmentPattern.exec(html)) !== null) {
+    // Whole-prefix scan (not a fixed window): a valid payload can sit deep
+    // inside a long inline script, well past any lookback window.
+    const lastScriptOpen = html.lastIndexOf('<script', match.index);
+    const lastScriptClose = html.lastIndexOf('</script', match.index);
+    if (lastScriptOpen > lastScriptClose) {
+      braceStart = match.index + match[0].length - 1;
+      break;
+    }
+  }
+  if (braceStart < 0) return null;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = braceStart; i < html.length; i++) {
+    const ch = html[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth === 0) return html.slice(braceStart, i + 1);
+    }
+  }
+  return null;
+}
+
 export function parseAboutPageMetadataFromHtml(html: string): {
   bio?: string;
   thumbnailUrl?: string;
@@ -243,10 +300,10 @@ export function parseAboutPageMetadataFromHtml(html: string): {
   let subscriberCountText: string | undefined;
   const explicitLinks: string[] = [];
 
-  const match = html.match(/ytInitialData\s*=\s*({.*?});<\/script>/);
-  if (match) {
+  const jsonText = extractYtInitialDataJson(html) || html.match(/ytInitialData\s*=\s*({.*?});<\/script>/)?.[1];
+  if (jsonText) {
     try {
-      const ytData = JSON.parse(match[1]);
+      const ytData = JSON.parse(jsonText);
       if (ytData.metadata?.channelMetadataRenderer?.description) {
         bio = ytData.metadata.channelMetadataRenderer.description;
       }
@@ -409,17 +466,36 @@ export async function fetchLiveYouTubeChannelData(
   if (!youtubeUrl || !youtubeUrl.startsWith('http')) return null;
   try {
     const aboutUrl = youtubeChannelAboutUrl(youtubeUrl);
-    const [aboutPage, rootPage] = await Promise.all([
-      fetchPublicYouTubePage(aboutUrl, 0, fetchImpl),
-      aboutUrl === youtubeUrl ? Promise.resolve(null) : fetchPublicYouTubePage(youtubeUrl, 0, fetchImpl)
-    ]);
+    // Sequential About-then-root (never parallel): About carries the
+    // external links, root is an independent evidence surface (header CTA,
+    // root bio) that must not be skipped when About happens to be usable.
+    // Sequencing removes the doubled concurrent timeout exposure under load
+    // while preserving the full merged evidence. About pages are ~1.8MB,
+    // so the timeout is 20s rather than the generic 10s page budget.
+    // Detailed fetches distinguish definitive 404/410 (authoritative empty)
+    // from transient failures (retryable), which the null-returning wrapper
+    // cannot express.
+    const aboutFetch = await fetchPublicYouTubePageDetailed(aboutUrl, 0, fetchImpl, 20_000);
+    const rootFetch = aboutUrl === youtubeUrl
+      ? null
+      : await fetchPublicYouTubePageDetailed(youtubeUrl, 0, fetchImpl, 20_000);
+    const aboutPage = aboutFetch.status === 'AVAILABLE' && aboutFetch.html
+      ? { html: aboutFetch.html, finalUrl: aboutFetch.finalUrl || aboutUrl, truncated: Boolean(aboutFetch.truncated) }
+      : null;
+    const rootPage = rootFetch?.status === 'AVAILABLE' && rootFetch.html
+      ? { html: rootFetch.html, finalUrl: rootFetch.finalUrl || youtubeUrl, truncated: Boolean(rootFetch.truncated) }
+      : null;
+    if (!aboutPage && !rootPage) {
+      const bothNotFound = aboutFetch.status === 'NOT_FOUND'
+        && (rootFetch === null || rootFetch.status === 'NOT_FOUND');
+      return bothNotFound ? { aboutDefinitiveNotFound: true } : null;
+    }
     const aboutParsed = aboutPage
       ? parseYouTubeChannelAboutFromHtml(aboutPage.html, { enableDebug, finalUrl: aboutPage.finalUrl })
       : null;
     const rootParsed = rootPage
       ? parseYouTubeChannelAboutFromHtml(rootPage.html, { enableDebug, finalUrl: rootPage.finalUrl })
       : null;
-    if (!aboutPage && !rootPage) return null;
     const bioSource = aboutParsed?.bio?.trim() ? aboutParsed : rootParsed;
     const bio = bioSource?.bio;
     const subscriberCountText = aboutParsed?.subscriberCountText || rootParsed?.subscriberCountText;
@@ -432,9 +508,11 @@ export async function fetchLiveYouTubeChannelData(
     // a definitive empty About page: return null so callers record
     // ATTEMPTED_FAILED (retryable) instead of ATTEMPTED_EMPTY (terminal).
     if (truncated && !bio?.trim() && channelLinks.length === 0) return null;
+    const externalLinksIncomplete = (!aboutPage || truncated) && channelLinks.length === 0;
     return {
       ...(bio?.trim() ? { bio } : {}),
       ...(channelLinks.length ? { channelLinks } : {}),
+      ...(externalLinksIncomplete ? { externalLinksIncomplete: true } : {}),
       thumbnailUrl: aboutParsed?.thumbnailUrl || rootParsed?.thumbnailUrl,
       ...(subscriberCountText ? { subscriberCountText } : {}),
       // Debug HTML/log must describe the surface that supplied the selected
@@ -468,10 +546,12 @@ export async function fetchPublicAboutEvidence(
     return { status: 'RATE_LIMITED', reason: `COOLDOWN_${cooldownRemaining}MS` };
   }
   const aboutUrl = youtubeChannelAboutUrl(youtubeUrl);
-  const [aboutPage, rootPage] = await Promise.all([
-    fetchPublicYouTubePageDetailed(aboutUrl, 0, fetchImpl),
-    aboutUrl === youtubeUrl ? Promise.resolve(null) : fetchPublicYouTubePageDetailed(youtubeUrl, 0, fetchImpl),
-  ]);
+  // Sequential About-then-root (see fetchLiveYouTubeChannelData): root is an
+  // independent evidence surface and is always fetched, one at a time.
+  const aboutPage = await fetchPublicYouTubePageDetailed(aboutUrl, 0, fetchImpl, 20_000);
+  const rootPage = aboutUrl === youtubeUrl
+    ? null
+    : await fetchPublicYouTubePageDetailed(youtubeUrl, 0, fetchImpl, 20_000);
   const pageStatuses = [aboutPage?.status, rootPage?.status].filter(Boolean) as string[];
   const priority: PublicAboutAcquisitionStatus[] = ['RATE_LIMITED', 'CONSENT_BLOCKED', 'TEMPORARY_FAILURE', 'INCOMPLETE_RESPONSE', 'NOT_FOUND'];
   const failureStatus = priority.find(candidate => pageStatuses.includes(candidate) && candidate !== 'NOT_FOUND');
@@ -496,6 +576,7 @@ export async function fetchPublicAboutEvidence(
   const about: PublicYouTubeChannelAbout = {
     ...(bio?.trim() ? { bio } : {}),
     ...(channelLinks.length ? { channelLinks } : {}),
+    ...((failureStatus || truncated) && channelLinks.length === 0 ? { externalLinksIncomplete: true } : {}),
     thumbnailUrl: aboutParsed?.thumbnailUrl || rootParsed?.thumbnailUrl,
     ...(subscriberCountText ? { subscriberCountText } : {}),
     ...(truncated ? { truncated: true } : {}),

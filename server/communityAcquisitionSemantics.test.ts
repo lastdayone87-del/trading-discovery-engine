@@ -65,7 +65,7 @@ test('fully inspected no-invite acquisition is completed negative and emits no r
   assert.ok(result.steps.some(step=>step.step==='EXTERNAL_LINKS'&&step.status==='NOT_FOUND'));
 });
 
-test('failed YouTube About acquisition does not change a Discord negative or create a community retry',async()=>{const result=await runChannelInspection({channelId:'c1',channelBio:'',youtubeUrl:'https://youtube.test/c1',forceLiveFetch:true,videoDescriptions:['one','two','three','four','five'],liveChannelDataLoader:async()=>null});assert.equal(result.acquisitionStatus,'INSPECTED_NO_MATCH');assert.equal(result.retryDirective,undefined);assert.equal(result.acquisitionOutcomes?.[0].failureClass,'YOUTUBE_ABOUT_ACQUISITION_FAILED');});
+test('failed YouTube About acquisition with no captured links owns a community retry',async()=>{const result=await runChannelInspection({channelId:'c1',channelBio:'',youtubeUrl:'https://youtube.test/c1',forceLiveFetch:true,videoDescriptions:['one','two','three','four','five'],liveChannelDataLoader:async()=>null});assert.equal(result.acquisitionStatus,'ACQUISITION_FAILED');assert.ok(result.retryDirective);assert.equal(result.acquisitionOutcomes?.[0].failureClass,'YOUTUBE_ABOUT_ACQUISITION_FAILED');assert.ok(result.acquisitionOutcomes?.some(item=>item.surface==='CHANNEL_EXTERNAL_LINKS'&&item.failureClass==='YOUTUBE_ABOUT_ACQUISITION_FAILED'));});
 test('community retry identity is stable and channel-scoped',()=>{assert.equal(communityAcquisitionRetryKey('creator-1'),communityAcquisitionRetryKey('creator-1'));assert.notEqual(communityAcquisitionRetryKey('creator-1'),communityAcquisitionRetryKey('creator-2'));});
 
 test('failed website acquisition is not confirmed NOT_FOUND',async()=>{
