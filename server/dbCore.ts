@@ -1131,6 +1131,18 @@ async function ensurePhase4ScaleIndexes(client: { query: (text: string, values?:
  * description cache lookups). Built concurrently before the transactional
  * migration loop; the migration itself only adopts or verifies.
  */
+/**
+ * Terminal-jobs retention index (migration 215): supports the batched
+ * 30-day prune of COMPLETED/FAILED jobs without scanning the hot queue.
+ */
+async function ensureTerminalJobsRetentionIndex(client: { query: (text: string, values?: unknown[]) => Promise<{ rows: any[]; rowCount?: number | null }> }): Promise<void> {
+  await ensureConcurrentIndex(client,
+    'idx_jobs_terminal_completed_at',
+    'jobs',
+    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_jobs_terminal_completed_at ON public.jobs (completed_at) WHERE status IN ('COMPLETED','FAILED')`,
+  );
+}
+
 async function ensureSearchCapacityIndexes(client: { query: (text: string, values?: unknown[]) => Promise<{ rows: any[]; rowCount?: number | null }> }): Promise<void> {
   await ensureConcurrentIndex(client,
     'idx_jobs_search_completed_at',
@@ -1181,6 +1193,7 @@ export async function runMigrations(): Promise<Array<{ version: number; name: st
     // verified (and rebuilt if dropped/invalid) on every migration pass so
     // scheduler measurements and video-cache lookups cannot silently degrade.
     await ensureSearchCapacityIndexes(client);
+    await ensureTerminalJobsRetentionIndex(client);
     const migration185 = await client.query('SELECT 1 FROM schema_migrations WHERE version=185');
     if (!migration185.rowCount) await ensureQuerySaturationIndexes(client);
     const migration206 = await client.query('SELECT 1 FROM schema_migrations WHERE version=206');

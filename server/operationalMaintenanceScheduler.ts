@@ -472,6 +472,11 @@ function createDefaultDependencies(): OperationalMaintenanceDependencies {
       const db = await getDb();
       await db.query(`DELETE FROM semantic_prefilter_outcomes WHERE id IN (SELECT id FROM semantic_prefilter_outcomes WHERE created_at < now()-interval '30 days' LIMIT 1000)`);
       await db.query(`DELETE FROM qwen_classification_results WHERE id IN (SELECT id FROM qwen_classification_results WHERE created_at < now()-interval '90 days' LIMIT 1000)`);
+      // Terminal jobs retention: 30 days, batched. Only COMPLETED/FAILED
+      // rows past the horizon are deleted — PENDING (including deferred
+      // run_after), PROCESSING (actively claimed), and retryable work can
+      // never match this predicate. job_attempts cascades from jobs.
+      await db.query(`DELETE FROM jobs WHERE id IN (SELECT id FROM jobs WHERE status IN ('COMPLETED','FAILED') AND completed_at < now()-interval '30 days' ORDER BY completed_at ASC LIMIT 20000)`);
     },
     runQwenProjectorSweep: async () => {
       const result = await runQwenProjectorSweep({ force: true });
