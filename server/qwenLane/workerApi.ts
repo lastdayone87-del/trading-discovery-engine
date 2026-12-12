@@ -18,7 +18,8 @@ import {
   type QwenValidationMatrix,
 } from './policy';
 import { NARROW_FINANCE_SIGNALS, UNRELATED_DOMAIN_SIGNALS } from '../semanticPrefilter';
-import { enqueueQwenCloudHandoff, loadQwenEvidence } from './worker';
+import { enqueueQwenCloudHandoff, loadQwenEvidence, QWEN_CLASSIFY_PRIORITY } from './worker';
+import { enqueueJob } from '../dbCore';
 
 /**
  * Remote Qwen worker interface (Lightning).
@@ -62,6 +63,29 @@ export async function claimQwenJob(
   const client = await db.connect();
   try {
     await client.query('BEGIN');
+    // Exhausted rows (stale recovery requeues regardless of attempts) are
+    // terminally failed here: left PENDING they would be unclaimable yet
+    // still block the projector from enqueueing replacement work.
+    const exhausted = await client.query(
+      `SELECT id FROM jobs
+       WHERE type=$1 AND status='PENDING' AND attempts>=max_attempts
+       ORDER BY created_at ASC
+       LIMIT 1 FOR UPDATE SKIP LOCKED`,
+      [QWEN_JOB_TYPE],
+    );
+    if (exhausted.rows?.length) {
+      const exhaustedId = exhausted.rows[0].id;
+      await client.query(
+        `UPDATE jobs SET status='FAILED', completed_at=now(), locked_by=NULL, locked_at=NULL, last_error='QWEN_ATTEMPTS_EXHAUSTED', updated_at=now()
+         WHERE id=$1 AND status='PENDING'`,
+        [exhaustedId],
+      );
+      await client.query(
+        `UPDATE job_attempts SET status='FAILED', finished_at=now(), error='QWEN_ATTEMPTS_EXHAUSTED'
+         WHERE job_id=$1 AND finished_at IS NULL`,
+        [exhaustedId],
+      );
+    }
     const selected = await client.query(
       `SELECT id, payload, attempts FROM jobs
        WHERE type=$1 AND status='PENDING' AND run_after<=now() AND attempts < max_attempts
@@ -177,6 +201,23 @@ async function handoffOrDefer(
     const message = error instanceof Error ? error.message : String(error);
     if (/QWEN_HANDOFF_UNAVAILABLE/.test(message)) {
       console.warn(`[QwenWorker] handoff deferred for channel ${channelId} job ${jobId}: ${message.slice(0, 200)}`);
+      // Durable retry: requeue classification of this channel after a delay
+      // under a per-source-job idempotency key. The retry re-runs the worker
+      // ladder and re-attempts the handoff; bounded by the job attempt
+      // budget, and its PENDING row also suppresses duplicate projection
+      // until it resolves. Scheduling failure must not fail the submit —
+      // the result is already durable.
+      try {
+        await enqueueJob(QWEN_JOB_TYPE, { channelId, reason: 'qwen_handoff_deferred_retry', sourceJobId: jobId }, {
+          priority: QWEN_CLASSIFY_PRIORITY,
+          maxAttempts: 2,
+          runAfter: new Date(Date.now() + 3_600_000).toISOString(),
+          idempotencyKey: `qwen-handoff-retry:${jobId}`,
+          preventReopen: true,
+        });
+      } catch (scheduleError) {
+        console.warn(`[QwenWorker] deferred-handoff retry scheduling failed for job ${jobId}: ${scheduleError instanceof Error ? scheduleError.message : String(scheduleError)}`);
+      }
       return { handoffJobId: null, handoffDeferred: true };
     }
     throw error;
