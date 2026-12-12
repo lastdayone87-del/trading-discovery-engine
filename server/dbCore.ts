@@ -1127,11 +1127,6 @@ async function ensurePhase4ScaleIndexes(client: { query: (text: string, values?:
 }
 
 /**
- * Migration 214 indexes (adaptive discovery scheduler measurements + video
- * description cache lookups). Built concurrently before the transactional
- * migration loop; the migration itself only adopts or verifies.
- */
-/**
  * Terminal-jobs retention index (migration 215): supports the batched
  * 30-day prune of COMPLETED/FAILED jobs without scanning the hot queue.
  */
@@ -1139,10 +1134,30 @@ async function ensureTerminalJobsRetentionIndex(client: { query: (text: string, 
   await ensureConcurrentIndex(client,
     'idx_jobs_terminal_completed_at',
     'jobs',
-    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_jobs_terminal_completed_at ON public.jobs (completed_at) WHERE status IN ('COMPLETED','FAILED')`,
+    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_jobs_terminal_completed_at ON public.jobs ((COALESCE(completed_at, updated_at))) WHERE status IN ('COMPLETED','FAILED')`,
   );
+  // Child-side job_id indexes so the retention prune's RESTRICT-reference
+  // exclusions are index lookups, not per-batch child-table scans.
+  for (const [name, table] of [
+    ['idx_query_runs_job_id', 'query_runs'],
+    ['idx_ext_provider_runs_job', 'external_provider_runs'],
+    ['idx_adapter_runs_job', 'acquisition_adapter_runs'],
+    ['idx_disc_action_links_job', 'discovery_action_execution_links'],
+    ['idx_evidence_outcomes_job', 'evidence_acquisition_outcomes'],
+    ['idx_creator_playlist_links_job', 'creator_playlist_canary_execution_links'],
+    ['idx_creator_featured_links_job', 'creator_featured_channel_canary_execution_links'],
+    ['idx_terminology_assignments_job', 'terminology_assignments'],
+  ] as const) {
+    await ensureConcurrentIndex(client, name, table,
+      `CREATE INDEX CONCURRENTLY IF NOT EXISTS ${name} ON public.${table} (job_id)`);
+  }
 }
 
+/**
+ * Migration 214 indexes (adaptive discovery scheduler measurements + video
+ * description cache lookups). Built concurrently before the transactional
+ * migration loop; the migration itself only adopts or verifies.
+ */
 async function ensureSearchCapacityIndexes(client: { query: (text: string, values?: unknown[]) => Promise<{ rows: any[]; rowCount?: number | null }> }): Promise<void> {
   await ensureConcurrentIndex(client,
     'idx_jobs_search_completed_at',

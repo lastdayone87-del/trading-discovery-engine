@@ -132,36 +132,6 @@ test('adaptive interval treats exactly-below-half depth as starved (odd targets)
   assert.equal(resolveAdaptiveIntervalMs({ queueDepth: 31, targetQueueDepth: 61, configuredMinutes: 2 }), 120_000);
 });
 
-test('zero batch freezes even the bounded brave canary path', async () => {
-  const { calculateDiscoveryCapacity } = await import('./discoverySchedulerPolicy');
-  assert.equal(calculateDiscoveryCapacity({
-    batchSize: 0, targetQueueDepth: 100, currentQueueDepth: 0,
-    dailyBudget: 9000, allocationPercent: 70, unitsUsed: 0,
-    unitsReserved: 0, minutesSinceUtcMidnight: 0,
-  }, { targetProviderKey: 'brave-search', requiredCapability: 'SEARCH_BRAVE_DIRECT', allocationType: 'FRONTIER_CANARY', maxRuns: 1, allowShadowProvider: true }), 0);
-});
-
-test('adaptive interval does not accelerate while paused', async () => {
-  const { resolveAdaptiveIntervalMs } = await import('./discoverySchedulerPolicy');
-  assert.equal(resolveAdaptiveIntervalMs({ queueDepth: 0, targetQueueDepth: 200, configuredMinutes: 5, paused: true }), 300_000);
-  assert.equal(resolveAdaptiveIntervalMs({ queueDepth: 0, targetQueueDepth: 200, configuredMinutes: 45, paused: true }), 2_700_000);
-});
-
-test('explicit operator batch cap bounds adaptive growth', async () => {
-  const { resolveAdaptiveDiscoverySizing } = await import('./discoverySchedulerPolicy');
-  const capped = resolveAdaptiveDiscoverySizing({ completionsLastHour: 400, currentQueueDepth: 0, configuredBatchSize: 5, batchSizeMax: 5 });
-  assert.equal(capped.batchSize, 5);
-  const uncapped = resolveAdaptiveDiscoverySizing({ completionsLastHour: 400, currentQueueDepth: 0, configuredBatchSize: 5});
-  assert.equal(uncapped.batchSize, 50);
-});
-
-test('adaptive interval treats exactly-below-half depth as starved (odd targets)', async () => {
-  const { resolveAdaptiveIntervalMs } = await import('./discoverySchedulerPolicy');
-  // target 61: depth 30 is below half (30.5) => starved => 1 minute.
-  assert.equal(resolveAdaptiveIntervalMs({ queueDepth: 30, targetQueueDepth: 61, configuredMinutes: 2 }), 60_000);
-  assert.equal(resolveAdaptiveIntervalMs({ queueDepth: 31, targetQueueDepth: 61, configuredMinutes: 2 }), 120_000);
-});
-
 test('explicit batch setting acts as ceiling with adaptive growth below it', async () => {
   const { resolveAdaptiveDiscoverySizing } = await import('./discoverySchedulerPolicy');
   // Explicit cap 5 + floor 1: small headroom schedules only the headroom.

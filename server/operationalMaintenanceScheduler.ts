@@ -472,11 +472,51 @@ function createDefaultDependencies(): OperationalMaintenanceDependencies {
       const db = await getDb();
       await db.query(`DELETE FROM semantic_prefilter_outcomes WHERE id IN (SELECT id FROM semantic_prefilter_outcomes WHERE created_at < now()-interval '30 days' LIMIT 1000)`);
       await db.query(`DELETE FROM qwen_classification_results WHERE id IN (SELECT id FROM qwen_classification_results WHERE created_at < now()-interval '90 days' LIMIT 1000)`);
-      // Terminal jobs retention: 30 days, batched. Only COMPLETED/FAILED
-      // rows past the horizon are deleted — PENDING (including deferred
-      // run_after), PROCESSING (actively claimed), and retryable work can
-      // never match this predicate. job_attempts cascades from jobs.
-      await db.query(`DELETE FROM jobs WHERE id IN (SELECT id FROM jobs WHERE status IN ('COMPLETED','FAILED') AND completed_at < now()-interval '30 days' ORDER BY completed_at ASC LIMIT 20000)`);
+      // Terminal jobs retention: 30 days, small batched loop. Only
+      // COMPLETED/FAILED rows past the horizon are deleted — PENDING
+      // (including deferred run_after), PROCESSING (actively claimed), and
+      // retryable work can never match: the outer DELETE re-checks status,
+      // type, and the terminal clock under row lock, so a row reopened
+      // between selection and delete is preserved. Types relied on as
+      // recovery markers (ENRICH/PROCESS/POST_APPROVAL/FORCE_REVIEW/
+      // CLASSIFY) are excluded entirely. Jobs still referenced by
+      // RESTRICT foreign keys or by non-terminal query runs are excluded
+      // before LIMIT so one protected row cannot stall the batch;
+      // job_attempts cascades from jobs.
+      const pruneTypes = ['SEARCH_YOUTUBE','VERIFY_CHANNEL_ADMISSION','RETRY_COMMUNITY_ACQUISITION','QWEN_CLASSIFY_CHANNEL','TERM_HARVEST','SCORE_CANDIDATES','AI_ADJUDICATE_CANDIDATE','MANUAL_SEARCH_PAGE'];
+      for (let batch = 0; batch < 10; batch++) {
+        let deleted = 0;
+        try {
+          const res = await db.query(`
+            DELETE FROM jobs j
+            WHERE j.id IN (
+              SELECT id FROM jobs
+              WHERE type = ANY($1::text[])
+                AND status IN ('COMPLETED','FAILED')
+                AND COALESCE(completed_at, updated_at) < now()-interval '30 days'
+                AND NOT EXISTS (SELECT 1 FROM query_runs q WHERE q.job_id=jobs.id AND q.status IN ('SCHEDULED','RUNNING','RETRYING'))
+                AND NOT EXISTS (SELECT 1 FROM investigation_steps s WHERE s.job_id=jobs.id)
+                AND NOT EXISTS (SELECT 1 FROM external_provider_runs r WHERE r.job_id=jobs.id)
+                AND NOT EXISTS (SELECT 1 FROM acquisition_adapter_runs a WHERE a.job_id=jobs.id)
+                AND NOT EXISTS (SELECT 1 FROM discovery_action_execution_links l WHERE l.job_id=jobs.id)
+                AND NOT EXISTS (SELECT 1 FROM evidence_acquisition_outcomes o WHERE o.job_id=jobs.id)
+                AND NOT EXISTS (SELECT 1 FROM creator_playlist_canary_execution_links l WHERE l.job_id=jobs.id)
+                AND NOT EXISTS (SELECT 1 FROM creator_featured_channel_canary_execution_links l WHERE l.job_id=jobs.id)
+                AND NOT EXISTS (SELECT 1 FROM terminology_assignments t WHERE t.job_id=jobs.id)
+              ORDER BY COALESCE(completed_at, updated_at) ASC
+              LIMIT 2000)
+              AND j.type = ANY($1::text[])
+              AND j.status IN ('COMPLETED','FAILED')
+              AND COALESCE(j.completed_at, j.updated_at) < now()-interval '30 days'`, [pruneTypes]);
+          deleted = res.rowCount || 0;
+        } catch (error) {
+          // A foreign-key surprise (new RESTRICT reference) must not fail
+          // the hourly retention sweep forever: log and stop this run.
+          console.warn('[Maintenance] terminal jobs prune batch failed; stopping this run:', error instanceof Error ? error.message : String(error));
+          break;
+        }
+        if (deleted < 2000) break;
+      }
     },
     runQwenProjectorSweep: async () => {
       const result = await runQwenProjectorSweep({ force: true });
