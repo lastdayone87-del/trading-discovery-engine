@@ -146,6 +146,7 @@ export async function fetchPublicYouTubePageDetailed(
   url: string,
   depth = 0,
   fetchImpl: typeof fetch = fetch,
+  timeoutMs = 10_000,
 ): Promise<PublicAboutPageFetch> {
   if (depth > 2) return { status: 'TEMPORARY_FAILURE', reason: 'REDIRECT_DEPTH' };
   await pacePublicAboutRequest();
@@ -157,7 +158,7 @@ export async function fetchPublicYouTubePageDetailed(
     return { status: 'RATE_LIMITED', reason: `COOLDOWN_${cooldownRemaining}MS` };
   }
   const controller = new AbortController();
-  const id = setTimeout(() => controller.abort(), 10_000);
+  const id = setTimeout(() => controller.abort(), Math.max(1_000, timeoutMs));
   try {
     const res = await fetchImpl(url, {
       signal: controller.signal,
@@ -217,9 +218,10 @@ export async function fetchPublicYouTubePageDetailed(
 export async function fetchPublicYouTubePage(
   url: string,
   depth = 0,
-  fetchImpl: typeof fetch = fetch
+  fetchImpl: typeof fetch = fetch,
+  timeoutMs = 10_000
 ): Promise<{ html: string; finalUrl: string; truncated: boolean } | null> {
-  const fetched = await fetchPublicYouTubePageDetailed(url, depth, fetchImpl);
+  const fetched = await fetchPublicYouTubePageDetailed(url, depth, fetchImpl, timeoutMs);
   if (fetched.status !== 'AVAILABLE' || !fetched.html) return null;
   return { html: fetched.html, finalUrl: fetched.finalUrl || url, truncated: Boolean(fetched.truncated) };
 }
@@ -232,6 +234,38 @@ export async function fetchPublicYouTubePage(
  * of the full page and are detached before they escape; ytInitialData values
  * come from JSON.parse and are already independent strings.
  */
+/**
+ * Extract the ytInitialData JSON object with a balanced-brace scan that
+ * respects JSON strings. The previous lazy regex stopped at the first
+ * `;</script>` even when that sequence appeared inside a string value,
+ * silently losing every channelExternalLinkViewModel link after it.
+ */
+function extractYtInitialDataJson(html: string): string | null {
+  const assignment = html.search(/ytInitialData\s*=\s*\{/);
+  if (assignment < 0) return null;
+  const braceStart = html.indexOf('{', assignment);
+  if (braceStart < 0) return null;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = braceStart; i < html.length; i++) {
+    const ch = html[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth === 0) return html.slice(braceStart, i + 1);
+    }
+  }
+  return null;
+}
+
 export function parseAboutPageMetadataFromHtml(html: string): {
   bio?: string;
   thumbnailUrl?: string;
@@ -243,10 +277,10 @@ export function parseAboutPageMetadataFromHtml(html: string): {
   let subscriberCountText: string | undefined;
   const explicitLinks: string[] = [];
 
-  const match = html.match(/ytInitialData\s*=\s*({.*?});<\/script>/);
-  if (match) {
+  const jsonText = extractYtInitialDataJson(html) || html.match(/ytInitialData\s*=\s*({.*?});<\/script>/)?.[1];
+  if (jsonText) {
     try {
-      const ytData = JSON.parse(match[1]);
+      const ytData = JSON.parse(jsonText);
       if (ytData.metadata?.channelMetadataRenderer?.description) {
         bio = ytData.metadata.channelMetadataRenderer.description;
       }
@@ -409,13 +443,20 @@ export async function fetchLiveYouTubeChannelData(
   if (!youtubeUrl || !youtubeUrl.startsWith('http')) return null;
   try {
     const aboutUrl = youtubeChannelAboutUrl(youtubeUrl);
-    const [aboutPage, rootPage] = await Promise.all([
-      fetchPublicYouTubePage(aboutUrl, 0, fetchImpl),
-      aboutUrl === youtubeUrl ? Promise.resolve(null) : fetchPublicYouTubePage(youtubeUrl, 0, fetchImpl)
-    ]);
+    // About-first, sequential: the /about surface carries the external
+    // links; the root page is only a fallback (header CTA / bio) when About
+    // is unavailable or yields neither bio nor links. Fetching both in
+    // parallel doubled timeout exposure under load for no extra evidence
+    // on the overwhelmingly common path. About pages are ~1.8MB, so the
+    // timeout is 20s rather than the generic 10s page budget.
+    const aboutPage = await fetchPublicYouTubePage(aboutUrl, 0, fetchImpl, 20_000);
     const aboutParsed = aboutPage
       ? parseYouTubeChannelAboutFromHtml(aboutPage.html, { enableDebug, finalUrl: aboutPage.finalUrl })
       : null;
+    const aboutUsable = Boolean(aboutParsed?.bio?.trim() || aboutParsed?.channelLinks?.length);
+    const rootPage = aboutUsable || aboutUrl === youtubeUrl
+      ? null
+      : await fetchPublicYouTubePage(youtubeUrl, 0, fetchImpl, 20_000);
     const rootParsed = rootPage
       ? parseYouTubeChannelAboutFromHtml(rootPage.html, { enableDebug, finalUrl: rootPage.finalUrl })
       : null;
@@ -468,10 +509,16 @@ export async function fetchPublicAboutEvidence(
     return { status: 'RATE_LIMITED', reason: `COOLDOWN_${cooldownRemaining}MS` };
   }
   const aboutUrl = youtubeChannelAboutUrl(youtubeUrl);
-  const [aboutPage, rootPage] = await Promise.all([
-    fetchPublicYouTubePageDetailed(aboutUrl, 0, fetchImpl),
-    aboutUrl === youtubeUrl ? Promise.resolve(null) : fetchPublicYouTubePageDetailed(youtubeUrl, 0, fetchImpl),
-  ]);
+  // Sequential About-first (see fetchLiveYouTubeChannelData): root is a
+  // fallback only when About is unavailable or yields no usable metadata.
+  const aboutPage = await fetchPublicYouTubePageDetailed(aboutUrl, 0, fetchImpl, 20_000);
+  const aboutParsedPreview = aboutPage?.status === 'AVAILABLE' && aboutPage.html
+    ? parseYouTubeChannelAboutFromHtml(aboutPage.html, { finalUrl: aboutPage.finalUrl })
+    : null;
+  const aboutUsable = Boolean(aboutParsedPreview?.bio?.trim() || aboutParsedPreview?.channelLinks?.length || aboutParsedPreview?.subscriberCountText);
+  const rootPage = aboutUsable || aboutUrl === youtubeUrl
+    ? null
+    : await fetchPublicYouTubePageDetailed(youtubeUrl, 0, fetchImpl, 20_000);
   const pageStatuses = [aboutPage?.status, rootPage?.status].filter(Boolean) as string[];
   const priority: PublicAboutAcquisitionStatus[] = ['RATE_LIMITED', 'CONSENT_BLOCKED', 'TEMPORARY_FAILURE', 'INCOMPLETE_RESPONSE', 'NOT_FOUND'];
   const failureStatus = priority.find(candidate => pageStatuses.includes(candidate) && candidate !== 'NOT_FOUND');
