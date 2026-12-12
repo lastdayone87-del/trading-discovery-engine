@@ -19,6 +19,7 @@ import hashlib
 import unicodedata
 import json
 import os
+import re
 import socket
 import ssl
 import threading
@@ -28,23 +29,47 @@ import urllib.request
 
 import qwenStratumValidation as V
 
+def _is_self_signed_cert(path):
+    """True when the PEM is a self-signed leaf (subject == issuer).
+
+    Only such an exact-cert pin may relax hostname checking (the prod
+    Traefik default cert is self-signed and SAN-less). A CA bundle keeps
+    full hostname verification.
+    """
+    try:
+        decoded = ssl._ssl._test_decode_cert(path)
+    except Exception:
+        return False
+    return decoded.get("subject") == decoded.get("issuer")
+
+
 def _ssl_context():
-    """TLS context honoring an optional pinned cert (prod Traefik presents a
-    self-signed default cert for its sslip.io hostname, so pin that exact
-    cert via QWEN_SSL_CERT_FILE or ./traefik-default-cert.pem). Falls back to
-    the system bundle; never disables verification."""
+    """TLS context for the backend connection; verification is never off.
+
+    * QWEN_SSL_CERT_FILE, when set, must exist (fail loudly instead of
+      silently falling back to different trust roots).
+    * A configured CA file keeps hostname verification on, so a cert for
+      another hostname signed by that CA still cannot receive the token.
+    * Hostname checking is relaxed only for a self-signed leaf pin
+      (subject == issuer, e.g. ./traefik-default-cert.pem), where the pinned
+      cert itself is the trust decision and the cert carries no SAN.
+    * Unpinned: honor SSL_CERT_FILE, then the system bundle, then Python
+      defaults.
+    """
     here = os.path.dirname(os.path.abspath(__file__))
-    pinned = [os.environ.get("QWEN_SSL_CERT_FILE"),
-              os.path.join(here, "traefik-default-cert.pem")]
-    for path in pinned:
+    explicit = os.environ.get("QWEN_SSL_CERT_FILE")
+    if explicit and not os.path.exists(explicit):
+        raise RuntimeError(f"QWEN_SSL_CERT_FILE is set but does not exist: {explicit}")
+    candidates = [explicit, os.path.join(here, "traefik-default-cert.pem")]
+    for path in candidates:
         if path and os.path.exists(path):
-            # Pinning: verify the chain against this exact cert. Hostname
-            # checking is disabled because the Traefik default cert carries
-            # no SAN for the sslip.io hostname; the pinned anchor itself is
-            # the trust decision, and any other cert fails verification.
             ctx = ssl.create_default_context(cafile=path)
-            ctx.check_hostname = False
+            if _is_self_signed_cert(path):
+                ctx.check_hostname = False
             return ctx
+    env_bundle = os.environ.get("SSL_CERT_FILE")
+    if env_bundle and os.path.exists(env_bundle):
+        return ssl.create_default_context(cafile=env_bundle)
     system_bundle = "/etc/ssl/certs/ca-certificates.crt"
     if os.path.exists(system_bundle):
         return ssl.create_default_context(cafile=system_bundle)
@@ -77,15 +102,70 @@ def tier_snapshot(evidence, tier):
     return snap
 
 
+# ECMAScript whitespace (WhiteSpace + LineTerminator + BOM), matching the
+# backend's /\s+/g and trim() semantics in canonicalContent.
+JS_WHITESPACE = re.compile(
+    "[\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+"
+)
+
+
+def _utf16_sort_key(value):
+    # JS Array.sort compares UTF-16 code units; Python compares code points.
+    # UTF-16BE byte order is exactly code-unit order.
+    return value.encode("utf-16-be", errors="surrogatepass")
+
+
+def _js_json_string(value):
+    """Serialize one string exactly like JSON.stringify (V8).
+
+    Raw UTF-8 for well-formed characters; lone surrogates are emitted as
+    lowercase unicode escapes instead of raising UnicodeEncodeError.
+    """
+    out = ['"']
+    for ch in str(value):
+        code = ord(ch)
+        if ch == '"':
+            out.append('\\"')
+        elif ch == "\\":
+            out.append("\\\\")
+        elif ch == "\b":
+            out.append("\\b")
+        elif ch == "\f":
+            out.append("\\f")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif code < 0x20 or 0xD800 <= code <= 0xDFFF:
+            out.append(f"\\u{code:04x}")
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
 def canonical_checksum(evidence):
     def canon(text):
-        return " ".join(unicodedata.normalize("NFKC", str(text or "")).split()).strip().lower()
+        normalized = unicodedata.normalize("NFKC", str(text or "")) if text is not None else ""
+        collapsed = JS_WHITESPACE.sub(" ", normalized)
+        return collapsed.strip(" ").lower()
 
     def canon_set(values):
-        # Multiset semantics (duplicates preserved), matching TS canonicalSet.
-        return sorted(canon(v) for v in (values or []) if canon(v))
+        # Multiset semantics (duplicates preserved), matching TS canonicalSet,
+        # sorted by UTF-16 code units like JS Array.sort.
+        items = []
+        for v in values or []:
+            c = canon(v)
+            if c:
+                items.append(c)
+        return sorted(items, key=_utf16_sort_key)
 
-    languages = sorted({str(c).lower().split("-")[0].split("_")[0] for c in (evidence.get("languages") or []) if c})
+    languages = sorted(
+        {str(c).lower().split("-")[0].split("_")[0] for c in (evidence.get("languages") or []) if c},
+        key=_utf16_sort_key,
+    )
     payload = {
         "channelName": canon(evidence.get("channelName")),
         "description": canon(evidence.get("description")),
@@ -97,8 +177,16 @@ def canonical_checksum(evidence):
     }
     # Byte-identical to TS JSON.stringify in qwenEvidenceChecksum: insertion
     # order (channelName, description, titles, descriptions, playlists,
-    # pinnedComment, languages), compact separators, raw UTF-8 (no \u escapes).
-    return hashlib.sha256(json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+    # pinnedComment, languages), compact separators, V8 string escaping.
+    parts = []
+    for key, value in payload.items():
+        encoded_key = _js_json_string(key)
+        if isinstance(value, list):
+            encoded_value = "[" + ",".join(_js_json_string(item) for item in value) + "]"
+        else:
+            encoded_value = _js_json_string(value)
+        parts.append(encoded_key + ":" + encoded_value)
+    return hashlib.sha256(("{" + ",".join(parts) + "}").encode("utf-8")).hexdigest()
 
 
 def api(path, body=None, method="POST"):
