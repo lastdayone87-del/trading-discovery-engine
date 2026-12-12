@@ -439,3 +439,17 @@ test('ladder plan: mixed-topic bios in supported languages conflict', async () =
     assert.equal(plan.usable, false, JSON.stringify(snapshot));
   }
 });
+
+test('local lane guard: QWEN_LOCAL_LANE_DISABLED wins over QWEN_LANE_ENABLED', async () => {
+  const { startQwenLane } = await import('./worker');
+  const prevEnabled = process.env.QWEN_LANE_ENABLED;
+  const prevDisabled = process.env.QWEN_LOCAL_LANE_DISABLED;
+  process.env.QWEN_LANE_ENABLED = 'true';
+  process.env.QWEN_LOCAL_LANE_DISABLED = 'true';
+  try {
+    assert.equal(startQwenLane(), false);
+  } finally {
+    if (prevEnabled === undefined) delete process.env.QWEN_LANE_ENABLED; else process.env.QWEN_LANE_ENABLED = prevEnabled;
+    if (prevDisabled === undefined) delete process.env.QWEN_LOCAL_LANE_DISABLED; else process.env.QWEN_LOCAL_LANE_DISABLED = prevDisabled;
+  }
+});

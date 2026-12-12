@@ -719,6 +719,13 @@ async function sidecarHealthy(): Promise<boolean> {
 }
 
 export function startQwenLane(): boolean {
+  // Production policy: Qwen inference never runs on the VPS. The local lane
+  // stays off unless explicitly enabled in a dev/test context; Lightning is
+  // the only Qwen worker in production (remote claim path below the API).
+  if (String(process.env.QWEN_LOCAL_LANE_DISABLED || '').trim().toLowerCase() === 'true') {
+    console.log('[QwenLane] local lane explicitly disabled (QWEN_LOCAL_LANE_DISABLED=true); skipping in-process claiming.');
+    return false;
+  }
   if (String(process.env.QWEN_LANE_ENABLED || '').trim().toLowerCase() !== 'true') return false;
   if (String(process.env.QWEN_REMOTE_WORKER_ENABLED || '').trim().toLowerCase() === 'true') {
     console.log('[QwenLane] remote worker enabled; in-process claiming disabled (jobs flow through /api/qwen-worker).');
