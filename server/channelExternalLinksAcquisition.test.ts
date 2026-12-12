@@ -49,6 +49,18 @@ test('parser extracts scheme-less drawer links even when a string contains the l
   }
 });
 
+test('parser finds ytInitialData deep inside a long inline script', () => {
+  const ytData = {
+    metadata: { channelMetadataRenderer: { description: 'deep script bio' } },
+    contents: { links: [{ channelExternalLinkViewModel: { title: { content: 'Deep' }, link: { content: 'deep.example/join' } } }] },
+  };
+  const preamble = 'x'.repeat(1200);
+  const html = `<html><body><script>var warmup = "${preamble}"; ytInitialData = ${JSON.stringify(ytData)};</script></body></html>`;
+  const parsed = parseYouTubeChannelAboutFromHtml(html);
+  assert.equal(parsed.bio, 'deep script bio');
+  assert.ok(parsed.channelLinks?.includes('deep.example/join'), JSON.stringify(parsed.channelLinks));
+});
+
 test('fetchLiveYouTubeChannelData fetches About then root sequentially and merges both surfaces', async () => {
   resetPublicAboutPacingForTests();
   const calls: string[] = [];
@@ -165,6 +177,12 @@ test('definitive About 404 (removed channel) does not consume community retries'
   assert.equal(result.retryDirective, undefined);
   assert.ok(!(result.acquisitionOutcomes || []).some(item =>
     item.surface === 'CHANNEL_EXTERNAL_LINKS' && item.outcome === 'ACQUISITION_FAILED'));
+  // Stronger: the definitive-not-found branch must not record the
+  // successful-acquisition completion outcome either — treating the result
+  // as acquired would emit CHANNEL_EXTERNAL_LINKS INSPECTED_NO_MATCH here.
+  assert.ok(!(result.acquisitionOutcomes || []).some(item => item.surface === 'CHANNEL_EXTERNAL_LINKS'),
+    `expected no CHANNEL_EXTERNAL_LINKS outcomes, got ${JSON.stringify(result.acquisitionOutcomes)}`);
+  assert.equal(result.acquisitionStatus, 'INSPECTED_NO_MATCH');
 });
 
 test('truncated About response with zero links is treated as unacquired and owns a retry', async () => {

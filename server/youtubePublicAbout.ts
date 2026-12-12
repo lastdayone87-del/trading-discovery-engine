@@ -258,8 +258,11 @@ function extractYtInitialDataJson(html: string): string | null {
   let braceStart = -1;
   let match: RegExpExecArray | null;
   while ((match = assignmentPattern.exec(html)) !== null) {
-    const before = html.slice(Math.max(0, match.index - 300), match.index);
-    if (before.lastIndexOf('<script') > before.lastIndexOf('</script')) {
+    // Whole-prefix scan (not a fixed window): a valid payload can sit deep
+    // inside a long inline script, well past any lookback window.
+    const lastScriptOpen = html.lastIndexOf('<script', match.index);
+    const lastScriptClose = html.lastIndexOf('</script', match.index);
+    if (lastScriptOpen > lastScriptClose) {
       braceStart = match.index + match[0].length - 1;
       break;
     }
