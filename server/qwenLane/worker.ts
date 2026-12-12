@@ -607,6 +607,10 @@ async function sidecarHealthy(): Promise<boolean> {
 
 export function startQwenLane(): boolean {
   if (String(process.env.QWEN_LANE_ENABLED || '').trim().toLowerCase() !== 'true') return false;
+  if (String(process.env.QWEN_REMOTE_WORKER_ENABLED || '').trim().toLowerCase() === 'true') {
+    console.log('[QwenLane] remote worker enabled; in-process claiming disabled (jobs flow through /api/qwen-worker).');
+    return false;
+  }
   const workerId = `qwen-lane-${process.pid}`;
   const tick = async (): Promise<void> => {
     if (qwenLaneStopped) return;

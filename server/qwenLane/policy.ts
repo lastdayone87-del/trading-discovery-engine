@@ -448,6 +448,12 @@ export function routeLadderDecision(input: {
   // Structural gate: model TC alone is never enough at L0/L1 — the tier
   // evidence itself must carry a narrow trading signal and no unrelated cue.
   // (Adjudicated failures: multi-topic and generic bios overcalled TC.)
+  // L1 (titles-only evidence) NEVER finalizes a trading decision: titles
+  // alone proved too weak in paired validation (TC precision 11/14). It
+  // always escalates to L2, where one selective video must also agree.
+  if (input.tier === 'L1' && input.parsed.verdict === 'TC') {
+    return { action: 'ESCALATE', stratumKey: key, reasons: ['L1_TC_NEVER_DIRECT'] };
+  }
   if (input.parsed.verdict === 'TC' && (input.hasNarrowSignal !== true || input.hasUnrelatedSignal === true)) {
     return { action: 'ESCALATE', stratumKey: key, reasons: ['STRUCTURAL_SIGNAL_MISSING'] };
   }

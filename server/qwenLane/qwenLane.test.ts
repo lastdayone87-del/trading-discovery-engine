@@ -406,3 +406,32 @@ test('ladder route: TC without narrow signal in tier evidence escalates', async 
   assert.equal(route.action, 'ESCALATE');
   assert.ok(route.reasons.includes('STRUCTURAL_SIGNAL_MISSING'));
 });
+
+test('ladder route: L1 TC never finalizes even when stratum validates', async () => {
+  const { routeLadderDecision } = await import('./policy');
+  const route = routeLadderDecision({
+    tier: 'L1',
+    parsed: { verdict: 'TC', signals: ['futures'] },
+    languageGroup: 'en', sufficiencyTier: 'medium',
+    matrix: { 'ladder:L1|en|medium': { tcPrecision: 0.99, tcSample: 500 } },
+    hasNarrowSignal: true, hasUnrelatedSignal: false,
+  });
+  assert.equal(route.action, 'ESCALATE');
+  assert.ok(route.reasons.includes('L1_TC_NEVER_DIRECT'));
+});
+
+test('ladder plan: mixed-topic bios in supported languages conflict', async () => {
+  const { planLadderBio } = await import('./policy');
+  const cases = [
+    { channelName: 'X', description: 'نتكلم عن تداول الأسهم والسياحة والطعام والرياضة' },
+    { channelName: 'X', description: 'On parle de trading et de bourse, mais aussi de tourisme, de cuisine et de football.' },
+    { channelName: 'X', description: 'Hablamos de trading y bolsa, pero también de turismo, cocina y fútbol.' },
+    { channelName: 'X', description: 'Wir sprechen über Trading und Börse, aber auch über Tourismus, Kochen und Fußball.' },
+    { channelName: 'X', description: '주식 투자와 트레이딩을 다루지만 여행과 요리 이야기도 합니다.' },
+  ];
+  for (const snapshot of cases) {
+    const plan = planLadderBio(snapshot as any);
+    assert.equal(plan.hasUnrelatedSignal, true, JSON.stringify(snapshot));
+    assert.equal(plan.usable, false, JSON.stringify(snapshot));
+  }
+});

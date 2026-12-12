@@ -67,6 +67,7 @@ import {
   enqueueRelationshipCanaryRun
 } from './server/queueManager';
 import { sanitizeSearchQuery } from './server/youtube';
+import { createQwenWorkerRouter } from './server/qwenLane/workerApi';
 import { ensureYouTubeSuspensionHydration } from './server/youtubeKeyHealth';
 import {
   runAutonomousDiscoveryCycle,
@@ -133,6 +134,7 @@ async function startServer() {
   const versionInfo = resolveBuildInfo();
 
   app.use(express.json());
+  app.use('/api/qwen-worker', createQwenWorkerRouter());
   app.use('/api', operatorAuthorization(appendOperatorAuditEvent));
 
   app.get('/api/discovery-nominations',async(req,res)=>{try{res.json(await listNominations({limit:Number(req.query.limit||100),offset:Number(req.query.offset||0),channelId:req.query.channel_id as string|undefined,sourceType:req.query.source_type as string|undefined,country:req.query.country as string|undefined,cutoff:req.query.cutoff as string|undefined}));}catch(err:any){sendOperationError(res,err);}});
