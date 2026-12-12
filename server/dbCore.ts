@@ -1177,8 +1177,10 @@ export async function runMigrations(): Promise<Array<{ version: number; name: st
     // transactional loop; the migration itself only adopts or verifies.
     const migration170 = await client.query('SELECT 1 FROM schema_migrations WHERE version=170');
     if (!migration170.rowCount) await ensurePhase4ScaleIndexes(client);
-    const migration214 = await client.query('SELECT 1 FROM schema_migrations WHERE version=214');
-    if (!migration214.rowCount) await ensureSearchCapacityIndexes(client);
+    // Self-healing: unlike one-time pre-builders, these hot-path indexes are
+    // verified (and rebuilt if dropped/invalid) on every migration pass so
+    // scheduler measurements and video-cache lookups cannot silently degrade.
+    await ensureSearchCapacityIndexes(client);
     const migration185 = await client.query('SELECT 1 FROM schema_migrations WHERE version=185');
     if (!migration185.rowCount) await ensureQuerySaturationIndexes(client);
     const migration206 = await client.query('SELECT 1 FROM schema_migrations WHERE version=206');
