@@ -183,7 +183,7 @@ export function computeRemoteRouteAction(
     throw new QwenWorkerHttpError(422, 'evidence checksum mismatch');
   }
   const sufficiency = assessQwenSufficiency(snapshot);
-  const languageGroup = input.languageGroup || languageGroupOf(snapshot.languages);
+  const languageGroup = languageGroupOf(snapshot.languages);
   const ladderEnabled = String(env.QWEN_EVIDENCE_LADDER_ENABLED || '').trim().toLowerCase() === 'true';
   if (input.tierReached !== 'FULL' && !ladderEnabled) {
     return { routeAction: 'CLOUD', stratumKey: `ladder:${input.tierReached}|${languageGroup}|${sufficiency.tier}`, reasons: ['LADDER_FLAG_DISABLED'], sufficiencyTier: sufficiency.tier };
@@ -316,7 +316,7 @@ export async function submitQwenWorkerResult(
         input.status || 'UNCERTAIN', input.primaryFocus || null,
         JSON.stringify(input.financeSignals || []), JSON.stringify(input.counterSignals || []),
         JSON.stringify(input.citedRefs || []), input.rawConfidence ?? null,
-        computed.sufficiencyTier, input.languageGroup, 'other', computed.stratumKey, computed.routeAction,
+        computed.sufficiencyTier, languageGroupOf(tierSnapshot(input.evidence, input.tierReached).languages), 'other', computed.stratumKey, computed.routeAction,
         input.latencyMs ?? null, input.promptTokens ?? null, input.completionTokens ?? null, null,
       ],
     );

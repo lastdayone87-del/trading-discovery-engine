@@ -33,12 +33,30 @@ SIDECAR = os.environ.get("QWEN_SIDECAR_URL", "http://127.0.0.1:8099/v1/chat/comp
 QWEN_MODEL_VERSION = os.environ.get("QWEN_MODEL_VERSION", "qwen3-4b-instruct-2507-q4_k_m")
 
 
+def tier_snapshot(evidence, tier):
+    snap = dict(evidence)
+    if tier == "L0":
+        snap["titles"] = []
+        snap["descriptions"] = []
+        snap["playlists"] = []
+    elif tier == "L1":
+        snap["titles"] = (evidence.get("titles") or [])[:6]
+        snap["descriptions"] = []
+        snap["playlists"] = []
+    elif tier in ("L2a", "L2b"):
+        snap["titles"] = (evidence.get("titles") or [])[:6]
+        snap["descriptions"] = (evidence.get("descriptions") or [])[:3]
+        snap["playlists"] = (evidence.get("playlists") or [])[:4]
+    return snap
+
+
 def canonical_checksum(evidence):
     def canon(text):
         return " ".join(unicodedata.normalize("NFKC", str(text or "")).split()).strip().lower()
 
     def canon_set(values):
-        return sorted({canon(v) for v in (values or []) if canon(v)})
+        # Multiset semantics (duplicates preserved), matching TS canonicalSet.
+        return sorted(canon(v) for v in (values or []) if canon(v))
 
     languages = sorted({str(c).lower().split("-")[0].split("_")[0] for c in (evidence.get("languages") or []) if c})
     payload = {
@@ -180,18 +198,21 @@ def main():
         stop_event = threading.Event()
         heartbeat = threading.Thread(target=heartbeat_loop, args=(job_id, stop_event), daemon=True)
         heartbeat.start()
+        phase = 'classification'
         try:
             status, tier, signals, evidence_text, prompt_tokens, completion_tokens, latency_ms = ladder_verdict(evidence)
+            phase = 'submission'
             result = submit_with_retry({
                 "jobId": job_id,
                 "workerId": WORKER_ID,
                 "evidenceText": evidence_text,
-                "evidenceChecksum": canonical_checksum(evidence),
+                "evidenceChecksum": canonical_checksum(tier_snapshot(evidence, tier)),
+                "evidence": evidence,
                 "status": status,
                 "tierReached": tier,
                 "financeSignals": signals if status == "TRADING_CONFIRMED" else [],
                 "counterSignals": signals if status == "NON_TRADING" else [],
-                "citedRefs": [0] if signals else [],
+                "citedRefs": [],
                 "languageGroup": V.language_group(evidence),
                 "promptVersion": V.LADDER_PROMPT_VERSION,
                 "modelVersion": QWEN_MODEL_VERSION,
