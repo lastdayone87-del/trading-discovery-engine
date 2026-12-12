@@ -1220,7 +1220,11 @@ export async function runMigrations(): Promise<Array<{ version: number; name: st
     // verified (and rebuilt if dropped/invalid) on every migration pass so
     // scheduler measurements and video-cache lookups cannot silently degrade.
     await ensureSearchCapacityIndexes(client);
-    await ensureTerminalJobsRetentionIndex(client);
+    // Retention indexes follow the standard one-time pre-build pattern:
+    // building a dozen concurrent indexes on every pass races parallel
+    // migration runners on shared test databases (deadlock detected).
+    const migration215 = await client.query('SELECT 1 FROM schema_migrations WHERE version=215');
+    if (!migration215.rowCount) await ensureTerminalJobsRetentionIndex(client);
     const migration185 = await client.query('SELECT 1 FROM schema_migrations WHERE version=185');
     if (!migration185.rowCount) await ensureQuerySaturationIndexes(client);
     const migration206 = await client.query('SELECT 1 FROM schema_migrations WHERE version=206');
