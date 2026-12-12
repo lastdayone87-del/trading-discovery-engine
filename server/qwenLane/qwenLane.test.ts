@@ -496,3 +496,27 @@ test('ladder route: L2a NT direct only in its validated exact stratum', async ()
   });
   assert.equal(l2b.action, 'ESCALATE');
 });
+
+test('ladder route: pooled L0 wildcard never authorizes sparse evidence', async () => {
+  const { routeLadderDecision } = await import('./policy');
+  const route = routeLadderDecision({
+    tier: 'L0',
+    parsed: { verdict: 'TC', signals: ['futures'] },
+    languageGroup: 'en', sufficiencyTier: 'sparse',
+    matrix: { 'ladder:L0|*|*': { tcPrecision: 0.9688, tcSample: 64 } },
+    hasNarrowSignal: true, hasUnrelatedSignal: false,
+  });
+  assert.equal(route.action, 'ESCALATE');
+});
+
+test('direct row validation reuses the pooled L0 wildcard for ladder rows', async () => {
+  const { validateDirectQwenRow } = await import('./worker');
+  const { QWEN_LADDER_PROMPT_VERSION, QWEN_MODEL_VERSION_DEFAULT } = await import('./policy');
+  const row = {
+    status: 'TRADING_CONFIRMED', stratum_key: 'ladder:L0|ar|medium',
+    model_version: process.env.QWEN_MODEL_VERSION || QWEN_MODEL_VERSION_DEFAULT,
+    prompt_version: QWEN_LADDER_PROMPT_VERSION, evidence_checksum: 'abc123',
+  };
+  const matrix = { 'ladder:L0|*|*': { tcPrecision: 0.9688, tcSample: 64 } };
+  assert.equal(validateDirectQwenRow(row, { evidenceChecksum: 'abc123', matrix, promptVersion: QWEN_LADDER_PROMPT_VERSION }), true);
+});

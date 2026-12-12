@@ -228,7 +228,7 @@ def write_matrix(results, matrix_path):
         bucket = stats.setdefault(key, {"tc_pred": 0, "tc_correct": 0, "nt_pred": 0, "nt_correct": 0})
         if rec["prod_label"] not in ("TRADING_CONFIRMED", "NON_TRADING"):
             continue
-        if "|sparse|" in rec["stratum_key"]:
+        if "|sparse|" in rec["stratum_key"] or rec["stratum_key"].endswith("|sparse"):
             # Production direct authority requires sufficient evidence; sparse
             # strata never apply direct decisions, so exclude them from matrix.
             continue

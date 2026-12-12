@@ -23,6 +23,7 @@ import {
   buildLadderSystemPrompt,
   ladderStratumKey,
   loadQwenLadderMatrix,
+  lookupLadderValidation,
   parseLadderOutput,
   planLadderBio,
   routeLadderDecision,
@@ -262,7 +263,11 @@ export function validateDirectQwenRow(row: DirectQwenRowLike, options: FindDirec
   if (options.evidenceChecksum && row.evidence_checksum !== options.evidenceChecksum) return false;
   if (row.model_version !== modelVersion || row.prompt_version !== promptVersion) return false;
   const matrix = options.matrix ?? loadQwenValidationMatrix();
-  const validation = matrix[row.stratum_key];
+  const validation = row.stratum_key.startsWith('ladder:')
+    ? lookupLadderValidation(matrix, row.stratum_key, {
+      allowWildcard: row.status === 'TRADING_CONFIRMED' && row.stratum_key.startsWith('ladder:L0|'),
+    })
+    : matrix[row.stratum_key];
   const precision = row.status === 'TRADING_CONFIRMED' ? validation?.tcPrecision : validation?.ntPrecision;
   const sample = row.status === 'TRADING_CONFIRMED' ? validation?.tcSample : validation?.ntSample;
   return (precision ?? 0) >= 0.95 && (sample ?? 0) >= 30;

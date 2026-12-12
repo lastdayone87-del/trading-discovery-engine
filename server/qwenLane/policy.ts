@@ -418,19 +418,26 @@ export function ladderStratumKey(tier: LadderTier, languageGroup: string, suffic
 }
 
 /**
- * Ladder matrix lookup: exact stratum first, then single/double wildcard
- * fallbacks (``ladder:L0|en|*``, ``ladder:L0|*|medium``, ``ladder:L0|*|*``).
- * Wildcard entries exist only where the operator explicitly approved a
- * pooled route (currently L0 TC); exact entries always win.
+ * Ladder matrix lookup: exact stratum first, then (only when the caller
+ * passes ``allowWildcard``) single/double wildcard fallbacks
+ * (``ladder:L0|en|*``, ``ladder:L0|*|medium``, ``ladder:L0|*|*``). The only
+ * wildcard-authorized route is pooled L0 TC (operator-approved); NT and
+ * other tiers are exact-stratum only, and sparse sufficiency never matches
+ * a wildcard. Exact entries always win.
  */
 export function lookupLadderValidation(
   matrix: QwenValidationMatrix,
   key: string,
+  options: { allowWildcard?: boolean } = {},
 ): QwenStratumValidation | undefined {
   if (matrix[key]) return matrix[key];
+  if (!options.allowWildcard) return undefined;
   const parts = key.split('|');
   if (parts.length !== 3 || !parts[0].startsWith('ladder:')) return undefined;
   const [tierPart, languageGroup, sufficiencyTier] = parts;
+  // Sparse evidence was excluded from validation: pooled entries never
+  // authorize sparse strata.
+  if (sufficiencyTier === 'sparse') return undefined;
   return matrix[`${tierPart}|${languageGroup}|*`]
     || matrix[`${tierPart}|*|${sufficiencyTier}`]
     || matrix[`${tierPart}|*|*`];
@@ -485,7 +492,7 @@ export function routeLadderDecision(input: {
   if (input.parsed.verdict === 'TC' && (input.hasNarrowSignal !== true || input.hasUnrelatedSignal === true)) {
     return { action: 'ESCALATE', stratumKey: key, reasons: ['STRUCTURAL_SIGNAL_MISSING'] };
   }
-  const validation = lookupLadderValidation(input.matrix, key);
+  const validation = lookupLadderValidation(input.matrix, key, { allowWildcard: input.tier === 'L0' });
   if ((validation?.tcPrecision ?? 0) >= DIRECT_PRECISION_MIN && (validation?.tcSample ?? 0) >= DIRECT_SAMPLE_MIN) {
     return { action: 'DIRECT_TRADING', stratumKey: key, reasons: ['STRATUM_TC_VALIDATED'] };
   }

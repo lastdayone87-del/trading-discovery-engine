@@ -14,7 +14,7 @@ requires counter-signals, no finance signals, and a non-trading focus.
 Ladder records carry signals instead of citations/focus.
 
 Additionally emits the user-approved pooled L0 TC entry
-``ladder:L0|*|*`` (63/65 = 96.92% on the 300-channel ladder run; Wilson
+``ladder:L0|*|*`` (62/64 = 96.88% sparse-excluded on the 300-channel ladder run; Wilson
 lower bound 0.895, explicitly accepted by the operator on 2026-12-12).
 Production L0 sufficiency is computed on bio-only snapshots, so exact
 rich/medium keys from channel-level validation sufficiency cannot match;
@@ -36,7 +36,9 @@ def gated_prediction(rec):
     if rec.get("prod_label") not in ("TRADING_CONFIRMED", "NON_TRADING"):
         return None
     key = rec.get("stratum_key") or ""
-    if "|sparse|" in key:
+    # Sparse sits mid-key for full-path strata (lang|sparse|content) and at
+    # the end for ladder keys (ladder:L0|en|sparse) — match either position.
+    if "sparse" in key.split("|"):
         return None
     fin = rec.get("financeSignals") or []
     cnt = rec.get("counterSignals") or []
