@@ -38,7 +38,7 @@ enrichment/classification scale gate:
 
 | Env | Default | Lane |
 |---|---:|---|
-| `ADMISSION_WORKER_CONCURRENCY` | 4 | admission verification |
+| `ADMISSION_WORKER_CONCURRENCY` | 10 | admission verification |
 | `CLASSIFICATION_WORKER_CONCURRENCY` | 4 | classification |
 | `PROCESS_DISCOVERY_WORKER_CONCURRENCY` | 1 | process/ingestion |
 | `ENRICHMENT_ONLY_WORKER_CONCURRENCY` | 3 | generic ENRICH backfill |
