@@ -438,12 +438,24 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
     };
     try {
       const db = await getDb();
-      const [throughputResult, admissionResult, classificationResult] = await Promise.all([
+      const [throughputResult, admissionResult, classificationResult, oldestAdmissionResult] = await Promise.all([
         db.query(`SELECT count(*)::int AS n FROM jobs WHERE type='SEARCH_YOUTUBE' AND status='COMPLETED' AND completed_at>now()-interval '1 hour' AND payload->>'source'='automated_query'`),
         db.query(`SELECT count(*)::int AS n FROM jobs WHERE type='VERIFY_CHANNEL_ADMISSION' AND status='PENDING'`),
         db.query(`SELECT count(*)::int AS n FROM jobs WHERE type='CLASSIFY_DISCOVERED_CHANNEL' AND status='PENDING'`),
+        db.query(`SELECT COALESCE(EXTRACT(EPOCH FROM (now()-min(created_at)))/60, 0)::int AS age_minutes FROM jobs WHERE type='VERIFY_CHANNEL_ADMISSION' AND status='PENDING'`),
       ]);
       const explicitBatchSetting = String(await getAppSetting('discovery_batch_size', '') || '').trim();
+      // Configurable emergency-breaker thresholds (app settings, env fallback):
+      // routine operation stays well below them; they exist to protect the
+      // system during downstream outages, not to pace normal discovery.
+      const parseThresholdSetting = async (settingKey: string, envValue: string | undefined, fallback: number, min: number, max: number): Promise<number> => {
+        const raw = String(await getAppSetting(settingKey, '').catch(() => '') || '').trim() || String(envValue || '').trim();
+        const parsed = Number(raw);
+        return Number.isFinite(parsed) && parsed > 0 ? Math.min(max, Math.max(min, Math.floor(parsed))) : fallback;
+      };
+      const admissionMax = await parseThresholdSetting('discovery_backpressure_admission_max', process.env.DISCOVERY_BACKPRESSURE_ADMISSION_MAX, 5_000, 500, 20_000);
+      const classificationMax = await parseThresholdSetting('discovery_backpressure_classification_max', process.env.DISCOVERY_BACKPRESSURE_CLASSIFICATION_MAX, 1_000, 200, 10_000);
+      const admissionAgeMaxMinutes = await parseThresholdSetting('discovery_backpressure_admission_age_minutes', process.env.DISCOVERY_BACKPRESSURE_ADMISSION_AGE_MINUTES, 360, 30, 1_440);
       adaptiveSizing = resolveAdaptiveDiscoverySizing({
         completionsLastHour: Number(throughputResult.rows[0]?.n || 0),
         currentQueueDepth: queueDepth,
@@ -453,6 +465,10 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
         // An operator-set discovery_batch_size is a ceiling, not a floor:
         // adaptive growth may use headroom only up to that explicit cap.
         ...(explicitBatchSetting ? { batchSizeMax: config.batchSize } : {}),
+        admissionMax,
+        classificationMax,
+        admissionOldestAgeMinutes: Number(oldestAdmissionResult.rows[0]?.age_minutes || 0),
+        admissionAgeMaxMinutes,
       });
     } catch (sizingError) {
       console.warn('[Autonomous Producer] Adaptive sizing measurement failed; using configured legacy sizing:', sizingError);

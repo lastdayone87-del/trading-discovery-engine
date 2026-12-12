@@ -56,10 +56,16 @@ export const ADAPTIVE_DISCOVERY_LIMITS = {
   targetQueueDepthMin: 60,
   /** Hard upper bound on fresh runs scheduled per cycle. */
   batchSizeMax: 50,
-  /** Freeze fresh scheduling at/above this admission backlog. */
-  backpressureAdmissionMax: 2_000,
-  /** Freeze fresh scheduling at/above this classification backlog. */
+  /**
+   * Emergency circuit breaker only: freeze fresh scheduling at/above this
+   * admission backlog (~24h of demonstrated drain). Routine operation must
+   * stay well below it; continuous discovery is the goal.
+   */
+  backpressureAdmissionMax: 5_000,
+  /** Freeze fresh scheduling at/above this classification backlog (separate knob). */
   backpressureClassificationMax: 1_000,
+  /** Freeze fresh scheduling when the oldest pending admission job exceeds this age. */
+  backpressureAdmissionAgeMaxMinutes: 360,
 } as const;
 
 export interface AdaptiveDiscoverySizingInput {
@@ -71,6 +77,11 @@ export interface AdaptiveDiscoverySizingInput {
   classificationPending: number;
   /** Operator ceiling when discovery_batch_size is explicitly set (default: hard max 50). */
   batchSizeMax?: number;
+  /** Configurable backpressure thresholds (defaults: admission 5000, classification 1000, age 360m). */
+  admissionMax?: number;
+  classificationMax?: number;
+  admissionOldestAgeMinutes?: number;
+  admissionAgeMaxMinutes?: number;
 }
 
 export interface AdaptiveDiscoverySizing {
@@ -90,8 +101,9 @@ function clampInt(value: number, min: number, max: number): number {
 export function resolveAdaptiveDiscoverySizing(input: AdaptiveDiscoverySizingInput): AdaptiveDiscoverySizing {
   const throughputPerHour = Math.max(0, Math.floor(input.completionsLastHour) || 0);
   const currentQueueDepth = Math.max(0, Math.floor(input.currentQueueDepth) || 0);
-  const backpressured = input.admissionPending >= ADAPTIVE_DISCOVERY_LIMITS.backpressureAdmissionMax
-    || input.classificationPending >= ADAPTIVE_DISCOVERY_LIMITS.backpressureClassificationMax;
+  const backpressured = input.admissionPending >= (input.admissionMax ?? ADAPTIVE_DISCOVERY_LIMITS.backpressureAdmissionMax)
+    || input.classificationPending >= (input.classificationMax ?? ADAPTIVE_DISCOVERY_LIMITS.backpressureClassificationMax)
+    || (input.admissionOldestAgeMinutes ?? 0) >= (input.admissionAgeMaxMinutes ?? ADAPTIVE_DISCOVERY_LIMITS.backpressureAdmissionAgeMaxMinutes);
   // ~30 minutes of buffer at measured throughput, within hard bounds.
   const desiredTargetQueueDepth = clampInt(
     Math.round(throughputPerHour * 0.5),

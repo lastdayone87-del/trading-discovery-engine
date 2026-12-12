@@ -85,7 +85,7 @@ test('adaptive sizing scales target depth with measured throughput within hard b
 
 test('adaptive sizing backpressures on downstream admission/classification backlog', async () => {
   const { resolveAdaptiveDiscoverySizing } = await import('./discoverySchedulerPolicy');
-  const byAdmission = resolveAdaptiveDiscoverySizing({ completionsLastHour: 400, currentQueueDepth: 42, configuredBatchSize: 5, admissionPending: 2_000, classificationPending: 0 });
+  const byAdmission = resolveAdaptiveDiscoverySizing({ completionsLastHour: 400, currentQueueDepth: 42, configuredBatchSize: 5, admissionPending: 5_000, classificationPending: 0 });
   assert.equal(byAdmission.backpressured, true);
   assert.equal(byAdmission.batchSize, 0);
   assert.equal(byAdmission.targetQueueDepth, 42);
@@ -132,4 +132,20 @@ test('adaptive interval treats exactly-below-half depth as starved (odd targets)
   // target 61: depth 30 is below half (30.5) => starved => 1 minute.
   assert.equal(resolveAdaptiveIntervalMs({ queueDepth: 30, targetQueueDepth: 61, configuredMinutes: 2 }), 60_000);
   assert.equal(resolveAdaptiveIntervalMs({ queueDepth: 31, targetQueueDepth: 61, configuredMinutes: 2 }), 120_000);
+});
+
+test('backpressure defaults: admission 5000 is an emergency breaker, age guard trips at 6h', async () => {
+  const { resolveAdaptiveDiscoverySizing, ADAPTIVE_DISCOVERY_LIMITS } = await import('./discoverySchedulerPolicy');
+  assert.equal(ADAPTIVE_DISCOVERY_LIMITS.backpressureAdmissionMax, 5000);
+  assert.equal(ADAPTIVE_DISCOVERY_LIMITS.backpressureAdmissionAgeMaxMinutes, 360);
+  // 2,000 pending (the old routine threshold) no longer freezes fresh runs.
+  const routine = resolveAdaptiveDiscoverySizing({ completionsLastHour: 400, currentQueueDepth: 10, configuredBatchSize: 5, admissionPending: 2_000, classificationPending: 0, admissionOldestAgeMinutes: 30 });
+  assert.equal(routine.backpressured, false);
+  // Age guard trips even at low counts.
+  const aged = resolveAdaptiveDiscoverySizing({ completionsLastHour: 400, currentQueueDepth: 10, configuredBatchSize: 5, admissionPending: 50, classificationPending: 0, admissionOldestAgeMinutes: 360 });
+  assert.equal(aged.backpressured, true);
+  assert.equal(aged.batchSize, 0);
+  // Custom thresholds override defaults.
+  const custom = resolveAdaptiveDiscoverySizing({ completionsLastHour: 400, currentQueueDepth: 10, configuredBatchSize: 5, admissionPending: 900, classificationPending: 0, admissionMax: 800 });
+  assert.equal(custom.backpressured, true);
 });
