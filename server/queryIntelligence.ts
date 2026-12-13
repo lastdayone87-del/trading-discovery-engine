@@ -1433,6 +1433,12 @@ export async function selectNextQueryForCountry(
      * supported country can bootstrap instead of staying dormant forever.
      */
     scopePromotionBasis?: 'PERSISTENT_SCOPE_SELECTION' | 'DIRECT_TARGET';
+    /**
+     * Query ids excluded for the remainder of the current scheduling
+     * cycle (deterministic lineage failures). Filtered out of every pool
+     * load in this call so the same candidate is not re-offered.
+     */
+    excludeQueryIds?: number[];
   } = {}
 ): Promise<{
   queryRecord: QueryRecord;
@@ -1455,8 +1461,10 @@ export async function selectNextQueryForCountry(
   const sourceCap = Math.min(1, Math.max(0.1, Number(await getAppSetting('query_intelligence_source_share_cap', process.env.QUERY_INTELLIGENCE_SOURCE_SHARE_CAP || '0.60')) || 0.60));
 
   const extractedQueryDiscoveryEnabled = await loadExtractedQueryDiscoveryEnabled();
+  const excludedQueryIds = new Set(options.excludeQueryIds || []);
   const loadQueries = async (): Promise<QueryRecord[]> =>
-    filterPausedExtractedQueryRows(await getQueriesByCountry(country), extractedQueryDiscoveryEnabled);
+    filterPausedExtractedQueryRows(await getQueriesByCountry(country), extractedQueryDiscoveryEnabled)
+      .filter(query => !excludedQueryIds.has(query.id));
   const loadPool = async (queries: QueryRecord[]): Promise<SelectorPool> =>
     buildSelectorPool(country, queries, { now, cooldownMinutes, maxPrimaryUses, nowIso, portfolioRatio, familyCap, sourceCap, scopePromotionBasis: options.scopePromotionBasis });
 
