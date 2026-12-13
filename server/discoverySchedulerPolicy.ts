@@ -64,6 +64,12 @@ export function calculateDiscoveryCapacity(input: DiscoveryCapacityInput, target
  * operating point is target 150 / batch 100 and both grow automatically
  * with measured capacity.
  */
+/** Effective SEARCH_YOUTUBE pool size cap mirrored from startWorkerPool
+ * (queueManager launches at most 20 search workers regardless of the
+ * configured concurrency). Shared here so sizing and pool launching
+ * cannot diverge on what "capacity" means. */
+export const SEARCH_WORKER_POOL_MAX = 20;
+
 export const ADAPTIVE_DISCOVERY_LIMITS = {
   /** Initial operating floor for target depth; the capacity formula
    * exceeds it automatically as workers/durations allow. */
@@ -124,10 +130,9 @@ export function resolveAdaptiveDiscoverySizing(input: AdaptiveDiscoverySizingInp
   // Implausible durations (<5s mean for a page job that enriches results,
   // or >1h) are treated as unavailable and fall back to completions,
   // which at least bounds the estimate by observed output.
-  // startWorkerPool launches at most 20 SEARCH_YOUTUBE workers
-  // (queueManager), so capacity must never credit workers beyond the
-  // effective pool limit even if SEARCH_WORKER_CONCURRENCY is set higher.
-  const workerCount = clampInt(input.workerCount ?? 0, 0, 20);
+  // Capacity must never credit workers beyond the effective pool limit
+  // even if SEARCH_WORKER_CONCURRENCY is set higher.
+  const workerCount = clampInt(input.workerCount ?? 0, 0, SEARCH_WORKER_POOL_MAX);
   const avgDurationSec = Number(input.avgDurationSec);
   const durationUsable = Number.isFinite(avgDurationSec) && avgDurationSec >= 5 && avgDurationSec <= 3600;
   const capacityPerHour = workerCount > 0 && durationUsable

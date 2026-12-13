@@ -73,8 +73,10 @@ test('lineage exclusion keys are route-scoped', () => {
   const frontier = lineageExclusionKey(2527, { allocationOrigin: 'FRONTIER_CANARY', lane: 'CHANNEL', ordering: 'RELEVANCE' });
   const legacy = lineageExclusionKey(2527, { allocationOrigin: 'LEGACY', lane: 'CHANNEL', ordering: 'RELEVANCE' });
   const otherLane = lineageExclusionKey(2527, { allocationOrigin: 'FRONTIER_CANARY', lane: 'VIDEO', ordering: 'RELEVANCE' });
+  const otherOrdering = lineageExclusionKey(2527, { allocationOrigin: 'FRONTIER_CANARY', lane: 'CHANNEL', ordering: 'DATE' });
   assert.notEqual(frontier, legacy);
   assert.notEqual(frontier, otherLane);
+  assert.notEqual(frontier, otherOrdering);
   assert.equal(lineageExclusionKey(2527, { allocationOrigin: 'FRONTIER_CANARY', lane: 'CHANNEL', ordering: 'RELEVANCE' }), frontier);
   assert.equal(lineageExclusionKey(2527, {}), '2527|LEGACY||');
 });

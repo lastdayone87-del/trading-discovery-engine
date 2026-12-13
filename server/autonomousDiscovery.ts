@@ -154,14 +154,16 @@ async function recordLineageFailureForQuery(queryId: number, cycleId: string, er
       ? result.rows[0].generation_metadata as Record<string, unknown>
       : {};
     const next = nextLineageFailureState(parseLineageFailureState(metadata), cycleId, new Date(), errorCode);
-    const nextMetadata = { ...metadata, lineageFailure: next.state };
+    // Merge only the lineageFailure key in SQL: other writers (saturation
+    // evidence) keep their keys even if they raced the snapshot above.
+    const lineagePatch = JSON.stringify({ lineageFailure: next.state });
     if (next.applyDormancy && next.dormancyUntilIso) {
       await client.query(
-        `UPDATE query_library SET generation_metadata=$2::jsonb, next_eligible_at=GREATEST(COALESCE(next_eligible_at,$3::timestamptz),$3::timestamptz) WHERE id=$1`,
-        [queryId, JSON.stringify(nextMetadata), next.dormancyUntilIso],
+        `UPDATE query_library SET generation_metadata=COALESCE(generation_metadata,'{}'::jsonb) || $2::jsonb, next_eligible_at=GREATEST(COALESCE(next_eligible_at,$3::timestamptz),$3::timestamptz) WHERE id=$1`,
+        [queryId, lineagePatch, next.dormancyUntilIso],
       );
     } else {
-      await client.query(`UPDATE query_library SET generation_metadata=$2::jsonb WHERE id=$1`, [queryId, JSON.stringify(nextMetadata)]);
+      await client.query(`UPDATE query_library SET generation_metadata=COALESCE(generation_metadata,'{}'::jsonb) || $2::jsonb WHERE id=$1`, [queryId, lineagePatch]);
     }
     await client.query('COMMIT');
   } catch (error) {
@@ -184,8 +186,8 @@ async function clearLineageFailureForQuery(queryId: number, cycleId: string): Pr
     const previous = parseLineageFailureState(metadata);
     if (!previous || previous.distinctCycles === 0) { await client.query('COMMIT'); return; }
     await client.query(
-      `UPDATE query_library SET generation_metadata=$2::jsonb WHERE id=$1`,
-      [queryId, JSON.stringify({ ...metadata, lineageFailure: clearedLineageFailureState(cycleId, new Date()) })],
+      `UPDATE query_library SET generation_metadata=COALESCE(generation_metadata,'{}'::jsonb) || $2::jsonb WHERE id=$1`,
+      [queryId, JSON.stringify({ lineageFailure: clearedLineageFailureState(cycleId, new Date()) })],
     );
     await client.query('COMMIT');
   } catch (error) {
