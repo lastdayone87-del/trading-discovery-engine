@@ -455,3 +455,13 @@ test('default Qwen projector dependency escalates enqueue failures to a maintena
   assert.ok(source.includes('result.failed > 0'), 'default sweep must throw when the projector reports failed enqueues');
   assert.ok(source.includes('enqueue failure(s)'), 'escalation error must name the failure count');
 });
+
+test('qwen projector interval: unset/invalid default 2m, sub-minute clamps to 1m floor, large clamps to 10m', async () => {
+  const { qwenProjectorIntervalMs } = await import('./operationalMaintenanceScheduler');
+  assert.equal(qwenProjectorIntervalMs({} as NodeJS.ProcessEnv), 120_000);
+  assert.equal(qwenProjectorIntervalMs({ QWEN_PROJECTOR_INTERVAL_MINUTES: 'abc' } as NodeJS.ProcessEnv), 120_000);
+  assert.equal(qwenProjectorIntervalMs({ QWEN_PROJECTOR_INTERVAL_MINUTES: '0' } as NodeJS.ProcessEnv), 60_000);
+  assert.equal(qwenProjectorIntervalMs({ QWEN_PROJECTOR_INTERVAL_MINUTES: '0.5' } as NodeJS.ProcessEnv), 60_000);
+  assert.equal(qwenProjectorIntervalMs({ QWEN_PROJECTOR_INTERVAL_MINUTES: '3' } as NodeJS.ProcessEnv), 180_000);
+  assert.equal(qwenProjectorIntervalMs({ QWEN_PROJECTOR_INTERVAL_MINUTES: '99' } as NodeJS.ProcessEnv), 600_000);
+});

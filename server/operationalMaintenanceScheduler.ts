@@ -140,6 +140,17 @@ export async function flushSemanticPrefilterOutcomes(
   }
 }
 
+/** Projector wake interval: env minutes parsed first, then clamped [1,10];
+ * unset/invalid defaults to 2. Sub-minute values clamp to the 1-min floor
+ * instead of falling through to the default. */
+export function qwenProjectorIntervalMs(env: NodeJS.ProcessEnv = process.env): number {
+  const parsed = Number(env.QWEN_PROJECTOR_INTERVAL_MINUTES);
+  const minutes = Number.isFinite(parsed) && String(env.QWEN_PROJECTOR_INTERVAL_MINUTES || '').trim() !== ''
+    ? Math.min(10, Math.max(1, Math.floor(parsed)))
+    : 2;
+  return minutes * 60_000;
+}
+
 export function createOperationalMaintenanceScheduler(
   dependencies: OperationalMaintenanceDependencies,
   options: OperationalMaintenanceSchedulerOptions = {}
@@ -295,7 +306,7 @@ export function createOperationalMaintenanceScheduler(
         || (String(process.env.QWEN_REMOTE_WORKER_ENABLED || '').trim().toLowerCase() === 'true'
           && String(process.env.QWEN_WORKER_TOKEN || '').trim().length > 0))
       && (lastQwenProjectorSweepMs === null
-        || nowMs - lastQwenProjectorSweepMs >= 10 * 60_000)) {
+        || nowMs - lastQwenProjectorSweepMs >= qwenProjectorIntervalMs(process.env))) {
       lastQwenProjectorSweepMs = nowMs;
       await isolate('qwen_projector_sweep', () => dependencies.runQwenProjectorSweep!());
 

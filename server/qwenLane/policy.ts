@@ -308,7 +308,7 @@ export interface QwenCpuState { load1: number; discoveryPending: number }
 
 export function qwenCpuGate(state: QwenCpuState, env: NodeJS.ProcessEnv = process.env): { allow: boolean; reasons: string[] } {
   const parsedLoad = Number(env.QWEN_MAX_LOAD1);
-  const maxLoad = Number.isFinite(parsedLoad) && parsedLoad > 0 ? parsedLoad : 6;
+  const maxLoad = Number.isFinite(parsedLoad) && parsedLoad > 0 ? parsedLoad : 16;
   const parsedDiscovery = Number(env.QWEN_MAX_DISCOVERY_PENDING);
   const maxDiscovery = Number.isFinite(parsedDiscovery) && parsedDiscovery > 0 ? parsedDiscovery : 2000;
   const reasons: string[] = [];

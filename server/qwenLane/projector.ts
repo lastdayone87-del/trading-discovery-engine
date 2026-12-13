@@ -2,12 +2,13 @@ import { getDb } from '../db';
 import { enqueueQwenClassification } from './worker';
 import { QWEN_MODEL_VERSION_DEFAULT, QWEN_PROMPT_VERSION } from './policy';
 
-const PROJECTOR_INTERVAL_MS = 10 * 60_000;
+const PROJECTOR_INTERVAL_MS = 2 * 60_000;
 let lastProjectorRunMs = 0;
 
 /**
  * Projects parked UNCERTAIN channels with stored evidence into the Qwen lane,
- * oldest-first. Discovery queues are never touched. Throttled to 10 minutes;
+ * oldest-first. Discovery queues are never touched. Throttled to 2 minutes;
+ * enqueueing also stops at a hard pending-depth cap (see below).
  * `force` bypasses the throttle (tests/operators).
  */
 export async function runQwenProjectorSweep(options: {
@@ -17,6 +18,7 @@ export async function runQwenProjectorSweep(options: {
   deps?: {
     loadParkedChannels?: (limit: number) => Promise<string[]>;
     enqueue?: (channelId: string) => Promise<string | null>;
+    countActiveQwenJobs?: () => Promise<number>;
   };
 } = {}): Promise<{ enqueued: number; skipped: number; failed: number; throttled: boolean }> {
   const nowMs = options.nowMs ?? Date.now();
@@ -24,7 +26,7 @@ export async function runQwenProjectorSweep(options: {
     return { enqueued: 0, skipped: 0, failed: 0, throttled: true };
   }
   lastProjectorRunMs = nowMs;
-  const limit = Math.min(500, Math.max(1, Math.floor(options.limit ?? Number(process.env.QWEN_PROJECTOR_BATCH || '25')) || 25));
+  const limit = Math.min(500, Math.max(1, Math.floor(options.limit ?? Number(process.env.QWEN_PROJECTOR_BATCH || '100')) || 100));
   const loadParkedChannels = options.deps?.loadParkedChannels ?? (async (batch: number) => {
     const db = await getDb();
     // Exclude channels already classified on their current evidence by the
@@ -59,7 +61,26 @@ export async function runQwenProjectorSweep(options: {
     return res.rows.map((row: any) => String(row.channel_id));
   });
   const enqueue = options.deps?.enqueue ?? enqueueQwenClassification;
-  const channelIds = await loadParkedChannels(limit);
+  // Hard pending-depth ceiling: projector supply (batch/interval) must never
+  // outrun Lightning drain by an unbounded margin. Total pending+processing
+  // QWEN jobs are capped regardless of batch/env settings (env-adjustable
+  // within [100, 5000], default 500 ≈ a bit over an hour of measured drain).
+  const parsedMaxPending = Number(process.env.QWEN_PROJECTOR_MAX_PENDING);
+  const maxPending = Number.isFinite(parsedMaxPending) && String(process.env.QWEN_PROJECTOR_MAX_PENDING || '').trim() !== ''
+    ? Math.min(5000, Math.max(100, Math.floor(parsedMaxPending)))
+    : 500;
+  const countActiveQwenJobs = options.deps?.countActiveQwenJobs ?? (async () => {
+    const db = await getDb();
+    const res = await db.query(`SELECT count(*)::int AS n FROM jobs WHERE type='QWEN_CLASSIFY_CHANNEL' AND status IN ('PENDING','PROCESSING')`);
+    return Number(res.rows[0]?.n || 0);
+  });
+  const activeJobs = await countActiveQwenJobs().catch(() => 0);
+  const budget = Math.max(0, maxPending - activeJobs);
+  if (budget === 0) {
+    console.warn(`[QwenProjector] pending-depth ceiling reached (active=${activeJobs} cap=${maxPending}); skipping sweep enqueue.`);
+    return { enqueued: 0, skipped: 0, failed: 0, throttled: false };
+  }
+  const channelIds = await loadParkedChannels(Math.min(limit, budget));
   let enqueued = 0;
   let failed = 0;
   for (const channelId of channelIds) {
