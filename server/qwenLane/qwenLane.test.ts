@@ -124,6 +124,7 @@ test('projector enqueues oldest parked channels through the injected seam', asyn
     force: true,
     limit: 3,
     deps: {
+      countActiveQwenJobs: async () => 0,
       loadParkedChannels: async (limit) => { seenLimit = limit; return ['UC-a', 'UC-b']; },
       enqueue: async (channelId) => { enqueued.push(channelId); return `job-${channelId}`; },
     },
@@ -520,4 +521,44 @@ test('direct row validation reuses the pooled L0 wildcard for ladder rows', asyn
   };
   const matrix = { 'ladder:L0|*|*': { tcPrecision: 0.9688, tcSample: 64 } };
   assert.equal(validateDirectQwenRow(row, { evidenceChecksum: 'abc123', matrix, promptVersion: QWEN_LADDER_PROMPT_VERSION }), true);
+});
+
+test('projector pending ceiling: zero budget enqueues nothing and never loads parked channels', async () => {
+  const { runQwenProjectorSweep } = await import('./projector');
+  let loadCalls = 0;
+  const result = await runQwenProjectorSweep({
+    force: true,
+    deps: {
+      countActiveQwenJobs: async () => 500,
+      loadParkedChannels: async () => { loadCalls++; return ['UC1']; },
+      enqueue: async () => 'job-1',
+    },
+  });
+  assert.equal(result.enqueued, 0);
+  assert.equal(loadCalls, 0);
+});
+
+test('projector pending ceiling: partial budget passes budget as batch size', async () => {
+  const { runQwenProjectorSweep } = await import('./projector');
+  const seenLimits: number[] = [];
+  const result = await runQwenProjectorSweep({
+    force: true,
+    limit: 100,
+    deps: {
+      countActiveQwenJobs: async () => 490,
+      loadParkedChannels: async (limit) => { seenLimits.push(limit); return ['UC1', 'UC2']; },
+      enqueue: async () => 'job-x',
+    },
+  });
+  assert.deepEqual(seenLimits, [10]);
+  assert.equal(result.enqueued, 2);
+});
+
+test('projector max pending env parsing clamps valid values to the 100 floor', async () => {
+  // Source-level guard: 0/invalid must not fall through to the 500 default
+  // via `|| 500` before clamping (regression for the parse-order bug).
+  const { readFileSync } = await import('node:fs');
+  const source = readFileSync(new URL('./projector.ts', import.meta.url), 'utf8');
+  assert.match(source, /Number\.isFinite\(parsedMaxPending\)/);
+  assert.match(source, /Math\.max\(100, Math\.floor\(parsedMaxPending\)\)/);
 });
