@@ -63,35 +63,65 @@ test('every near-miss remains queue-capped and cannot use the Brave exception', 
   }
 });
 
-test('adaptive sizing scales target depth with measured throughput within hard bounds', async () => {
+test('adaptive sizing derives target from measured worker capacity, with 150/100 initial operating point', async () => {
   const { resolveAdaptiveDiscoverySizing } = await import('./discoverySchedulerPolicy');
-  // Cold system: floor applies.
+  // Cold system (no completions, no duration): initial operating floor applies.
   assert.deepEqual(
-    resolveAdaptiveDiscoverySizing({ completionsLastHour: 0, currentQueueDepth: 0, configuredBatchSize: 5}),
-    { targetQueueDepth: 60, continuationTargetQueueDepth: 60, batchSize: 50, throughputPerHour: 0 },
+    resolveAdaptiveDiscoverySizing({ completionsLastHour: 0, currentQueueDepth: 0, configuredBatchSize: 5 }),
+    { targetQueueDepth: 150, continuationTargetQueueDepth: 150, batchSize: 100, throughputPerHour: 0, capacityPerHour: 0, safetyCap: 500 },
   );
-  // ~400 completions/hour => ~200 target (30 min buffer), batch capped at 50.
-  const mid = resolveAdaptiveDiscoverySizing({ completionsLastHour: 400, currentQueueDepth: 10, configuredBatchSize: 5});
-  assert.equal(mid.targetQueueDepth, 200);
-  assert.equal(mid.batchSize, 50);
-  // Very high throughput: hard cap 500 holds.
-  const hot = resolveAdaptiveDiscoverySizing({ completionsLastHour: 100_000, currentQueueDepth: 0, configuredBatchSize: 5});
-  assert.equal(hot.targetQueueDepth, 500);
-  assert.equal(hot.batchSize, 50);
-  // Queue already above target: batch falls back to configured floor logic via headroom 0 -> max(configured,0) clamped.
-  const full = resolveAdaptiveDiscoverySizing({ completionsLastHour: 400, currentQueueDepth: 250, configuredBatchSize: 5});
+  // 4 workers x 64s mean attempt duration => 225/h capacity => 150 target (2/3h buffer), batch 100.
+  const measured = resolveAdaptiveDiscoverySizing({ completionsLastHour: 90, workerCount: 4, avgDurationSec: 64, currentQueueDepth: 0, configuredBatchSize: 5 });
+  assert.equal(measured.capacityPerHour, 225);
+  assert.equal(measured.throughputPerHour, 90);
+  assert.equal(measured.targetQueueDepth, 150);
+  assert.equal(measured.batchSize, 100);
+  assert.equal(measured.safetyCap, 500);
+  // Faster measured durations scale target and batch automatically beyond the initial point.
+  const faster = resolveAdaptiveDiscoverySizing({ completionsLastHour: 90, workerCount: 4, avgDurationSec: 42, currentQueueDepth: 0, configuredBatchSize: 5 });
+  assert.equal(faster.capacityPerHour, 342);
+  assert.equal(faster.targetQueueDepth, 228);
+  assert.equal(faster.batchSize, 152);
+  // More workers scale capacity (and the dynamic safety cap) proportionally.
+  const eightWorkers = resolveAdaptiveDiscoverySizing({ completionsLastHour: 90, workerCount: 8, avgDurationSec: 64, currentQueueDepth: 0, configuredBatchSize: 5 });
+  assert.equal(eightWorkers.capacityPerHour, 450);
+  assert.equal(eightWorkers.targetQueueDepth, 300);
+  assert.equal(eightWorkers.safetyCap, 900);
+  // No fixed 500 ceiling: extreme capacity scales target and safety cap with it.
+  const hot = resolveAdaptiveDiscoverySizing({ completionsLastHour: 100_000, currentQueueDepth: 0, configuredBatchSize: 5 });
+  assert.equal(hot.safetyCap, 200_000);
+  assert.equal(hot.targetQueueDepth, 66_667);
+  // Queue already above target: batch falls back to configured floor; capacity gate yields 0 downstream.
+  const full = resolveAdaptiveDiscoverySizing({ completionsLastHour: 400, currentQueueDepth: 300, configuredBatchSize: 5 });
+  assert.equal(full.targetQueueDepth, 267);
   assert.equal(full.batchSize, 5);
+});
+
+test('worker count is clamped to the effective search pool limit of 20', async () => {
+  const { resolveAdaptiveDiscoverySizing } = await import('./discoverySchedulerPolicy');
+  const clamped = resolveAdaptiveDiscoverySizing({ completionsLastHour: 90, workerCount: 64, avgDurationSec: 64, currentQueueDepth: 0, configuredBatchSize: 5 });
+  assert.equal(clamped.capacityPerHour, 1125);
+  assert.equal(clamped.targetQueueDepth, 750);
+  assert.equal(clamped.safetyCap, 2250);
+});
+
+test('implausible durations fall back to completions-based capacity', async () => {
+  const { resolveAdaptiveDiscoverySizing } = await import('./discoverySchedulerPolicy');
+  const tinyDuration = resolveAdaptiveDiscoverySizing({ completionsLastHour: 400, workerCount: 4, avgDurationSec: 1, currentQueueDepth: 0, configuredBatchSize: 5 });
+  assert.equal(tinyDuration.capacityPerHour, 400);
+  const noWorkers = resolveAdaptiveDiscoverySizing({ completionsLastHour: 400, workerCount: 0, avgDurationSec: 64, currentQueueDepth: 0, configuredBatchSize: 5 });
+  assert.equal(noWorkers.capacityPerHour, 400);
+  const unavailableDuration = resolveAdaptiveDiscoverySizing({ completionsLastHour: 400, workerCount: 4, avgDurationSec: undefined, currentQueueDepth: 0, configuredBatchSize: 5 });
+  assert.equal(unavailableDuration.capacityPerHour, 400);
 });
 
 test('downstream backlog never freezes fresh discovery (continuous by design)', async () => {
   const { resolveAdaptiveDiscoverySizing } = await import('./discoverySchedulerPolicy');
-  // Even with enormous hypothetical downstream backlog inputs (not part of
-  // the sizing contract anymore), throughput-derived pacing still schedules:
-  // the durable queue absorbs downstream lag; capacity is fixed downstream,
-  // not by starving discovery.
+  // Downstream backlog is not an input to sizing at all: capacity-derived
+  // pacing schedules regardless; the durable queue absorbs downstream lag.
   const busy = resolveAdaptiveDiscoverySizing({ completionsLastHour: 400, currentQueueDepth: 10, configuredBatchSize: 5 });
-  assert.equal(busy.batchSize, 50);
-  assert.equal(busy.targetQueueDepth, 200);
+  assert.equal(busy.batchSize, 178);
+  assert.equal(busy.targetQueueDepth, 267);
 });
 
 test('adaptive interval is 1 minute when starved and clamped to [1,2] minutes otherwise', async () => {
@@ -122,7 +152,7 @@ test('explicit operator batch cap bounds adaptive growth', async () => {
   const capped = resolveAdaptiveDiscoverySizing({ completionsLastHour: 400, currentQueueDepth: 0, configuredBatchSize: 5, batchSizeMax: 5 });
   assert.equal(capped.batchSize, 5);
   const uncapped = resolveAdaptiveDiscoverySizing({ completionsLastHour: 400, currentQueueDepth: 0, configuredBatchSize: 5});
-  assert.equal(uncapped.batchSize, 50);
+  assert.equal(uncapped.batchSize, 178);
 });
 
 test('adaptive interval treats exactly-below-half depth as starved (odd targets)', async () => {
@@ -135,7 +165,7 @@ test('adaptive interval treats exactly-below-half depth as starved (odd targets)
 test('explicit batch setting acts as ceiling with adaptive growth below it', async () => {
   const { resolveAdaptiveDiscoverySizing } = await import('./discoverySchedulerPolicy');
   // Explicit cap 5 + floor 1: small headroom schedules only the headroom.
-  const small = resolveAdaptiveDiscoverySizing({ completionsLastHour: 120, currentQueueDepth: 57, configuredBatchSize: 5, batchSizeMax: 5, batchSizeFloor: 1 });
+  const small = resolveAdaptiveDiscoverySizing({ completionsLastHour: 120, currentQueueDepth: 147, configuredBatchSize: 5, batchSizeMax: 5, batchSizeFloor: 1 });
   assert.equal(small.batchSize, 3);
   // Large headroom grows to the explicit ceiling, never above.
   const grown = resolveAdaptiveDiscoverySizing({ completionsLastHour: 400, currentQueueDepth: 0, configuredBatchSize: 5, batchSizeMax: 5, batchSizeFloor: 1 });

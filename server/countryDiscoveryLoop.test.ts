@@ -574,7 +574,10 @@ test('A4: normalized duplicate queries upsert one country-scoped query_library r
   assert.equal(normalizeQuery('DAX  Analyse'), normalizeQuery('dax analyse'));
   const dbCore = serverSource('dbCore.ts');
   assert.match(dbCore, /ON CONFLICT\(country,normalized_query\) DO UPDATE SET/);
-  assert.match(dbCore, /generation_metadata=excluded\.generation_metadata/);
+  // generation_metadata is merged on conflict (admission evidence replaces,
+  // but an existing lineageFailure key survives when incoming metadata lacks it).
+  assert.match(dbCore, /generation_metadata=CASE WHEN COALESCE\(query_library\.generation_metadata/);
+  assert.match(dbCore, /jsonb_build_object\('lineageFailure', query_library\.generation_metadata->'lineageFailure'\)/);
   assert.match(dbCore, /primary_term=excluded\.primary_term/);
   const migration = serverSource('db/migrations/008_country_scoped_query_uniqueness.sql');
   assert.match(migration, /UNIQUE\(country, normalized_query\)/);

@@ -28,7 +28,7 @@ import { drainSemanticPrefilterOutcomes, requeueSemanticPrefilterOutcomes } from
  */
 export const OPERATIONAL_MAINTENANCE_INTERVAL_MS = 10_000;
 export const CLASSIFICATION_RESOLUTION_SWEEP_INTERVAL_MS = 60_000;
-export const QUERY_SATURATION_SWEEP_INTERVAL_MS = 15 * 60_000;
+export const QUERY_SATURATION_SWEEP_INTERVAL_MS = 60 * 60_000;
 export const QUERY_ARM_RECONCILE_INTERVAL_MS = 5 * 60_000;
 export const CONFIRMED_REVIEW_DEBT_SWEEP_INTERVAL_MS = 15 * 60_000;
 

@@ -50,6 +50,8 @@ import { materializeStoredExternalOsintProposals } from './externalOsint';
 import { randomUUID } from 'node:crypto';
 import { createDiscoveryCycleDiagnostics, recordDiscoveryCandidateDiagnostic, sanitizeSchedulingError, type DiscoveryCandidateDiagnostic, type DiscoveryCandidateDiagnosticPatch, type DiscoveryCycleDiagnostics } from './discoveryTelemetry';
 import { schedulingErrorDiagnostics } from './discoverySchedulingDiagnostics';
+import { resolveSearchWorkerCount } from './classificationDecoupling';
+import { isDeterministicLineageFailure, parseLineageFailureState, nextLineageFailureState, clearedLineageFailureState, lineageExclusionKey } from './schedulingLineageGuard';
 
 export type DiscoveryScopeMode = 'GLOBAL' | 'SELECTED_COUNTRIES';
 
@@ -133,10 +135,73 @@ export function resolveDiscoveryTargetQueueDepth(
   return Math.min(500, Math.max(1, Number.isFinite(parsed) ? parsed : DISCOVERY_TARGET_QUEUE_DEPTH_DEFAULT));
 }
 
+/**
+ * Records a deterministic lineage scheduling failure against a query:
+ * updates the cross-cycle failure state in generation_metadata and, at
+ * the 3-distinct-cycle threshold, applies the reversible 6h dormancy
+ * via next_eligible_at (never shortening an existing longer dormancy).
+ * Best-effort: callers catch and log; the per-cycle exclusion set is
+ * the primary protection within a cycle.
+ */
+async function recordLineageFailureForQuery(queryId: number, cycleId: string, errorCode: string): Promise<void> {
+  const db = await getDb();
+  const client = await db.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await client.query(`SELECT generation_metadata FROM query_library WHERE id=$1 FOR UPDATE`, [queryId]);
+    if (!result.rows[0]) { await client.query('COMMIT'); return; }
+    const metadata = (result.rows[0].generation_metadata && typeof result.rows[0].generation_metadata === 'object')
+      ? result.rows[0].generation_metadata as Record<string, unknown>
+      : {};
+    const next = nextLineageFailureState(parseLineageFailureState(metadata), cycleId, new Date(), errorCode);
+    // Merge only the lineageFailure key in SQL: other writers (saturation
+    // evidence) keep their keys even if they raced the snapshot above.
+    const lineagePatch = JSON.stringify({ lineageFailure: next.state });
+    if (next.applyDormancy && next.dormancyUntilIso) {
+      await client.query(
+        `UPDATE query_library SET generation_metadata=COALESCE(generation_metadata,'{}'::jsonb) || $2::jsonb, next_eligible_at=GREATEST(COALESCE(next_eligible_at,$3::timestamptz),$3::timestamptz) WHERE id=$1`,
+        [queryId, lineagePatch, next.dormancyUntilIso],
+      );
+    } else {
+      await client.query(`UPDATE query_library SET generation_metadata=COALESCE(generation_metadata,'{}'::jsonb) || $2::jsonb WHERE id=$1`, [queryId, lineagePatch]);
+    }
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+/** Resets the cross-cycle lineage failure counter after a successful schedule. */
+async function clearLineageFailureForQuery(queryId: number, cycleId: string): Promise<void> {
+  const db = await getDb();
+  const client = await db.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await client.query(`SELECT generation_metadata FROM query_library WHERE id=$1 FOR UPDATE`, [queryId]);
+    const metadata = result.rows[0]?.generation_metadata;
+    if (!metadata || typeof metadata !== 'object') { await client.query('COMMIT'); return; }
+    const previous = parseLineageFailureState(metadata);
+    if (!previous || previous.distinctCycles === 0) { await client.query('COMMIT'); return; }
+    await client.query(
+      `UPDATE query_library SET generation_metadata=COALESCE(generation_metadata,'{}'::jsonb) || $2::jsonb WHERE id=$1`,
+      [queryId, JSON.stringify({ lineageFailure: clearedLineageFailureState(cycleId, new Date()) })],
+    );
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
 async function getDiscoveryConfig(): Promise<DiscoveryConfig> {
   return {
     intervalMinutes: await numericSetting('discovery_interval_minutes', 'DISCOVERY_INTERVAL_MINUTES', 5, 1, 60),
-    batchSize: await numericSetting('discovery_batch_size', 'DISCOVERY_BATCH_SIZE', 5, 1, 50),
+    batchSize: await numericSetting('discovery_batch_size', 'DISCOVERY_BATCH_SIZE', 5, 1, 150),
     targetQueueDepth: resolveDiscoveryTargetQueueDepth(
       await getAppSetting('discovery_target_queue_depth', ''),
       process.env.DISCOVERY_TARGET_QUEUE_DEPTH,
@@ -436,15 +501,39 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
       continuationTargetQueueDepth: config.targetQueueDepth,
       batchSize: config.batchSize,
       throughputPerHour: 0,
+      capacityPerHour: 0,
+      safetyCap: Math.max(500, config.targetQueueDepth),
     };
     try {
       const db = await getDb();
       const throughputResult = await db.query(`SELECT count(*)::int AS n FROM jobs WHERE type='SEARCH_YOUTUBE' AND status='COMPLETED' AND completed_at>now()-interval '1 hour' AND payload->>'source'='automated_query'`);
+      // Duration sample is driven from recently completed SEARCH jobs
+      // (idx_jobs_search_completed_at) rather than scanning job_attempts
+      // by finished_at, counts only COMPLETED attempts (stale-lock
+      // recoveries stamp lock-expiry time, not processing time), covers
+      // all sources on the shared pool (relationship-canary page jobs
+      // share these workers), and fails independently: a duration-query
+      // error must not discard the completion count already obtained.
+      let avgDurationSec: number | undefined;
+      try {
+        const durationResult = await db.query(`SELECT count(*)::int AS n, avg(extract(epoch from (a.finished_at-a.started_at))) AS avg_s FROM job_attempts a JOIN jobs j ON j.id=a.job_id WHERE j.type='SEARCH_YOUTUBE' AND j.status='COMPLETED' AND j.completed_at>now()-interval '1 hour' AND a.status='COMPLETED' AND a.finished_at IS NOT NULL`);
+        if (durationResult.rows[0]?.n > 0 && durationResult.rows[0]?.avg_s != null) avgDurationSec = Number(durationResult.rows[0].avg_s);
+      } catch (durationError) {
+        console.warn('[Autonomous Producer] Search duration measurement failed; sizing falls back to completions:', durationError instanceof Error ? durationError.message : String(durationError));
+      }
       const explicitBatchSetting = String(await getAppSetting('discovery_batch_size', '').catch(() => '') || '').trim() || String(process.env.DISCOVERY_BATCH_SIZE || '').trim();
+      const bufferRaw = String(await getAppSetting('discovery_adaptive_buffer_hours', '').catch(() => '') || '').trim();
+      const bufferSetting = bufferRaw === '' ? NaN : Number(bufferRaw);
+      const targetFloorRaw = String(await getAppSetting('discovery_adaptive_target_floor', '').catch(() => '') || '').trim();
+      const targetFloorSetting = targetFloorRaw === '' ? NaN : Number(targetFloorRaw);
       adaptiveSizing = resolveAdaptiveDiscoverySizing({
         completionsLastHour: Number(throughputResult.rows[0]?.n || 0),
+        workerCount: resolveSearchWorkerCount(process.env),
+        avgDurationSec,
         currentQueueDepth: queueDepth,
         configuredBatchSize: config.batchSize,
+        ...(Number.isFinite(bufferSetting) ? { bufferHours: bufferSetting } : {}),
+        ...(Number.isFinite(targetFloorSetting) ? { targetDepthFloor: targetFloorSetting } : {}),
         // An operator-set discovery_batch_size (DB setting or env) is a
         // ceiling, not a floor: adaptive growth may use headroom up to that
         // explicit cap, starting from a floor of 1.
@@ -599,6 +688,10 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
     const scheduled = [];
     const usedIntents = new Set<string>();
     const usedPrimaryTerms = new Set<string>();
+    // Per-cycle exclusion for deterministic lineage failures: a candidate
+    // that fails scheduling deterministically this cycle is never
+    // re-offered within the same cycle (see schedulingLineageGuard).
+    const cycleLineageExcludedRouteKeys = new Set<string>();
     let attempts = 0;
 
     while (scheduled.length < capacity && attempts < capacity * Math.max(3, countries.length)) {
@@ -935,6 +1028,39 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
               searchOrdering: selectedArm.ordering,
             }
           : undefined;
+      // Route-keyed per-cycle lineage exclusion + dormancy guard, checked
+      // with full route context (allocation origin, lane, ordering) just
+      // before scheduling. Covers selection paths that do not accept pool
+      // exclusions (frontier/native/research/experimental) and prevents a
+      // dormant native candidate from burning a doomed lineage-check
+      // transaction. Any frontier decision or research reservation held
+      // by this selection is settled before skipping, exactly like the
+      // sibling authority/novelty skips.
+      const attemptRouteKey = lineageExclusionKey(selected.queryRecord.id, {
+        allocationOrigin: frontierAllocationInfo?.authorized ? 'FRONTIER_CANARY' : 'LEGACY',
+        lane: selectedArm?.lane || routedTargetDimensions?.retrievalLane || frontierAllocationInfo?.targetNeighborhoodDimensions?.retrievalLane,
+        ordering: selectedArm?.ordering || routedTargetDimensions?.searchOrdering || frontierAllocationInfo?.targetNeighborhoodDimensions?.searchOrdering,
+      });
+      const dormantUntilMs = selected.queryRecord.next_eligible_at ? new Date(selected.queryRecord.next_eligible_at).getTime() : NaN;
+      const isDormantCandidate = Number.isFinite(dormantUntilMs) && dormantUntilMs > now.getTime();
+      if (cycleLineageExcludedRouteKeys.has(attemptRouteKey) || isDormantCandidate) {
+        if (frontierAllocationInfo?.authorized && frontierAllocationInfo.decision?.decisionId) {
+          if (isDormantCandidate) {
+            await releaseAllocationDecision(frontierAllocationInfo.decision.decisionId, 'Query dormant (next_eligible_at in future)');
+          } else {
+            const disposition = governedConceptProposal ? quarantineUnexecutableAllocation : releaseAllocationDecision;
+            await disposition(frontierAllocationInfo.decision.decisionId, 'Cycle lineage exclusion');
+          }
+          frontierAllocationInfo.authorized = false;
+        }
+        if (research) {
+          await rejectResearchAction(research.actionId, isDormantCandidate ? 'Query dormant (next_eligible_at in future)' : 'Cycle lineage exclusion', research.reservationOwner)
+            .catch(error => console.warn('[Autonomous Producer] Failed to settle lineage-excluded research action:', error));
+        }
+        candidateDiagnostic = { ...candidateDiagnostic, disposition: 'SKIPPED', reasonCode: isDormantCandidate ? 'COOLDOWN_OR_ELIGIBILITY_SKIP' : 'CYCLE_LINEAGE_EXCLUSION', schedulingOutcome: 'NOT_REACHED' };
+        recordCandidateDiagnostic(candidateDiagnostic);
+        continue;
+      }
       const created = await scheduleAutonomousQueryRuns([{
         query: selected.queryRecord,
         strategy: selected.selectionStrategy,
@@ -966,13 +1092,33 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
       }], workerId, cooldownMinutes, {
         onDiagnostic: patch => recordCandidateDiagnostic({ ...candidateDiagnostic, ...patch })
       }).catch(async error => {
+        const detail = error instanceof Error ? error.message : String(error);
+        // Capture the failed route key BEFORE the frontier disposition
+        // below clears `authorized`; otherwise frontier failures would
+        // be keyed LEGACY and never match the pre-scheduling guard.
+        const failedQueryId = Number((selected.queryRecord as any)?.id);
+        const failedRouteKey = Number.isInteger(failedQueryId) && failedQueryId > 0
+          ? lineageExclusionKey(failedQueryId, {
+              allocationOrigin: frontierAllocationInfo?.authorized ? 'FRONTIER_CANARY' : 'LEGACY',
+              lane: selectedArm?.lane || routedTargetDimensions?.retrievalLane || frontierAllocationInfo?.targetNeighborhoodDimensions?.retrievalLane,
+              ordering: selectedArm?.ordering || routedTargetDimensions?.searchOrdering || frontierAllocationInfo?.targetNeighborhoodDimensions?.searchOrdering,
+            })
+          : null;
         if (frontierAllocationInfo?.authorized && frontierAllocationInfo.decision?.decisionId) {
-          const detail = error instanceof Error ? error.message : String(error);
           const deterministicNativeMismatch = governedConceptProposal &&
             /PHASE9_TREATMENT_CHANGED_PHASE8_NEIGHBORHOOD|FRONTIER_ALLOCATION_NEIGHBORHOOD_LINEAGE_MISMATCH/.test(detail);
           const disposition = deterministicNativeMismatch ? quarantineUnexecutableAllocation : releaseAllocationDecision;
           await disposition(frontierAllocationInfo.decision.decisionId, `Scheduling transaction failed: ${detail}`);
           frontierAllocationInfo.authorized = false;
+        }
+        // Deterministic lineage failures are route-invariant within a
+        // cycle: record this (query, route) for per-cycle exclusion and
+        // the cross-cycle dormancy counter so the loop never re-offers
+        // the same failed route this cycle.
+        if (isDeterministicLineageFailure(detail) && failedRouteKey !== null && failedQueryId > 0) {
+          cycleLineageExcludedRouteKeys.add(failedRouteKey);
+          await recordLineageFailureForQuery(failedQueryId, cycleId, 'LINEAGE_FAILURE')
+            .catch(recordError => console.warn('[Autonomous Producer] Lineage failure recording failed:', recordError instanceof Error ? recordError.message : String(recordError)));
         }
         const sanitized = sanitizeSchedulingError(error);
         const details = schedulingErrorDiagnostics(error);
@@ -994,6 +1140,11 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
 
       if (created.length) {
         scheduled.push(...created);
+        const createdQueryId = Number((selected.queryRecord as any)?.id);
+        if (Number.isInteger(createdQueryId) && createdQueryId > 0) {
+          await clearLineageFailureForQuery(createdQueryId, cycleId)
+            .catch(error => console.warn('[Autonomous Producer] Lineage failure reset failed:', error instanceof Error ? error.message : String(error)));
+        }
         if (creatorAllocation?.assignmentId) await bindCreatorCanaryQueryRun({ assignmentId: creatorAllocation.assignmentId, assignmentKey: creatorAllocation.assignmentKey, queryRunId: created[0].runId, queryId: created[0].query.id, selectionStrategy: selected.selectionStrategy, boundAt: now.toISOString() })
           .catch(error => console.warn('[CreatorIntelligence] Assignment binding failed without affecting scheduled query:', error instanceof Error ? error.message : error));
         if (research) await markResearchActionQueued(research.actionId, created[0].runId);
@@ -1022,7 +1173,7 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
       qualityCreatorsCount: 0, performanceScore: 0, newCollection: 'PENDING',
       queuedCount: scheduled.length, queueDepth: queueDepth + scheduled.length,
       remainingAutonomousQuota: Math.max(0, Math.floor(config.dailyQuotaBudget * config.autonomousQuotaPercent / 100) - snapshot.autonomousUnitsUsed - snapshot.autonomousUnitsReserved - scheduled.length * 100),
-      summary: `Scheduled ${scheduled.length} diverse durable search job(s); workers own all YouTube execution. Adaptive sizing: throughput=${adaptiveSizing.throughputPerHour}/h targetDepth=${adaptiveSizing.targetQueueDepth} batch=${adaptiveSizing.batchSize} continuous=true.`,
+      summary: `Scheduled ${scheduled.length} diverse durable search job(s); workers own all YouTube execution. Adaptive sizing: capacity=${adaptiveSizing.capacityPerHour}/h targetDepth=${adaptiveSizing.targetQueueDepth} batch=${adaptiveSizing.batchSize} safetyCap=${adaptiveSizing.safetyCap} continuous=true.`,
       diagnostics
     };
     log(lastReport.summary);

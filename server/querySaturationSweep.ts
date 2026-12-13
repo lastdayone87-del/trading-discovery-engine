@@ -2,6 +2,7 @@ import { getAppSetting, setAppSetting } from './db';
 import { evaluateQuerySaturation, type QuerySaturationPolicy } from './querySaturation';
 
 export interface QuerySaturationSweepResult {
+  baselineFromCache?: boolean;
   evaluated: number;
   dormant: number;
   active: number;
@@ -10,6 +11,19 @@ export interface QuerySaturationSweepResult {
   policy: QuerySaturationPolicy;
   dormancyDays: number;
 }
+
+interface BaselineCacheEntry {
+  signature: string;
+  expiresAtMs: number;
+  byCountry: Map<string, { fresh: number; runs: number }>;
+  global: { fresh: number; runs: number };
+}
+
+/** Country baselines are cached for one hour per database handle. Keyed
+ * weakly by the db object so independent handles (and tests) never share
+ * baselines; the policy signature guards against stale parameterization. */
+const baselineCacheByDb = new WeakMap<object, BaselineCacheEntry>();
+const BASELINE_CACHE_TTL_MS = 3600_000;
 
 interface SweepRow {
   query_id: number;
@@ -25,6 +39,11 @@ interface SweepRow {
   official_quota_units: number;
   fresh_relevant: number;
   fresh_quality: number;
+  baseline_fresh_country?: number | null;
+  baseline_runs_country?: number | null;
+  baseline_fresh_global?: number | null;
+  baseline_runs_global?: number | null;
+  baseline_all_countries?: Record<string, { fresh: number; runs: number }> | null;
 }
 
 const boundedNumber = async (
@@ -69,11 +88,25 @@ export async function runQuerySaturationSweep(options: {
     minimumKnownCreatorShare: await boundedNumber(readSetting, 'query_saturation_known_share', 0.85, 0, 1),
   };
 
-  // The baseline must cover the full mature cohort, but the decision batch
-  // stays bounded in the database rather than materializing every group in
-  // Node. A keyset cursor rotates the batch across sweeps.
+  // Single-pass cohort: `mature` runs are materialized once, sightings
+  // are joined once (materialized `sight`), and both the per-run pending
+  // counts and the fresh/known aggregates derive from that one pass.
+  // The country baseline is computed from the same materialized
+  // `grouped` CTE in the same statement (no second cohort execution),
+  // and cached per database handle for one hour. Previously this sweep
+  // executed the full cohort twice per run and joined the 848MB
+  // sightings table four times (pending + fresh, baseline + batch),
+  // taking hundreds of seconds per execution under load.
+  const now = options.now || new Date();
+  const baselineCacheSignature = `${policy.minimumMatureRuns}|${policy.maximumPendingShare}`;
+  const cachedBaseline = baselineCacheByDb.get(db);
+  const useBaselineCache = Boolean(
+    cachedBaseline
+    && cachedBaseline.signature === baselineCacheSignature
+    && cachedBaseline.expiresAtMs > now.getTime(),
+  );
   const cohortCtes = `
-    WITH mature AS (
+    WITH mature AS MATERIALIZED (
       SELECT qr.id, qr.query_id, qr.country, qr.distinct_results, qr.known_channels,
              qr.duplicate_results, qr.quota_used,
              COALESCE((qr.performance_details->>'evaluatedRawResults')::int, qr.raw_results, 0) AS evaluated_raw_results,
@@ -87,36 +120,43 @@ export async function runQuerySaturationSweep(options: {
         AND COALESCE((qr.performance_details->>'providerRateLimited')::int, 0)=0
         AND (COALESCE(qr.performance_details->>'providerRunOutcome','') = ''
              OR qr.performance_details->>'providerRunOutcome' LIKE 'SUCCESS%')
-    ), pending AS (
-      SELECT cs.query_run_id,
-             COUNT(DISTINCT cs.channel_id) FILTER (
-               WHERE cs.funnel_outcome='CLASSIFICATION_PENDING'
-             )::int AS pending_current
-      FROM channel_sightings cs
-      JOIN mature m ON m.id=cs.query_run_id
-      GROUP BY cs.query_run_id
-    ), fresh AS (
-      SELECT m.query_id, m.country,
-             COUNT(DISTINCT cs.channel_id) FILTER (
-               WHERE cs.persisted AND NOT cs.was_known
-                 AND cs.funnel_outcome='TRADING_CONFIRMED'
-                 AND cs.country_outcome IN ('CONFIRMED','LIKELY')
-             )::int AS fresh_relevant,
-             COUNT(DISTINCT cs.channel_id) FILTER (
-               WHERE cs.persisted AND NOT cs.was_known
-                 AND cs.funnel_outcome='TRADING_CONFIRMED'
-                 AND cs.country_outcome IN ('CONFIRMED','LIKELY')
-                 AND c.quality_score >= 55
-             )::int AS fresh_quality,
-             COUNT(DISTINCT cs.channel_id) FILTER (
-               WHERE cs.was_known
-                 AND cs.funnel_outcome <> 'CLASSIFICATION_PENDING'
-             )::int AS known_classified
+    ), sight AS MATERIALIZED (
+      SELECT m.query_id, m.country, cs.query_run_id, cs.channel_id,
+             cs.was_known, cs.persisted, cs.funnel_outcome, cs.country_outcome,
+             c.quality_score
       FROM mature m
       JOIN channel_sightings cs ON cs.query_run_id=m.id
       LEFT JOIN channels c ON c.channel_id=cs.channel_id
-      GROUP BY m.query_id, m.country
-    ), grouped AS (
+        AND cs.persisted AND NOT cs.was_known
+        AND cs.funnel_outcome='TRADING_CONFIRMED'
+        AND cs.country_outcome IN ('CONFIRMED','LIKELY')
+    ), pending AS MATERIALIZED (
+      SELECT query_run_id,
+             COUNT(DISTINCT channel_id) FILTER (
+               WHERE funnel_outcome='CLASSIFICATION_PENDING'
+             )::int AS pending_current
+      FROM sight
+      GROUP BY query_run_id
+    ), fresh AS MATERIALIZED (
+      SELECT query_id, country,
+             COUNT(DISTINCT channel_id) FILTER (
+               WHERE persisted AND NOT was_known
+                 AND funnel_outcome='TRADING_CONFIRMED'
+                 AND country_outcome IN ('CONFIRMED','LIKELY')
+             )::int AS fresh_relevant,
+             COUNT(DISTINCT channel_id) FILTER (
+               WHERE persisted AND NOT was_known
+                 AND funnel_outcome='TRADING_CONFIRMED'
+                 AND country_outcome IN ('CONFIRMED','LIKELY')
+                 AND quality_score >= 55
+             )::int AS fresh_quality,
+             COUNT(DISTINCT channel_id) FILTER (
+               WHERE was_known
+                 AND funnel_outcome <> 'CLASSIFICATION_PENDING'
+             )::int AS known_classified
+      FROM sight
+      GROUP BY query_id, country
+    ), grouped AS MATERIALIZED (
       SELECT m.query_id, m.country,
              COUNT(*)::int AS mature_runs,
              SUM(m.distinct_results)::int AS distinct_results,
@@ -133,29 +173,30 @@ export async function runQuerySaturationSweep(options: {
       LEFT JOIN fresh f ON f.query_id=m.query_id AND f.country=m.country
       GROUP BY m.query_id, m.country, f.fresh_relevant, f.fresh_quality
     )`;
-
-  const baselineRows = (await db.query(
-    `${cohortCtes}
-     SELECT country,
-            SUM(fresh_relevant)::int AS fresh,
-            SUM(mature_runs)::int AS runs
-     FROM grouped
-     WHERE mature_runs >= $1
-       AND pending_classifications <= distinct_results * $2::numeric
-     GROUP BY country`,
-    [policy.minimumMatureRuns, policy.maximumPendingShare],
-  )).rows as Array<{ country: string; fresh: number; runs: number }>;
-
-  const countryBaseline = new Map<string, { fresh: number; runs: number }>();
-  const global = { fresh: 0, runs: 0 };
-  for (const row of baselineRows) {
-    countryBaseline.set(row.country, {
-      fresh: Number(row.fresh || 0),
-      runs: Number(row.runs || 0),
-    });
-    global.fresh += Number(row.fresh || 0);
-    global.runs += Number(row.runs || 0);
-  }
+  const baselineCtes = useBaselineCache ? '' : `, baseline_country AS MATERIALIZED (
+      SELECT country,
+             SUM(fresh_relevant)::int AS fresh,
+             SUM(mature_runs)::int AS runs
+      FROM grouped
+      WHERE mature_runs >= $4
+        AND pending_classifications <= distinct_results * $5::numeric
+      GROUP BY country
+    ), baseline_global AS MATERIALIZED (
+      SELECT SUM(fresh_relevant)::int AS fresh,
+             SUM(mature_runs)::int AS runs
+      FROM grouped
+      WHERE mature_runs >= $4
+        AND pending_classifications <= distinct_results * $5::numeric
+    )`;
+  // On a cache miss the complete country-baseline map rides along as
+  // JSON aggregated from the materialized baseline_country CTE, so the
+  // hourly cache holds every country — not just the cursor page's.
+  const baselineColumns = useBaselineCache
+    ? `NULL::int AS baseline_fresh_country, NULL::int AS baseline_runs_country, NULL::int AS baseline_fresh_global, NULL::int AS baseline_runs_global, NULL::jsonb AS baseline_all_countries`
+    : `bc.fresh AS baseline_fresh_country, bc.runs AS baseline_runs_country, bg.fresh AS baseline_fresh_global, bg.runs AS baseline_runs_global, (SELECT jsonb_object_agg(country, jsonb_build_object('fresh', fresh, 'runs', runs)) FROM baseline_country) AS baseline_all_countries`;
+  const baselineJoins = useBaselineCache
+    ? ''
+    : `LEFT JOIN baseline_country bc ON bc.country=g.country CROSS JOIN baseline_global bg`;
 
   const parseCursor = (raw: string): { queryId: number; country: string } | null => {
     const match = /^(-?\d+)\|(.+)$/.exec(raw);
@@ -166,12 +207,20 @@ export async function runQuerySaturationSweep(options: {
   const cursor = parseCursor(String(await readSetting('query_saturation_cursor', '') || ''));
   const fetchBatch = async (after: { queryId: number; country: string } | null): Promise<SweepRow[]> => (
     (await db.query(
-      `${cohortCtes}
-       SELECT * FROM grouped
-       WHERE ($1::int IS NULL OR (query_id, country) > ($1::int, $2::text))
-       ORDER BY query_id, country
+      `${cohortCtes}${baselineCtes}
+       SELECT g.query_id, g.country, g.mature_runs, g.distinct_results,
+              g.pending_classifications, g.known_channels, g.known_classified,
+              g.duplicate_results, g.evaluated_raw_results, g.official_quota_units,
+              g.fresh_relevant, g.fresh_quality,
+              ${baselineColumns}
+       FROM grouped g
+       ${baselineJoins}
+       WHERE ($1::int IS NULL OR (g.query_id, g.country) > ($1::int, $2::text))
+       ORDER BY g.query_id, g.country
        LIMIT $3`,
-      [after?.queryId ?? null, after?.country ?? null, limit + 1],
+      useBaselineCache
+        ? [after?.queryId ?? null, after?.country ?? null, limit + 1]
+        : [after?.queryId ?? null, after?.country ?? null, limit + 1, policy.minimumMatureRuns, policy.maximumPendingShare],
     )).rows as SweepRow[]
   );
 
@@ -191,11 +240,45 @@ export async function runQuerySaturationSweep(options: {
     ).catch(() => undefined);
   }
 
+  const countryBaseline = new Map<string, { fresh: number; runs: number }>();
+  const global = { fresh: 0, runs: 0 };
+  if (useBaselineCache && cachedBaseline) {
+    for (const [country, value] of cachedBaseline.byCountry) countryBaseline.set(country, value);
+    global.fresh = cachedBaseline.global.fresh;
+    global.runs = cachedBaseline.global.runs;
+  } else {
+    // Prefer the complete country map aggregated in SQL; fall back to
+    // per-row country baselines for rows that carry them.
+    const completeMap = batch.find(row => row.baseline_all_countries && typeof row.baseline_all_countries === 'object')?.baseline_all_countries;
+    if (completeMap) {
+      for (const [country, value] of Object.entries(completeMap)) {
+        countryBaseline.set(country, { fresh: Number(value?.fresh || 0), runs: Number(value?.runs || 0) });
+      }
+    }
+    for (const row of batch) {
+      if (!completeMap && row.baseline_fresh_country != null && row.baseline_runs_country != null) {
+        countryBaseline.set(row.country, { fresh: Number(row.baseline_fresh_country), runs: Number(row.baseline_runs_country) });
+      }
+      if (row.baseline_fresh_global != null && row.baseline_runs_global != null) {
+        global.fresh = Number(row.baseline_fresh_global);
+        global.runs = Number(row.baseline_runs_global);
+      }
+    }
+    // Never cache an empty page as zero baselines.
+    if (batch.length > 0) {
+      baselineCacheByDb.set(db, {
+        signature: baselineCacheSignature,
+        expiresAtMs: now.getTime() + BASELINE_CACHE_TTL_MS,
+        byCountry: new Map(countryBaseline),
+        global: { ...global },
+      });
+    }
+  }
+
   const result: QuerySaturationSweepResult = {
     evaluated: 0, dormant: 0, active: 0, insufficient: 0,
-    skippedExistingDormancy: 0, policy, dormancyDays,
+    skippedExistingDormancy: 0, policy, dormancyDays, baselineFromCache: useBaselineCache,
   };
-  const now = options.now || new Date();
   for (const row of batch) {
     const baseline = countryBaseline.get(row.country) || global;
     const baselineFreshPerRun = baseline.runs > 0 ? baseline.fresh / baseline.runs : 0;
