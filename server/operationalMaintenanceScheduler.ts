@@ -295,7 +295,7 @@ export function createOperationalMaintenanceScheduler(
         || (String(process.env.QWEN_REMOTE_WORKER_ENABLED || '').trim().toLowerCase() === 'true'
           && String(process.env.QWEN_WORKER_TOKEN || '').trim().length > 0))
       && (lastQwenProjectorSweepMs === null
-        || nowMs - lastQwenProjectorSweepMs >= 10 * 60_000)) {
+        || nowMs - lastQwenProjectorSweepMs >= Math.min(10, Math.max(1, Math.floor(Number(process.env.QWEN_PROJECTOR_INTERVAL_MINUTES || '2')) || 2)) * 60_000)) {
       lastQwenProjectorSweepMs = nowMs;
       await isolate('qwen_projector_sweep', () => dependencies.runQwenProjectorSweep!());
 

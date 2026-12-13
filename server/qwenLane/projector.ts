@@ -24,7 +24,7 @@ export async function runQwenProjectorSweep(options: {
     return { enqueued: 0, skipped: 0, failed: 0, throttled: true };
   }
   lastProjectorRunMs = nowMs;
-  const limit = Math.min(500, Math.max(1, Math.floor(options.limit ?? Number(process.env.QWEN_PROJECTOR_BATCH || '25')) || 25));
+  const limit = Math.min(500, Math.max(1, Math.floor(options.limit ?? Number(process.env.QWEN_PROJECTOR_BATCH || '100')) || 100));
   const loadParkedChannels = options.deps?.loadParkedChannels ?? (async (batch: number) => {
     const db = await getDb();
     // Exclude channels already classified on their current evidence by the

@@ -90,10 +90,11 @@ test('routing: sparse evidence always routes to cloud', () => {
 
 test('cpu gate defers under load or discovery backlog', () => {
   assert.equal(qwenCpuGate({ load1: 3, discoveryPending: 10 }, {} as any).allow, true);
-  assert.equal(qwenCpuGate({ load1: 9, discoveryPending: 10 }, {} as any).allow, false);
+  assert.equal(qwenCpuGate({ load1: 9, discoveryPending: 10 }, {} as any).allow, true);
+  assert.equal(qwenCpuGate({ load1: 20, discoveryPending: 10 }, {} as any).allow, false);
   assert.equal(qwenCpuGate({ load1: 3, discoveryPending: 99999 }, {} as any).allow, false);
   // Malformed env values fall back to defaults instead of disabling the gate.
-  assert.equal(qwenCpuGate({ load1: 9, discoveryPending: 10 }, { QWEN_MAX_LOAD1: 'bogus', QWEN_MAX_DISCOVERY_PENDING: 'bogus' } as any).allow, false);
+  assert.equal(qwenCpuGate({ load1: 20, discoveryPending: 10 }, { QWEN_MAX_LOAD1: 'bogus', QWEN_MAX_DISCOVERY_PENDING: 'bogus' } as any).allow, false);
 });
 
 test('worker records the routing decision only (no production status write in the lane)', async () => {
