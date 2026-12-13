@@ -524,6 +524,9 @@ test('direct row validation reuses the pooled L0 wildcard for ladder rows', asyn
 });
 
 test('projector pending ceiling: zero budget enqueues nothing and never loads parked channels', async () => {
+  const prevMaxPending = process.env.QWEN_PROJECTOR_MAX_PENDING;
+  process.env.QWEN_PROJECTOR_MAX_PENDING = '500';
+  try {
   const { runQwenProjectorSweep } = await import('./projector');
   let loadCalls = 0;
   const result = await runQwenProjectorSweep({
@@ -536,9 +539,16 @@ test('projector pending ceiling: zero budget enqueues nothing and never loads pa
   });
   assert.equal(result.enqueued, 0);
   assert.equal(loadCalls, 0);
+  } finally {
+    if (prevMaxPending === undefined) delete process.env.QWEN_PROJECTOR_MAX_PENDING;
+    else process.env.QWEN_PROJECTOR_MAX_PENDING = prevMaxPending;
+  }
 });
 
 test('projector pending ceiling: partial budget passes budget as batch size', async () => {
+  const prevMaxPending = process.env.QWEN_PROJECTOR_MAX_PENDING;
+  process.env.QWEN_PROJECTOR_MAX_PENDING = '500';
+  try {
   const { runQwenProjectorSweep } = await import('./projector');
   const seenLimits: number[] = [];
   const result = await runQwenProjectorSweep({
@@ -552,6 +562,10 @@ test('projector pending ceiling: partial budget passes budget as batch size', as
   });
   assert.deepEqual(seenLimits, [10]);
   assert.equal(result.enqueued, 2);
+  } finally {
+    if (prevMaxPending === undefined) delete process.env.QWEN_PROJECTOR_MAX_PENDING;
+    else process.env.QWEN_PROJECTOR_MAX_PENDING = prevMaxPending;
+  }
 });
 
 test('projector max pending env parsing clamps valid values to the 100 floor', async () => {
