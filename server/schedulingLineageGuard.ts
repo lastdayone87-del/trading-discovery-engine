@@ -70,7 +70,10 @@ export function nextLineageFailureState(
   now: Date,
   errorCode?: string,
 ): LineageFailureNextState {
-  const sameCycle = previous?.lastCycleId === cycleId;
+  // A zero-count state (post-dormancy reset or post-success clear) with
+  // this cycle's id is a new window, not a same-cycle repeat: a failure
+  // later in the cycle that cleared it must count as the first failure.
+  const sameCycle = previous?.lastCycleId === cycleId && previous.distinctCycles > 0;
   const distinctCycles = previous
     ? (sameCycle ? previous.distinctCycles : previous.distinctCycles + 1)
     : 1;
@@ -94,4 +97,20 @@ export function nextLineageFailureState(
 /** Cleared state recorded after a successful schedule. */
 export function clearedLineageFailureState(cycleId: string, now: Date): LineageFailureState {
   return { distinctCycles: 0, lastCycleId: cycleId, lastAt: now.toISOString() };
+}
+
+/**
+ * Route-scoped exclusion key. A lineage failure is a property of the
+ * (query, allocation origin, lane, ordering) combination validated by
+ * the scheduling transaction — not of the query alone. Excluding by
+ * this key suppresses only the route that actually failed within the
+ * cycle; the same query under a different valid route still gets its
+ * attempt. Cross-cycle dormancy remains query-level (3 distinct
+ * cycles, 6h, reversible) as designed.
+ */
+export function lineageExclusionKey(
+  queryId: number,
+  route: { allocationOrigin?: string; lane?: string | null; ordering?: string | null },
+): string {
+  return `${queryId}|${route.allocationOrigin || 'LEGACY'}|${route.lane || ''}|${route.ordering || ''}`;
 }

@@ -102,8 +102,9 @@ export interface AdaptiveDiscoverySizing {
    * never frozen by downstream state). */
   continuationTargetQueueDepth: number;
   batchSize: number;
-  /** Measured capacity estimate (jobs/hour) used for sizing. */
+  /** Observed SEARCH completions in the trailing hour. */
   throughputPerHour: number;
+  /** Measured capacity estimate (jobs/hour) used for sizing. */
   capacityPerHour: number;
   /** Dynamic safety cap actually applied (>=2h of capacity, min 500). */
   safetyCap: number;
@@ -123,7 +124,10 @@ export function resolveAdaptiveDiscoverySizing(input: AdaptiveDiscoverySizingInp
   // Implausible durations (<5s mean for a page job that enriches results,
   // or >1h) are treated as unavailable and fall back to completions,
   // which at least bounds the estimate by observed output.
-  const workerCount = clampInt(input.workerCount ?? 0, 0, 64);
+  // startWorkerPool launches at most 20 SEARCH_YOUTUBE workers
+  // (queueManager), so capacity must never credit workers beyond the
+  // effective pool limit even if SEARCH_WORKER_CONCURRENCY is set higher.
+  const workerCount = clampInt(input.workerCount ?? 0, 0, 20);
   const avgDurationSec = Number(input.avgDurationSec);
   const durationUsable = Number.isFinite(avgDurationSec) && avgDurationSec >= 5 && avgDurationSec <= 3600;
   const capacityPerHour = workerCount > 0 && durationUsable
@@ -171,7 +175,10 @@ export function resolveAdaptiveDiscoverySizing(input: AdaptiveDiscoverySizingInp
     targetQueueDepth,
     continuationTargetQueueDepth: targetQueueDepth,
     batchSize,
-    throughputPerHour: capacityPerHour,
+    // Observed completions stay in the throughput field; capacity is a
+    // separate estimate. Conflating them overstates actual output in
+    // status reporting whenever supply (not capacity) is binding.
+    throughputPerHour: Math.max(0, Math.floor(input.completionsLastHour) || 0),
     capacityPerHour,
     safetyCap,
   };

@@ -22,8 +22,8 @@ function makeDb(rows: any[], options: { rowCount?: number } = {}) {
   const queries: Array<{ sql: string; params: unknown[] }> = [];
   const db = {
     query: async (sql: string, params: unknown[]) => {
+      queries.push({ sql, params });
       if (sql.includes('FROM grouped g')) {
-        queries.push({ sql, params });
         const afterId = params[0] as number | null;
         const afterCountry = params[1] as string | null;
         const withBaseline = params.length >= 5;
@@ -55,6 +55,7 @@ function makeDb(rows: any[], options: { rowCount?: number } = {}) {
             baseline_runs_country: withBaseline ? (baseline.get(candidate.country)?.runs ?? null) : null,
             baseline_fresh_global: withBaseline ? globalFresh : null,
             baseline_runs_global: withBaseline ? globalRuns : null,
+            baseline_all_countries: withBaseline ? Object.fromEntries(baseline) : null,
           }));
         return { rows: limited };
       }
@@ -169,22 +170,36 @@ test('baseline and bounded decision batch share one materialized cohort query', 
   assert.equal(cohortQueries[0].params[2], 26);
 });
 
-test('country baseline is cached for an hour per database handle', async () => {
-  const { db, queries } = makeDb([{ ...row }]);
+test('country baseline cache is complete across cursor pages and expires after an hour', async () => {
+  const rows = [
+    { ...row, query_id: 101, country: 'Canada' },
+    { ...row, query_id: 102, country: 'Ireland', fresh_relevant: 6, fresh_quality: 3, known_channels: 40, duplicate_results: 20 },
+  ];
+  const { db, queries, updates } = makeDb(rows);
   const now = new Date('2026-11-16T00:00:00.000Z');
-  const first = await runQuerySaturationSweep({ db, readSetting, now });
+  // Page 1 contains only the Canada row, but the cached baseline map must
+  // already include Ireland (complete-map JSON from the same query).
+  const first = await runQuerySaturationSweep({ db, readSetting, limit: 1, now });
   assert.equal(first.baselineFromCache, false);
-  const second = await runQuerySaturationSweep({ db, readSetting, now: new Date(now.getTime() + 30 * 60_000) });
+  assert.equal(first.dormant, 1);
+  const cursorRead = async (key: string, fallback: string) => key === 'query_saturation_cursor' ? '101|Canada' : fallback;
+  const second = await runQuerySaturationSweep({ db, readSetting: cursorRead, limit: 1, now: new Date(now.getTime() + 30 * 60_000) });
   assert.equal(second.baselineFromCache, true);
+  // Control: a fresh handle recomputes baselines for the same page; the
+  // cached sweep must reach the same decisions.
+  const control = makeDb(rows);
+  const controlResult = await runQuerySaturationSweep({ db: control.db, readSetting: cursorRead, limit: 1, now: new Date(now.getTime() + 30 * 60_000) });
+  assert.equal(second.evaluated, controlResult.evaluated);
+  assert.equal(second.active, controlResult.active);
+  assert.equal(second.dormant, controlResult.dormant);
   const cohortQueries = queries.filter(entry => entry.sql.includes('FROM grouped g'));
   assert.equal(cohortQueries.length, 2);
   assert.doesNotMatch(cohortQueries[1].sql, /baseline_country AS MATERIALIZED/);
   assert.equal(cohortQueries[1].params.length, 3);
-  // After the TTL the baseline is recomputed.
-  const third = await runQuerySaturationSweep({ db, readSetting, now: new Date(now.getTime() + 61 * 60_000) });
+  // Every db call was recorded: cohort queries + dormancy updates, nothing else.
+  assert.equal(queries.length, cohortQueries.length + updates.length);
+  const third = await runQuerySaturationSweep({ db, readSetting: cursorRead, limit: 1, now: new Date(now.getTime() + 61 * 60_000) });
   assert.equal(third.baselineFromCache, false);
-  const thirdQuery = queries.filter(entry => entry.sql.includes('FROM grouped g'))[2];
-  assert.match(thirdQuery.sql, /baseline_country AS MATERIALIZED/);
 });
 
 

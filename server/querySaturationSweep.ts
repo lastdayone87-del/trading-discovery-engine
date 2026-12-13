@@ -43,6 +43,7 @@ interface SweepRow {
   baseline_runs_country?: number | null;
   baseline_fresh_global?: number | null;
   baseline_runs_global?: number | null;
+  baseline_all_countries?: Record<string, { fresh: number; runs: number }> | null;
 }
 
 const boundedNumber = async (
@@ -129,7 +130,6 @@ export async function runQuerySaturationSweep(options: {
         AND cs.persisted AND NOT cs.was_known
         AND cs.funnel_outcome='TRADING_CONFIRMED'
         AND cs.country_outcome IN ('CONFIRMED','LIKELY')
-      WHERE cs.persisted OR cs.was_known OR cs.funnel_outcome='CLASSIFICATION_PENDING'
     ), pending AS MATERIALIZED (
       SELECT query_run_id,
              COUNT(DISTINCT channel_id) FILTER (
@@ -188,9 +188,12 @@ export async function runQuerySaturationSweep(options: {
       WHERE mature_runs >= $4
         AND pending_classifications <= distinct_results * $5::numeric
     )`;
+  // On a cache miss the complete country-baseline map rides along as
+  // JSON aggregated from the materialized baseline_country CTE, so the
+  // hourly cache holds every country — not just the cursor page's.
   const baselineColumns = useBaselineCache
-    ? `NULL::int AS baseline_fresh_country, NULL::int AS baseline_runs_country, NULL::int AS baseline_fresh_global, NULL::int AS baseline_runs_global`
-    : `bc.fresh AS baseline_fresh_country, bc.runs AS baseline_runs_country, bg.fresh AS baseline_fresh_global, bg.runs AS baseline_runs_global`;
+    ? `NULL::int AS baseline_fresh_country, NULL::int AS baseline_runs_country, NULL::int AS baseline_fresh_global, NULL::int AS baseline_runs_global, NULL::jsonb AS baseline_all_countries`
+    : `bc.fresh AS baseline_fresh_country, bc.runs AS baseline_runs_country, bg.fresh AS baseline_fresh_global, bg.runs AS baseline_runs_global, (SELECT jsonb_object_agg(country, jsonb_build_object('fresh', fresh, 'runs', runs)) FROM baseline_country) AS baseline_all_countries`;
   const baselineJoins = useBaselineCache
     ? ''
     : `LEFT JOIN baseline_country bc ON bc.country=g.country CROSS JOIN baseline_global bg`;
@@ -244,8 +247,16 @@ export async function runQuerySaturationSweep(options: {
     global.fresh = cachedBaseline.global.fresh;
     global.runs = cachedBaseline.global.runs;
   } else {
+    // Prefer the complete country map aggregated in SQL; fall back to
+    // per-row country baselines for rows that carry them.
+    const completeMap = batch.find(row => row.baseline_all_countries && typeof row.baseline_all_countries === 'object')?.baseline_all_countries;
+    if (completeMap) {
+      for (const [country, value] of Object.entries(completeMap)) {
+        countryBaseline.set(country, { fresh: Number(value?.fresh || 0), runs: Number(value?.runs || 0) });
+      }
+    }
     for (const row of batch) {
-      if (row.baseline_fresh_country != null && row.baseline_runs_country != null) {
+      if (!completeMap && row.baseline_fresh_country != null && row.baseline_runs_country != null) {
         countryBaseline.set(row.country, { fresh: Number(row.baseline_fresh_country), runs: Number(row.baseline_runs_country) });
       }
       if (row.baseline_fresh_global != null && row.baseline_runs_global != null) {
@@ -253,12 +264,15 @@ export async function runQuerySaturationSweep(options: {
         global.runs = Number(row.baseline_runs_global);
       }
     }
-    baselineCacheByDb.set(db, {
-      signature: baselineCacheSignature,
-      expiresAtMs: now.getTime() + BASELINE_CACHE_TTL_MS,
-      byCountry: new Map(countryBaseline),
-      global: { ...global },
-    });
+    // Never cache an empty page as zero baselines.
+    if (batch.length > 0) {
+      baselineCacheByDb.set(db, {
+        signature: baselineCacheSignature,
+        expiresAtMs: now.getTime() + BASELINE_CACHE_TTL_MS,
+        byCountry: new Map(countryBaseline),
+        global: { ...global },
+      });
+    }
   }
 
   const result: QuerySaturationSweepResult = {

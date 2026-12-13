@@ -51,7 +51,7 @@ import { randomUUID } from 'node:crypto';
 import { createDiscoveryCycleDiagnostics, recordDiscoveryCandidateDiagnostic, sanitizeSchedulingError, type DiscoveryCandidateDiagnostic, type DiscoveryCandidateDiagnosticPatch, type DiscoveryCycleDiagnostics } from './discoveryTelemetry';
 import { schedulingErrorDiagnostics } from './discoverySchedulingDiagnostics';
 import { resolveSearchWorkerCount } from './classificationDecoupling';
-import { isDeterministicLineageFailure, parseLineageFailureState, nextLineageFailureState, clearedLineageFailureState } from './schedulingLineageGuard';
+import { isDeterministicLineageFailure, parseLineageFailureState, nextLineageFailureState, clearedLineageFailureState, lineageExclusionKey } from './schedulingLineageGuard';
 
 export type DiscoveryScopeMode = 'GLOBAL' | 'SELECTED_COUNTRIES';
 
@@ -145,35 +145,55 @@ export function resolveDiscoveryTargetQueueDepth(
  */
 async function recordLineageFailureForQuery(queryId: number, cycleId: string, errorCode: string): Promise<void> {
   const db = await getDb();
-  const result = await db.query(`SELECT generation_metadata FROM query_library WHERE id=$1`, [queryId]);
-  if (!result.rows[0]) return;
-  const metadata = (result.rows[0].generation_metadata && typeof result.rows[0].generation_metadata === 'object')
-    ? result.rows[0].generation_metadata as Record<string, unknown>
-    : {};
-  const next = nextLineageFailureState(parseLineageFailureState(metadata), cycleId, new Date(), errorCode);
-  const nextMetadata = { ...metadata, lineageFailure: next.state };
-  if (next.applyDormancy && next.dormancyUntilIso) {
-    await db.query(
-      `UPDATE query_library SET generation_metadata=$2::jsonb, next_eligible_at=GREATEST(COALESCE(next_eligible_at,$3::timestamptz),$3::timestamptz) WHERE id=$1`,
-      [queryId, JSON.stringify(nextMetadata), next.dormancyUntilIso],
-    );
-  } else {
-    await db.query(`UPDATE query_library SET generation_metadata=$2::jsonb WHERE id=$1`, [queryId, JSON.stringify(nextMetadata)]);
+  const client = await db.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await client.query(`SELECT generation_metadata FROM query_library WHERE id=$1 FOR UPDATE`, [queryId]);
+    if (!result.rows[0]) { await client.query('COMMIT'); return; }
+    const metadata = (result.rows[0].generation_metadata && typeof result.rows[0].generation_metadata === 'object')
+      ? result.rows[0].generation_metadata as Record<string, unknown>
+      : {};
+    const next = nextLineageFailureState(parseLineageFailureState(metadata), cycleId, new Date(), errorCode);
+    const nextMetadata = { ...metadata, lineageFailure: next.state };
+    if (next.applyDormancy && next.dormancyUntilIso) {
+      await client.query(
+        `UPDATE query_library SET generation_metadata=$2::jsonb, next_eligible_at=GREATEST(COALESCE(next_eligible_at,$3::timestamptz),$3::timestamptz) WHERE id=$1`,
+        [queryId, JSON.stringify(nextMetadata), next.dormancyUntilIso],
+      );
+    } else {
+      await client.query(`UPDATE query_library SET generation_metadata=$2::jsonb WHERE id=$1`, [queryId, JSON.stringify(nextMetadata)]);
+    }
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
   }
 }
 
 /** Resets the cross-cycle lineage failure counter after a successful schedule. */
 async function clearLineageFailureForQuery(queryId: number, cycleId: string): Promise<void> {
   const db = await getDb();
-  const result = await db.query(`SELECT generation_metadata FROM query_library WHERE id=$1`, [queryId]);
-  const metadata = result.rows[0]?.generation_metadata;
-  if (!metadata || typeof metadata !== 'object') return;
-  const previous = parseLineageFailureState(metadata);
-  if (!previous || previous.distinctCycles === 0) return;
-  await db.query(
-    `UPDATE query_library SET generation_metadata=$2::jsonb WHERE id=$1`,
-    [queryId, JSON.stringify({ ...metadata, lineageFailure: clearedLineageFailureState(cycleId, new Date()) })],
-  );
+  const client = await db.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await client.query(`SELECT generation_metadata FROM query_library WHERE id=$1 FOR UPDATE`, [queryId]);
+    const metadata = result.rows[0]?.generation_metadata;
+    if (!metadata || typeof metadata !== 'object') { await client.query('COMMIT'); return; }
+    const previous = parseLineageFailureState(metadata);
+    if (!previous || previous.distinctCycles === 0) { await client.query('COMMIT'); return; }
+    await client.query(
+      `UPDATE query_library SET generation_metadata=$2::jsonb WHERE id=$1`,
+      [queryId, JSON.stringify({ ...metadata, lineageFailure: clearedLineageFailureState(cycleId, new Date()) })],
+    );
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
 }
 
 async function getDiscoveryConfig(): Promise<DiscoveryConfig> {
@@ -485,7 +505,20 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
     try {
       const db = await getDb();
       const throughputResult = await db.query(`SELECT count(*)::int AS n FROM jobs WHERE type='SEARCH_YOUTUBE' AND status='COMPLETED' AND completed_at>now()-interval '1 hour' AND payload->>'source'='automated_query'`);
-      const durationResult = await db.query(`SELECT count(*)::int AS n, avg(extract(epoch from (a.finished_at-a.started_at))) AS avg_s FROM job_attempts a JOIN jobs j ON j.id=a.job_id WHERE j.type='SEARCH_YOUTUBE' AND j.payload->>'source'='automated_query' AND a.finished_at>now()-interval '1 hour' AND a.finished_at IS NOT NULL`);
+      // Duration sample is driven from recently completed SEARCH jobs
+      // (idx_jobs_search_completed_at) rather than scanning job_attempts
+      // by finished_at, counts only COMPLETED attempts (stale-lock
+      // recoveries stamp lock-expiry time, not processing time), covers
+      // all sources on the shared pool (relationship-canary page jobs
+      // share these workers), and fails independently: a duration-query
+      // error must not discard the completion count already obtained.
+      let avgDurationSec: number | undefined;
+      try {
+        const durationResult = await db.query(`SELECT count(*)::int AS n, avg(extract(epoch from (a.finished_at-a.started_at))) AS avg_s FROM job_attempts a JOIN jobs j ON j.id=a.job_id WHERE j.type='SEARCH_YOUTUBE' AND j.status='COMPLETED' AND j.completed_at>now()-interval '1 hour' AND a.status='COMPLETED' AND a.finished_at IS NOT NULL`);
+        if (durationResult.rows[0]?.n > 0 && durationResult.rows[0]?.avg_s != null) avgDurationSec = Number(durationResult.rows[0].avg_s);
+      } catch (durationError) {
+        console.warn('[Autonomous Producer] Search duration measurement failed; sizing falls back to completions:', durationError instanceof Error ? durationError.message : String(durationError));
+      }
       const explicitBatchSetting = String(await getAppSetting('discovery_batch_size', '').catch(() => '') || '').trim() || String(process.env.DISCOVERY_BATCH_SIZE || '').trim();
       const bufferRaw = String(await getAppSetting('discovery_adaptive_buffer_hours', '').catch(() => '') || '').trim();
       const bufferSetting = bufferRaw === '' ? NaN : Number(bufferRaw);
@@ -494,7 +527,7 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
       adaptiveSizing = resolveAdaptiveDiscoverySizing({
         completionsLastHour: Number(throughputResult.rows[0]?.n || 0),
         workerCount: resolveSearchWorkerCount(process.env),
-        avgDurationSec: durationResult.rows[0]?.n > 0 && durationResult.rows[0]?.avg_s != null ? Number(durationResult.rows[0].avg_s) : undefined,
+        avgDurationSec,
         currentQueueDepth: queueDepth,
         configuredBatchSize: config.batchSize,
         ...(Number.isFinite(bufferSetting) ? { bufferHours: bufferSetting } : {}),
@@ -656,7 +689,7 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
     // Per-cycle exclusion for deterministic lineage failures: a candidate
     // that fails scheduling deterministically this cycle is never
     // re-offered within the same cycle (see schedulingLineageGuard).
-    const cycleLineageExcludedQueryIds = new Set<number>();
+    const cycleLineageExcludedRouteKeys = new Set<string>();
     let attempts = 0;
 
     while (scheduled.length < capacity && attempts < capacity * Math.max(3, countries.length)) {
@@ -793,7 +826,7 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
         const nativeQuery = nativeAuthorization?.status === 'AUTHORIZED' ? nativeAuthorization.queryRecord : null;
         const targeted = governedConceptProposal
           ? null
-          : await selectNextQueryForCountry(country, { targetNeighborhoodDimensions: frontierAllocationInfo.targetNeighborhoodDimensions, scopePromotionBasis, excludeQueryIds: [...cycleLineageExcludedQueryIds] });
+          : await selectNextQueryForCountry(country, { targetNeighborhoodDimensions: frontierAllocationInfo.targetNeighborhoodDimensions, scopePromotionBasis });
         if (nativeQuery) {
           selected = {
             queryRecord: nativeQuery,
@@ -845,7 +878,7 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
               fallbackSelection = null;
             }
           } else {
-            fallbackSelection = await selectNextQueryForCountry(legacyCountry, { scopePromotionBasis, excludeQueryIds: [...cycleLineageExcludedQueryIds] });
+            fallbackSelection = await selectNextQueryForCountry(legacyCountry, { scopePromotionBasis });
           }
           if (!fallbackSelection) {
             candidateDiagnostic = {
@@ -875,7 +908,7 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
             legacySelection = null;
           }
         } else {
-          legacySelection = await selectNextQueryForCountry(country, { scopePromotionBasis, excludeQueryIds: [...cycleLineageExcludedQueryIds] });
+          legacySelection = await selectNextQueryForCountry(country, { scopePromotionBasis });
         }
         if (!legacySelection) {
           candidateDiagnostic = {
@@ -891,14 +924,6 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
         selected = legacySelection;
         selectedExperiment = legacyExperiment;
         candidateDiagnostic = { ...candidateDiagnostic, selectionSource: 'LEGACY', selectedQueryId: selected.queryRecord.id };
-      }
-
-      // Per-cycle lineage exclusion: covers selection paths that do not
-      // accept excludeQueryIds (frontier/native/research/experimental).
-      if (cycleLineageExcludedQueryIds.has(selected.queryRecord.id)) {
-        candidateDiagnostic = { ...candidateDiagnostic, disposition: 'SKIPPED', reasonCode: 'CYCLE_LINEAGE_EXCLUSION', schedulingOutcome: 'NOT_REACHED' };
-        recordCandidateDiagnostic(candidateDiagnostic);
-        continue;
       }
 
       // Benchmark-designated output gate (benchmark-preregistration-v1
@@ -1001,6 +1026,39 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
               searchOrdering: selectedArm.ordering,
             }
           : undefined;
+      // Route-keyed per-cycle lineage exclusion + dormancy guard, checked
+      // with full route context (allocation origin, lane, ordering) just
+      // before scheduling. Covers selection paths that do not accept pool
+      // exclusions (frontier/native/research/experimental) and prevents a
+      // dormant native candidate from burning a doomed lineage-check
+      // transaction. Any frontier decision or research reservation held
+      // by this selection is settled before skipping, exactly like the
+      // sibling authority/novelty skips.
+      const attemptRouteKey = lineageExclusionKey(selected.queryRecord.id, {
+        allocationOrigin: frontierAllocationInfo?.authorized ? 'FRONTIER_CANARY' : 'LEGACY',
+        lane: selectedArm?.lane || routedTargetDimensions?.retrievalLane || frontierAllocationInfo?.targetNeighborhoodDimensions?.retrievalLane,
+        ordering: selectedArm?.ordering || routedTargetDimensions?.searchOrdering || frontierAllocationInfo?.targetNeighborhoodDimensions?.searchOrdering,
+      });
+      const dormantUntilMs = selected.queryRecord.next_eligible_at ? new Date(selected.queryRecord.next_eligible_at).getTime() : NaN;
+      const isDormantCandidate = Number.isFinite(dormantUntilMs) && dormantUntilMs > now.getTime();
+      if (cycleLineageExcludedRouteKeys.has(attemptRouteKey) || isDormantCandidate) {
+        if (frontierAllocationInfo?.authorized && frontierAllocationInfo.decision?.decisionId) {
+          if (isDormantCandidate) {
+            await releaseAllocationDecision(frontierAllocationInfo.decision.decisionId, 'Query dormant (next_eligible_at in future)');
+          } else {
+            const disposition = governedConceptProposal ? quarantineUnexecutableAllocation : releaseAllocationDecision;
+            await disposition(frontierAllocationInfo.decision.decisionId, 'Cycle lineage exclusion');
+          }
+          frontierAllocationInfo.authorized = false;
+        }
+        if (research) {
+          await rejectResearchAction(research.actionId, isDormantCandidate ? 'Query dormant (next_eligible_at in future)' : 'Cycle lineage exclusion', research.reservationOwner)
+            .catch(error => console.warn('[Autonomous Producer] Failed to settle lineage-excluded research action:', error));
+        }
+        candidateDiagnostic = { ...candidateDiagnostic, disposition: 'SKIPPED', reasonCode: isDormantCandidate ? 'COOLDOWN_OR_ELIGIBILITY_SKIP' : 'CYCLE_LINEAGE_EXCLUSION', schedulingOutcome: 'NOT_REACHED' };
+        recordCandidateDiagnostic(candidateDiagnostic);
+        continue;
+      }
       const created = await scheduleAutonomousQueryRuns([{
         query: selected.queryRecord,
         strategy: selected.selectionStrategy,
@@ -1033,6 +1091,17 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
         onDiagnostic: patch => recordCandidateDiagnostic({ ...candidateDiagnostic, ...patch })
       }).catch(async error => {
         const detail = error instanceof Error ? error.message : String(error);
+        // Capture the failed route key BEFORE the frontier disposition
+        // below clears `authorized`; otherwise frontier failures would
+        // be keyed LEGACY and never match the pre-scheduling guard.
+        const failedQueryId = Number((selected.queryRecord as any)?.id);
+        const failedRouteKey = Number.isInteger(failedQueryId) && failedQueryId > 0
+          ? lineageExclusionKey(failedQueryId, {
+              allocationOrigin: frontierAllocationInfo?.authorized ? 'FRONTIER_CANARY' : 'LEGACY',
+              lane: selectedArm?.lane || routedTargetDimensions?.retrievalLane || frontierAllocationInfo?.targetNeighborhoodDimensions?.retrievalLane,
+              ordering: selectedArm?.ordering || routedTargetDimensions?.searchOrdering || frontierAllocationInfo?.targetNeighborhoodDimensions?.searchOrdering,
+            })
+          : null;
         if (frontierAllocationInfo?.authorized && frontierAllocationInfo.decision?.decisionId) {
           const deterministicNativeMismatch = governedConceptProposal &&
             /PHASE9_TREATMENT_CHANGED_PHASE8_NEIGHBORHOOD|FRONTIER_ALLOCATION_NEIGHBORHOOD_LINEAGE_MISMATCH/.test(detail);
@@ -1040,12 +1109,12 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
           await disposition(frontierAllocationInfo.decision.decisionId, `Scheduling transaction failed: ${detail}`);
           frontierAllocationInfo.authorized = false;
         }
-        // Deterministic lineage failures are selection-invariant: record
-        // the query for per-cycle exclusion (and cross-cycle dormancy at
-        // the threshold) so the loop never re-offers it this cycle.
-        const failedQueryId = Number((selected.queryRecord as any)?.id);
-        if (isDeterministicLineageFailure(detail) && Number.isInteger(failedQueryId) && failedQueryId > 0) {
-          cycleLineageExcludedQueryIds.add(failedQueryId);
+        // Deterministic lineage failures are route-invariant within a
+        // cycle: record this (query, route) for per-cycle exclusion and
+        // the cross-cycle dormancy counter so the loop never re-offers
+        // the same failed route this cycle.
+        if (isDeterministicLineageFailure(detail) && failedRouteKey !== null && failedQueryId > 0) {
+          cycleLineageExcludedRouteKeys.add(failedRouteKey);
           await recordLineageFailureForQuery(failedQueryId, cycleId, 'LINEAGE_FAILURE')
             .catch(recordError => console.warn('[Autonomous Producer] Lineage failure recording failed:', recordError instanceof Error ? recordError.message : String(recordError)));
         }

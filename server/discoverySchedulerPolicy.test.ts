@@ -73,6 +73,7 @@ test('adaptive sizing derives target from measured worker capacity, with 150/100
   // 4 workers x 64s mean attempt duration => 225/h capacity => 150 target (2/3h buffer), batch 100.
   const measured = resolveAdaptiveDiscoverySizing({ completionsLastHour: 90, workerCount: 4, avgDurationSec: 64, currentQueueDepth: 0, configuredBatchSize: 5 });
   assert.equal(measured.capacityPerHour, 225);
+  assert.equal(measured.throughputPerHour, 90);
   assert.equal(measured.targetQueueDepth, 150);
   assert.equal(measured.batchSize, 100);
   assert.equal(measured.safetyCap, 500);
@@ -96,12 +97,22 @@ test('adaptive sizing derives target from measured worker capacity, with 150/100
   assert.equal(full.batchSize, 5);
 });
 
+test('worker count is clamped to the effective search pool limit of 20', async () => {
+  const { resolveAdaptiveDiscoverySizing } = await import('./discoverySchedulerPolicy');
+  const clamped = resolveAdaptiveDiscoverySizing({ completionsLastHour: 90, workerCount: 64, avgDurationSec: 64, currentQueueDepth: 0, configuredBatchSize: 5 });
+  assert.equal(clamped.capacityPerHour, 1125);
+  assert.equal(clamped.targetQueueDepth, 750);
+  assert.equal(clamped.safetyCap, 2250);
+});
+
 test('implausible durations fall back to completions-based capacity', async () => {
   const { resolveAdaptiveDiscoverySizing } = await import('./discoverySchedulerPolicy');
   const tinyDuration = resolveAdaptiveDiscoverySizing({ completionsLastHour: 400, workerCount: 4, avgDurationSec: 1, currentQueueDepth: 0, configuredBatchSize: 5 });
   assert.equal(tinyDuration.capacityPerHour, 400);
   const noWorkers = resolveAdaptiveDiscoverySizing({ completionsLastHour: 400, workerCount: 0, avgDurationSec: 64, currentQueueDepth: 0, configuredBatchSize: 5 });
   assert.equal(noWorkers.capacityPerHour, 400);
+  const unavailableDuration = resolveAdaptiveDiscoverySizing({ completionsLastHour: 400, workerCount: 4, avgDurationSec: undefined, currentQueueDepth: 0, configuredBatchSize: 5 });
+  assert.equal(unavailableDuration.capacityPerHour, 400);
 });
 
 test('downstream backlog never freezes fresh discovery (continuous by design)', async () => {

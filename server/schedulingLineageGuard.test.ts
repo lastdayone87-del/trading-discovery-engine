@@ -5,6 +5,7 @@ import {
   parseLineageFailureState,
   nextLineageFailureState,
   clearedLineageFailureState,
+  lineageExclusionKey,
   LINEAGE_DORMANCY_FAILURE_THRESHOLD,
   LINEAGE_DORMANCY_HOURS,
 } from './schedulingLineageGuard';
@@ -58,4 +59,22 @@ test('parseLineageFailureState validates persisted metadata shape', () => {
     parseLineageFailureState({ lineageFailure: { distinctCycles: 2, lastCycleId: 'c1', lastAt: '2026-12-13T00:00:00.000Z', errorCode: 'LINEAGE_FAILURE' } }),
     { distinctCycles: 2, lastCycleId: 'c1', lastAt: '2026-12-13T00:00:00.000Z', errorCode: 'LINEAGE_FAILURE' },
   );
+});
+
+test('zero-count state from a same-cycle clear starts a new failure window', () => {
+  const t0 = new Date('2026-12-13T00:00:00.000Z');
+  const cleared = clearedLineageFailureState('cycle-1', t0);
+  const after = nextLineageFailureState(cleared, 'cycle-1', t0, 'LINEAGE_FAILURE');
+  assert.equal(after.state.distinctCycles, 1);
+  assert.equal(after.applyDormancy, false);
+});
+
+test('lineage exclusion keys are route-scoped', () => {
+  const frontier = lineageExclusionKey(2527, { allocationOrigin: 'FRONTIER_CANARY', lane: 'CHANNEL', ordering: 'RELEVANCE' });
+  const legacy = lineageExclusionKey(2527, { allocationOrigin: 'LEGACY', lane: 'CHANNEL', ordering: 'RELEVANCE' });
+  const otherLane = lineageExclusionKey(2527, { allocationOrigin: 'FRONTIER_CANARY', lane: 'VIDEO', ordering: 'RELEVANCE' });
+  assert.notEqual(frontier, legacy);
+  assert.notEqual(frontier, otherLane);
+  assert.equal(lineageExclusionKey(2527, { allocationOrigin: 'FRONTIER_CANARY', lane: 'CHANNEL', ordering: 'RELEVANCE' }), frontier);
+  assert.equal(lineageExclusionKey(2527, {}), '2527|LEGACY||');
 });
