@@ -1,5 +1,6 @@
 import React from 'react';
 import { ChannelRecord } from '../types';
+import { classifierDisplayLabelWithVersion } from '../classifierLabels';
 import { X, CheckCircle2, AlertCircle, StopCircle, ArrowRight, ExternalLink, ShieldCheck } from 'lucide-react';
 
 interface Props {
@@ -99,29 +100,12 @@ export const InspectionModal: React.FC<Props> = ({ channel, onClose }) => {
                   🤖 AI & Heuristic Trading Classifier Audit
                 </span>
                 <span className="px-2 py-0.5 rounded bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 font-mono text-[10px] font-bold">
-                  {channel.trading_relevance_breakdown.classification_method === 'AI_SEMANTIC_CLASSIFIER'
+                  {classifierDisplayLabelWithVersion(
+                    channel.trading_relevance_breakdown.classification_method,
+                    channel.trading_relevance_breakdown.ai_model,
+                  ) ?? (channel.trading_relevance_breakdown.classification_method === 'AI_SEMANTIC_CLASSIFIER'
                     ? 'Calibrated (semantic)'
-                    : channel.trading_relevance_breakdown.classification_method === 'HUMAN_REVIEW_ADMISSION'
-                      ? 'Human review'
-                      : channel.trading_relevance_breakdown.classification_method === 'SEMANTIC_ADMISSION'
-                      ? 'Semantic admission'
-                      : channel.trading_relevance_breakdown.classification_method === 'SEMANTIC_ABSTAINED'
-                        ? 'Semantic abstained'
-                        : channel.trading_relevance_breakdown.classification_method === 'SEMANTIC_NO_MATCH'
-                        ? 'Semantic no match'
-                        : channel.trading_relevance_breakdown.classification_method === 'DETERMINISTIC_EVIDENCE'
-                        ? 'Deterministic evidence'
-                        : channel.trading_relevance_breakdown.classification_method === 'DEGRADED_HEURISTIC'
-                          ? 'Degraded heuristic'
-                          : channel.trading_relevance_breakdown.classification_method === 'CLASSIFIER_V12_DIRECT'
-                            ? 'Local classifier v12'
-                            : channel.trading_relevance_breakdown.classification_method === 'GLM_CASCADE_DIRECT'
-                              ? 'GLM cascade'
-                              : channel.trading_relevance_breakdown.classification_method === 'GLM_BATCH_PENDING'
-                                ? 'GLM batch pending'
-                                : channel.trading_relevance_breakdown.classification_method === 'QWEN_DIRECT'
-                                  ? 'Qwen direct'
-                                  : 'Heuristic'}
+                    : 'Heuristic')}
                 </span>
               </div>
 

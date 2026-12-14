@@ -6,6 +6,7 @@ import { communityIntentDisplay } from './communityIntentDisplay';
 import { ExternalLink, RefreshCw, Eye, Copy, Check, Search, CheckCircle2, XCircle, ShieldAlert, X, ChevronRight } from 'lucide-react';
 import { responseError, submitReviewDecision } from '../reviewDecision';
 import { formatFoundAgo, formatLastVerifiedAgo } from '../utils/relativeTime';
+import { classifierDisplayLabelWithVersion } from '../classifierLabels';
 import { isConfirmedDiscordInvite } from '../discordInviteView';
 
 interface Props {
@@ -514,11 +515,17 @@ export const ResultsTable: React.FC<Props> = ({ channels, onRecheck, onInspect, 
                         <div className="text-[10px] font-medium text-slate-600 dark:text-slate-300">
                           {c.trading_category && c.trading_category !== 'General Trading' ? c.trading_category : 'Unclassified'}
                         </div>
-                        {c.trading_relevance_breakdown?.ai_reviewed && (
-                          <span className="text-[9px] text-indigo-500 dark:text-indigo-400 font-semibold">
-                            ✦ AI Verified
-                          </span>
-                        )}
+                        {(() => {
+                          const label = classifierDisplayLabelWithVersion(
+                            c.trading_relevance_breakdown?.classification_method,
+                            c.trading_relevance_breakdown?.ai_model,
+                          ) ?? (c.trading_relevance_breakdown?.ai_reviewed ? 'AI Verified' : null);
+                          return label ? (
+                            <span className="text-[9px] text-indigo-500 dark:text-indigo-400 font-semibold">
+                              ✦ {label}
+                            </span>
+                          ) : null;
+                        })()}
                         {c.trading_relevance_breakdown?.classification_route && (
                           <>
                             <span className="block text-[9px] text-slate-500 dark:text-slate-400 font-mono">

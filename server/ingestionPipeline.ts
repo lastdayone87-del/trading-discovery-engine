@@ -159,6 +159,8 @@ export function admissionShortcutEligible(
   // classifier. Numeric admission focus is deliberately not a shortcut
   // threshold for deterministic/human decisions.
   const sourceEligible = candidate.admissionDecisionSource === 'DETERMINISTIC'
+    || candidate.admissionDecisionSource === 'CLASSIFIER_V12'
+    || candidate.admissionDecisionSource === 'QWEN'
     || candidate.admissionDecisionSource === 'HUMAN'
     || (candidate.admissionDecisionSource === 'SEMANTIC' && candidate.admissionClassified === true);
   return candidate.admissionConfirmedTrading === true
