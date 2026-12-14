@@ -206,6 +206,46 @@ export function scoreClassifierV12Text(text: string, artifact: V12Artifact = loa
   };
 }
 
+/**
+ * V12-specific input projection preserving per-video title/description
+ * pairing (empty slots included). The shared Qwen snapshot projection
+ * filters empty titles/descriptions independently, which would attach a
+ * later video's description to an earlier title and invent features that
+ * never existed in the frozen training text composition.
+ */
+export function buildClassifierV12Snapshot(input: {
+  channel_name?: string;
+  description?: string;
+  videos?: Array<{ title?: string; description?: string }>;
+  video_titles?: string[];
+  video_descriptions?: string[];
+}): QwenEvidenceSnapshot {
+  const channelName = input.channel_name || '';
+  const description = input.description || '';
+  const videos = input.videos || [];
+  if (videos.length) {
+    return {
+      channelName,
+      description,
+      titles: videos.map((video) => String(video.title || '')),
+      descriptions: videos.map((video) => String(video.description || '')),
+      playlists: [],
+      languages: [],
+    };
+  }
+  const titles = input.video_titles || [];
+  const descriptions = input.video_descriptions || [];
+  const count = Math.max(titles.length, descriptions.length);
+  return {
+    channelName,
+    description,
+    titles: Array.from({ length: count }, (_, i) => String(titles[i] || '')),
+    descriptions: Array.from({ length: count }, (_, i) => String(descriptions[i] || '')),
+    playlists: [],
+    languages: [],
+  };
+}
+
 export function scoreClassifierV12Snapshot(
   snapshot: QwenEvidenceSnapshot,
   artifact?: V12Artifact,

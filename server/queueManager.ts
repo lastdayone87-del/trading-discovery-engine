@@ -4323,6 +4323,8 @@ export interface ProcessDiscoveredChannelOutcome {
   discordStatus: DiscordStatus;
   discordInvite: string | null;
   channelRecord?: ChannelRecord;
+  /** Async-lane pending (GLM batch): sightings stay CLASSIFICATION_PENDING until the handoff resolves. */
+  classificationPending?: boolean;
 }
 
 /** Channel attempts count lifecycle executions. Provider/candidate attempts are
@@ -4498,6 +4500,9 @@ async function reconcileClassificationResult(input: {
   outcome?: ProcessDiscoveredChannelOutcome | null;
   persisted: boolean;
 }): Promise<void> {
+  // Async-lane parks (GLM batch pending) must not finalize sightings: they
+  // stay CLASSIFICATION_PENDING until the lane's handoff job resolves them.
+  if (input.outcome?.classificationPending) return;
   const countryStatus = input.channel?.country_status || input.outcome?.countryStatus || 'UNCERTAIN';
   const tradingStatus = input.channel?.trading_status || input.outcome?.tradingStatus || 'UNCERTAIN';
   try {

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   CLASSIFIER_V12_SOURCE_PICKLE_SHA256,
   buildClassifierV12Text,
+  buildClassifierV12Snapshot,
   charWbAnalyzerNgrams,
   classifierV12Enabled,
   loadClassifierV12Artifact,
@@ -93,6 +94,25 @@ test('vocabulary lookup ignores Object.prototype members and connector punctuati
   // U+203F (connector punctuation) is not Python \w: it breaks tokens.
   const grams = wordAnalyzerNgrams('ab\u203Fcd ef');
   assert.ok(grams.includes('ab') && grams.includes('cd'), `expected ab/cd tokens, got ${JSON.stringify(grams)}`);
+});
+
+
+test('v12 projection preserves per-video pairing across empty slots', () => {
+  // Regression: independent filtering would attach 'trading education' to
+  // 'Live forex' (inventing a 'forex trading' bigram absent from true text).
+  const snap = buildClassifierV12Snapshot({
+    channel_name: 'Chan',
+    description: '',
+    videos: [
+      { title: 'Live forex', description: '' },
+      { title: 'Daily cooking', description: 'trading education' },
+    ],
+  });
+  assert.deepEqual(snap.titles, ['Live forex', 'Daily cooking']);
+  assert.deepEqual(snap.descriptions, ['', 'trading education']);
+  assert.equal(buildClassifierV12Text(snap), 'Chan Chan  Live forex  Daily cooking trading education');
+  const scores = scoreClassifierV12Snapshot(snap);
+  assert.ok(Number.isFinite(scores.pT));
 });
 
 test('kill-switch defaults off and requires exact true', () => {

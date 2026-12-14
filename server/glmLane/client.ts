@@ -110,9 +110,11 @@ export async function callGlmBatch(
           (payload as { choices?: Array<{ message?: { content?: unknown } }> })?.choices?.[0]?.message?.content || '',
         );
         const verdicts = parseGlmBatchOutput(content);
-        // Completeness contract: every input index exactly once. An empty
-        // or partial parse is a failed attempt (retry), never a valid batch.
-        if (verdicts.size !== snapshots.length) {
+        // Completeness contract: every input index 0..n-1 exactly present
+        // (size alone would accept {1,2} for n=2). Incomplete = retry.
+        const complete = verdicts.size === snapshots.length
+          && snapshots.every((_, index) => verdicts.has(index));
+        if (!complete) {
           lastError = `GLM_INCOMPLETE_BATCH_${verdicts.size}/${snapshots.length}`;
           if (attempt + 1 >= maxAttempts) {
             failures.push({ attempt, status: response.status, code: 'INCOMPLETE_BATCH', waitMs: 0 });

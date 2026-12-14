@@ -44,10 +44,10 @@ import { isPermanentTradingConfirmation, shouldBypassPreservationForDiscordEvide
 import { CANDIDATE_TRIAGE_POLICY_VERSION, hasIndependentTradingHypothesis, triageAutonomousSearchCandidate } from './candidateTriage';
 import { buildAdmissionConfirmedClassification } from './channelAdmission/confirmedTrading';
 import { buildQwenDirectClassification } from './qwenLane/directClassification';
-import { CLASSIFIER_V12_TAU_T, classifierV12Enabled, scoreClassifierV12Snapshot } from './classifierV12/scorer';
+import { CLASSIFIER_V12_TAU_T, buildClassifierV12Snapshot, classifierV12Enabled, scoreClassifierV12Snapshot } from './classifierV12/scorer';
 import { buildClassifierV12DirectClassification } from './classifierV12/directClassification';
 import { buildGlmDirectClassification, buildGlmParkedClassification } from './glmLane/directClassification';
-import { enqueueGlmClassification, findGlmDecisionForSnapshot, glmModelVersion, glmPendingJobExists, invalidatePendingGlmJobs } from './glmLane/worker';
+import { boundGlmCandidate, enqueueGlmClassification, findGlmDecisionForSnapshot, glmModelVersion, glmPendingJobExists, invalidatePendingGlmJobs } from './glmLane/worker';
 import { glmCascadeOperational, glmEnabled } from './glmLane/policy';
 import { buildDirectLookupCandidates, directDecisionFromRow, getLatestQwenResultRow } from './qwenLane/worker';
 import { loadQwenValidationMatrix, qwenEvidenceChecksum, snapshotFromRawInput, QWEN_PROMPT_VERSION } from './qwenLane/policy';
@@ -181,6 +181,8 @@ export interface IngestionPipelineOutcome {
   discordInvite: string | null;
   channelRecord?: ChannelRecord;
   skippedTerminalState?: boolean;
+  /** True while an async lane (GLM batch) owns the wakeup: sightings stay CLASSIFICATION_PENDING. */
+  classificationPending?: boolean;
 }
 
 /** Authoritative projection after a stale write was refused by the confirmed
@@ -714,9 +716,13 @@ async function parkChannelForGlmBatch(args: {
     trading_category: tradingVal.category,
     trading_relevance_breakdown: tradingVal.breakdown,
   };
-  channel.country = creatorCountry;
-  channel.country_status = countryVal.status;
-  channel.confidence_score = countryVal.score;
+  // Preserve a previously resolved country pair exactly like the ordinary
+  // UNCERTAIN path: a sparse parked candidate must not downgrade it.
+  if (!shouldPreserveResolvedCountry(existing?.country_status, countryVal.status)) {
+    channel.country = creatorCountry;
+    channel.country_status = countryVal.status;
+    channel.confidence_score = countryVal.score;
+  }
   channel.trading_status = 'UNCERTAIN';
   channel.trading_confidence_score = tradingVal.confidenceScore;
   channel.trading_category = tradingVal.category;
@@ -724,7 +730,29 @@ async function parkChannelForGlmBatch(args: {
   channel.scan_status = 'ENRICHMENT_PENDING';
   channel.last_checked = now;
   applyCandidateObservability(channel, candidate);
-  await upsertChannel(channel, { preserveDiscordOnUpdate: true });
+  const written = await upsertChannelWithResult(channel, { preserveDiscordOnUpdate: true });
+  if (!written) {
+    // A fresher authoritative write (e.g. operator confirmation) refused
+    // this stale park: return the durable row, never the placeholder.
+    const authoritative = await getChannelById(candidate.channelId);
+    if (authoritative && isPermanentTradingConfirmation(authoritative.trading_status)) {
+      return confirmedTradingOutcome(authoritative);
+    }
+    if (authoritative) {
+      return {
+        channelId: candidate.channelId,
+        channelName: candidate.channelName,
+        isNew: !existing,
+        wasKnown: !!existing,
+        persisted: true,
+        countryStatus: authoritative.country_status,
+        tradingStatus: authoritative.trading_status,
+        discordStatus: authoritative.discord_status,
+        discordInvite: authoritative.discord_invite ?? null,
+        channelRecord: authoritative,
+      };
+    }
+  }
   console.log(`[GlmLane] channel '${candidate.channelName}' parked for GLM batch (durable GLM job owns wakeup)`);
   return {
     channelId: candidate.channelId,
@@ -732,11 +760,12 @@ async function parkChannelForGlmBatch(args: {
     isNew: !existing,
     wasKnown: !!existing,
     persisted: true,
-    countryStatus: countryVal.status,
+    countryStatus: channel.country_status,
     tradingStatus: 'UNCERTAIN',
     discordStatus: channel.discord_status,
     discordInvite: channel.discord_invite ?? null,
     channelRecord: channel,
+    classificationPending: true,
   };
 }
 
@@ -1492,7 +1521,7 @@ async function processChannelThroughPipelineInContext(
   let classifierV12Direct: ReturnType<typeof buildClassifierV12DirectClassification> | null = null;
   if (!admissionShortcut && !qwenDirect && cascadeV12Enabled) {
     try {
-      const scores = scoreClassifierV12Snapshot(snapshotFromRawInput(classifierInput));
+      const scores = scoreClassifierV12Snapshot(buildClassifierV12Snapshot(classifierInput));
       if (scores.pT >= CLASSIFIER_V12_TAU_T) {
         classifierV12Direct = buildClassifierV12DirectClassification(classifierInput, scores);
         console.log(`[ClassifierV12] auto-T for '${candidate.channelName}' pT=${scores.pT.toFixed(4)} pN=${scores.pN.toFixed(4)}`);
@@ -1534,6 +1563,7 @@ async function processChannelThroughPipelineInContext(
           enrichmentStage: candidate.enrichmentStage || 0,
           quotaOrigin: currentOfficialYouTubeQuotaOrigin(),
           snapshot: liveSnapshot,
+          candidate: boundGlmCandidate(candidate as unknown as Record<string, unknown>),
         }).catch((error) => {
           console.warn(`[GlmLane] enqueue failed for ${candidate.channelId}; falling through to engine:`, error instanceof Error ? error.message : String(error));
           return null;
@@ -1564,13 +1594,25 @@ async function processChannelThroughPipelineInContext(
     const known = new Set(titles.map((title) => String(title || '').toLowerCase()));
     const freshTitles = rssTitles.filter((title) => !known.has(title.toLowerCase()));
     if (!freshTitles.length) return classifyTradingRelevanceDetailed(classifierInput);
+    // The engine's normalizer rebuilds video_titles FROM videos (and clears
+    // videos entirely for retrieval-only stage-0 candidates), so titles must
+    // ride in `videos` to reach it — appended WITHOUT ids (never fabricate
+    // native YouTube IDs for feed entries; rolling feeds would collide).
+    const retrievalOnly = !!classifierInput.search_match_context
+      && (classifierInput.enrichment_stage || 0) === 0
+      && classifierInput.channelBioAuthoritative !== true;
+    if (retrievalOnly) {
+      // Normalizer would clear these anyway; don't fetch-log false enrichment.
+      return classifyTradingRelevanceDetailed(classifierInput);
+    }
     console.log(`[CascadeRSS] enriched sparse channel '${candidate.channelName}' with ${freshTitles.length} RSS titles before Gemini/Groq`);
-    // Titles only: never fabricate native YouTube video IDs for feed entries
-    // (rolling feeds would collide identities). The engine's field-aware
-    // normalization derives video entries from video_titles itself.
     const enrichedInput: RawChannelInput = {
       ...classifierInput,
       video_titles: [...titles, ...freshTitles],
+      videos: [
+        ...(classifierInput.videos || []),
+        ...freshTitles.map((title) => ({ title })),
+      ],
     };
     return classifyTradingRelevanceDetailed(enrichedInput);
   };

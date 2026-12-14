@@ -291,6 +291,7 @@ test('batch processing fails open on exhausted GLM calls: all FALLTHROUGH + hand
       latencyMs: 4000, error: 'GLM_HTTP_429_1305',
     }),
     record: async (record) => { records.push(record); return record.channelId; },
+    getLatestRow: async () => null,
     handoff: async (channelId) => { handedOff.push(channelId); return 'h1'; },
     complete: async (jobId) => { completed.push(jobId); },
     nowMs: () => Date.parse('2026-12-14T00:01:00Z'),
@@ -316,6 +317,7 @@ test('handoff rejection reschedules the GLM job and never completes it', async (
       attempts: 1, failures: [], latencyMs: 10,
     }),
     record: async (record) => record.channelId,
+    getLatestRow: async () => null,
     handoff: async () => { throw new Error('GLM_HANDOFF_UNAVAILABLE: no recorded target country'); },
     reschedule: async (jobId, _when, reason) => { rescheduled.push({ jobId, reason }); return null; },
     complete: async (jobId) => { completed.push(jobId); },
@@ -344,6 +346,7 @@ test('missing-evidence job does not shift batch verdict indices for other channe
       ...(snapshots[0]?.channelName === 'UC_T' ? {} : { verdicts: new Map<number, 'T' | 'N' | 'U'>() }),
     }),
     record: async (record) => { records.push(record); return record.channelId; },
+    getLatestRow: async () => null,
     handoff: async () => 'h1',
     complete: async () => undefined,
     nowMs: () => Date.parse('2026-12-14T00:01:00Z'),
@@ -379,6 +382,7 @@ test('disabled cascade drains queued jobs fail-open WITHOUT calling GLM', async 
     loadEvidence: async (channelId: string) => snapshot(channelId),
     callGlm: async () => { calls += 1; return { ok: true, verdicts: new Map(), attempts: 1, failures: [], latencyMs: 1 }; },
     record: async (record) => { records.push(record); return record.channelId; },
+    getLatestRow: async () => null,
     handoff: async () => 'h1',
     complete: async () => undefined,
     nowMs: () => Date.parse('2026-12-14T00:01:00Z'),
@@ -404,4 +408,23 @@ test('invalidated jobs complete silently: no record, no handoff', async () => {
   });
   assert.equal(records, 0);
   assert.equal(handoffs, 0);
+});
+
+test('client rejects wrong-index complete-size responses ({1,2} for n=2)', async () => {
+  let calls = 0;
+  const fetchImpl = (async () => {
+    calls += 1;
+    if (calls < 3) {
+      return fakeResponse(200, { choices: [{ message: { content: '[{"i":1,"l":"T"},{"i":2,"l":"N"}]' } }] });
+    }
+    return fakeResponse(200, { choices: [{ message: { content: '[{"i":0,"l":"T"},{"i":1,"l":"U"}]' } }] });
+  }) as typeof fetch;
+  const result = await callGlmBatch([snapshot('A'), snapshot('B')], {
+    apiKey: 'test-key', fetchImpl, sleep: async () => undefined,
+    env: { GLM_BACKOFF_BASE_MS: '1' } as NodeJS.ProcessEnv,
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.attempts, 3);
+  assert.equal(result.verdicts.get(0), 'T');
+  assert.equal(result.verdicts.get(1), 'U');
 });
