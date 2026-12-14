@@ -392,6 +392,7 @@ export async function materializeCommunityWorkForChannel(
                  'QUOTA_ALLOCATION_EXHAUSTED'
                )
                AND EXCLUDED.attempts < EXCLUDED.max_attempts
+               AND community_acquisition_url_state.first_observed_at >= now() - interval '90 days'
                AND COALESCE(community_acquisition_url_state.terminal_evidence->>'latestObservedAt','')
                    <= COALESCE(EXCLUDED.terminal_evidence->>'latestObservedAt','')
              )
@@ -489,6 +490,19 @@ export async function claimCommunityWorkSlice(
           AND state='PENDING'
           AND attempts >= LEAST(max_attempts, ${MAX_GENUINE_INSPECTION_ATTEMPTS})
           AND (last_failure_class IS NULL OR last_failure_class NOT IN (${[...SATURATION_FAILURE_CLASSES].map((_, i) => `$${i + 2}`).join(',')}))`,
+      [channelId, ...SATURATION_FAILURE_CLASSES],
+    );
+    // Below-cap active rows whose saved attempts were billed through legacy
+    // saturation deferrals: restore the genuine budget (deferrals never
+    // consumed attempts) so one genuine failure cannot exhaust them.
+    await databaseClient.query(
+      `UPDATE community_acquisition_url_state
+          SET attempts=CASE WHEN browser_executed THEN 1 ELSE 0 END,
+              never_executed=CASE WHEN browser_executed THEN never_executed ELSE true END,
+              updated_at=now()
+        WHERE channel_id=$1
+          AND state IN ('PENDING','PARKED_INFRA')
+          AND last_failure_class IN (${[...SATURATION_FAILURE_CLASSES].map((_, i) => `$${i + 2}`).join(',')})`,
       [channelId, ...SATURATION_FAILURE_CLASSES],
     );
   } catch (error) {
