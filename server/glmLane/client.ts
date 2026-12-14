@@ -98,16 +98,36 @@ export async function callGlmBatch(
         body: JSON.stringify(body),
         signal: controller.signal,
       });
-      const payload = await response.json().catch(() => null);
-      if (response.ok) {
+      let payload: unknown = null;
+      let bodyReadFailed = false;
+      try {
+        payload = await response.json();
+      } catch {
+        bodyReadFailed = true;
+      }
+      if (response.ok && !bodyReadFailed) {
         const content = String(
           (payload as { choices?: Array<{ message?: { content?: unknown } }> })?.choices?.[0]?.message?.content || '',
         );
+        const verdicts = parseGlmBatchOutput(content);
+        // Completeness contract: every input index exactly once. An empty
+        // or partial parse is a failed attempt (retry), never a valid batch.
+        if (verdicts.size !== snapshots.length) {
+          lastError = `GLM_INCOMPLETE_BATCH_${verdicts.size}/${snapshots.length}`;
+          if (attempt + 1 >= maxAttempts) {
+            failures.push({ attempt, status: response.status, code: 'INCOMPLETE_BATCH', waitMs: 0 });
+            break;
+          }
+          const waitMs = backoffBaseMs * 2 ** attempt;
+          failures.push({ attempt, status: response.status, code: 'INCOMPLETE_BATCH', waitMs });
+          await sleep(waitMs);
+          continue;
+        }
         const usage = (payload as { usage?: { prompt_tokens?: number; completion_tokens?: number } })?.usage;
         clearTimeout(timer);
         return {
           ok: true,
-          verdicts: parseGlmBatchOutput(content),
+          verdicts,
           attempts: attempt + 1,
           failures,
           latencyMs: Date.now() - startedAt,
@@ -115,9 +135,24 @@ export async function callGlmBatch(
           completionTokens: Number(usage?.completion_tokens) || undefined,
         };
       }
+      if (bodyReadFailed) {
+        lastError = 'GLM_RESPONSE_BODY_READ_FAILED';
+        if (attempt + 1 >= maxAttempts) {
+          failures.push({ attempt, status: response.status, code: 'BODY_READ_FAILED', waitMs: 0 });
+          break;
+        }
+        const waitMs = backoffBaseMs * 2 ** attempt;
+        failures.push({ attempt, status: response.status, code: 'BODY_READ_FAILED', waitMs });
+        await sleep(waitMs);
+        continue;
+      }
       const code = errorCodeOf(payload);
       lastError = `GLM_HTTP_${response.status}${code ? `_${code}` : ''}`;
-      const retryable = response.status === 429 || response.status >= 500;
+      // Retry only transient 429s (1302 rate limit / 1305 overload / unknown
+      // code). Documented non-transient codes (1113/1311 balance or model
+      // access, 1308/1310 usage limits) fail fast to the next stage.
+      const nonTransient429 = code !== null && ['1113', '1311', '1308', '1310'].includes(code);
+      const retryable = (response.status === 429 && !nonTransient429) || response.status >= 500;
       if (!retryable || attempt + 1 >= maxAttempts) {
         failures.push({ attempt, status: response.status, code, waitMs: 0 });
         break;

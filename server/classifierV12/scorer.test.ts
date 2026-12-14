@@ -67,12 +67,32 @@ test('word analyzer matches Python \\w semantics (marks break tokens, bigrams jo
 });
 
 test('char_wb analyzer pads words, respects short-word rule, and keeps surrogate pairs intact', () => {
-  const grams = charWbAnalyzerNgrams('ab cd');
-  assert.ok(grams.includes(' ab'));
-  assert.ok(grams.includes('ab '));
+  // Exact sklearn char_wb output for 'a ab cd': the 1-char word emits only
+  // its single padded 3-gram; 'ab'/'cd' emit 3/4/5-grams with edge padding.
+  assert.deepEqual(charWbAnalyzerNgrams('a ab cd'), [' a ', ' ab', 'ab ', ' ab ', ' cd', 'cd ', ' cd ']);
   const emoji = charWbAnalyzerNgrams('a\u{1F600}b');
-  assert.ok(emoji.every((gram) => ![...gram].some((ch) => ch >= '\uD800' && ch <= '\uDFFF' && [...ch].length === 1 && ch.length === 2 && !/\p{Extended_Pictographic}/u.test(ch))), 'no lone surrogates');
+  assert.ok(
+    emoji.every((gram) => ![...gram].some((ch) => {
+      const cp = ch.codePointAt(0) ?? 0;
+      return cp >= 0xd800 && cp <= 0xdfff;
+    })),
+    'no lone surrogates',
+  );
   assert.ok(emoji.some((gram) => gram.includes('\u{1F600}')));
+});
+
+test('vocabulary lookup ignores Object.prototype members and connector punctuation beyond underscore', () => {
+  // 'constructor'/'toString' as n-grams must not resolve via Object.prototype.
+  const scores = scoreClassifierV12Snapshot({
+    channelName: 'constructor toString __proto__',
+    description: 'Live trading gold futures',
+    titles: ['constructor'],
+    descriptions: [],
+  });
+  assert.ok(Number.isFinite(scores.pT) && Number.isFinite(scores.pN) && Number.isFinite(scores.pA));
+  // U+203F (connector punctuation) is not Python \w: it breaks tokens.
+  const grams = wordAnalyzerNgrams('ab\u203Fcd ef');
+  assert.ok(grams.includes('ab') && grams.includes('cd'), `expected ab/cd tokens, got ${JSON.stringify(grams)}`);
 });
 
 test('kill-switch defaults off and requires exact true', () => {

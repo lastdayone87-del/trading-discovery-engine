@@ -2198,7 +2198,16 @@ export async function processNextSearchJob(
     }
     // Classification and process lanes are separate from ENRICH backfill, so
     // their own overrides must be accepted outside the ENRICH-only block.
-    if (claimableOverride?.includes(CLASSIFICATION_JOB_TYPE) && !(await semanticRoutesCooling()) && await semanticCapacity()) {
+    // GLM-direct handoffs (payload marker) need no semantic call: allow the
+    // classification type during semantic cooldown when one is pending, so
+    // a recorded GLM T verdict is never parked behind an unrelated cooldown.
+    // Handoff jobs carry the lane's highest priority, so they claim first;
+    // any other classification work claimed in this window still goes
+    // through the existing in-pipeline provider-deferral paths.
+    const glmDirectHandoffPending = claimableOverride?.includes(CLASSIFICATION_JOB_TYPE)
+      ? await (await getDb()).query(`SELECT 1 FROM jobs WHERE type=$1 AND status='PENDING' AND run_after<=now() AND payload->>'glmCascadeDirect'='true' LIMIT 1`, [CLASSIFICATION_JOB_TYPE]).then((res) => res.rowCount > 0).catch(() => false)
+      : false;
+    if (claimableOverride?.includes(CLASSIFICATION_JOB_TYPE) && ((!(await semanticRoutesCooling()) && await semanticCapacity()) || glmDirectHandoffPending)) {
       claimableTypes.push(CLASSIFICATION_JOB_TYPE);
     }
     // Dedicated process lane: separate worker capacity removes classification
@@ -6860,7 +6869,8 @@ async function startDiscoveryWorkerLanes(): Promise<void> {
     + 1 // deferred AI adjudication
     + Math.min(4, positiveWorkers(process.env.DEFERRED_ENRICHMENT_BACKFILL_WORKERS, 2))
     + 4 // corpus pipeline, official recheck, country-boundary recovery, false-negative recovery
-    + (String(process.env.QWEN_LANE_ENABLED || '').trim().toLowerCase() === 'true' ? 1 : 0); // Qwen lane (shared pool)
+    + (String(process.env.QWEN_LANE_ENABLED || '').trim().toLowerCase() === 'true' ? 1 : 0) // Qwen lane (shared pool)
+    + (String(process.env.GLM_CASCADE_ENABLED || '').trim().toLowerCase() === 'true' ? 1 : 0); // GLM cascade lane (shared pool)
   if (plan.total + auxiliaryWorkers > poolMax) {
     console.warn(JSON.stringify({
       event: 'discovery_lane_pool_underprovisioned',

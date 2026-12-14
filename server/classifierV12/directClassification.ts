@@ -107,10 +107,11 @@ export function buildClassifierV12DirectClassification(
     evidenceCount: evidence.length,
     deterministicRouting: {
       version: versionTag,
-      route: 'SEMANTIC_TRADING',
+      // Local scorer spends no cloud semantic call: never claim usage.
+      route: 'DETERMINISTIC_TRADING',
       fastTrack: true,
-      semanticUsed: true,
-      semanticAttempted: true,
+      semanticUsed: false,
+      semanticAttempted: false,
       humanReview: false,
       enrich: false,
       confidence,

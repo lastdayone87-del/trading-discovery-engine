@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { QwenEvidenceSnapshot } from '../qwenLane/policy';
 import { GLM_FEWSHOT_EXAMPLES } from './fewshot';
 
@@ -58,19 +59,53 @@ export function glmSweepIntervalMs(env: NodeJS.ProcessEnv = process.env): number
 }
 
 export function glmApiKey(env: NodeJS.ProcessEnv = process.env): string {
-  return String(env.GLM_API_KEY || env.ZAI_API_KEY || '').trim();
+  return String(env.GLM_API_KEY || '').trim();
+}
+
+/**
+ * Operational gate for NEW cascade work: flag on AND key configured. Without
+ * a key the seam must not park channels for a lane that cannot call GLM;
+ * already-queued jobs still drain fail-open through the sweeper.
+ */
+export function glmCascadeOperational(env: NodeJS.ProcessEnv = process.env): boolean {
+  return glmEnabled(env) && glmApiKey(env).length > 0;
+}
+
+/**
+ * Sanitize one untrusted metadata field for the pipe/newline batch format:
+ * delimiters and control characters can never corrupt record boundaries or
+ * smuggle a fake record into a shared batch. Clean validated data (no
+ * '|'/controls) is byte-identical to the lab-validated format.
+ */
+export function sanitizeGlmField(value: string): string {
+  return value
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\|/g, '/')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 /** Exact validated line format: index|name(80)|description(400)|titles(8x120). */
 export function formatGlmChannelLine(index: number, snapshot: QwenEvidenceSnapshot): string {
-  const name = String(snapshot.channelName || '').slice(0, 80);
-  const description = String(snapshot.description || '').replace(/\n/g, ' ').slice(0, 400);
+  const name = sanitizeGlmField(String(snapshot.channelName || '')).slice(0, 80);
+  const description = sanitizeGlmField(String(snapshot.description || '')).slice(0, 400);
   const titles = (snapshot.titles || [])
     .filter((title) => String(title || '').trim().length > 0)
     .slice(0, 8)
-    .map((title) => String(title).slice(0, 120))
+    .map((title) => sanitizeGlmField(String(title)).slice(0, 120))
     .join(' / ');
   return `${index}|${name}|${description}|${titles}`;
+}
+
+/**
+ * Checksum over the EXACT ordered, truncated fields sent to GLM (index-free
+ * per-channel lines). Reusing Qwen's sorted full-evidence checksum would
+ * both miss first-eight title reordering and invalidate on fields GLM
+ * never sees; this binds the verdict to precisely the scored evidence.
+ */
+export function glmEvidenceChecksum(snapshot: QwenEvidenceSnapshot): string {
+  const line = formatGlmChannelLine(0, snapshot);
+  return createHash('sha256').update(line.slice(line.indexOf('|'))).digest('hex');
 }
 
 export type GlmVerdict = 'T' | 'N' | 'U';
@@ -81,17 +116,24 @@ export function parseGlmBatchOutput(content: string): Map<number, GlmVerdict> {
     const start = content.indexOf('[');
     const end = content.lastIndexOf(']');
     if (start < 0 || end <= start) return out;
-    const parsed = JSON.parse(content.slice(start, end + 1)) as Array<Record<string, unknown>>;
+    const parsed = JSON.parse(content.slice(start, end + 1)) as unknown;
     if (!Array.isArray(parsed)) return out;
     for (const item of parsed) {
-      const index = Number(item?.i);
-      const rawLabel = String(item?.l || '').trim().toUpperCase()
+      // Strict contract: numeric i and string l only — no coercion of
+      // null/boolean/object fields into a confirming verdict.
+      if (!item || typeof item !== 'object') continue;
+      const record = item as Record<string, unknown>;
+      if (typeof record.i !== 'number' || typeof record.l !== 'string') continue;
+      const index = record.i;
+      const rawLabel = record.l.trim().toUpperCase()
         .replace('TRADING_CONFIRMED', 'T')
         .replace('NON_TRADING', 'N')
-        .replace('UNCERTAIN', 'U');
-      if (Number.isInteger(index) && index >= 0 && (rawLabel === 'T' || rawLabel === 'N' || rawLabel === 'U')) {
-        out.set(index, rawLabel);
-      }
+        .replace('UNCERTAIN', 'U') as GlmVerdict;
+      if (!Number.isInteger(index) || index < 0) continue;
+      if (rawLabel !== 'T' && rawLabel !== 'N' && rawLabel !== 'U') continue;
+      // Exact-once contract: a repeated index is ambiguous — neutralize to
+      // UNCERTAIN (fall-through) instead of letting the last label win.
+      out.set(index, out.has(index) ? 'U' : rawLabel);
     }
   } catch {
     return out;

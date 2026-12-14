@@ -1469,6 +1469,7 @@ async function fetchRssEntries(channelId: string): Promise<Array<{ videoId: stri
  * Best-effort: any failure returns [] so callers fall through unchanged.
  */
 export async function fetchRssVideoTitles(channelId: string, limit = 15): Promise<string[]> {
+  if (limit <= 0) return [];
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 8_000);

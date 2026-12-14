@@ -24,3 +24,8 @@ CREATE INDEX IF NOT EXISTS idx_glm_results_channel_time
   ON glm_classification_results(channel_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_glm_results_action_time
   ON glm_classification_results(route_action, created_at DESC);
+-- Idempotent persistence: a handoff-failure retry of the same job must not
+-- append a second row for the same evidence.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_glm_results_job_checksum
+  ON glm_classification_results(job_id, evidence_checksum)
+  WHERE job_id IS NOT NULL;

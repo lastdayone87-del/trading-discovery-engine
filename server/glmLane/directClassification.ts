@@ -12,7 +12,7 @@ function baseDecisionShell(
     confidence: number;
     evidence: EvidenceItem;
     semanticPolicy: 'SKIP' | 'BOUNDED_WAIT';
-    routingRoute: 'SEMANTIC_TRADING' | 'ENRICH';
+    routingRoute: 'DETERMINISTIC_TRADING' | 'ENRICH';
     reasonCodes: string[];
     versionTag: string;
     fact: string;
@@ -44,7 +44,8 @@ function baseDecisionShell(
     },
     mathematicalJustification: args.fact,
     evidenceCollection: {
-      sufficiency: 'SUFFICIENT',
+      // Parked channels have no decision evidence yet: never SUFFICIENT.
+      sufficiency: trading ? 'SUFFICIENT' : 'INSUFFICIENT',
       sparseMetadata: false,
       degraded: false,
       fieldsPresent: [trading ? 'glm_cascade_evidence' : 'glm_batch_pending'],
@@ -81,12 +82,13 @@ function baseDecisionShell(
       version: args.versionTag,
       route: args.routingRoute,
       fastTrack: trading,
-      semanticUsed: trading,
-      semanticAttempted: trading,
+      // Local/direct lanes spend no cloud semantic call: never claim usage.
+      semanticUsed: false,
+      semanticAttempted: false,
       humanReview: false,
       enrich: !trading,
       confidence: args.confidence,
-      evidenceSufficiency: 'SUFFICIENT',
+      evidenceSufficiency: trading ? 'SUFFICIENT' : 'INSUFFICIENT',
       recognitionState: trading ? 'DECISIVE_TRADING' : 'INSUFFICIENT',
       semanticPolicy: args.semanticPolicy,
       fallbackReason: trading ? null : args.reasonCodes[0],
@@ -153,7 +155,7 @@ export function buildGlmDirectClassification(
     confidence,
     evidence,
     semanticPolicy: 'SKIP',
-    routingRoute: 'SEMANTIC_TRADING',
+    routingRoute: 'DETERMINISTIC_TRADING',
     reasonCodes: ['GLM_T_VERDICT'],
     versionTag,
     fact: 'GLM cascade T-only verdict (few-shot/batch-50); no cloud semantic call spent.',
@@ -167,6 +169,7 @@ export function buildGlmDirectClassification(
  */
 export function buildGlmParkedClassification(
   input: RawChannelInput,
+  modelVersion: string = GLM_MODEL_VERSION_DEFAULT,
 ): { result: TradingClassificationResult; decision: VerificationDecision; input: RawChannelInput } {
   const versionTag = 'glm-cascade-pending-v1';
   const timestamp = new Date().toISOString();
@@ -188,7 +191,7 @@ export function buildGlmParkedClassification(
       matchedTerm: GLM_BATCH_PENDING_REASON,
       sourceRef: 'glm_lane:batch_pending',
       semantic: {
-        modelVersion: GLM_MODEL_VERSION_DEFAULT,
+        modelVersion,
         promptVersion: GLM_PROMPT_VERSION,
         featureVersion: versionTag,
         calibrationVersion: versionTag,

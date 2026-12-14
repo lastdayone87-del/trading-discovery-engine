@@ -117,9 +117,10 @@ export function buildClassifierV12Text(snapshot: QwenEvidenceSnapshot): string {
   return `${name} ${name} ${snapshot.description || ''} ${parts.join(' ')}`;
 }
 
-// Python re \w (sklearn's (?u)\b\w\w+\b) excludes combining marks (M*):
-// tokens break at vowel signs/diacritics. \p{L}\p{N}\p{Pc} replicates that.
-const WORD_TOKEN_PATTERN = /[\p{L}\p{N}\p{Pc}]{2,}/gu;
+// Python re \w (sklearn's (?u)\b\w\w+\b) = alphanumeric + underscore only:
+// combining marks (M*) break tokens, and connector punctuation other than
+// '_' is excluded. [\p{L}\p{N}_] replicates that exactly.
+const WORD_TOKEN_PATTERN = /[\p{L}\p{N}_]{2,}/gu;
 
 export function wordAnalyzerNgrams(text: string): string[] {
   const lowered = text.toLowerCase();
@@ -159,8 +160,10 @@ function tfidfBlockVector(
 ): Array<[number, number]> {
   const counts = new Map<number, number>();
   for (const ngram of ngrams) {
+    // Own-property check: 'constructor'/'toString' must not resolve through
+    // Object.prototype into a bogus index (NaN scores).
+    if (!Object.prototype.hasOwnProperty.call(vocab, ngram)) continue;
     const index = vocab[ngram];
-    if (index === undefined) continue;
     counts.set(index, (counts.get(index) || 0) + 1);
   }
   const entries: Array<[number, number]> = [];

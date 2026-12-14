@@ -47,8 +47,8 @@ import { buildQwenDirectClassification } from './qwenLane/directClassification';
 import { CLASSIFIER_V12_TAU_T, classifierV12Enabled, scoreClassifierV12Snapshot } from './classifierV12/scorer';
 import { buildClassifierV12DirectClassification } from './classifierV12/directClassification';
 import { buildGlmDirectClassification, buildGlmParkedClassification } from './glmLane/directClassification';
-import { enqueueGlmClassification, findGlmDecisionForSnapshot, glmPendingJobExists } from './glmLane/worker';
-import { glmEnabled } from './glmLane/policy';
+import { enqueueGlmClassification, findGlmDecisionForSnapshot, glmModelVersion, glmPendingJobExists } from './glmLane/worker';
+import { glmCascadeOperational, glmEnabled } from './glmLane/policy';
 import { buildDirectLookupCandidates, directDecisionFromRow, getLatestQwenResultRow } from './qwenLane/worker';
 import { loadQwenValidationMatrix, qwenEvidenceChecksum, snapshotFromRawInput, QWEN_PROMPT_VERSION } from './qwenLane/policy';
 import { getAdmissionMode } from './channelAdmission/store';
@@ -1480,11 +1480,15 @@ async function processChannelThroughPipelineInContext(
       return directDecisionFromRow(latestRow, buildDirectLookupCandidates(liveSnapshot));
     })().catch(error => { console.warn(`[QwenLane] direct decision lookup failed for ${candidate.channelId}:`, error instanceof Error ? error.message : String(error)); return null; })
     : null;
-  // Tier 2 (v12 local classifier, flag-gated): score the ORIGINAL
-  // pre-enrichment evidence; pT >= 0.70 is TRADING_CONFIRMED only. Auto-N
-  // stays disabled. Any scorer failure falls through to the next stage.
+  // Tier 2 (v12 local classifier, flag-gated): score the candidate evidence
+  // as hydrated for this admission pass, BEFORE any cascade RSS enrichment
+  // (RSS titles are merged only in the Tier-4 engine branch below, so they
+  // can never change a v12 result). pT >= 0.70 is TRADING_CONFIRMED only.
+  // Auto-N stays disabled. Any scorer failure falls through to next stage.
   const cascadeV12Enabled = classifierV12Enabled();
-  const cascadeGlmEnabled = glmEnabled();
+  // New GLM work only when flag AND key are configured; queued jobs still
+  // drain fail-open via the sweeper when the flag/key is removed.
+  const cascadeGlmEnabled = glmCascadeOperational();
   let classifierV12Direct: ReturnType<typeof buildClassifierV12DirectClassification> | null = null;
   if (!admissionShortcut && !qwenDirect && cascadeV12Enabled) {
     try {
@@ -1503,7 +1507,9 @@ async function processChannelThroughPipelineInContext(
   // pending job) and park — the GLM lane owns the wakeup handoff.
   let glmDirect: ReturnType<typeof buildGlmDirectClassification> | null = null;
   let glmParkedForBatch = false;
-  if (!admissionShortcut && !qwenDirect && !classifierV12Direct && cascadeGlmEnabled) {
+  // Manual rescans are synchronous operator actions: never park them behind
+  // an async batch; they run the engine inline exactly as before.
+  if (!admissionShortcut && !qwenDirect && !classifierV12Direct && cascadeGlmEnabled && !isManualScan) {
     try {
       const liveSnapshot = snapshotFromRawInput(classifierInput);
       const glmRow = await findGlmDecisionForSnapshot(candidate.channelId, liveSnapshot);
@@ -1514,7 +1520,13 @@ async function processChannelThroughPipelineInContext(
         });
         console.log(`[GlmLane] GLM T verdict applied for '${candidate.channelName}'`);
       } else if (!glmRow) {
-        const enqueued = await enqueueGlmClassification(candidate.channelId, 'cascade_abstained').catch((error) => {
+        const enqueued = await enqueueGlmClassification(candidate.channelId, 'cascade_abstained', {
+          targetCountry,
+          source,
+          enrichmentStage: candidate.enrichmentStage || 0,
+          quotaOrigin: currentOfficialYouTubeQuotaOrigin(),
+          snapshot: liveSnapshot,
+        }).catch((error) => {
           console.warn(`[GlmLane] enqueue failed for ${candidate.channelId}; falling through to engine:`, error instanceof Error ? error.message : String(error));
           return null;
         });
@@ -1545,13 +1557,12 @@ async function processChannelThroughPipelineInContext(
     const freshTitles = rssTitles.filter((title) => !known.has(title.toLowerCase()));
     if (!freshTitles.length) return classifyTradingRelevanceDetailed(classifierInput);
     console.log(`[CascadeRSS] enriched sparse channel '${candidate.channelName}' with ${freshTitles.length} RSS titles before Gemini/Groq`);
+    // Titles only: never fabricate native YouTube video IDs for feed entries
+    // (rolling feeds would collide identities). The engine's field-aware
+    // normalization derives video entries from video_titles itself.
     const enrichedInput: RawChannelInput = {
       ...classifierInput,
       video_titles: [...titles, ...freshTitles],
-      videos: [
-        ...(classifierInput.videos || []),
-        ...freshTitles.map((title, index) => ({ id: `rss-${candidate.channelId}-${index}`, title })),
-      ],
     };
     return classifyTradingRelevanceDetailed(enrichedInput);
   };
@@ -1564,7 +1575,7 @@ async function processChannelThroughPipelineInContext(
         : glmDirect
           ? glmDirect
           : glmParkedForBatch
-            ? buildGlmParkedClassification(classifierInput)
+            ? buildGlmParkedClassification(classifierInput, glmModelVersion())
             : await classifyWithCascadeRss();
   const classificationRouting = productionClassification.decision.deterministicRouting;
   const routingActive = resolveClassificationRoutingMode() === 'ACTIVE';
