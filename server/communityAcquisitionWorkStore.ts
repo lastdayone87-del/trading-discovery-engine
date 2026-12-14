@@ -27,6 +27,9 @@ import {
   hasProcessedAcquisitionEvidence,
   isCommunityLedgerWorkObservation,
   isInfrastructureFailureClass,
+  isSaturationFailureClass,
+  isBotWallFailureClass,
+  MAX_GENUINE_INSPECTION_ATTEMPTS,
   latestInspectionObservations,
   normalizeCommunityWorkUrl,
   observationOwnsRetry,
@@ -205,8 +208,8 @@ export async function materializeCommunityWorkForChannel(
   }
   const requiredRows = projection.rows.map(row => {
     const classified = initialLedgerState(row);
-    const attempts = Math.min(5, Math.max(row.neverExecuted ? 0 : 1, billableInspectionAttempts(observationsByKey.get(row.workKey) || [])));
-    const state = (classified.state === 'PENDING' || classified.state === 'PARKED_INFRA') && attempts >= 5 ? 'EXHAUSTED' : classified.state;
+    const attempts = Math.min(MAX_GENUINE_INSPECTION_ATTEMPTS, Math.max(row.neverExecuted ? 0 : 1, billableInspectionAttempts(observationsByKey.get(row.workKey) || [])));
+    const state = (classified.state === 'PENDING' || classified.state === 'PARKED_INFRA') && attempts >= MAX_GENUINE_INSPECTION_ATTEMPTS && !isSaturationFailureClass(row.lastFailureClass) ? 'EXHAUSTED' : classified.state;
     return {
       work_key: row.workKey,
       channel_id: row.channelId,
@@ -219,7 +222,7 @@ export async function materializeCommunityWorkForChannel(
       priority: 100,
       never_executed: row.neverExecuted,
       attempts,
-      max_attempts: 5,
+      max_attempts: MAX_GENUINE_INSPECTION_ATTEMPTS,
       retryable: state === 'PENDING' || state === 'PARKED_INFRA',
       browser_executed: !row.neverBrowserExecuted,
       first_observed_at: row.firstObservedAt,
@@ -276,10 +279,10 @@ export async function materializeCommunityWorkForChannel(
     const browserExecuted = hasBrowserExecution(latest);
     const infra = isInfrastructureFailureClass(latest.failureClass);
     const historicalAttempts = billableInspectionAttempts(group.observations);
-    const attempts = Math.min(5, Math.max(directProcessed ? 1 : 0, historicalAttempts));
+    const attempts = Math.min(MAX_GENUINE_INSPECTION_ATTEMPTS, Math.max(directProcessed ? 1 : 0, historicalAttempts));
     const state: CommunityWorkState = terminal.terminal
       ? 'RESOLVED'
-      : attempts >= 5
+      : attempts >= MAX_GENUINE_INSPECTION_ATTEMPTS && !isSaturationFailureClass(latest.failureClass)
         ? 'EXHAUSTED'
         : infra
           ? 'PARKED_INFRA'
@@ -297,7 +300,7 @@ export async function materializeCommunityWorkForChannel(
       priority: 10,
       never_executed: !group.observations.some(hasDirectProcessedAcquisitionEvidence),
       attempts,
-      max_attempts: 5,
+      max_attempts: MAX_GENUINE_INSPECTION_ATTEMPTS,
       retryable: state === 'PENDING' || state === 'PARKED_INFRA',
       browser_executed: group.observations.some(hasBrowserExecution),
       first_observed_at: group.observations.reduce((min, obs) => obs.observedAt < min ? obs.observedAt : min, group.observations[0].observedAt),
@@ -631,8 +634,11 @@ export async function completeCommunityWorkSlice(
     const infra = isInfrastructureFailureClass(latest.failureClass);
     const terminal = terminalFor(latest);
     // Borrowed/static evidence can resolve the URL but only direct processed
-    // work or a genuine site failure consumes a billable attempt.
-    const attemptDelta = (directProcessed || (latest.outcome === 'ACQUISITION_FAILED' && !infra)) ? 1 : 0;
+    // work or a genuine site failure consumes a billable attempt. Phase 1:
+    // saturation deferrals are attempt-free even with direct processed
+    // static evidence (the rendered inspection never executed).
+    const saturation = isSaturationFailureClass(latest.failureClass);
+    const attemptDelta = saturation ? 0 : (directProcessed || (latest.outcome === 'ACQUISITION_FAILED' && !infra)) ? 1 : 0;
     const attempts = row.attempts + attemptDelta;
 
     let state: CommunityWorkState;
@@ -641,7 +647,10 @@ export async function completeCommunityWorkSlice(
     if (terminal.terminal) {
       state = 'RESOLVED';
       reason = terminal.reason;
-    } else if (attempts >= row.maxAttempts) {
+    } else if (isBotWallFailureClass(latest.failureClass) && latest.outcome === 'ACQUISITION_FAILED') {
+      state = 'EXHAUSTED';
+      reason = 'BOT_WALL_TERMINAL';
+    } else if (attempts >= row.maxAttempts && !saturation) {
       state = 'EXHAUSTED';
       reason = 'MAX_ATTEMPTS';
     } else if (infra) {

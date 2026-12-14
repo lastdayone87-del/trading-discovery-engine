@@ -127,6 +127,47 @@ const INFRA_FAILURE_CLASSES: ReadonlySet<string> = new Set([
   'RATE_LIMITED',
 ]);
 
+/**
+ * Phase 1 (2026-12-14): capacity/saturation deferrals are NOT inspection
+ * attempts. A URL whose latest failure is saturation parks claimable
+ * (PARKED_INFRA, re-entering after capacity backoff) no matter how often
+ * the gate deferred it, and saturation observations never bill against
+ * the attempt budget — including mixed static-processed +
+ * rendered-deferred inspections, which previously exhausted 4,802
+ * production URLs without ever reaching a browser.
+ */
+const SATURATION_FAILURE_CLASSES: ReadonlySet<string> = new Set([
+  'RENDERED_FALLBACK_SATURATED',
+  'BROWSER_GATE_SATURATION',
+  'CAPACITY',
+  'CAPACITY_ADMISSION_UNAVAILABLE',
+  'COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE',
+  'QUOTA_ALLOCATION_EXHAUSTED',
+  'RATE_LIMIT',
+  'RATE_LIMITED',
+]);
+
+export function isSaturationFailureClass(value: unknown): boolean {
+  return SATURATION_FAILURE_CLASSES.has(String(value || '').trim().toUpperCase());
+}
+
+/** Conclusive external bot-walls (mirrors acquisitionLaneTaxonomy): terminal,
+ * distinct from attempt exhaustion, never retry-owned. A bare HTTP
+ * 403/404 is deliberately absent (uncertain blocks stay retryable). */
+const BOT_WALL_FAILURE_CLASSES: ReadonlySet<string> = new Set([
+  'LOGIN_WALL',
+  'PAYWALL_WALL',
+  'PERMANENT_ACCESS_BLOCK',
+]);
+
+export function isBotWallFailureClass(value: unknown): boolean {
+  return BOT_WALL_FAILURE_CLASSES.has(String(value || '').trim().toUpperCase());
+}
+
+/** Genuine inspection attempts per URL (Phase 1): saturation deferrals do
+ * not consume attempts; only executed inspections count. */
+export const MAX_GENUINE_INSPECTION_ATTEMPTS = 3;
+
 export interface CommunityWorkObservation {
   channelId: string;
   requestedUrl: string;
@@ -337,6 +378,10 @@ export function isInfrastructureFailure(observation: CommunityWorkObservation): 
  */
 export function countsTowardAttemptBudget(observation: CommunityWorkObservation): boolean {
   if (sharedEvidenceSource(observation)) return false;
+  // Phase 1: saturation deferrals are attempt-free even when the static
+  // rung processed pages before the rendered gate deferred (the rendered
+  // inspection the attempt was for never executed).
+  if (isSaturationFailureClass(observation.failureClass)) return false;
   if (hasDirectProcessedAcquisitionEvidence(observation)) return true;
   if (isInfrastructureFailure(observation)) return false;
   return observation.outcome === 'ACQUISITION_FAILED';
@@ -572,6 +617,18 @@ export function resolveCommunityWorkState(
   if (latest.outcome === 'FOUND' && !observationOwnsRetry(latest)) {
     return { state: 'RESOLVED', terminalReason: 'FOUND' };
   }
+  // Phase 1: saturation latest -> parked claimable deferral (existing
+  // PARKED_INFRA semantics: re-enters after capacity backoff), never
+  // exhaustion, regardless of billed attempts. Conclusive bot-walls ->
+  // terminal with a distinct reason (not MAX_ATTEMPTS, not retry-owned).
+  if (latest.outcome === 'ACQUISITION_FAILED') {
+    if (isSaturationFailureClass(failureClass)) {
+      return { state: 'PARKED_INFRA', terminalReason: failureClass };
+    }
+    if (isBotWallFailureClass(failureClass)) {
+      return { state: 'EXHAUSTED', terminalReason: 'BOT_WALL_TERMINAL' };
+    }
+  }
   if (latest.outcome === 'INSPECTED_NO_MATCH') {
     if (hasProcessedAcquisitionEvidence(latest)) {
       return { state: 'RESOLVED', terminalReason: 'INSPECTED_NO_MATCH' };
@@ -601,7 +658,7 @@ export function projectCommunityAcquisitionWork(
   observations: readonly CommunityWorkObservation[],
   options: ProjectCommunityWorkOptions = {},
 ): { rows: CommunityWorkProjectionRow[]; stats: CommunityWorkProjectionStats } {
-  const maxAttempts = Math.max(1, options.maxAttempts ?? 5);
+  const maxAttempts = Math.max(1, options.maxAttempts ?? MAX_GENUINE_INSPECTION_ATTEMPTS);
   // Callers may pass legacy aliases (LINKED_WEBSITES, SOCIAL_BIO, ...). Collapse
   // both the filter set and the observation surface so membership cannot fail
   // solely because one side still uses the old name.

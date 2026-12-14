@@ -77,6 +77,13 @@ export function resolveRenderEscalation(input: {
   creatorLikelyTrading: boolean;
   surface: 'CREATOR_WEBSITES' | 'SOCIAL_PROFILES' | 'OTHER';
   hasCreatorOwnedEvidence: boolean;
+  /** Phase 1 admission routing inputs (optional; legacy behavior when absent). */
+  url?: string;
+  contextMatches?: boolean;
+  creatorCanonical?: boolean;
+  communityHint?: boolean;
+  wrapperPresent?: boolean;
+  priority?: number;
 }): { escalate: boolean; justification: string } {
   // Exact legacy semantics (differentially tested): ownership only decides
   // on FOUND; every other outcome delegates to the established predicate,
@@ -91,6 +98,12 @@ export function resolveRenderEscalation(input: {
     staticOutcome: input.staticOutcome,
     creatorLikelyTrading: input.creatorLikelyTrading,
     surface: input.surface,
+    url: input.url,
+    contextMatches: input.contextMatches,
+    creatorCanonical: input.creatorCanonical,
+    communityHint: input.communityHint,
+    wrapperPresent: input.wrapperPresent,
+    priority: input.priority,
   });
   return {
     escalate,
