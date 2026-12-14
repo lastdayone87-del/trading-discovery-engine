@@ -28,6 +28,7 @@ import {
   isCommunityLedgerWorkObservation,
   isInfrastructureFailureClass,
   isSaturationFailureClass,
+  SATURATION_FAILURE_CLASSES,
   isBotWallFailureClass,
   MAX_GENUINE_INSPECTION_ATTEMPTS,
   latestInspectionObservations,
@@ -462,16 +463,39 @@ export async function claimCommunityWorkSlice(
 ): Promise<CommunityWorkRow[]> {
   const databaseClient = await database(db);
   // Reconcile pre-upgrade PENDING rows already at the genuine cap (persisted
-  // max_attempts may still be the legacy 5): exhaust them explicitly instead
-  // of leaving them permanently unclaimable behind the claim guard below.
-  await databaseClient.query(
-    `UPDATE community_acquisition_url_state
-        SET state='EXHAUSTED', terminal_reason='MAX_ATTEMPTS', retryable=false, updated_at=now()
-      WHERE channel_id=$1
-        AND state='PENDING'
-        AND attempts >= LEAST(max_attempts, ${MAX_GENUINE_INSPECTION_ATTEMPTS})`,
-    [channelId],
-  ).catch(() => { /* reconciliation is best-effort; claim guard still applies */ });
+  // max_attempts may still be the legacy 5). Saturation-class rows are
+  // repaired FIRST (parked claimable with attempts restored under the cap)
+  // so legacy miscounted deferrals never become terminal exhaustions;
+  // genuinely capped rows are then exhausted explicitly.
+  try {
+    await databaseClient.query(
+      `UPDATE community_acquisition_url_state
+          SET state='PARKED_INFRA',
+              attempts=LEAST(attempts, ${MAX_GENUINE_INSPECTION_ATTEMPTS - 1}),
+              terminal_reason=last_failure_class,
+              retryable=true,
+              next_eligible_at=now(),
+              updated_at=now()
+        WHERE channel_id=$1
+          AND state='PENDING'
+          AND attempts >= LEAST(max_attempts, ${MAX_GENUINE_INSPECTION_ATTEMPTS})
+          AND last_failure_class IN (${[...SATURATION_FAILURE_CLASSES].map((_, i) => `$${i + 2}`).join(',')})`,
+      [channelId, ...SATURATION_FAILURE_CLASSES],
+    );
+    await databaseClient.query(
+      `UPDATE community_acquisition_url_state
+          SET state='EXHAUSTED', terminal_reason='MAX_ATTEMPTS', retryable=false, updated_at=now()
+        WHERE channel_id=$1
+          AND state='PENDING'
+          AND attempts >= LEAST(max_attempts, ${MAX_GENUINE_INSPECTION_ATTEMPTS})
+          AND (last_failure_class IS NULL OR last_failure_class NOT IN (${[...SATURATION_FAILURE_CLASSES].map((_, i) => `$${i + 2}`).join(',')}))`,
+      [channelId, ...SATURATION_FAILURE_CLASSES],
+    );
+  } catch (error) {
+    // Never silent: the claim guard below still prevents over-claiming, and
+    // the next claim retries reconciliation.
+    console.warn('[CommunityWork] over-cap reconciliation failed; claim guard still applies:', error);
+  }
   const result = await databaseClient.query(
     `WITH due AS (
        SELECT work_key

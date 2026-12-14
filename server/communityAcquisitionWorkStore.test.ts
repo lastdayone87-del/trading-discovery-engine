@@ -289,9 +289,12 @@ test('a slice never claims two surfaces for the same normalized URL', async () =
     terminal_evidence: {},
   };
   const updates: Array<{ sql: string; params?: unknown[] }> = [];
+  const queryOrder: string[] = [];
   const db = {
     async query(sql: string, params?: unknown[]) {
+      if (sql.includes("terminal_reason='MAX_ATTEMPTS'")) queryOrder.push('reconcile');
       if (sql.includes('WITH due AS')) {
+        queryOrder.push('claim');
         return {
           rows: [
             { ...base, work_key: 'a', url: 'https://same.example/community', surface: 'CREATOR_WEBSITES', state: 'RUNNING', lease_token: LEASE_A },
@@ -309,10 +312,11 @@ test('a slice never claims two surfaces for the same normalized URL', async () =
   };
   const slice = await claimCommunityWorkSlice('UC-ledger', db, 8);
   assert.deepEqual(slice.map((row) => row.workKey), ['a', 'c']);
-  const releases = updates.filter(update => (update.params?.length || 0) >= 3);
+  const releases = updates.filter(update => update.params?.[0] === 'b' && String(update.sql).includes('lease_token'));
   assert.equal(releases.length, 1, 'the duplicate surface claim is released, not processed');
   assert.deepEqual(releases[0].params?.slice(0, 3), ['b', releases[0].params?.[1], LEASE_B]);
   assert.ok(updates.some(update => String(update.sql).includes("terminal_reason='MAX_ATTEMPTS'")), 'claim reconciles over-cap pending rows first');
+  assert.ok(queryOrder.indexOf('reconcile') >= 0 && queryOrder.indexOf('reconcile') < queryOrder.indexOf('claim'), `reconciliation must run before claim dispatch, order=${queryOrder.join(',')}`);
 });
 
 test('completeCommunityWorkSlice reports an exhausted row as exhausted and clears retryable', async () => {
