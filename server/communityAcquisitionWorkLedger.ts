@@ -136,7 +136,7 @@ const INFRA_FAILURE_CLASSES: ReadonlySet<string> = new Set([
  * rendered-deferred inspections, which previously exhausted 4,802
  * production URLs without ever reaching a browser.
  */
-const SATURATION_FAILURE_CLASSES: ReadonlySet<string> = new Set([
+export const SATURATION_FAILURE_CLASSES: ReadonlySet<string> = new Set([
   'RENDERED_FALLBACK_SATURATED',
   'BROWSER_GATE_SATURATION',
   'CAPACITY',
@@ -436,7 +436,12 @@ export function inSaturationDeferredGroup(
   const provenance = asRecord(observation.provenance) || {};
   const telemetry = asRecord(provenance.crawlerTelemetry) || {};
   const startedAt = Date.parse(String(telemetry.crawlStartedAt || ''));
-  if (Number.isFinite(startedAt) && keys.anchors.has(startedAt)) return true;
+  if (Number.isFinite(startedAt)) {
+    // Modern rows carry exact claim anchors: equality only, never the
+    // legacy window (a genuine retry minutes later must still bill).
+    return keys.anchors.has(startedAt);
+  }
+  // Legacy rows without crawl anchors: fall back to the inspection window.
   const at = Date.parse(observation.observedAt);
   if (Number.isFinite(at)) {
     for (const anchor of keys.anchors) {

@@ -461,6 +461,17 @@ export async function claimCommunityWorkSlice(
   limit = DEFAULT_SLICE_SIZE,
 ): Promise<CommunityWorkRow[]> {
   const databaseClient = await database(db);
+  // Reconcile pre-upgrade PENDING rows already at the genuine cap (persisted
+  // max_attempts may still be the legacy 5): exhaust them explicitly instead
+  // of leaving them permanently unclaimable behind the claim guard below.
+  await databaseClient.query(
+    `UPDATE community_acquisition_url_state
+        SET state='EXHAUSTED', terminal_reason='MAX_ATTEMPTS', retryable=false, updated_at=now()
+      WHERE channel_id=$1
+        AND state='PENDING'
+        AND attempts >= LEAST(max_attempts, ${MAX_GENUINE_INSPECTION_ATTEMPTS})`,
+    [channelId],
+  ).catch(() => { /* reconciliation is best-effort; claim guard still applies */ });
   const result = await databaseClient.query(
     `WITH due AS (
        SELECT work_key

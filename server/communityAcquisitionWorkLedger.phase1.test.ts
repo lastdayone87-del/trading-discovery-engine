@@ -146,6 +146,27 @@ describe('Phase 1 attempt budget: saturation is attempt-free', () => {
     assert.equal(rows[0].state, 'PARKED_INFRA');
   });
 
+  it('unleashed genuine retry with its own crawl anchor inside the window still bills', () => {
+    const saturated = obs({
+      failureClass: 'RENDERED_FALLBACK_SATURATED',
+      observedAt: '2026-12-14T00:00:00.000Z',
+      provenance: {
+        surface: 'CREATOR_WEBSITES', required: true,
+        crawlerTelemetry: { mode: 'RENDERED', pagesInspected: 0, requestsStarted: 0, requestsFinished: 0, clicksSucceeded: 0, crawlStartedAt: '2026-12-14T00:00:00.000Z' },
+      },
+    });
+    const genuine = obs({
+      outcome: 'INSPECTED_NO_MATCH',
+      failureClass: null,
+      observedAt: '2026-12-14T00:01:00.000Z',
+      provenance: {
+        surface: 'CREATOR_WEBSITES', required: true,
+        crawlerTelemetry: { mode: 'STATIC', pagesInspected: 2, requestsStarted: 2, requestsFinished: 2, clicksSucceeded: 0, crawlStartedAt: '2026-12-14T00:01:00.000Z' },
+      },
+    });
+    assert.equal(billableInspectionAttempts([saturated, genuine]), 1);
+  });
+
   it('upstream RATE_LIMIT after executed work is genuine work, not a deferral', () => {
     const rateLimited = obs({
       failureClass: 'RATE_LIMITED',
