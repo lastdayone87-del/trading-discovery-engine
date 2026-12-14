@@ -122,7 +122,27 @@ export async function findGlmDecisionForSnapshot(
   liveSnapshot: QwenEvidenceSnapshot,
 ): Promise<LatestGlmResultRow | null> {
   const row = await getLatestGlmResultRow(channelId).catch(() => null);
-  return matchGlmResultRow(row, buildDirectLookupCandidates(liveSnapshot));
+  const candidates = buildDirectLookupCandidates(liveSnapshot);
+  // GLM rows store language-stripped checksums: snapshot languages differ by
+  // source (DB evidence vs handoff candidate) and must not invalidate a
+  // verdict recorded against identical content.
+  const stripped: QwenEvidenceSnapshot = { ...liveSnapshot, languages: [] };
+  const l0: QwenEvidenceSnapshot = { ...stripped, titles: [], descriptions: [], playlists: [] };
+  const l1: QwenEvidenceSnapshot = { ...stripped, titles: (stripped.titles || []).slice(0, 6), descriptions: [], playlists: [] };
+  const l2: QwenEvidenceSnapshot = {
+    ...stripped,
+    titles: (stripped.titles || []).slice(0, 6),
+    descriptions: (stripped.descriptions || []).slice(0, 3),
+    playlists: (stripped.playlists || []).slice(0, 4),
+  };
+  for (const snapshot of [l0, l1, l2, stripped]) {
+    candidates.push({
+      evidenceChecksum: qwenEvidenceChecksum(snapshot),
+      promptVersion: GLM_PROMPT_VERSION,
+      matrix: {},
+    });
+  }
+  return matchGlmResultRow(row, candidates);
 }
 
 export async function glmPendingJobExists(channelId: string): Promise<boolean> {
@@ -315,7 +335,15 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
   let completionTokens: number | undefined;
   let callError: string | null = null;
   if (!missingKey && present.length) {
-    const result = await callGlm(present.map((entry) => entry.snapshot as QwenEvidenceSnapshot), { env });
+    const result = await callGlm(present.map((entry) => entry.snapshot as QwenEvidenceSnapshot), { env })
+      .catch((error) => ({
+        ok: false,
+        verdicts: new Map<number, GlmVerdict>(),
+        attempts: 0,
+        failures: [],
+        latencyMs: 0,
+        error: error instanceof Error ? error.message.slice(0, 200) : String(error).slice(0, 200),
+      }));
     callLatencyMs = result.latencyMs;
     failedAttempts = result.failures.length;
     promptTokens = result.promptTokens;
@@ -343,14 +371,12 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
     }
     const snapshot = snapshots[i];
     const route = routeGlmVerdict(verdicts.get(i));
-    const failureReason = snapshot
-      ? callError || (callLatencyMs || missingKey ? null : null)
-      : 'NO_EVIDENCE';
+    const failureReason = snapshot ? callError : 'NO_EVIDENCE';
     try {
       await record({
         channelId,
         jobId: job.id,
-        evidenceChecksum: snapshot ? qwenEvidenceChecksum(snapshot) : 'none',
+        evidenceChecksum: snapshot ? qwenEvidenceChecksum({ ...snapshot, languages: [] }) : 'none',
         modelVersion: glmModelVersion(env),
         promptVersion: GLM_PROMPT_VERSION,
         status: route.status,
