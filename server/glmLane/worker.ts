@@ -22,7 +22,7 @@ import {
   loadQwenEvidence,
   type DirectLookupCandidate,
 } from '../qwenLane/worker';
-import { callGlmBatch } from './client';
+import { callGlmBatch, type GlmBatchCallResult } from './client';
 import {
   GLM_BATCH_PENDING_REASON,
   GLM_CLASSIFY_JOB_TYPE,
@@ -336,7 +336,7 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
   let callError: string | null = null;
   if (!missingKey && present.length) {
     const result = await callGlm(present.map((entry) => entry.snapshot as QwenEvidenceSnapshot), { env })
-      .catch((error) => ({
+      .catch((error): GlmBatchCallResult => ({
         ok: false,
         verdicts: new Map<number, GlmVerdict>(),
         attempts: 0,
