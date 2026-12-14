@@ -58,6 +58,57 @@ describe('Phase 1 attempt budget: saturation is attempt-free', () => {
     }
   });
 
+  it('mixed claim: processed static sibling of a saturation-deferred rendered row bills nothing', () => {
+    const lease = 'lease-mixed-1';
+    const processedStatic = obs({
+      outcome: 'INSPECTED_NO_MATCH',
+      failureClass: null,
+      workLeaseToken: lease,
+      provenance: {
+        surface: 'CREATOR_WEBSITES',
+        required: true,
+        crawlerTelemetry: { mode: 'STATIC', pagesInspected: 3, requestsStarted: 3, requestsFinished: 3, clicksSucceeded: 0, crawlStartedAt: '2026-12-14T00:00:00.000Z' },
+      },
+    });
+    const deferredRendered = obs({
+      failureClass: 'RENDERED_FALLBACK_SATURATED',
+      workLeaseToken: lease,
+      observedAt: '2026-12-14T00:00:20.000Z',
+      provenance: {
+        surface: 'CREATOR_WEBSITES',
+        required: true,
+        crawlerTelemetry: { mode: 'RENDERED', pagesInspected: 0, requestsStarted: 0, requestsFinished: 0, clicksSucceeded: 0, crawlStartedAt: '2026-12-14T00:00:00.000Z' },
+      },
+    });
+    assert.equal(billableInspectionAttempts([processedStatic, deferredRendered]), 0);
+    // A later genuine processed inspection (new lease) still counts.
+    const genuine = obs({
+      outcome: 'INSPECTED_NO_MATCH',
+      failureClass: null,
+      workLeaseToken: 'lease-later',
+      observedAt: '2026-12-14T01:00:00.000Z',
+      provenance: {
+        surface: 'CREATOR_WEBSITES',
+        required: true,
+        crawlerTelemetry: { mode: 'STATIC', pagesInspected: 3, requestsStarted: 3, requestsFinished: 3, clicksSucceeded: 0, crawlStartedAt: '2026-12-14T01:00:00.000Z' },
+      },
+    });
+    assert.equal(billableInspectionAttempts([processedStatic, deferredRendered, genuine]), 1);
+  });
+
+  it('upstream RATE_LIMIT after executed work is genuine work, not a deferral', () => {
+    const rateLimited = obs({
+      failureClass: 'RATE_LIMITED',
+      provenance: {
+        surface: 'CREATOR_WEBSITES',
+        required: true,
+        crawlerTelemetry: { mode: 'RENDERED', pagesInspected: 2, requestsStarted: 2, requestsFinished: 2, clicksSucceeded: 0 },
+      },
+    });
+    assert.equal(countsTowardAttemptBudget(rateLimited), true);
+    assert.equal(billableInspectionAttempts([rateLimited]), 1);
+  });
+
   it('bare HTTP errors are not bot-walls (stay retryable to the cap)', () => {
     const latest = obs({ failureClass: 'HTTP_403' });
     assert.equal(resolveCommunityWorkState(latest, 1, 3).state, 'PENDING');

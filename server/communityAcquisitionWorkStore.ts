@@ -160,6 +160,10 @@ function initialLedgerState(row: CommunityWorkProjectionRow): { state: Community
     return { state: 'PENDING', reason: null };
   }
   if (row.state === 'RESOLVED') return { state: 'RESOLVED', reason: row.terminalReason || 'RESOLVED' };
+  if (isBotWallFailureClass(row.lastFailureClass)
+    && (row.lastOutcome === 'ACQUISITION_FAILED' || row.lastOutcome === 'PARTIALLY_INSPECTED')) {
+    return { state: 'EXHAUSTED', reason: 'BOT_WALL_TERMINAL' };
+  }
   // A FOUND row with an outstanding retryable gap is still work for this URL;
   // ordinary FOUND rows are resolved. Multi-invite recall for other URLs is
   // represented by separate work keys.
@@ -208,7 +212,7 @@ export async function materializeCommunityWorkForChannel(
   }
   const requiredRows = projection.rows.map(row => {
     const classified = initialLedgerState(row);
-    const attempts = Math.min(MAX_GENUINE_INSPECTION_ATTEMPTS, Math.max(row.neverExecuted ? 0 : 1, billableInspectionAttempts(observationsByKey.get(row.workKey) || [])));
+    const attempts = Math.min(MAX_GENUINE_INSPECTION_ATTEMPTS, billableInspectionAttempts(observationsByKey.get(row.workKey) || []));
     const state = (classified.state === 'PENDING' || classified.state === 'PARKED_INFRA') && attempts >= MAX_GENUINE_INSPECTION_ATTEMPTS && !isSaturationFailureClass(row.lastFailureClass) ? 'EXHAUSTED' : classified.state;
     return {
       work_key: row.workKey,
@@ -220,11 +224,11 @@ export async function materializeCommunityWorkForChannel(
       required: row.required,
       recall: false,
       priority: 100,
-      never_executed: row.neverExecuted,
+      never_executed: attempts === 0 ? true : row.neverExecuted,
       attempts,
       max_attempts: MAX_GENUINE_INSPECTION_ATTEMPTS,
       retryable: state === 'PENDING' || state === 'PARKED_INFRA',
-      browser_executed: !row.neverBrowserExecuted,
+      browser_executed: attempts === 0 ? false : !row.neverBrowserExecuted,
       first_observed_at: row.firstObservedAt,
       last_attempt_at: row.lastAttemptAt,
       last_observed_at: row.lastObservedAt,
@@ -279,14 +283,18 @@ export async function materializeCommunityWorkForChannel(
     const browserExecuted = hasBrowserExecution(latest);
     const infra = isInfrastructureFailureClass(latest.failureClass);
     const historicalAttempts = billableInspectionAttempts(group.observations);
-    const attempts = Math.min(MAX_GENUINE_INSPECTION_ATTEMPTS, Math.max(directProcessed ? 1 : 0, historicalAttempts));
-    const state: CommunityWorkState = terminal.terminal
-      ? 'RESOLVED'
-      : attempts >= MAX_GENUINE_INSPECTION_ATTEMPTS && !isSaturationFailureClass(latest.failureClass)
-        ? 'EXHAUSTED'
-        : infra
-          ? 'PARKED_INFRA'
-          : 'PENDING';
+    const attempts = Math.min(MAX_GENUINE_INSPECTION_ATTEMPTS, historicalAttempts);
+    const botWall = isBotWallFailureClass(latest.failureClass)
+      && (latest.outcome === 'ACQUISITION_FAILED' || latest.outcome === 'PARTIALLY_INSPECTED');
+    const state: CommunityWorkState = botWall
+      ? 'EXHAUSTED'
+      : terminal.terminal
+        ? 'RESOLVED'
+        : attempts >= MAX_GENUINE_INSPECTION_ATTEMPTS && !isSaturationFailureClass(latest.failureClass)
+          ? 'EXHAUSTED'
+          : infra
+            ? 'PARKED_INFRA'
+            : 'PENDING';
     const lastObservedAt = group.observations.reduce((latestAt, observation) => Date.parse(observation.observedAt) > Date.parse(latestAt) ? observation.observedAt : latestAt, group.observations[0].observedAt);
     return {
       work_key: workKey,
@@ -298,11 +306,11 @@ export async function materializeCommunityWorkForChannel(
       required: false,
       recall: true,
       priority: 10,
-      never_executed: !group.observations.some(hasDirectProcessedAcquisitionEvidence),
+      never_executed: attempts === 0 ? true : !group.observations.some(hasDirectProcessedAcquisitionEvidence),
       attempts,
       max_attempts: MAX_GENUINE_INSPECTION_ATTEMPTS,
       retryable: state === 'PENDING' || state === 'PARKED_INFRA',
-      browser_executed: group.observations.some(hasBrowserExecution),
+      browser_executed: attempts === 0 ? false : group.observations.some(hasBrowserExecution),
       first_observed_at: group.observations.reduce((min, obs) => obs.observedAt < min ? obs.observedAt : min, group.observations[0].observedAt),
       last_attempt_at: latest ? latest.observedAt : null,
       last_observed_at: lastObservedAt,
@@ -311,7 +319,7 @@ export async function materializeCommunityWorkForChannel(
         : new Date(Date.now() + CAPACITY_BACKOFF_SECONDS * 1000).toISOString(),
       last_failure_class: latest.failureClass || null,
       last_outcome: latest.outcome,
-      terminal_reason: terminal.terminal ? terminal.reason : state === 'EXHAUSTED' ? 'MAX_ATTEMPTS' : state === 'PARKED_INFRA' ? String(latest.failureClass || 'CAPACITY') : null,
+      terminal_reason: botWall ? 'BOT_WALL_TERMINAL' : terminal.terminal ? terminal.reason : state === 'EXHAUSTED' ? 'MAX_ATTEMPTS' : state === 'PARKED_INFRA' ? String(latest.failureClass || 'CAPACITY') : null,
       terminal_evidence: {
         materializedFrom: 'external_acquisition_observations',
         recall: true,
@@ -351,6 +359,7 @@ export async function materializeCommunityWorkForChannel(
        priority=EXCLUDED.priority,
        never_executed=EXCLUDED.never_executed,
        attempts=EXCLUDED.attempts,
+       max_attempts=EXCLUDED.max_attempts,
        retryable=EXCLUDED.retryable,
        browser_executed=EXCLUDED.browser_executed,
        last_attempt_at=EXCLUDED.last_attempt_at,
@@ -364,7 +373,14 @@ export async function materializeCommunityWorkForChannel(
              community_acquisition_url_state.state='RESOLVED'
              OR (
                community_acquisition_url_state.state='EXHAUSTED'
-               AND community_acquisition_url_state.terminal_reason='UNREACHED_SLICE'
+               AND (
+                 community_acquisition_url_state.terminal_reason='UNREACHED_SLICE'
+                 OR (
+                   community_acquisition_url_state.terminal_reason='MAX_ATTEMPTS'
+                   AND community_acquisition_url_state.lease_token IS NULL
+                   AND EXCLUDED.attempts < EXCLUDED.max_attempts
+                 )
+               )
              )
            )
        AND EXCLUDED.state IN ('PENDING','PARKED_INFRA')
@@ -442,6 +458,7 @@ export async function claimCommunityWorkSlice(
          FROM community_acquisition_url_state
         WHERE channel_id=$1
           AND state='PENDING'
+          AND attempts < LEAST(max_attempts, 3)
           AND next_eligible_at <= now()
         ORDER BY priority DESC, never_executed DESC, first_observed_at ASC, work_key
         LIMIT $2
@@ -644,13 +661,15 @@ export async function completeCommunityWorkSlice(
     let state: CommunityWorkState;
     let reason: string | null = null;
     let nextEligibleAt = new Date().toISOString();
-    if (terminal.terminal) {
-      state = 'RESOLVED';
-      reason = terminal.reason;
-    } else if (isBotWallFailureClass(latest.failureClass) && latest.outcome === 'ACQUISITION_FAILED') {
+    const effectiveCap = Math.min(row.maxAttempts, MAX_GENUINE_INSPECTION_ATTEMPTS);
+    if (isBotWallFailureClass(latest.failureClass)
+      && (latest.outcome === 'ACQUISITION_FAILED' || latest.outcome === 'PARTIALLY_INSPECTED')) {
       state = 'EXHAUSTED';
       reason = 'BOT_WALL_TERMINAL';
-    } else if (attempts >= row.maxAttempts && !saturation) {
+    } else if (terminal.terminal) {
+      state = 'RESOLVED';
+      reason = terminal.reason;
+    } else if (attempts >= effectiveCap && !saturation) {
       state = 'EXHAUSTED';
       reason = 'MAX_ATTEMPTS';
     } else if (infra) {

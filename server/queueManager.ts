@@ -1918,7 +1918,7 @@ async function runCommunityLedgerRetrySlice(channel: ChannelRecord, job: Durable
   }
 
   const allowedUrls = new Set(slice.map(row => row.normalizedUrl));
-  const seedUrls = slice.map(row => ({ url: row.url, surface: row.surface, leaseToken: row.leaseToken }));
+  const seedUrls = slice.map(row => ({ url: row.url, surface: row.surface, leaseToken: row.leaseToken, priority: row.priority }));
   let inspectionResult: Awaited<ReturnType<typeof inspectAndValidateChannel>>;
   try {
     inspectionResult = await inspectAndValidateChannel(
