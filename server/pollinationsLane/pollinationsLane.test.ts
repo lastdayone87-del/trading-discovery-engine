@@ -158,3 +158,40 @@ test('client retries incomplete parses instead of returning partial success', as
   assert.equal(result.attempts, 3);
   assert.equal(result.verdicts.get(1), 'N');
 });
+
+test('client honors an absolute deadline and retains Retry-After across calls', async () => {
+  __resetPollinationsPacingForTests();
+  let clock = 1_700_000_000_000;
+  const sleeps: number[] = [];
+  const sleep = async (ms: number) => { sleeps.push(ms); clock += ms; };
+  const nowMs = () => clock;
+  let calls = 0;
+  const fetchImpl = (async () => {
+    calls += 1;
+    if (calls === 1) {
+      return {
+        ok: false, status: 402,
+        headers: { get: (n: string) => (n.toLowerCase() === 'retry-after' ? '120' : null) },
+        json: async () => ({ error: { code: 'FREE_LIMIT' } }),
+      } as unknown as Response;
+    }
+    return fakeResponse(200, { model: 'gpt-6-luna-classic', choices: [{ message: { content: '[{"i":0,"l":"T"}]' } }] });
+  }) as typeof fetch;
+  const env = { POLLINATIONS_MIN_INTERVAL_MS: '45000', POLLINATIONS_MAX_ATTEMPTS: '1' } as NodeJS.ProcessEnv;
+  const first = await callPollinationsBatch([snapshot('A')], { fetchImpl, sleep, nowMs, env });
+  assert.equal(first.ok, false, 'single attempt exhausted on 402');
+  const second = await callPollinationsBatch([snapshot('A')], { fetchImpl, sleep, nowMs, env });
+  assert.equal(second.ok, true);
+  assert.ok(sleeps.some((ms) => ms >= 119_000), `retained Retry-After must pace the next call, sleeps=${JSON.stringify(sleeps)}`);
+
+  // Deadline already passed: no request is sent at all.
+  __resetPollinationsPacingForTests();
+  let deadlineCalls = 0;
+  const deadlineFetch = (async () => { deadlineCalls += 1; return fakeResponse(200, {}); }) as typeof fetch;
+  const pastDeadline = await callPollinationsBatch([snapshot('A')], {
+    fetchImpl: deadlineFetch, sleep: async () => undefined, nowMs, env,
+    deadlineAtMs: clock - 1,
+  });
+  assert.equal(pastDeadline.ok, false);
+  assert.equal(deadlineCalls, 0);
+});

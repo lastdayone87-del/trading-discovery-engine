@@ -29,6 +29,8 @@ export interface PollinationsClientDeps {
   nowMs?: () => number;
   env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
+  /** Absolute deadline: no attempt starts after it; in-flight attempts abort at it. */
+  deadlineAtMs?: number;
 }
 
 const defaultSleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
@@ -39,9 +41,12 @@ const defaultSleep = (ms: number): Promise<void> => new Promise((resolve) => set
  * Single-process by design: production runs one app replica (multi-replica
  * deploys would need a shared pacing store — documented limitation). */
 let lastReplyAtMs = 0;
+/** Provider-requested cooldown horizon (Retry-After), retained across calls/chunks. */
+let nextAllowedAtMs = 0;
 
 export function __resetPollinationsPacingForTests(): void {
   lastReplyAtMs = 0;
+  nextAllowedAtMs = 0;
 }
 
 function errorCodeOf(body: unknown): string | null {
@@ -85,13 +90,28 @@ export async function callPollinationsBatch(
 
   let lastError = 'POLLINATIONS_CALL_FAILED';
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-    // Proactive pacing: never send inside the free-tier 45s window.
-    const sinceReply = nowMs() - lastReplyAtMs;
-    if (lastReplyAtMs > 0 && sinceReply < minIntervalMs) {
-      await sleep(minIntervalMs - sinceReply);
+    if (deps.deadlineAtMs != null && nowMs() >= deps.deadlineAtMs) {
+      failures.push({ attempt, status: 0, code: 'DEADLINE_EXCEEDED', waitMs: 0 });
+      lastError = 'POLLINATIONS_DEADLINE_EXCEEDED';
+      break;
+    }
+    // Proactive pacing: never send inside the free-tier window or a
+    // retained Retry-After cooldown from any prior call/chunk.
+    const paceUntil = Math.max(lastReplyAtMs > 0 ? lastReplyAtMs + minIntervalMs : 0, nextAllowedAtMs);
+    const paceWait = paceUntil - nowMs();
+    if (paceWait > 0) {
+      await sleep(paceWait);
+      if (deps.deadlineAtMs != null && nowMs() >= deps.deadlineAtMs) {
+        failures.push({ attempt, status: 0, code: 'DEADLINE_EXCEEDED', waitMs: 0 });
+        lastError = 'POLLINATIONS_DEADLINE_EXCEEDED';
+        break;
+      }
     }
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const attemptTimeoutMs = deps.deadlineAtMs != null
+      ? Math.max(1_000, Math.min(timeoutMs, deps.deadlineAtMs - nowMs()))
+      : timeoutMs;
+    const timer = setTimeout(() => controller.abort(), attemptTimeoutMs);
     try {
       const response = await fetchImpl('https://text.pollinations.ai/openai', {
         method: 'POST',
@@ -162,14 +182,18 @@ export async function callPollinationsBatch(
       const code = errorCodeOf(payload);
       lastError = `POLLINATIONS_HTTP_${response.status}${code ? `_${code}` : ''}`;
       const rateLimited = response.status === 402 || response.status === 429;
+      if (rateLimited) {
+        // Retain the provider cooldown even when this was the final attempt:
+        // the next chunk/call must not slip inside the requested window.
+        const requestedWait = parseRetryAfterMs(response.headers?.get?.('retry-after'), nowMs(), minIntervalMs);
+        nextAllowedAtMs = Math.max(nextAllowedAtMs, nowMs() + requestedWait);
+      }
       const retryable = rateLimited || response.status >= 500;
       if (!retryable || attempt + 1 >= maxAttempts) {
         failures.push({ attempt, status: response.status, code, waitMs: 0 });
         break;
       }
-      const waitMs = rateLimited
-        ? parseRetryAfterMs(response.headers?.get?.('retry-after'), nowMs(), minIntervalMs)
-        : Math.min(120_000, minIntervalMs * 2 ** attempt);
+      const waitMs = rateLimited ? Math.max(0, nextAllowedAtMs - nowMs()) : Math.min(120_000, minIntervalMs * 2 ** attempt);
       failures.push({ attempt, status: response.status, code, waitMs });
       await sleep(waitMs);
     } catch (error) {

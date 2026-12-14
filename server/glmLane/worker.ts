@@ -560,7 +560,9 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
       .filter((row: any) => row.payload?.glmInvalidated === true)
       .map((row: any) => String(row.id)));
       });
-  const getResultRowForJob = deps.getResultRowForJob || (async (jobId: string, client?: any): Promise<LatestGlmResultRow | null> => {
+  const getResultRowForJob = deps.getResultRowForJob || (deps.record
+    ? async (): Promise<LatestGlmResultRow | null> => null
+    : async (jobId: string, client?: any): Promise<LatestGlmResultRow | null> => {
     const db = client || (await getDb());
     const res = await db.query(
       `SELECT status, route_action, evidence_checksum, model_version, prompt_version, failure_reason, created_at
@@ -568,7 +570,7 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
       [jobId],
     );
     return res.rows?.[0] || null;
-  });
+    });
   const handoff = deps.handoff || (async (channelId: string, glmJobId?: string, options?: GlmHandoffOptions, lockClient?: any) => {
     if (!lockClient) return enqueueGlmHandoff(channelId, glmJobId, {}, options);
     // Inside the invalidation critical section: every DB touch runs on the
@@ -711,7 +713,7 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
             continue;
           }
           overflowChunks += 1;
-          const pollResult = await callPollinations(entries.map((entry) => entry.snapshot as QwenEvidenceSnapshot), { env })
+          const pollResult = await callPollinations(entries.map((entry) => entry.snapshot as QwenEvidenceSnapshot), { env, deadlineAtMs: overflowDeadlineAt })
             .catch((): PollinationsBatchCallResult => ({
               ok: false, verdicts: new Map(), attempts: 0, failures: [], latencyMs: 0, error: 'POLLINATIONS_CALL_THROWN',
             }));
@@ -792,8 +794,10 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
     // Handoff-retry preservation: if THIS job already recorded a DIRECT row
     // (either provider checksum), never let a later fallthrough derive from
     // a provider switch hide it — skip the record and reuse the saved win.
+    // Fail CLOSED: a failed preservation lookup propagates to the outer
+    // catch (reschedule) — never silently treated as 'no saved verdict'.
     const existingForJob = snapshot
-      ? await getResultRowForJob(job.id, lockClient || undefined).catch(() => null)
+      ? await getResultRowForJob(job.id, lockClient || undefined)
       : null;
     const existingDirectForJob = existingForJob?.route_action === 'DIRECT_TRADING'
       && (existingForJob.evidence_checksum === glmEvidenceChecksum(snapshot as QwenEvidenceSnapshot)
@@ -863,7 +867,7 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       console.warn(`[GlmLane] invalidation recheck/lock failed for ${channelId}; failing closed:`, message);
-      await reschedule(job.id, new Date(nowMs() + 300_000).toISOString(), 'GLM_INVALIDATION_RECHECK_FAILED').catch(() => undefined);
+      await reschedule(job.id, new Date(nowMs() + 300_000).toISOString(), 'GLM_PRE_RECORD_CHECK_FAILED').catch(() => undefined);
       continue;
     } finally {
       if (releaseLock) await releaseLock().catch(() => undefined);

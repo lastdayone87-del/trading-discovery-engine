@@ -491,7 +491,7 @@ test('invalidation recheck failure fails closed: reschedule, no record/handoff/c
   assert.equal(records, 0);
   assert.equal(handoffs, 0);
   assert.equal(completes, 0);
-  assert.deepEqual(rescheduled, ['GLM_INVALIDATION_RECHECK_FAILED']);
+  assert.deepEqual(rescheduled, ['GLM_PRE_RECORD_CHECK_FAILED']);
 });
 
 test('1305-exhausted GLM batch overflows to Pollinations: T-only, overflow provenance', async () => {
