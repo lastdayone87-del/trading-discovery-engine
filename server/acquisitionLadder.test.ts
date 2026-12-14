@@ -36,6 +36,21 @@ test('ladder render decisions match the legacy escalation predicate exactly', ()
   assert.equal(compared, 3 * 4 * 2 * 2, 'full decision matrix compared');
 });
 
+test('admission-route veto applies on the FOUND-without-ownership path when url is supplied', () => {
+  const base = { staticOutcome: 'FOUND' as const, creatorLikelyTrading: true, surface: 'CREATOR_WEBSITES' as const, hasCreatorOwnedEvidence: false };
+  // Static-only routes never render, even to establish ownership.
+  assert.equal(resolveRenderEscalation({ ...base, url: 'https://x.example/report.pdf' }).escalate, false);
+  assert.equal(resolveRenderEscalation({ ...base, url: 'https://www.instagram.com/creator' }).escalate, false);
+  assert.equal(resolveRenderEscalation({ ...base, url: 'https://x.example/news/story' }).escalate, false);
+  // Browser-eligible routes keep the legacy FOUND ownership behavior.
+  assert.equal(resolveRenderEscalation({ ...base, url: 'https://creator.example/about' }).escalate, true);
+  assert.equal(resolveRenderEscalation({ ...base, url: 'https://beacons.ai/creator' }).escalate, true);
+  // Positive signals override the news-path demotion.
+  assert.equal(resolveRenderEscalation({ ...base, url: 'https://x.example/news/story', contextMatches: true }).escalate, true);
+  // Non-FOUND outcomes behave the same under the veto.
+  assert.equal(resolveRenderEscalation({ staticOutcome: 'INSPECTED_NO_MATCH', creatorLikelyTrading: true, surface: 'CREATOR_WEBSITES', hasCreatorOwnedEvidence: false, url: 'https://bit.ly/abc' }).escalate, false);
+});
+
 test('method cost ranks order cheapest-first with render last-resort', () => {
   assert.ok(ACQUISITION_METHOD_COST_RANK.STRUCTURED_EXTRACTION < ACQUISITION_METHOD_COST_RANK.HTTP_STATIC);
   assert.ok(ACQUISITION_METHOD_COST_RANK.HTTP_STATIC < ACQUISITION_METHOD_COST_RANK.RENDERED_BROWSER);
