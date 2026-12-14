@@ -1589,22 +1589,22 @@ async function processChannelThroughPipelineInContext(
     if (titles.some((title) => String(title || '').trim().length > 0) && evidenceChars >= 400) {
       return classifyTradingRelevanceDetailed(classifierInput);
     }
+    // Retrieval-only stage-0 candidates: the normalizer clears videos, so
+    // RSS titles could never reach the engine — skip the fetch entirely.
+    const retrievalOnly = !!classifierInput.search_match_context
+      && (classifierInput.enrichment_stage || 0) === 0
+      && classifierInput.channelBioAuthoritative !== true;
+    if (retrievalOnly) {
+      return classifyTradingRelevanceDetailed(classifierInput);
+    }
     const rssTitles = await fetchRssVideoTitles(candidate.channelId).catch(() => [] as string[]);
     if (!rssTitles.length) return classifyTradingRelevanceDetailed(classifierInput);
     const known = new Set(titles.map((title) => String(title || '').toLowerCase()));
     const freshTitles = rssTitles.filter((title) => !known.has(title.toLowerCase()));
     if (!freshTitles.length) return classifyTradingRelevanceDetailed(classifierInput);
-    // The engine's normalizer rebuilds video_titles FROM videos (and clears
-    // videos entirely for retrieval-only stage-0 candidates), so titles must
-    // ride in `videos` to reach it — appended WITHOUT ids (never fabricate
-    // native YouTube IDs for feed entries; rolling feeds would collide).
-    const retrievalOnly = !!classifierInput.search_match_context
-      && (classifierInput.enrichment_stage || 0) === 0
-      && classifierInput.channelBioAuthoritative !== true;
-    if (retrievalOnly) {
-      // Normalizer would clear these anyway; don't fetch-log false enrichment.
-      return classifyTradingRelevanceDetailed(classifierInput);
-    }
+    // The engine's normalizer rebuilds video_titles FROM videos, so titles
+    // must ride in `videos` to reach it — appended WITHOUT ids (never
+    // fabricate native YouTube IDs for feed entries; rolling feeds collide).
     console.log(`[CascadeRSS] enriched sparse channel '${candidate.channelName}' with ${freshTitles.length} RSS titles before Gemini/Groq`);
     const enrichedInput: RawChannelInput = {
       ...classifierInput,

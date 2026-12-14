@@ -196,7 +196,9 @@ export function boundGlmCandidate(candidate: Record<string, unknown>): Record<st
     description: String(candidate.description || '').slice(0, 2000),
     videoTitles: strArray(candidate.videoTitles, 15, 200),
     videoDescriptions: strArray(candidate.videoDescriptions, 6, 1000),
-    videos,
+    // Empty array is truthy and would suppress the pipeline's videoTitles
+    // fallback (zero structured videos): preserve undefined for empty.
+    videos: videos.length ? videos : undefined,
     channelLinks: strArray(candidate.channelLinks, 20, 500),
     subscriberCount: candidate.subscriberCount ?? undefined,
     channelThumbnailUrl: candidate.channelThumbnailUrl ? String(candidate.channelThumbnailUrl).slice(0, 500) : undefined,
@@ -345,7 +347,7 @@ export async function enqueueGlmHandoff(
     description: String(retained?.description ?? snapshot?.description ?? ''),
     videoTitles: (Array.isArray(retained?.videoTitles) && retained.videoTitles.length ? retained.videoTitles : snapshot?.titles || []) as string[],
     videoDescriptions: (Array.isArray(retained?.videoDescriptions) && retained.videoDescriptions.length ? retained.videoDescriptions : snapshot?.descriptions || []) as string[],
-    videos: Array.isArray(retained?.videos) ? retained.videos : undefined,
+    videos: Array.isArray(retained?.videos) && retained.videos.length ? retained.videos : undefined,
     channelLinks: Array.isArray(retained?.channelLinks) ? retained.channelLinks as string[] : [],
     subscriberCount: (retained?.subscriberCount as number | undefined) ?? row.subscriber_count ?? undefined,
     channelThumbnailUrl: (retained?.channelThumbnailUrl as string | undefined) || row.channel_thumbnail_url || undefined,
