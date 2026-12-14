@@ -1,0 +1,190 @@
+import type { QwenEvidenceSnapshot } from '../qwenLane/policy';
+import { parseGlmBatchOutput, type GlmVerdict } from '../glmLane/policy';
+import {
+  POLLINATIONS_MODEL_ALIAS,
+  POLLINATIONS_SYSTEM_PROMPT,
+  formatPollinationsChannelLine,
+  parseRetryAfterMs,
+  pollinationsMaxAttempts,
+  pollinationsMinIntervalMs,
+} from './policy';
+
+export interface PollinationsBatchCallResult {
+  ok: boolean;
+  /** Local-index verdicts (only trusted when ok and complete). */
+  verdicts: Map<number, GlmVerdict>;
+  attempts: number;
+  failures: Array<{ attempt: number; status: number; code: string | null; waitMs: number }>;
+  latencyMs: number;
+  /** Actual served model name returned by the endpoint (alias ≠ served model). */
+  modelResp?: string;
+  promptTokens?: number;
+  completionTokens?: number;
+  error?: string;
+}
+
+export interface PollinationsClientDeps {
+  fetchImpl?: typeof fetch;
+  sleep?: (ms: number) => Promise<void>;
+  nowMs?: () => number;
+  env?: NodeJS.ProcessEnv;
+  timeoutMs?: number;
+}
+
+const defaultSleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Module-level pacing state: the free tier allows 1 reply per 45s per IP. */
+let lastSuccessAtMs = 0;
+
+export function __resetPollinationsPacingForTests(): void {
+  lastSuccessAtMs = 0;
+}
+
+function errorCodeOf(body: unknown): string | null {
+  if (!body || typeof body !== 'object') return null;
+  const error = (body as { error?: { code?: unknown } }).error;
+  return error?.code != null ? String(error.code) : null;
+}
+
+/**
+ * One overflow batch call (<=20 channels, compact C2 prompt). Paces itself
+ * to the free tier's 1-reply/45s limit, honors Retry-After on 402/429, and
+ * requires a complete index set before returning ok — anything else is a
+ * failed attempt (retry), never a partial success. Exhaustion returns
+ * ok=false so the caller fails open to Gemini/Groq.
+ */
+export async function callPollinationsBatch(
+  snapshots: QwenEvidenceSnapshot[],
+  deps: PollinationsClientDeps = {},
+): Promise<PollinationsBatchCallResult> {
+  const env = deps.env || process.env;
+  const fetchImpl = deps.fetchImpl || fetch;
+  const sleep = deps.sleep || defaultSleep;
+  const nowMs = deps.nowMs || Date.now;
+  const maxAttempts = pollinationsMaxAttempts(env);
+  const minIntervalMs = pollinationsMinIntervalMs(env);
+  const timeoutMs = deps.timeoutMs ?? 240_000;
+  const startedAt = nowMs();
+  const failures: PollinationsBatchCallResult['failures'] = [];
+  const lines = snapshots.map((snapshot, index) => formatPollinationsChannelLine(index, snapshot));
+  const body = {
+    model: POLLINATIONS_MODEL_ALIAS,
+    messages: [
+      { role: 'system', content: POLLINATIONS_SYSTEM_PROMPT },
+      {
+        role: 'user',
+        content: `Classify each channel line (format: index|name|description|titles):\n${lines.join('\n')}`,
+      },
+    ],
+    temperature: 0,
+  };
+
+  let lastError = 'POLLINATIONS_CALL_FAILED';
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    // Proactive pacing: never send inside the free-tier 45s window.
+    const sinceSuccess = nowMs() - lastSuccessAtMs;
+    if (lastSuccessAtMs > 0 && sinceSuccess < minIntervalMs) {
+      await sleep(minIntervalMs - sinceSuccess);
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await fetchImpl('https://text.pollinations.ai/openai', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': 'Mozilla/5.0 cascade-overflow-lab',
+        },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      let payload: unknown = null;
+      let bodyReadFailed = false;
+      try {
+        payload = await response.json();
+      } catch {
+        bodyReadFailed = true;
+      }
+      if (response.ok && !bodyReadFailed) {
+        const content = String(
+          (payload as { choices?: Array<{ message?: { content?: unknown } }> })?.choices?.[0]?.message?.content || '',
+        );
+        const verdicts = parseGlmBatchOutput(content);
+        const complete = verdicts.size === snapshots.length
+          && snapshots.every((_, index) => verdicts.has(index));
+        if (!complete) {
+          lastError = `POLLINATIONS_INCOMPLETE_BATCH_${verdicts.size}/${snapshots.length}`;
+          if (attempt + 1 >= maxAttempts) {
+            failures.push({ attempt, status: response.status, code: 'INCOMPLETE_BATCH', waitMs: 0 });
+            break;
+          }
+          const waitMs = minIntervalMs;
+          failures.push({ attempt, status: response.status, code: 'INCOMPLETE_BATCH', waitMs });
+          await sleep(waitMs);
+          continue;
+        }
+        lastSuccessAtMs = nowMs();
+        const usage = (payload as { usage?: { prompt_tokens?: number; completion_tokens?: number } })?.usage;
+        clearTimeout(timer);
+        return {
+          ok: true,
+          verdicts,
+          attempts: attempt + 1,
+          failures,
+          latencyMs: nowMs() - startedAt,
+          modelResp: String((payload as { model?: unknown })?.model || POLLINATIONS_MODEL_ALIAS),
+          promptTokens: Number(usage?.prompt_tokens) || undefined,
+          completionTokens: Number(usage?.completion_tokens) || undefined,
+        };
+      }
+      if (bodyReadFailed) {
+        lastError = 'POLLINATIONS_RESPONSE_BODY_READ_FAILED';
+        if (attempt + 1 >= maxAttempts) {
+          failures.push({ attempt, status: response.status, code: 'BODY_READ_FAILED', waitMs: 0 });
+          break;
+        }
+        const waitMs = minIntervalMs;
+        failures.push({ attempt, status: response.status, code: 'BODY_READ_FAILED', waitMs });
+        await sleep(waitMs);
+        continue;
+      }
+      const code = errorCodeOf(payload);
+      lastError = `POLLINATIONS_HTTP_${response.status}${code ? `_${code}` : ''}`;
+      const rateLimited = response.status === 402 || response.status === 429;
+      if (response.status === 413) {
+        // Caller splits the batch; a payload-too-large is never retried as-is.
+        failures.push({ attempt, status: response.status, code, waitMs: 0 });
+        break;
+      }
+      const retryable = rateLimited || response.status >= 500;
+      if (!retryable || attempt + 1 >= maxAttempts) {
+        failures.push({ attempt, status: response.status, code, waitMs: 0 });
+        break;
+      }
+      const waitMs = rateLimited
+        ? parseRetryAfterMs(response.headers?.get?.('retry-after'), nowMs())
+        : Math.min(120_000, minIntervalMs * 2 ** attempt);
+      failures.push({ attempt, status: response.status, code, waitMs });
+      await sleep(waitMs);
+    } catch (error) {
+      lastError = error instanceof Error ? error.message.slice(0, 200) : String(error).slice(0, 200);
+      if (attempt + 1 >= maxAttempts) {
+        failures.push({ attempt, status: 0, code: null, waitMs: 0 });
+        break;
+      }
+      const waitMs = minIntervalMs;
+      failures.push({ attempt, status: 0, code: null, waitMs });
+      await sleep(waitMs);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return {
+    ok: false,
+    verdicts: new Map(),
+    attempts: Math.max(failures.length, 0),
+    failures,
+    latencyMs: nowMs() - startedAt,
+    error: lastError,
+  };
+}
