@@ -60,10 +60,11 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 # Phase 2: pinned Moli lightweight renderer (native Linux aarch64 + x86_64, CDP).
-# Build-time install is fail-open by design: download/checksum/arch failure
-# logs MOLI_INSTALL_DEGRADED and leaves the binary absent, so the container
-# still starts and acquisition falls back to Chromium. The entrypoint
-# supervisor (scripts/moliSupervisor.sh) owns process lifecycle at runtime.
+# Build-time install is fail-open by design: failures leave the binary
+# absent (markers: MOLI_DOWNLOAD_OR_CHECKSUM_FAILED, MOLI_INSTALL_DEGRADED,
+# MOLI_UNSUPPORTED_ARCH) so the container still starts and acquisition
+# falls back to Chromium. The entrypoint supervisor
+# (scripts/moliSupervisor.sh) owns process lifecycle at runtime.
 ARG MOLI_VERSION=1.1.31
 ARG MOLI_SHA256_AARCH64=a836509e9428ea9d77bb3b384ccb28b507e9abdac70e29272432fe3f7b25315c
 ARG MOLI_SHA256_X86_64=53fdb093864b67a645225cedf95f91ffd0243b000984ab80a48ddbdb43828f8b
