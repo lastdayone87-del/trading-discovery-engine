@@ -4488,6 +4488,125 @@ export function installRenderedRouteCloseCleanup<T extends { close(...args: any[
 /** Expensive Tier-2 acquisition. Finding one invite no longer terminates the
  * rendered crawl: every invite visible within the bounded page/click budget is
  * retained so ownership can be decided after acquisition. */
+/**
+ * Phase 2 lightweight rendered tier (Moli, CDP). Moli runs as a supervised
+ * sidecar daemon (scripts/moliSupervisor.sh); this tier connects over CDP,
+ * loads the seed, and extracts candidates from the FULL document HTML plus
+ * anchor hrefs — never anchors only. It is strictly opportunistic: any
+ * failure (disabled, unreachable, crashed, timeout, semaphore saturation,
+ * or a clean no-match) returns null and the caller falls through to the
+ * governed Chromium path unchanged. Concurrency starts capped at 2
+ * (sustained conc4 crashed the daemon in 2026-12-14 benchmarking; conc1/2
+ * were stable). Env kill-switch: MOLI_ENABLED=false/0/off/no/disabled.
+ */
+export interface MoliTierConfig {
+  enabled: boolean;
+  cdpUrl: string;
+  concurrency: number;
+  pageTimeoutMs: number;
+  queueWaitMs: number;
+  settleMs: number;
+}
+
+export function moliTierConfigFromEnv(env: NodeJS.ProcessEnv = process.env): MoliTierConfig {
+  const flag = String(env.MOLI_ENABLED ?? '').trim().toLowerCase();
+  const enabled = !(flag === 'false' || flag === '0' || flag === 'off' || flag === 'no' || flag === 'disabled');
+  const concRaw = Number.parseInt(String(env.MOLI_CONCURRENCY || ''), 10);
+  const concurrency = Number.isFinite(concRaw) ? Math.min(4, Math.max(1, concRaw)) : 2;
+  const timeoutRaw = Number.parseInt(String(env.MOLI_PAGE_TIMEOUT_MS || ''), 10);
+  const pageTimeoutMs = Number.isFinite(timeoutRaw) ? Math.min(120000, Math.max(5000, timeoutRaw)) : 30000;
+  return {
+    enabled,
+    cdpUrl: String(env.MOLI_CDP_URL || 'http://127.0.0.1:9223').trim() || 'http://127.0.0.1:9223',
+    concurrency,
+    pageTimeoutMs,
+    queueWaitMs: 15000,
+    settleMs: 1200,
+  };
+}
+
+/** Minimal FIFO semaphore bounding concurrent lightweight-tier inspections. */
+export class BoundedSemaphore {
+  private active = 0;
+  private readonly waiters: Array<(granted: boolean) => void> = [];
+  max: number;
+  constructor(max: number) { this.max = Math.max(1, max); }
+  async acquire(waitMs: number): Promise<boolean> {
+    if (this.active < this.max) { this.active++; return true; }
+    return new Promise<boolean>((resolve) => {
+      const waiter = (granted: boolean) => {
+        if (granted) { this.active++; resolve(true); }
+      };
+      this.waiters.push(waiter);
+      setTimeout(() => {
+        const index = this.waiters.indexOf(waiter);
+        if (index >= 0) { this.waiters.splice(index, 1); resolve(false); }
+      }, Math.max(0, waitMs));
+    });
+  }
+  release(): void {
+    this.active = Math.max(0, this.active - 1);
+    const next = this.waiters.shift();
+    if (next) next(true);
+  }
+}
+
+let moliSemaphore: BoundedSemaphore | null = null;
+let moliBrowserPromise: Promise<unknown> | null = null;
+
+function resetMoliBrowserCache(): void {
+  const pending = moliBrowserPromise;
+  moliBrowserPromise = null;
+  void pending?.then((browser) => {
+    try { void (browser as { close?: () => Promise<void> }).close?.(); } catch { /* cache reset only */ }
+  }).catch(() => { /* ignore */ });
+}
+
+/**
+ * Attempt the Moli tier for one seed. Returns invite candidates on a hit,
+ * or null for every miss mode (fall through to Chromium). Never throws.
+ */
+export async function attemptMoliTier(seedUrl: string): Promise<DiscordCandidate[] | null> {
+  const config = moliTierConfigFromEnv();
+  if (!config.enabled) return null;
+  if (!moliSemaphore) moliSemaphore = new BoundedSemaphore(config.concurrency);
+  moliSemaphore.max = config.concurrency;
+  const acquired = await moliSemaphore.acquire(config.queueWaitMs).catch(() => false);
+  if (!acquired) return null;
+  let context: { newPage: () => Promise<{ goto: (url: string, opts: unknown) => Promise<unknown>; waitForTimeout: (ms: number) => Promise<unknown>; content: () => Promise<string>; evaluate: (fn: () => string[]) => Promise<string[]>; close: () => Promise<void> }> ; close: () => Promise<void> } | null = null;
+  try {
+    const playwright = await import('playwright');
+    if (!moliBrowserPromise) {
+      moliBrowserPromise = (playwright as { chromium: { connectOverCDP: (url: string) => Promise<unknown> } })
+        .chromium.connectOverCDP(config.cdpUrl);
+    }
+    const browser = await moliBrowserPromise as {
+      newContext: () => Promise<typeof context>;
+    };
+    context = await browser.newContext();
+    if (!context) throw new Error('moli-context-unavailable');
+    const page = await context.newPage();
+    try {
+      await page.goto(seedUrl, { waitUntil: 'domcontentloaded', timeout: config.pageTimeoutMs });
+      await page.waitForTimeout(config.settleMs);
+      const html = await page.content().catch(() => '');
+      const hrefs = await page.evaluate(() => [...document.querySelectorAll('a[href]')].map(a => (a as HTMLAnchorElement).href)).catch(() => [] as string[]);
+      const text = [html, ...hrefs].join('\n').slice(0, 8 * 1024 * 1024);
+      const candidates = extractDiscordCandidates(text, 'CREATOR_WEBSITES', seedUrl)
+        .filter(candidate => candidate.nativeInviteCode);
+      return candidates.length > 0 ? candidates : null;
+    } finally {
+      await page.close().catch(() => { /* page close is best-effort */ });
+    }
+  } catch {
+    resetMoliBrowserCache();
+    return null;
+  } finally {
+    if (context) await context.close().catch(() => { /* context close is best-effort */ });
+    moliSemaphore.release();
+  }
+}
+
 export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Partial<BrowserFallbackBudget> = {}): Promise<BrowserFallbackResult> {
   const limits = { ...DEFAULT_BROWSER_FALLBACK_BUDGET, ...budget };
   // The rendered tier is a separate network client (Chromium), not covered by
@@ -4771,6 +4890,43 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
     discovered.push(...candidates);
   };
   retain(seedUrl,seedUrl);
+
+  // Phase 2: Moli lightweight tier runs BEFORE the governed Chromium gate.
+  // A hit returns immediately and never consumes Chromium governor budget;
+  // every miss mode (including a clean no-match) falls through to the
+  // existing Chromium path below unchanged.
+  try {
+    const robotsVerdict = await renderedRobotsAllowed(seedUrl);
+    if (robotsVerdict === 'allow') {
+      const moliCandidates = await attemptMoliTier(seedUrl).catch(() => null);
+      if (moliCandidates && moliCandidates.length > 0) {
+        const seenCodes = new Set<string>();
+        const merged: DiscordCandidate[] = [];
+        for (const candidate of [...discovered, ...moliCandidates]) {
+          const key = `${candidate.nativeInviteCode || ''}|${candidate.sourceUrl || ''}`;
+          if (seenCodes.has(key)) continue;
+          seenCodes.add(key);
+          merged.push(candidate);
+        }
+        telemetry.requestsStarted = 1;
+        telemetry.requestsFinished = 1;
+        telemetry.lastLifecycleStage = 'PAGE_PROCESSED';
+        return {
+          foundInvite: merged[0]?.nativeInviteCode || null,
+          foundLocation: seedUrl,
+          candidates: merged,
+          inspectedPages: 1,
+          scrolls: 0,
+          clicks: 0,
+          complete: true,
+          retryable: false,
+          timedOut: false,
+          detail: `Moli lightweight tier recovered ${merged.length} invite candidate(s) from full document HTML.`,
+          telemetry,
+        };
+      }
+    }
+  } catch { /* Moli tier is opportunistic; Chromium path below is authoritative */ }
 
   try {
     const gateRequestedAtMs = Date.now();

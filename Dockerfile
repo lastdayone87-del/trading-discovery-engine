@@ -55,10 +55,27 @@ RUN chown -R pwuser:pwuser /app
 
 USER root
 RUN apt-get update \
-    && apt-get install --no-install-recommends -y tini \
+    && apt-get install --no-install-recommends -y tini curl ca-certificates \
     && rm -rf /var/lib/apt/lists/*
+
+# Phase 2: pinned Moli lightweight renderer (native ARM64 Linux, CDP).
+# Build-time install is fail-open by design: download/checksum/arch failure
+# logs MOLI_INSTALL_DEGRADED and leaves the binary absent, so the container
+# still starts and acquisition falls back to Chromium. The entrypoint
+# supervisor (scripts/moliSupervisor.sh) owns process lifecycle at runtime.
+ARG MOLI_VERSION=1.1.31
+ARG MOLI_SHA256=a836509e9428ea9d77bb3b384ccb28b507e9abdac70e29272432fe3f7b25315c
+RUN url="https://github.com/lexmount/moli/releases/download/v${MOLI_VERSION}/moli-aarch64-unknown-linux-gnu.tar.gz"; \
+    if curl -fsSL -m 900 -o /tmp/moli.tar.gz "$url" && echo "${MOLI_SHA256}  /tmp/moli.tar.gz" | sha256sum -c -; then \
+      mkdir -p /tmp/moli-dist && tar xzf /tmp/moli.tar.gz -C /tmp/moli-dist; \
+      BIN="$(find /tmp/moli-dist -name moli -type f | head -1)"; \
+      if [ -n "$BIN" ] && [ "$(head -c 4 "$BIN" | od -An -tx1 | tr -d ' \n')" = "7f454c46" ] && chmod 0755 "$BIN" && "$BIN" --version >/dev/null 2>&1; then \
+        install -m 0755 "$BIN" /usr/local/bin/moli && /usr/local/bin/moli --version && echo MOLI_INSTALLED_OK; \
+      else echo MOLI_INSTALL_DEGRADED: binary failed arch/exec check; Chromium fallback only; fi; \
+    else echo MOLI_DOWNLOAD_OR_CHECKSUM_FAILED: Chromium fallback only; fi; \
+    rm -rf /tmp/moli.tar.gz /tmp/moli-dist; true
 
 USER pwuser
 
 ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["npm", "run", "start"]
+CMD ["bash", "scripts/containerStart.sh"]
