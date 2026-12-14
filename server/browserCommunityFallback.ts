@@ -5058,6 +5058,7 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
     // shared robots pacing twice.
     if (moliTierConfigFromEnv().enabled) {
       const moliStartedAt = Date.now();
+      telemetry.crawlStartedAt = new Date(moliStartedAt).toISOString();
       const moliHit = await attemptMoliTier(seedUrl, {
         navigationTimeoutMs: limits.navigationTimeoutMs,
         totalTimeoutMs: limits.totalTimeoutMs,
@@ -5087,6 +5088,7 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
         const merged = mergeDiscordCandidates([...discovered, ...moliHit.candidates]);
         telemetry.requestsStarted = 1;
         telemetry.requestsFinished = 1;
+        telemetry.crawlFinishedAt = new Date().toISOString();
         telemetry.lastLifecycleStage = 'PAGE_PROCESSED';
         return {
           foundInvite: merged[0]?.nativeInviteCode || null,
