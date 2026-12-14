@@ -159,7 +159,7 @@ export function buildGlmDirectClassification(
     routingRoute: 'SEMANTIC_TRADING',
     reasonCodes: ['GLM_T_VERDICT'],
     versionTag,
-    fact: 'GLM cascade T-only verdict (few-shot/batch-50); no cloud semantic call spent.',
+    fact: 'GLM cascade T-only verdict via async cloud batch (few-shot/batch-50).',
   });
 }
 
