@@ -253,6 +253,13 @@ export function scoreClassifierV12Snapshot(
   return scoreClassifierV12Text(buildClassifierV12Text(snapshot), artifact);
 }
 
+/**
+ * Kill switch (opt-out): enabled by default so the approved cascade stays
+ * active across restarts/redeploys/VPS migrations by construction.
+ * CLASSIFIER_V12_ENABLED=false (or 0) in the deployment environment
+ * disables the tier; the seam then falls through to the next stage.
+ */
 export function classifierV12Enabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  return String(env.CLASSIFIER_V12_ENABLED || '').trim().toLowerCase() === 'true';
+  const value = String(env.CLASSIFIER_V12_ENABLED || '').trim().toLowerCase();
+  return value !== 'false' && value !== '0';
 }

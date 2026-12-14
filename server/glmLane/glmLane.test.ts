@@ -89,8 +89,10 @@ test('env clamps: batch <=50, attempts bounded, kill-switch exact', () => {
   assert.equal(glmMaxAttempts({ GLM_MAX_ATTEMPTS: '99' } as NodeJS.ProcessEnv), 8);
   assert.equal(glmBackoffBaseMs({} as NodeJS.ProcessEnv), 5000);
   assert.equal(glmFlushMaxWaitMs({} as NodeJS.ProcessEnv), 120_000);
-  assert.equal(glmEnabled({} as NodeJS.ProcessEnv), false);
+  assert.equal(glmEnabled({} as NodeJS.ProcessEnv), true, 'opt-out default on');
   assert.equal(glmEnabled({ GLM_CASCADE_ENABLED: 'true' } as NodeJS.ProcessEnv), true);
+  assert.equal(glmEnabled({ GLM_CASCADE_ENABLED: 'false' } as NodeJS.ProcessEnv), false);
+  assert.equal(glmEnabled({ GLM_CASCADE_ENABLED: '0' } as NodeJS.ProcessEnv), false);
 });
 
 function fakeResponse(status: number, body: unknown): Response {
@@ -377,7 +379,7 @@ test('disabled cascade drains queued jobs fail-open WITHOUT calling GLM', async 
   let calls = 0;
   const records: GlmResultRecord[] = [];
   const summary = await processGlmBatchJobs({
-    env: { GLM_API_KEY: 'test-key' } as NodeJS.ProcessEnv, // flag OFF
+    env: { GLM_API_KEY: 'test-key', GLM_CASCADE_ENABLED: 'false' } as NodeJS.ProcessEnv, // flag OFF
     claimJobs: async () => jobs,
     loadEvidence: async (channelId: string) => snapshot(channelId),
     callGlm: async () => { calls += 1; return { ok: true, verdicts: new Map(), attempts: 1, failures: [], latencyMs: 1 }; },

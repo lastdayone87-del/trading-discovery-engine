@@ -177,6 +177,7 @@ import { admissionRediscoveryDisposition, isWaitingAdmissionStatus } from './cha
 import { ADMISSION_VERIFICATION_JOB_TYPE, processAdmissionVerificationJob } from './channelAdmission/worker';
 import { startQwenLane, stopQwenLane } from './qwenLane/worker';
 import { startGlmLane, stopGlmLane } from './glmLane/worker';
+import { glmEnabled } from './glmLane/policy';
 export { stopQwenLane, stopGlmLane };
 import { evaluateQueryAdmissionGuard } from './channelAdmission/queryGuard';
 import { allRoutesCoolingDown, groqFallbackCoolingDown } from './channelAdmission/routeHealth';
@@ -6875,7 +6876,7 @@ async function startDiscoveryWorkerLanes(): Promise<void> {
     + Math.min(4, positiveWorkers(process.env.DEFERRED_ENRICHMENT_BACKFILL_WORKERS, 2))
     + 4 // corpus pipeline, official recheck, country-boundary recovery, false-negative recovery
     + (String(process.env.QWEN_LANE_ENABLED || '').trim().toLowerCase() === 'true' ? 1 : 0) // Qwen lane (shared pool)
-    + (String(process.env.GLM_CASCADE_ENABLED || '').trim().toLowerCase() === 'true' ? 1 : 0); // GLM cascade lane (shared pool)
+    + (glmEnabled() ? 1 : 0); // GLM cascade lane (shared pool, opt-out default on)
   if (plan.total + auxiliaryWorkers > poolMax) {
     console.warn(JSON.stringify({
       event: 'discovery_lane_pool_underprovisioned',
