@@ -229,7 +229,11 @@ export async function enqueueGlmClassification(
     if (lockClient) {
       await lockClient.query(`SELECT pg_advisory_lock(hashtext('glm_classify_pending_cap'))`).catch(() => undefined);
     }
-    const active = await db.query(
+    // All locked-section queries run on the lock client itself: checking out
+    // additional pool connections while holding the advisory lock can stall
+    // (or deadlock at pool size 1) behind concurrent enqueues.
+    const lockedDb = lockClient || db;
+    const active = await lockedDb.query(
       `SELECT count(*)::int AS n FROM jobs WHERE type=$1 AND status IN ('PENDING','PROCESSING')`,
       [GLM_CLASSIFY_JOB_TYPE],
     ).catch(() => null);
@@ -239,7 +243,11 @@ export async function enqueueGlmClassification(
     }
     const day = new Date().toISOString().slice(0, 10);
     const idempotencyKey = `glm-classify:${channelId}:${day}`;
-    const existing = await getJobByIdempotencyKey(idempotencyKey).catch(() => null);
+    const existingRes = await lockedDb.query(
+      `SELECT id, status FROM jobs WHERE idempotency_key=$1 LIMIT 1`,
+      [idempotencyKey],
+    ).catch(() => null);
+    const existing = existingRes?.rows?.[0] || null;
     if (existing && (existing.status === 'PENDING' || existing.status === 'PROCESSING')) return existing.id;
     if (existing) return null; // terminal row today created no new work: fail open
     const job = await enqueueJob(GLM_CLASSIFY_JOB_TYPE, {
@@ -256,6 +264,7 @@ export async function enqueueGlmClassification(
       maxAttempts: 2,
       idempotencyKey,
       preventReopen: true,
+      clientOverride: lockClient || undefined,
     });
     return job && (job.status === 'PENDING' || job.status === 'PROCESSING') ? job.id : null;
   } finally {
@@ -424,6 +433,7 @@ export interface GlmBatchDeps {
   callGlm?: typeof callGlmBatch;
   record?: (record: GlmResultRecord) => Promise<unknown>;
   getLatestRow?: (channelId: string) => Promise<LatestGlmResultRow | null>;
+  freshInvalidatedIds?: (jobIds: string[]) => Promise<Set<string>>;
   handoff?: (channelId: string, glmJobId?: string, options?: GlmHandoffOptions) => Promise<string | null>;
   heartbeat?: (jobId: string, workerId: string) => Promise<void>;
   complete?: (jobId: string) => Promise<void>;
@@ -468,6 +478,17 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
   const callGlm = deps.callGlm || callGlmBatch;
   const record = deps.record || recordGlmResult;
   const getLatestRow = deps.getLatestRow || getLatestGlmResultRow;
+  const freshInvalidatedIds = deps.freshInvalidatedIds || (async (jobIds: string[]): Promise<Set<string>> => {
+    if (!jobIds.length) return new Set();
+    const db = await getDb();
+    const res = await db.query(
+      `SELECT id, payload FROM jobs WHERE id = ANY($1::uuid[])`,
+      [jobIds],
+    );
+    return new Set(res.rows
+      .filter((row: any) => row.payload?.glmInvalidated === true)
+      .map((row: any) => String(row.id)));
+  });
   const handoff = deps.handoff || ((channelId: string, glmJobId?: string, options?: GlmHandoffOptions) =>
     enqueueGlmHandoff(channelId, glmJobId, {}, options));
   const complete = deps.complete || completeJob;
@@ -554,12 +575,17 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
     callError = 'GLM_API_KEY_MISSING';
   }
 
+  // Re-read invalidation state after the provider call: a manual rescan may
+  // have invalidated a job while this batch was in flight; its verdict must
+  // never be recorded or handed off over the fresher operator decision.
+  const freshInvalidated = await freshInvalidatedIds(jobs.map((job) => job.id)).catch(() => new Set<string>());
+
   let directTrading = 0;
   let fallthrough = 0;
   for (let i = 0; i < jobs.length; i += 1) {
     const job = jobs[i];
     const channelId = String((job.payload as any)?.channelId || '');
-    if (!channelId || invalidated[i]) {
+    if (!channelId || invalidated[i] || freshInvalidated.has(job.id)) {
       // Invalidated by a superseding manual scan (or malformed): the fresher
       // operator verdict already exists — complete silently, no GLM record,
       // no handoff that could re-apply older evidence.

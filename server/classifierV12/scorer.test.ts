@@ -121,4 +121,6 @@ test('kill-switch is opt-out: on by default, false/0 disables', () => {
   assert.equal(classifierV12Enabled({ CLASSIFIER_V12_ENABLED: 'false' } as NodeJS.ProcessEnv), false);
   assert.equal(classifierV12Enabled({ CLASSIFIER_V12_ENABLED: '0' } as NodeJS.ProcessEnv), false);
   assert.equal(classifierV12Enabled({ CLASSIFIER_V12_ENABLED: 'FALSE' } as NodeJS.ProcessEnv), false);
+  assert.equal(classifierV12Enabled({ CLASSIFIER_V12_ENABLED: 'off' } as NodeJS.ProcessEnv), false);
+  assert.equal(classifierV12Enabled({ CLASSIFIER_V12_ENABLED: 'disabled' } as NodeJS.ProcessEnv), false);
 });

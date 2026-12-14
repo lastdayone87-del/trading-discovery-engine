@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { ChannelRecord, CountryStatus, DiscoverySource, DiscordStatus, TradingClassificationResult } from '../src/types';
-import { DiscoveredChannelRaw, classificationStageForCandidate, classifierLanguageInputs, fetchRssVideoTitles, fetchYouTubeChannelCountryMetadata } from './youtube';
+import { DiscoveredChannelRaw, classificationStageForCandidate, classifierLanguageInputs, fetchRssVideoEntries, fetchYouTubeChannelCountryMetadata } from './youtube';
 import { aggregatedLanguageCandidateSet, validateChannelCountry, type ValidationResult } from './countryValidator';
 import { bumpGate1Evaluation } from './operationsTelemetry';
 import type { AcquisitionLane } from './acquisitionLaneKeys';
@@ -1514,6 +1514,16 @@ async function processChannelThroughPipelineInContext(
   // (RSS titles are merged only in the Tier-4 engine branch below, so they
   // can never change a v12 result). pT >= 0.70 is TRADING_CONFIRMED only.
   // Auto-N stays disabled. Any scorer failure falls through to next stage.
+  // Retrieval-only stage-0 candidates: search-match snippets are retrieval
+  // provenance, not creator evidence. Mirror normalizeFieldAwareInput's
+  // exclusion so v12/GLM never score (or enqueue) snippet videos; the engine
+  // applies the same rule downstream.
+  const retrievalOnlyScoring = !!classifierInput.search_match_context
+    && (classifierInput.enrichment_stage || 0) === 0
+    && classifierInput.videoDescriptionsAuthoritative !== true;
+  const scoringInput: RawChannelInput = retrievalOnlyScoring
+    ? { ...classifierInput, videos: [], video_titles: [], video_descriptions: [] }
+    : classifierInput;
   const cascadeV12Enabled = classifierV12Enabled();
   // New GLM work only when flag AND key are configured; queued jobs still
   // drain fail-open via the sweeper when the flag/key is removed.
@@ -1521,7 +1531,7 @@ async function processChannelThroughPipelineInContext(
   let classifierV12Direct: ReturnType<typeof buildClassifierV12DirectClassification> | null = null;
   if (!admissionShortcut && !qwenDirect && cascadeV12Enabled) {
     try {
-      const scores = scoreClassifierV12Snapshot(buildClassifierV12Snapshot(classifierInput));
+      const scores = scoreClassifierV12Snapshot(buildClassifierV12Snapshot(scoringInput));
       if (scores.pT >= CLASSIFIER_V12_TAU_T) {
         classifierV12Direct = buildClassifierV12DirectClassification(classifierInput, scores);
         console.log(`[ClassifierV12] auto-T for '${candidate.channelName}' pT=${scores.pT.toFixed(4)} pN=${scores.pN.toFixed(4)}`);
@@ -1548,7 +1558,7 @@ async function processChannelThroughPipelineInContext(
   }
   if (!admissionShortcut && !qwenDirect && !classifierV12Direct && cascadeGlmEnabled && !isManualScan) {
     try {
-      const liveSnapshot = snapshotFromRawInput(classifierInput);
+      const liveSnapshot = snapshotFromRawInput(scoringInput);
       const glmRow = await findGlmDecisionForSnapshot(candidate.channelId, liveSnapshot);
       if (glmRow?.route_action === 'DIRECT_TRADING') {
         glmDirect = buildGlmDirectClassification(classifierInput, {
@@ -1593,15 +1603,16 @@ async function processChannelThroughPipelineInContext(
     // RSS titles could never reach the engine — skip the fetch entirely.
     const retrievalOnly = !!classifierInput.search_match_context
       && (classifierInput.enrichment_stage || 0) === 0
-      && classifierInput.channelBioAuthoritative !== true;
+      && classifierInput.videoDescriptionsAuthoritative !== true;
     if (retrievalOnly) {
       return classifyTradingRelevanceDetailed(classifierInput);
     }
-    const rssTitles = await fetchRssVideoTitles(candidate.channelId).catch(() => [] as string[]);
-    if (!rssTitles.length) return classifyTradingRelevanceDetailed(classifierInput);
+    const rssEntries = await fetchRssVideoEntries(candidate.channelId).catch(() => [] as Array<{ title: string; publishedAt?: string }>);
+    if (!rssEntries.length) return classifyTradingRelevanceDetailed(classifierInput);
     const known = new Set(titles.map((title) => String(title || '').toLowerCase()));
-    const freshTitles = rssTitles.filter((title) => !known.has(title.toLowerCase()));
-    if (!freshTitles.length) return classifyTradingRelevanceDetailed(classifierInput);
+    const freshEntries = rssEntries.filter((entry) => !known.has(entry.title.toLowerCase()));
+    if (!freshEntries.length) return classifyTradingRelevanceDetailed(classifierInput);
+    const freshTitles = freshEntries.map((entry) => entry.title);
     // The engine's normalizer rebuilds video_titles FROM videos, so titles
     // must ride in `videos` to reach it — appended WITHOUT ids (never
     // fabricate native YouTube IDs for feed entries; rolling feeds collide).
@@ -1611,7 +1622,8 @@ async function processChannelThroughPipelineInContext(
       video_titles: [...titles, ...freshTitles],
       videos: [
         ...(classifierInput.videos || []),
-        ...freshTitles.map((title) => ({ title })),
+        // Keep feed publication dates so the engine's recency checks apply.
+        ...freshEntries.map((entry) => ({ title: entry.title, published_at: entry.publishedAt })),
       ],
     };
     return classifyTradingRelevanceDetailed(enrichedInput);

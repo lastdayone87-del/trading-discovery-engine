@@ -401,6 +401,7 @@ test('invalidated jobs complete silently: no record, no handoff', async () => {
   let records = 0; let handoffs = 0;
   await processGlmBatchJobs({
     env: { GLM_API_KEY: 'test-key', GLM_CASCADE_ENABLED: 'true' } as NodeJS.ProcessEnv,
+    freshInvalidatedIds: async () => new Set(['j1']),
     claimJobs: async () => [job],
     loadEvidence: async (channelId: string) => snapshot(channelId),
     record: async () => { records += 1; return 'x'; },
@@ -429,4 +430,23 @@ test('client rejects wrong-index complete-size responses ({1,2} for n=2)', async
   assert.equal(result.attempts, 3);
   assert.equal(result.verdicts.get(0), 'T');
   assert.equal(result.verdicts.get(1), 'U');
+});
+
+test('mid-batch invalidation recheck strands no verdict', async () => {
+  const job = fakeJob('j1', 'UC_A', '2026-12-14T00:00:00Z');
+  let records = 0; let handoffs = 0;
+  await processGlmBatchJobs({
+    env: { GLM_API_KEY: 'test-key', GLM_CASCADE_ENABLED: 'true' } as NodeJS.ProcessEnv,
+    claimJobs: async () => [job],
+    loadEvidence: async (channelId: string) => snapshot(channelId),
+    callGlm: async () => ({ ok: true, verdicts: new Map<number, 'T' | 'N' | 'U'>([[0, 'T']]), attempts: 1, failures: [], latencyMs: 5 }),
+    record: async () => { records += 1; return 'x'; },
+    getLatestRow: async () => null,
+    freshInvalidatedIds: async () => new Set(['j1']),
+    handoff: async () => { handoffs += 1; return 'h'; },
+    complete: async () => undefined,
+    nowMs: () => Date.parse('2026-12-14T00:01:00Z'),
+  });
+  assert.equal(records, 0);
+  assert.equal(handoffs, 0);
 });

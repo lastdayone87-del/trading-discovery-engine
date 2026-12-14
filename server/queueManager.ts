@@ -6876,7 +6876,7 @@ async function startDiscoveryWorkerLanes(): Promise<void> {
     + Math.min(4, positiveWorkers(process.env.DEFERRED_ENRICHMENT_BACKFILL_WORKERS, 2))
     + 4 // corpus pipeline, official recheck, country-boundary recovery, false-negative recovery
     + (String(process.env.QWEN_LANE_ENABLED || '').trim().toLowerCase() === 'true' ? 1 : 0) // Qwen lane (shared pool)
-    + (glmEnabled() ? 1 : 0); // GLM cascade lane (shared pool, opt-out default on)
+    + 1; // GLM cascade sweeper (always started; opt-out drains queued jobs fail-open)
   if (plan.total + auxiliaryWorkers > poolMax) {
     console.warn(JSON.stringify({
       event: 'discovery_lane_pool_underprovisioned',

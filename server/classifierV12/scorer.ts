@@ -39,6 +39,8 @@ interface V12Artifact extends V12ArtifactPart {
 
 let cachedArtifact: V12Artifact | null = null;
 let cachedArtifactPath: string | null = null;
+let cachedLoadFailure: { atMs: number; message: string } | null = null;
+const LOAD_FAILURE_RETRY_COOLDOWN_MS = 60_000;
 
 function candidateModelPaths(): string[] {
   const paths: string[] = [];
@@ -69,6 +71,23 @@ export function verifyClassifierV12ArtifactBytes(gzBytes: Buffer): { json: strin
 
 export function loadClassifierV12Artifact(): V12Artifact {
   if (cachedArtifact) return cachedArtifact;
+  // A persistently bad artifact must not re-read+rehash the file (and log)
+  // on every candidate now that the tier is default-on: fail fast from cache.
+  if (cachedLoadFailure && Date.now() - cachedLoadFailure.atMs < LOAD_FAILURE_RETRY_COOLDOWN_MS) {
+    throw new Error(cachedLoadFailure.message);
+  }
+  try {
+    return loadClassifierV12ArtifactUncached();
+  } catch (error) {
+    cachedLoadFailure = {
+      atMs: Date.now(),
+      message: error instanceof Error ? error.message : String(error),
+    };
+    throw error;
+  }
+}
+
+function loadClassifierV12ArtifactUncached(): V12Artifact {
   const found = candidateModelPaths().find((path) => existsSync(path));
   if (!found) {
     throw new Error(`CLASSIFIER_V12_MODEL_NOT_FOUND: searched ${candidateModelPaths().join(', ')}`);
@@ -100,6 +119,7 @@ export function classifierV12ArtifactPath(): string | null {
 export function __setClassifierV12ArtifactForTests(artifact: V12Artifact | null): void {
   cachedArtifact = artifact;
   cachedArtifactPath = artifact ? '<test-injected>' : null;
+  cachedLoadFailure = null;
 }
 
 /** Exact training text composition (clf_train_v12.py text_of). */
@@ -261,5 +281,7 @@ export function scoreClassifierV12Snapshot(
  */
 export function classifierV12Enabled(env: NodeJS.ProcessEnv = process.env): boolean {
   const value = String(env.CLASSIFIER_V12_ENABLED || '').trim().toLowerCase();
-  return value !== 'false' && value !== '0';
+  // Unset/blank = default ON (approved rollout). Explicit off-words from any
+  // previous opt-in-era configuration ('off', 'no', 'disabled') stay OFF.
+  return !['false', '0', 'off', 'no', 'disabled'].includes(value);
 }

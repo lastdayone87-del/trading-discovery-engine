@@ -32,7 +32,9 @@ ${GLM_FEWSHOT_EXAMPLES.map((example) => `${example.line} => ${example.label}`).j
  */
 export function glmEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   const value = String(env.GLM_CASCADE_ENABLED || '').trim().toLowerCase();
-  return value !== 'false' && value !== '0';
+  // Unset/blank = default ON (approved rollout). Explicit off-words from any
+  // previous opt-in-era configuration ('off', 'no', 'disabled') stay OFF.
+  return !['false', '0', 'off', 'no', 'disabled'].includes(value);
 }
 
 export function glmBatchSize(env: NodeJS.ProcessEnv = process.env): number {
