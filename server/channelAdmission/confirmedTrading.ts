@@ -81,7 +81,12 @@ export function buildAdmissionConfirmedClassification(
   // model name.
   const human = candidate.admissionDecisionSource === 'HUMAN';
   const deterministic = candidate.admissionDecisionSource === 'DETERMINISTIC';
-  const nonSemantic = deterministic || human;
+  const classifierV12 = candidate.admissionDecisionSource === 'CLASSIFIER_V12';
+  const qwen = candidate.admissionDecisionSource === 'QWEN';
+  // v12 is local/no-cloud like deterministic; Qwen is a model verdict but
+  // not a Gemini/Groq semantic call — neither is reported as semantic usage.
+  const nonSemantic = deterministic || human || classifierV12 || qwen;
+  const sourceLabel = human ? 'Human review admission' : deterministic ? 'Deterministic admission' : classifierV12 ? 'Classifier v12 admission' : qwen ? 'Qwen admission' : 'Semantic admission';
   const admissionConfirmed = candidate.admissionConfirmedTrading === true;
   // Semantic confirmation still needs creator-owned, non-title evidence. A
   // confirmed admission with only a title citation is not enough to stand on
@@ -108,18 +113,22 @@ export function buildAdmissionConfirmedClassification(
   const usableCitations = nonSemantic ? citations : semanticCreatorCitations;
   const hasTradingCitation = usableCitations.some(citation => citation.supports === 'TRADING');
   const confidence = confirmedAdmissionConfidence(candidate, hasTradingCitation);
-  const evidenceProvider = nonSemantic
-    ? 'channel_metadata' as const
-    : (candidate.admissionProvider || (admissionConfirmed && usableCitations.length > 0 ? 'admission_decision' as const : undefined));
+  const evidenceProvider = classifierV12
+    ? 'classifier_v12' as const
+    : qwen
+      ? 'qwen_semantic' as const
+      : nonSemantic
+        ? 'channel_metadata' as const
+        : (candidate.admissionProvider || (admissionConfirmed && usableCitations.length > 0 ? 'admission_decision' as const : undefined));
   const timestamp = new Date().toISOString();
   const positiveEvidence: EvidenceItem[] = evidenceProvider ? usableCitations.map((citation, index) => {
     const mappedField = admissionCitationField(citation.field);
     return {
-      id: `${human ? 'human-review' : deterministic ? 'deterministic' : 'semantic'}-admission-${index + 1}`,
+      id: `${human ? 'human-review' : deterministic ? 'deterministic' : classifierV12 ? 'classifier-v12' : qwen ? 'qwen' : 'semantic'}-admission-${index + 1}`,
       source: evidenceProvider,
       polarity: 'POSITIVE',
       category: 'METHODOLOGY_CONCEPT',
-      fact: `${human ? 'Human review admission' : deterministic ? 'Deterministic admission' : 'Semantic admission'} citation: ${citation.quote}`,
+      fact: `${sourceLabel} citation: ${citation.quote}`,
       rawMatches: [citation.quote],
       confidence,
       reliability: 'HIGH',
@@ -128,7 +137,7 @@ export function buildAdmissionConfirmedClassification(
       finalWeight: confidence / 100,
       provenance: {
         provider: evidenceProvider,
-        type: human ? 'human_review_admission_citation' : deterministic ? 'deterministic_admission_citation' : 'semantic_admission_citation',
+        type: human ? 'human_review_admission_citation' : deterministic ? 'deterministic_admission_citation' : classifierV12 ? 'classifier_v12_admission_citation' : qwen ? 'qwen_admission_citation' : 'semantic_admission_citation',
         matchedTerm: citation.quote,
         sourceRef: `${citation.field}${citation.index == null ? '' : `:${citation.index}`}`,
         ...(mappedField ? { fields: [{ field: mappedField, index: citation.index }] } : {}),
@@ -179,7 +188,7 @@ export function buildAdmissionConfirmedClassification(
   const evidenceSufficiency = nonSemantic || (positiveEvidence.length > 0 && hasTradingCitation)
     ? 'SUFFICIENT' as const
     : 'INSUFFICIENT' as const;
-  const degraded = human || deterministic
+  const degraded = human || deterministic || classifierV12 || qwen
     ? false
     : confidence < ADMISSION_CONFIRMATION_MIN_CONFIDENCE || evidenceSufficiency !== 'SUFFICIENT';
   const humanReview = degraded;
@@ -192,9 +201,9 @@ export function buildAdmissionConfirmedClassification(
         : providerMissing
           ? 'SEMANTIC_ADMISSION_PROVIDER_MISSING'
           : 'SEMANTIC_ADMISSION_CITATIONS_MISSING';
-  const reasonCode = human ? 'HUMAN_REVIEW_ADMISSION_CONFIRMED' : deterministic ? 'DETERMINISTIC_ADMISSION_CONFIRMED' : 'SEMANTIC_ADMISSION_CONFIRMED';
-  const provenanceLabel = human ? 'HUMAN_REVIEW_ADMISSION' : deterministic ? 'DETERMINISTIC_ADMISSION' : 'SEMANTIC_ADMISSION';
-  const versionTag = human ? 'human-review-admission-v1' : deterministic ? 'deterministic-admission-v1' : 'semantic-admission-v1';
+  const reasonCode = human ? 'HUMAN_REVIEW_ADMISSION_CONFIRMED' : deterministic ? 'DETERMINISTIC_ADMISSION_CONFIRMED' : classifierV12 ? 'CLASSIFIER_V12_ADMISSION_CONFIRMED' : qwen ? 'QWEN_ADMISSION_CONFIRMED' : 'SEMANTIC_ADMISSION_CONFIRMED';
+  const provenanceLabel = human ? 'HUMAN_REVIEW_ADMISSION' : deterministic ? 'DETERMINISTIC_ADMISSION' : classifierV12 ? 'CLASSIFIER_V12_ADMISSION' : qwen ? 'QWEN_ADMISSION' : 'SEMANTIC_ADMISSION';
+  const versionTag = human ? 'human-review-admission-v1' : deterministic ? 'deterministic-admission-v1' : classifierV12 ? 'classifier-v12-admission-v1' : qwen ? 'qwen-admission-v1' : 'semantic-admission-v1';
   const decision: VerificationDecision = {
     status: degraded ? 'UNCERTAIN' : 'TRADING_CONFIRMED',
     confidenceScore: confidence,
@@ -217,7 +226,7 @@ export function buildAdmissionConfirmedClassification(
       knowledgePackVersion: versionTag,
       geminiModelVersion: versionTag,
     },
-    mathematicalJustification: `${human ? 'Human review admission' : deterministic ? 'Deterministic #618 admission' : 'Semantic admission'} judged the creator's main subject to be trading with confidence ${confidence}/100. Admission decision ${candidate.admissionDecisionId || 'unknown'} owns this result; country and Discord gates still run.`,
+    mathematicalJustification: `${sourceLabel} judged the creator's main subject to be trading with confidence ${confidence}/100. Admission decision ${candidate.admissionDecisionId || 'unknown'} owns this result; country and Discord gates still run.`,
     evidenceCollection: {
       sufficiency: evidenceSufficiency,
       sparseMetadata: positiveEvidence.length === 0,
@@ -253,7 +262,7 @@ export function buildAdmissionConfirmedClassification(
         ? [reasonCode]
         : [semanticEvidenceGapReason || 'SEMANTIC_ADMISSION_CITATIONS_MISSING'],
     },
-    classificationMethod: human ? 'HUMAN_REVIEW_ADMISSION' : deterministic ? 'DETERMINISTIC_EVIDENCE' : 'SEMANTIC_ADMISSION',
+    classificationMethod: human ? 'HUMAN_REVIEW_ADMISSION' : deterministic ? 'DETERMINISTIC_EVIDENCE' : classifierV12 ? 'CLASSIFIER_V12_DIRECT' : qwen ? 'QWEN_DIRECT' : 'SEMANTIC_ADMISSION',
     recognitionState: human || deterministic || (confidence >= ADMISSION_CONFIRMATION_MIN_CONFIDENCE && evidenceSufficiency === 'SUFFICIENT') ? 'DECISIVE_TRADING' : 'AMBIGUOUS_THIN',
     semanticPolicy: nonSemantic ? 'NONE' : 'SKIP',
     providerCoverage: 1,
@@ -286,10 +295,11 @@ export function buildAdmissionConfirmedClassification(
       stage_a_score: confidence,
       consistency_ratio: 1,
       ai_reviewed: !nonSemantic,
-      classification_method: human ? 'HUMAN_REVIEW_ADMISSION' : deterministic ? 'DETERMINISTIC_EVIDENCE' : 'SEMANTIC_ADMISSION',
+      classification_method: human ? 'HUMAN_REVIEW_ADMISSION' : deterministic ? 'DETERMINISTIC_EVIDENCE' : classifierV12 ? 'CLASSIFIER_V12_DIRECT' : qwen ? 'QWEN_DIRECT' : 'SEMANTIC_ADMISSION',
+      ai_model: classifierV12 ? 'classifier-v12-artifact-1' : qwen ? (candidate.admissionModel || 'qwen') : undefined,
       confidence_basis: degraded ? 'HEURISTIC' : 'CALIBRATED',
       reasoning: [
-        `${human ? 'Human review admission' : deterministic ? 'Deterministic admission' : 'Semantic admission'} confirmed trading focus at ${confidence}/100.`,
+        `${sourceLabel} confirmed trading focus at ${confidence}/100.`,
         `Admission decision: ${candidate.admissionDecisionId || 'unknown'}.`,
         human
           ? 'Human review admission owns this classification; country and Discord gates remain authoritative.'

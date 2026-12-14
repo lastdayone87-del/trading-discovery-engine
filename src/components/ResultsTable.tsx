@@ -520,11 +520,15 @@ export const ResultsTable: React.FC<Props> = ({ channels, onRecheck, onInspect, 
                             c.trading_relevance_breakdown?.classification_method,
                             c.trading_relevance_breakdown?.ai_model,
                           ) ?? (c.trading_relevance_breakdown?.ai_reviewed ? 'AI Verified' : null);
-                          return label ? (
+                          if (!label) return null;
+                          // Sparkle means AI-verified only; deterministic/human
+                          // rows show their label without it.
+                          const sparkle = c.trading_relevance_breakdown?.ai_reviewed ? '✦ ' : '';
+                          return (
                             <span className="text-[9px] text-indigo-500 dark:text-indigo-400 font-semibold">
-                              ✦ {label}
+                              {sparkle}{label}
                             </span>
-                          ) : null;
+                          );
                         })()}
                         {c.trading_relevance_breakdown?.classification_route && (
                           <>

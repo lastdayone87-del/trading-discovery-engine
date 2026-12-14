@@ -48,10 +48,12 @@ test('Qwen validated NT row wins over a firing v12 score (authority preserved)',
 
 test('v12 fires only at/above admission tau with evidence floor met', async () => {
   const below = await evaluatePreSemanticGate(richSnapshot, {
+    env: {} as NodeJS.ProcessEnv,
     scoreV12: () => ({ pT: ADMISSION_V12_TAU_T - 0.01, pN: 0.1, pA: 0.2 }),
   });
   assert.equal(below.kind, 'PASS');
   const at = await evaluatePreSemanticGate(richSnapshot, {
+    env: {} as NodeJS.ProcessEnv,
     scoreV12: () => ({ pT: ADMISSION_V12_TAU_T, pN: 0.05, pA: 0.1 }),
   });
   assert.equal(at.kind, 'V12_AUTO_T');
@@ -123,4 +125,47 @@ test('Qwen projector excludes GLM-active channels (single park owner)', () => {
   const projector = readFileSync(new URL('../qwenLane/projector.ts', import.meta.url), 'utf8');
   assert.match(projector, /GLM_CLASSIFY_CHANNEL/);
   assert.match(projector, /NOT EXISTS \(SELECT 1 FROM jobs j\s+WHERE j\.type='GLM_CLASSIFY_CHANNEL'/);
+});
+
+test('Qwen lookup failures propagate (never indistinguishable from no row)', async () => {
+  await assert.rejects(
+    evaluatePreSemanticGate(richSnapshot, {
+      env: { QWEN_DIRECT_APPLY_ENABLED: 'true' } as NodeJS.ProcessEnv,
+      lookupQwenDirect: async () => { throw new Error('db down'); },
+      scoreV12: () => ({ pT: 0.99, pN: 0.005, pA: 0.005 }),
+    }),
+    /db down/,
+  );
+});
+
+test('admission v12 gate is independent of the Gate-2 v12 kill switch', async () => {
+  const outcome = await evaluatePreSemanticGate(richSnapshot, {
+    env: { CLASSIFIER_V12_ENABLED: 'false' } as NodeJS.ProcessEnv,
+    scoreV12: () => ({ pT: 0.95, pN: 0.02, pA: 0.03 }),
+  });
+  assert.equal(outcome.kind, 'V12_AUTO_T');
+});
+
+test('projector enqueue refuses channels with an active GLM job', async () => {
+  const { enqueueQwenClassification } = await import('../qwenLane/worker.ts');
+  let enqueued = false;
+  const result = await enqueueQwenClassification('UC_TEST', 'parked_projection', {
+    hasActiveGlmJob: async () => true,
+    enqueue: (async () => { enqueued = true; return { id: 'x' } as any; }) as any,
+  });
+  assert.equal(result, null);
+  assert.equal(enqueued, false);
+});
+
+test('display labels: model-backed versioning, own-property guard, heuristic', async () => {
+  const { classifierDisplayLabel, classifierDisplayLabelWithVersion } = await import('../../src/classifierLabels.ts');
+  assert.equal(classifierDisplayLabel('DETERMINISTIC_EVIDENCE', 'gemini-2.5-flash'), 'Deterministic');
+  assert.equal(classifierDisplayLabelWithVersion('DETERMINISTIC_EVIDENCE', 'gemini-2.5-flash'), 'Deterministic', 'no spurious model suffix on deterministic rows');
+  assert.equal(classifierDisplayLabelWithVersion('AI_SEMANTIC_CLASSIFIER', 'gemini-2.5-flash'), 'Gemini · 2.5-flash');
+  assert.equal(classifierDisplayLabelWithVersion('QWEN_DIRECT', 'qwen3-4b-instruct-2507-q4_k_m'), 'Qwen · qwen3-4b-instruct-2507-q4_k_m');
+  assert.equal(classifierDisplayLabel('CLASSIFIER_V12_DIRECT'), 'v12');
+  assert.equal(classifierDisplayLabel('GLM_CASCADE_DIRECT'), 'GLM');
+  assert.equal(classifierDisplayLabel('HEURISTIC_ONLY'), 'Heuristic');
+  assert.equal(classifierDisplayLabel('constructor' as any), null);
+  assert.equal(classifierDisplayLabel('AI_SEMANTIC_CLASSIFIER', 'llama-3.3-70b-versatile'), 'Groq');
 });

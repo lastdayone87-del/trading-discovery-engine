@@ -9,9 +9,9 @@ import { admissionEvidenceChecksum, fetchAdmissionEvidence, isProviderEvidenceFa
 import { ADMISSION_POLICY_VERSION, DEFAULT_AMBIGUOUS_RATE_CAP } from './policy';
 import { classifyTradingRelevanceDetailed } from '../tradingRelevanceClassifier';
 import { buildQwenDirectClassification } from '../qwenLane/directClassification';
-import { buildDirectLookupCandidates, directDecisionFromRow, getLatestQwenResultRow } from '../qwenLane/worker';
+import { buildDirectLookupCandidates, directDecisionFromRow, dominantScriptLanguage, getLatestQwenResultRow } from '../qwenLane/worker';
 import { buildClassifierV12DirectClassification } from '../classifierV12/directClassification';
-import { admissionEvidenceToSnapshot, evaluatePreSemanticGate, withAdmissionEvidenceFields } from './preSemanticGate';
+import { ADMISSION_V12_TAU_T, admissionEvidenceToSnapshot, evaluatePreSemanticGate, withAdmissionEvidenceFields } from './preSemanticGate';
 import { hasMeaningfulCreatorFields } from '../evidenceEngine/creatorText';
 import { recordProductionClassification } from '../classificationDiagnostics';
 import type { VerificationDecision } from '../evidenceEngine/types';
@@ -993,7 +993,23 @@ export async function verifyAdmissionCandidate(
       const gate = await evaluatePreSemanticGate(gateSnapshot, {
         lookupQwenDirect: async () => {
           const latest = await getLatestQwenResultRow(evidence.channelId);
-          return directDecisionFromRow(latest, buildDirectLookupCandidates(gateSnapshot));
+          if (!latest) return null;
+          // Stored rows were checksummed against worker-side snapshots whose
+          // language metadata may differ from admission evidence. Try the
+          // declared languages, no languages, and the worker's script-inferred
+          // language so a validated row is never missed on metadata alone.
+          const inferred = dominantScriptLanguage([
+            gateSnapshot.channelName || '',
+            gateSnapshot.description || '',
+            ...(gateSnapshot.titles || []),
+          ]);
+          const variants = [gateSnapshot, { ...gateSnapshot, languages: [] }];
+          if (inferred) variants.push({ ...gateSnapshot, languages: [inferred] });
+          for (const variant of variants) {
+            const row = directDecisionFromRow(latest, buildDirectLookupCandidates(variant));
+            if (row) return row;
+          }
+          return null;
         },
       });
       if (gate.kind === 'QWEN_DIRECT') {
@@ -1003,7 +1019,7 @@ export async function verifyAdmissionCandidate(
         preSemanticDecisionSource = 'QWEN';
         console.log(`[PreSemanticGate] Qwen validated direct applied for ${evidence.channelId} stratum=${gate.row.stratumKey}`);
       } else if (gate.kind === 'V12_AUTO_T') {
-        const built = buildClassifierV12DirectClassification(admissionInput, gate.scores);
+        const built = buildClassifierV12DirectClassification(admissionInput, gate.scores, ADMISSION_V12_TAU_T);
         built.decision = withAdmissionEvidenceFields(built.decision, evidence);
         classified = built;
         preSemanticDecisionSource = 'CLASSIFIER_V12';

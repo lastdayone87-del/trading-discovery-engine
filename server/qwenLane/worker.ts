@@ -71,7 +71,7 @@ export interface QwenResultRecord {
   loadAtCall?: number;
 }
 
-function dominantScriptLanguage(texts: string[]): string | undefined {
+export function dominantScriptLanguage(texts: string[]): string | undefined {
   const sample = texts.join(' ').slice(0, 4000);
   const ranges: Array<[string, RegExp]> = [
     ['ar', /[\u0600-\u06FF]/u], ['ru', /[\u0400-\u04FF]/u], ['zh', /[\u4E00-\u9FFF]/u],
@@ -900,16 +900,48 @@ export async function enqueueQwenCloudHandoff(
   return queued.id;
 }
 
-export async function enqueueQwenClassification(channelId: string, reason = 'parked_projection'): Promise<string | null> {
+export async function enqueueQwenClassification(
+  channelId: string,
+  reason = 'parked_projection',
+  deps: {
+    hasActiveGlmJob?: (channelId: string) => Promise<boolean>;
+    enqueue?: typeof enqueueJob;
+  } = {},
+): Promise<string | null> {
   const day = new Date().toISOString().slice(0, 10);
   const idempotencyKey = `qwen-classify:${channelId}:${day}`;
   const existing = await getJobByIdempotencyKey(idempotencyKey).catch(() => null);
   if (existing) return null;
-  const job = await enqueueJob(QWEN_CLASSIFY_JOB_TYPE, { channelId, reason }, {
-    priority: QWEN_CLASSIFY_PRIORITY,
-    maxAttempts: 2,
-    idempotencyKey,
-    preventReopen: true,
+  // Single-owner park loop: never enqueue Qwen compute while a GLM classify
+  // job owns the channel. The check runs under the same advisory lock the
+  // GLM enqueue path uses for its pending cap, serializing the handoff
+  // between lanes (the projector's read-time filter alone races).
+  const hasActiveGlmJob = deps.hasActiveGlmJob || (async (id: string) => {
+    const db = await getDb();
+    const res = await db.query(
+      `SELECT 1 FROM jobs WHERE type='GLM_CLASSIFY_CHANNEL' AND status IN ('PENDING','PROCESSING') AND payload->>'channelId'=$1 LIMIT 1`,
+      [id],
+    );
+    return res.rowCount > 0;
   });
-  return job?.id || null;
+  const lockClient = await getDb().then((db) => db.connect()).catch(() => null);
+  try {
+    if (lockClient) {
+      await lockClient.query(`SELECT pg_advisory_lock(hashtext('glm_classify_pending_cap'))`).catch(() => undefined);
+    }
+    if (await hasActiveGlmJob(channelId).catch(() => false)) return null;
+    const job = await (deps.enqueue || enqueueJob)(QWEN_CLASSIFY_JOB_TYPE, { channelId, reason }, {
+      priority: QWEN_CLASSIFY_PRIORITY,
+      maxAttempts: 2,
+      idempotencyKey,
+      preventReopen: true,
+      ...(lockClient ? { clientOverride: lockClient } : {}),
+    });
+    return job?.id || null;
+  } finally {
+    if (lockClient) {
+      await lockClient.query(`SELECT pg_advisory_unlock(hashtext('glm_classify_pending_cap'))`).catch(() => undefined);
+      lockClient.release();
+    }
+  }
 }

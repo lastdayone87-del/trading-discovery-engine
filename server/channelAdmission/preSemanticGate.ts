@@ -1,4 +1,5 @@
-import { buildClassifierV12Snapshot, classifierV12Enabled, scoreClassifierV12Snapshot, type ClassifierV12Scores } from '../classifierV12/scorer';
+import { buildClassifierV12Snapshot, scoreClassifierV12Snapshot, type ClassifierV12Scores } from '../classifierV12/scorer';
+import { NARROW_FINANCE_SIGNALS } from '../semanticPrefilter';
 import type { QwenDirectDecisionRow } from '../qwenLane/worker';
 import type { QwenEvidenceSnapshot } from '../qwenLane/policy';
 import type { VerificationDecision } from '../evidenceEngine/types';
@@ -64,11 +65,15 @@ export async function evaluatePreSemanticGate(
   // Stage: Qwen validated-result lookup (no inference). Existing validated
   // rows — including the scarce NT authority — always win over T-only tiers.
   if (qwenDirectApplyEnabled(env) && deps.lookupQwenDirect) {
-    const row = await deps.lookupQwenDirect().catch(() => null);
+    // Lookup failures PROPAGATE: an unreadable Qwen store must never be
+    // indistinguishable from "no NT row" with v12 about to fire. The caller
+    // catches gate errors and falls through to the semantic judge.
+    const row = await deps.lookupQwenDirect();
     if (row) return { kind: 'QWEN_DIRECT', row };
   }
-  // Stage: v12 auto-T (local, synchronous, T-only).
-  if (classifierV12AdmissionEnabled(env) && classifierV12Enabled(env)) {
+  // Stage: v12 auto-T (local, synchronous, T-only). Governed solely by the
+  // admission kill switch — independent of the Gate-2 CLASSIFIER_V12 switch.
+  if (classifierV12AdmissionEnabled(env)) {
     if (admissionV12EvidenceFloorMet(snapshot)) {
       const score = deps.scoreV12 || ((snap: QwenEvidenceSnapshot) => scoreClassifierV12Snapshot(snap));
       const scores = score(snapshot);
@@ -90,22 +95,20 @@ export function withAdmissionEvidenceFields(
   decision: VerificationDecision,
   evidence: AdmissionEvidence,
 ): VerificationDecision {
-  const fields: Array<{ field: string; index?: number }> = [];
-  if (String(evidence.description || '').trim()) {
-    fields.push({ field: 'channel_bio', index: 0 });
-  }
-  let titlesAdded = 0;
-  let descriptionsAdded = 0;
+  const hasSignal = (text: string): boolean =>
+    NARROW_FINANCE_SIGNALS.some(([, pattern]) => pattern.test(text));
+  const candidates: Array<{ field: string; index?: number; text: string }> = [];
   (evidence.videos || []).forEach((video, index) => {
-    if (titlesAdded < 3 && String(video.title || '').trim()) {
-      fields.push({ field: 'video_title', index });
-      titlesAdded += 1;
-    }
-    if (descriptionsAdded < 2 && String(video.description || '').trim()) {
-      fields.push({ field: 'video_description', index });
-      descriptionsAdded += 1;
-    }
+    if (String(video.title || '').trim()) candidates.push({ field: 'video_title', index, text: String(video.title) });
+    if (String(video.description || '').trim()) candidates.push({ field: 'video_description', index, text: String(video.description) });
   });
+  if (String(evidence.description || '').trim()) candidates.push({ field: 'channel_bio', index: 0, text: String(evidence.description) });
+  if (String(evidence.channelName || '').trim()) candidates.push({ field: 'channel_title', index: 0, text: String(evidence.channelName) });
+  // Cite only fields that actually carry a narrow finance signal where any
+  // exist; fall back to name/bio for name-only validated decisions (e.g. L0).
+  const signalled = candidates.filter((c) => hasSignal(c.text));
+  const chosen = (signalled.length ? signalled : candidates).slice(0, 4);
+  const fields: Array<{ field: string; index?: number }> = chosen.map(({ field, index }) => ({ field, index }));
   if (!fields.length) return decision;
   const items = [...decision.positiveEvidence, ...decision.negativeEvidence];
   for (const item of items) {
@@ -128,7 +131,7 @@ export function admissionEvidenceToSnapshot(evidence: AdmissionEvidence): QwenEv
       ...(evidence.playlists || []).map((playlist) => String((playlist as any)?.name || '')),
       ...(evidence.playlists || []).map((playlist) => String((playlist as any)?.description || '')),
     ].filter(Boolean),
-    languages: [],
+    languages: evidence.declaredLanguage ? [evidence.declaredLanguage] : [],
   };
 }
 

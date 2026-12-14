@@ -1,6 +1,6 @@
 import type { EvidenceItem, RawChannelInput, VerificationDecision } from '../evidenceEngine/types';
 import type { TradingClassificationResult } from '../../src/types';
-import { CLASSIFIER_V12_SOURCE_PICKLE_SHA256, CLASSIFIER_V12_VERSION } from './scorer';
+import { CLASSIFIER_V12_SOURCE_PICKLE_SHA256, CLASSIFIER_V12_TAU_T, CLASSIFIER_V12_VERSION } from './scorer';
 
 export const CLASSIFIER_V12_DIRECT_METHOD = 'CLASSIFIER_V12_DIRECT';
 
@@ -13,7 +13,9 @@ export const CLASSIFIER_V12_DIRECT_METHOD = 'CLASSIFIER_V12_DIRECT';
 export function buildClassifierV12DirectClassification(
   input: RawChannelInput,
   scores: { pT: number; pN: number; pA: number },
+  threshold: number = CLASSIFIER_V12_TAU_T,
 ): { result: TradingClassificationResult; decision: VerificationDecision; input: RawChannelInput } {
+  const thresholdText = threshold.toFixed(2);
   const versionTag = 'classifier-v12-direct-v1';
   const timestamp = new Date().toISOString();
   const confidence = Math.max(70, Math.min(99, Math.round(scores.pT * 100)));
@@ -22,7 +24,7 @@ export function buildClassifierV12DirectClassification(
     source: 'classifier_v12',
     polarity: 'POSITIVE',
     category: 'METHODOLOGY_CONCEPT',
-    fact: `Frozen v12 local classifier auto-T decision (pT=${scores.pT.toFixed(4)} >= 0.70) found trading focus.`,
+    fact: `Frozen v12 local classifier auto-T decision (pT=${scores.pT.toFixed(4)} >= ${thresholdText}) found trading focus.`,
     rawMatches: ['classifier_v12_auto_t'],
     confidence,
     reliability: 'HIGH',
@@ -32,7 +34,7 @@ export function buildClassifierV12DirectClassification(
     provenance: {
       provider: 'classifier_v12',
       type: 'classifier_v12_direct_decision',
-      matchedTerm: 'pT>=0.70',
+      matchedTerm: `pT>=${thresholdText}`,
       sourceRef: `classifier_v12:${CLASSIFIER_V12_SOURCE_PICKLE_SHA256.slice(0, 12)}`,
       semantic: {
         modelVersion: CLASSIFIER_V12_VERSION,
@@ -70,7 +72,7 @@ export function buildClassifierV12DirectClassification(
       knowledgePackVersion: versionTag,
       geminiModelVersion: 'none',
     },
-    mathematicalJustification: 'Frozen v12 local classifier auto-T decision (pT>=0.70); no cloud semantic call spent.',
+    mathematicalJustification: `Frozen v12 local classifier auto-T decision (pT>=${thresholdText}); no cloud semantic call spent.`,
     evidenceCollection: {
       sufficiency: 'SUFFICIENT',
       sparseMetadata: false,
