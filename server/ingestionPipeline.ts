@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { ChannelRecord, CountryStatus, DiscoverySource, DiscordStatus, TradingClassificationResult } from '../src/types';
-import { DiscoveredChannelRaw, classificationStageForCandidate, classifierLanguageInputs, fetchYouTubeChannelCountryMetadata } from './youtube';
+import { DiscoveredChannelRaw, classificationStageForCandidate, classifierLanguageInputs, fetchRssVideoTitles, fetchYouTubeChannelCountryMetadata } from './youtube';
 import { aggregatedLanguageCandidateSet, validateChannelCountry, type ValidationResult } from './countryValidator';
 import { bumpGate1Evaluation } from './operationsTelemetry';
 import type { AcquisitionLane } from './acquisitionLaneKeys';
@@ -44,6 +44,11 @@ import { isPermanentTradingConfirmation, shouldBypassPreservationForDiscordEvide
 import { CANDIDATE_TRIAGE_POLICY_VERSION, hasIndependentTradingHypothesis, triageAutonomousSearchCandidate } from './candidateTriage';
 import { buildAdmissionConfirmedClassification } from './channelAdmission/confirmedTrading';
 import { buildQwenDirectClassification } from './qwenLane/directClassification';
+import { CLASSIFIER_V12_TAU_T, classifierV12Enabled, scoreClassifierV12Snapshot } from './classifierV12/scorer';
+import { buildClassifierV12DirectClassification } from './classifierV12/directClassification';
+import { buildGlmDirectClassification, buildGlmParkedClassification } from './glmLane/directClassification';
+import { enqueueGlmClassification, findGlmDecisionForSnapshot, glmPendingJobExists } from './glmLane/worker';
+import { glmEnabled } from './glmLane/policy';
 import { buildDirectLookupCandidates, directDecisionFromRow, getLatestQwenResultRow } from './qwenLane/worker';
 import { loadQwenValidationMatrix, qwenEvidenceChecksum, snapshotFromRawInput, QWEN_PROMPT_VERSION } from './qwenLane/policy';
 import { getAdmissionMode } from './channelAdmission/store';
@@ -656,6 +661,71 @@ async function deferAdjudicatorUnavailableClassification(args: {
   const db = await getDb();
   await db.query(`UPDATE jobs SET last_error=$2,updated_at=now() WHERE id=$1 AND status='PENDING'`, [job.id, ADJUDICATOR_DEFERRAL_REASON])
     .catch(error => console.warn(`[ClassificationResolution] Adjudicator deferral annotation failed for ${candidate.channelId}:`, error instanceof Error ? error.message : error));
+  return {
+    channelId: candidate.channelId,
+    channelName: candidate.channelName,
+    isNew: !existing,
+    wasKnown: !!existing,
+    persisted: true,
+    countryStatus: countryVal.status,
+    tradingStatus: 'UNCERTAIN',
+    discordStatus: channel.discord_status,
+    discordInvite: channel.discord_invite ?? null,
+    channelRecord: channel,
+  };
+}
+
+/**
+ * Park a channel awaiting its GLM cascade batch. Persists UNCERTAIN +
+ * ENRICHMENT_PENDING (machine-owned, never review debt) and returns without
+ * enqueueing enrichment/review work: the durable GLM job owns the wakeup via
+ * its forced-classification handoff. Discovery/admission continue normally.
+ */
+async function parkChannelForGlmBatch(args: {
+  candidate: IngestionCandidate;
+  existing: ChannelRecord | null;
+  countryVal: { status: 'CONFIRMED' | 'LIKELY' | 'UNCERTAIN' | 'REJECTED'; score: number };
+  tradingVal: TradingClassificationResult;
+  creatorCountry: string;
+  source: DiscoverySource;
+  now: string;
+  countryValidationStep: NonNullable<ChannelRecord['inspection_trail']>[number];
+}): Promise<IngestionPipelineOutcome> {
+  const { candidate, existing, countryVal, tradingVal, creatorCountry, source, now, countryValidationStep } = args;
+  const channel: ChannelRecord = existing || {
+    channel_id: candidate.channelId,
+    channel_name: candidate.channelName,
+    youtube_url: candidate.youtubeUrl,
+    country: creatorCountry,
+    country_status: countryVal.status,
+    confidence_score: countryVal.score,
+    discord_status: 'UNCERTAIN',
+    discord_invite: null,
+    scan_status: 'ENRICHMENT_PENDING',
+    scan_attempts: 0,
+    discovery_source: source,
+    first_seen: now,
+    last_checked: now,
+    inspection_trail: [countryValidationStep],
+    subscriber_count: candidate.subscriberCount,
+    channel_thumbnail_url: candidate.channelThumbnailUrl || `https://ui-avatars.com/api/?name=${encodeURIComponent(candidate.channelName)}&background=0f172a&color=38bdf8&bold=true`,
+    trading_status: 'UNCERTAIN',
+    trading_confidence_score: tradingVal.confidenceScore,
+    trading_category: tradingVal.category,
+    trading_relevance_breakdown: tradingVal.breakdown,
+  };
+  channel.country = creatorCountry;
+  channel.country_status = countryVal.status;
+  channel.confidence_score = countryVal.score;
+  channel.trading_status = 'UNCERTAIN';
+  channel.trading_confidence_score = tradingVal.confidenceScore;
+  channel.trading_category = tradingVal.category;
+  channel.trading_relevance_breakdown = tradingVal.breakdown;
+  channel.scan_status = 'ENRICHMENT_PENDING';
+  channel.last_checked = now;
+  applyCandidateObservability(channel, candidate);
+  await upsertChannel(channel, { preserveDiscordOnUpdate: true });
+  console.log(`[GlmLane] channel '${candidate.channelName}' parked for GLM batch (durable GLM job owns wakeup)`);
   return {
     channelId: candidate.channelId,
     channelName: candidate.channelName,
@@ -1410,11 +1480,92 @@ async function processChannelThroughPipelineInContext(
       return directDecisionFromRow(latestRow, buildDirectLookupCandidates(liveSnapshot));
     })().catch(error => { console.warn(`[QwenLane] direct decision lookup failed for ${candidate.channelId}:`, error instanceof Error ? error.message : String(error)); return null; })
     : null;
+  // Tier 2 (v12 local classifier, flag-gated): score the ORIGINAL
+  // pre-enrichment evidence; pT >= 0.70 is TRADING_CONFIRMED only. Auto-N
+  // stays disabled. Any scorer failure falls through to the next stage.
+  const cascadeV12Enabled = classifierV12Enabled();
+  const cascadeGlmEnabled = glmEnabled();
+  let classifierV12Direct: ReturnType<typeof buildClassifierV12DirectClassification> | null = null;
+  if (!admissionShortcut && !qwenDirect && cascadeV12Enabled) {
+    try {
+      const scores = scoreClassifierV12Snapshot(snapshotFromRawInput(classifierInput));
+      if (scores.pT >= CLASSIFIER_V12_TAU_T) {
+        classifierV12Direct = buildClassifierV12DirectClassification(classifierInput, scores);
+        console.log(`[ClassifierV12] auto-T for '${candidate.channelName}' pT=${scores.pT.toFixed(4)} pN=${scores.pN.toFixed(4)}`);
+      }
+    } catch (error) {
+      console.warn(`[ClassifierV12] scoring failed for ${candidate.channelId}; falling through:`, error instanceof Error ? error.message : String(error));
+    }
+  }
+  // Tier 3 (GLM cascade, flag-gated, durable async lane): a checksum-valid
+  // GLM row applies DIRECT_TRADING here; a FALLTHROUGH row proceeds to the
+  // engine without re-enqueueing. With no row, enqueue (or observe the
+  // pending job) and park — the GLM lane owns the wakeup handoff.
+  let glmDirect: ReturnType<typeof buildGlmDirectClassification> | null = null;
+  let glmParkedForBatch = false;
+  if (!admissionShortcut && !qwenDirect && !classifierV12Direct && cascadeGlmEnabled) {
+    try {
+      const liveSnapshot = snapshotFromRawInput(classifierInput);
+      const glmRow = await findGlmDecisionForSnapshot(candidate.channelId, liveSnapshot);
+      if (glmRow?.route_action === 'DIRECT_TRADING') {
+        glmDirect = buildGlmDirectClassification(classifierInput, {
+          evidenceChecksum: glmRow.evidence_checksum,
+          modelVersion: glmRow.model_version,
+        });
+        console.log(`[GlmLane] GLM T verdict applied for '${candidate.channelName}'`);
+      } else if (!glmRow) {
+        const enqueued = await enqueueGlmClassification(candidate.channelId, 'cascade_abstained').catch((error) => {
+          console.warn(`[GlmLane] enqueue failed for ${candidate.channelId}; falling through to engine:`, error instanceof Error ? error.message : String(error));
+          return null;
+        });
+        const alreadyPending = enqueued === null ? await glmPendingJobExists(candidate.channelId).catch(() => false) : false;
+        glmParkedForBatch = enqueued !== null || alreadyPending;
+      }
+      // glmRow FALLTHROUGH: proceed to Tier 4/5 engine below (never re-enqueue).
+    } catch (error) {
+      console.warn(`[GlmLane] cascade lookup failed for ${candidate.channelId}; falling through to engine:`, error instanceof Error ? error.message : String(error));
+      glmParkedForBatch = false;
+    }
+  }
+  // Tier 4 RSS (quota-free) for sparse channels reaching the engine, only
+  // while a cascade tier is enabled; both tiers off = pipeline unchanged.
+  const classifyWithCascadeRss = async () => {
+    if (!cascadeV12Enabled && !cascadeGlmEnabled) return classifyTradingRelevanceDetailed(classifierInput);
+    const titles = classifierInput.video_titles || [];
+    const evidenceChars = (classifierInput.channel_name || '').length
+      + (classifierInput.description || '').length
+      + titles.reduce((sum, title) => sum + String(title || '').length, 0)
+      + (classifierInput.video_descriptions || []).reduce((sum, text) => sum + String(text || '').length, 0);
+    if (titles.some((title) => String(title || '').trim().length > 0) && evidenceChars >= 400) {
+      return classifyTradingRelevanceDetailed(classifierInput);
+    }
+    const rssTitles = await fetchRssVideoTitles(candidate.channelId).catch(() => [] as string[]);
+    if (!rssTitles.length) return classifyTradingRelevanceDetailed(classifierInput);
+    const known = new Set(titles.map((title) => String(title || '').toLowerCase()));
+    const freshTitles = rssTitles.filter((title) => !known.has(title.toLowerCase()));
+    if (!freshTitles.length) return classifyTradingRelevanceDetailed(classifierInput);
+    console.log(`[CascadeRSS] enriched sparse channel '${candidate.channelName}' with ${freshTitles.length} RSS titles before Gemini/Groq`);
+    const enrichedInput: RawChannelInput = {
+      ...classifierInput,
+      video_titles: [...titles, ...freshTitles],
+      videos: [
+        ...(classifierInput.videos || []),
+        ...freshTitles.map((title, index) => ({ id: `rss-${candidate.channelId}-${index}`, title })),
+      ],
+    };
+    return classifyTradingRelevanceDetailed(enrichedInput);
+  };
   const productionClassification = admissionShortcut
     ? buildAdmissionConfirmedClassification(classifierInput, candidate)
     : qwenDirect
       ? buildQwenDirectClassification(classifierInput, qwenDirect)
-      : await classifyTradingRelevanceDetailed(classifierInput);
+      : classifierV12Direct
+        ? classifierV12Direct
+        : glmDirect
+          ? glmDirect
+          : glmParkedForBatch
+            ? buildGlmParkedClassification(classifierInput)
+            : await classifyWithCascadeRss();
   const classificationRouting = productionClassification.decision.deterministicRouting;
   const routingActive = resolveClassificationRoutingMode() === 'ACTIVE';
   const deterministicReview = routingActive && classificationRouting?.humanReview === true;
@@ -1468,6 +1619,19 @@ async function processChannelThroughPipelineInContext(
     // final pipeline guard so a malformed NON_TRADING decision, or a confirmed
     // decision whose video sample contradicts its bio, cannot skip human review.
     tradingVal = { ...tradingVal, status: 'UNCERTAIN' };
+  }
+
+  if (glmParkedForBatch) {
+    return parkChannelForGlmBatch({
+      candidate,
+      existing: existing || null,
+      countryVal,
+      tradingVal,
+      creatorCountry,
+      source,
+      now,
+      countryValidationStep,
+    });
   }
 
   if (tradingVal.status === 'NON_TRADING') {

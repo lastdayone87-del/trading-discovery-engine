@@ -176,7 +176,8 @@ import { enqueueAdmissionVerification, getAdmissionMode, hasActiveAdmissionJob, 
 import { admissionRediscoveryDisposition, isWaitingAdmissionStatus } from './channelAdmission/types';
 import { ADMISSION_VERIFICATION_JOB_TYPE, processAdmissionVerificationJob } from './channelAdmission/worker';
 import { startQwenLane, stopQwenLane } from './qwenLane/worker';
-export { stopQwenLane };
+import { startGlmLane, stopGlmLane } from './glmLane/worker';
+export { stopQwenLane, stopGlmLane };
 import { evaluateQueryAdmissionGuard } from './channelAdmission/queryGuard';
 import { allRoutesCoolingDown, groqFallbackCoolingDown } from './channelAdmission/routeHealth';
 export { allRoutesCoolingDown, groqFallbackCoolingDown, judgeRoutePoolHealthy } from './channelAdmission/routeHealth';
@@ -6911,4 +6912,7 @@ export function startSearchWorkers(): void {
   // Qwen lane: separate idle-only lane, no-op unless QWEN_LANE_ENABLED=true.
   // It never shares a claim path with discovery or cloud classification.
   startQwenLane();
+  // GLM cascade lane: durable async batch lane, no-op unless
+  // GLM_CASCADE_ENABLED=true. Never blocks admission/discovery claims.
+  startGlmLane();
 }
