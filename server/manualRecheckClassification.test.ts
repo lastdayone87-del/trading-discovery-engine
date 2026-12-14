@@ -47,7 +47,8 @@ test('manual recheck preserves existing classification when fresh YouTube acquis
 });
 
 test('manual recheck still fails closed on degraded classifier provider coverage before diagnostic writes', () => {
-  const classify = ingestion.indexOf('await classifyTradingRelevanceDetailed(classifierInput)');
+  // Cascade seam invokes the legacy engine via classifyWithCascadeRss().
+  const classify = ingestion.indexOf('await classifyWithCascadeRss()');
   const guard = ingestion.indexOf('manualRecheckDegradedError(productionClassification.decision.evidenceCollection)');
   const diagnostic = ingestion.indexOf('observeProductionDiagnosticReliably', classify);
   assert.ok(classify >= 0 && guard > classify && diagnostic > guard);

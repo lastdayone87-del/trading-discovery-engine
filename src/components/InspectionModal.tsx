@@ -113,7 +113,15 @@ export const InspectionModal: React.FC<Props> = ({ channel, onClose }) => {
                         ? 'Deterministic evidence'
                         : channel.trading_relevance_breakdown.classification_method === 'DEGRADED_HEURISTIC'
                           ? 'Degraded heuristic'
-                          : 'Heuristic'}
+                          : channel.trading_relevance_breakdown.classification_method === 'CLASSIFIER_V12_DIRECT'
+                            ? 'Local classifier v12'
+                            : channel.trading_relevance_breakdown.classification_method === 'GLM_CASCADE_DIRECT'
+                              ? 'GLM cascade'
+                              : channel.trading_relevance_breakdown.classification_method === 'GLM_BATCH_PENDING'
+                                ? 'GLM batch pending'
+                                : channel.trading_relevance_breakdown.classification_method === 'QWEN_DIRECT'
+                                  ? 'Qwen direct'
+                                  : 'Heuristic'}
                 </span>
               </div>
 

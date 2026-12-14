@@ -25,6 +25,9 @@ export type EvidenceSourceType =
   | 'groq_semantic'
   | 'gemini_free_semantic'
   | 'qwen_semantic'
+  | 'classifier_v12'
+  | 'glm_cascade'
+  | 'glm_lane'
   | 'discord_metadata'
   /**
    * The durable admission decision itself. A confirmed admission is a
@@ -260,7 +263,7 @@ export interface VerificationDecision {
     reasonCodes: string[];
   };
   /** C3 honest reporting. All fields optional for replaying older fixtures. */
-  classificationMethod?: 'DETERMINISTIC_EVIDENCE' | 'SEMANTIC_GEMINI' | 'SEMANTIC_GROQ' | 'SEMANTIC_GEMINI_FREE' | 'SEMANTIC_ADMISSION' | 'QWEN_DIRECT' | 'HUMAN_REVIEW_ADMISSION' | 'HEURISTIC_ONLY' | 'DEGRADED_HEURISTIC';
+  classificationMethod?: 'DETERMINISTIC_EVIDENCE' | 'SEMANTIC_GEMINI' | 'SEMANTIC_GROQ' | 'SEMANTIC_GEMINI_FREE' | 'SEMANTIC_ADMISSION' | 'QWEN_DIRECT' | 'CLASSIFIER_V12_DIRECT' | 'GLM_CASCADE_DIRECT' | 'GLM_BATCH_PENDING' | 'HUMAN_REVIEW_ADMISSION' | 'HEURISTIC_ONLY' | 'DEGRADED_HEURISTIC';
   /** Count of providers whose availability is `AVAILABLE`. Not a 0-1 ratio. */
   providerCoverage?: number;
   evidenceCount?: number;

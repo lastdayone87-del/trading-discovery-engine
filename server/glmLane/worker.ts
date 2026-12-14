@@ -1,0 +1,700 @@
+import { getDb } from '../db';
+import {
+  claimNextJob,
+  completeJob,
+  enqueueClassificationJobAtomic,
+  enqueueJob,
+  getJobByIdempotencyKey,
+  heartbeatJob,
+  rescheduleJob,
+  type DurableJob,
+} from '../dbCore';
+import { buildClassificationJobPayload } from '../classificationDecoupling';
+import type { DiscoverySource } from '../../src/types';
+import type { DiscoveredChannelRaw } from '../youtube';
+import {
+  assessQwenSufficiency,
+  languageGroupOf,
+  type QwenEvidenceSnapshot,
+} from '../qwenLane/policy';
+import {
+  loadQwenEvidence,
+  type DirectLookupCandidate,
+} from '../qwenLane/worker';
+import { callGlmBatch, type GlmBatchCallResult } from './client';
+import {
+  GLM_BATCH_PENDING_REASON,
+  GLM_CLASSIFY_JOB_TYPE,
+  GLM_CLASSIFY_PRIORITY,
+  GLM_MODEL_VERSION_DEFAULT,
+  GLM_PROMPT_VERSION,
+  glmApiKey,
+  glmBatchSize,
+  glmEnabled,
+  glmEvidenceChecksum,
+  glmFlushMaxWaitMs,
+  glmSweepIntervalMs,
+  routeGlmVerdict,
+  sanitizeGlmField,
+  type GlmVerdict,
+} from './policy';
+
+export { GLM_BATCH_PENDING_REASON };
+
+export interface GlmResultRecord {
+  channelId: string;
+  jobId?: string;
+  evidenceChecksum: string;
+  modelVersion: string;
+  promptVersion: string;
+  status: string;
+  routeAction: 'DIRECT_TRADING' | 'FALLTHROUGH';
+  failureReason?: string | null;
+  sufficiencyTier: string;
+  languageGroup: string;
+  latencyMs?: number;
+  promptTokens?: number;
+  completionTokens?: number;
+  attempts?: number;
+}
+
+export interface LatestGlmResultRow {
+  status: string;
+  route_action: string;
+  evidence_checksum: string;
+  model_version: string;
+  prompt_version: string;
+  failure_reason: string | null;
+  created_at: string;
+}
+
+export async function recordGlmResult(record: GlmResultRecord): Promise<string | null> {
+  const db = await getDb();
+  const inserted = await db.query(
+    `INSERT INTO glm_classification_results
+       (channel_id, job_id, evidence_checksum, model_version, prompt_version, status,
+        route_action, failure_reason, sufficiency_tier, language_group,
+        latency_ms, prompt_tokens, completion_tokens, attempts)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+     ON CONFLICT (job_id, evidence_checksum) WHERE job_id IS NOT NULL DO NOTHING RETURNING id`,
+    [
+      record.channelId, record.jobId || null, record.evidenceChecksum, record.modelVersion,
+      record.promptVersion, record.status, record.routeAction, record.failureReason || null,
+      record.sufficiencyTier, record.languageGroup, record.latencyMs ?? null,
+      record.promptTokens ?? null, record.completionTokens ?? null, record.attempts ?? null,
+    ],
+  );
+  return inserted.rows[0]?.id || null;
+}
+
+export async function getLatestGlmResultRow(channelId: string): Promise<LatestGlmResultRow | null> {
+  const db = await getDb();
+  const res = await db.query(
+    `SELECT status, route_action, evidence_checksum, model_version, prompt_version, failure_reason, created_at
+     FROM glm_classification_results WHERE channel_id=$1 ORDER BY created_at DESC LIMIT 1`,
+    [channelId],
+  );
+  return res.rows?.[0] || null;
+}
+
+export function glmModelVersion(env: NodeJS.ProcessEnv = process.env): string {
+  return String(env.GLM_MODEL || GLM_MODEL_VERSION_DEFAULT);
+}
+
+/**
+ * Latest GLM row revalidated against the caller's live per-tier evidence
+ * checksums (shared with the Qwen seam). Any mismatch returns null so a
+ * stale verdict can never be applied to changed evidence.
+ */
+export function matchGlmResultRow(
+  row: LatestGlmResultRow | null,
+  candidates: DirectLookupCandidate[],
+  env: NodeJS.ProcessEnv = process.env,
+): LatestGlmResultRow | null {
+  if (!row) return null;
+  if (row.route_action !== 'DIRECT_TRADING' && row.route_action !== 'FALLTHROUGH') return null;
+  if (row.prompt_version !== GLM_PROMPT_VERSION) return null;
+  if (row.model_version !== glmModelVersion(env)) return null;
+  if (!candidates.some((candidate) => candidate.evidenceChecksum === row.evidence_checksum)) return null;
+  return row;
+}
+
+export async function findGlmDecisionForSnapshot(
+  channelId: string,
+  liveSnapshot: QwenEvidenceSnapshot,
+): Promise<LatestGlmResultRow | null> {
+  const row = await getLatestGlmResultRow(channelId).catch(() => null);
+  // GLM rows are keyed by the checksum of the EXACT ordered/truncated fields
+  // sent to GLM (see glmEvidenceChecksum) — not Qwen's sorted full-evidence
+  // checksum, whose subsets/orderings do not match the GLM prompt.
+  return matchGlmResultRow(row, [{
+    evidenceChecksum: glmEvidenceChecksum(liveSnapshot),
+    promptVersion: GLM_PROMPT_VERSION,
+    matrix: {},
+  }]);
+}
+
+/** Any active (pending/processing) GLM job for the channel, across days. */
+export async function glmPendingJobExists(channelId: string): Promise<boolean> {
+  const db = await getDb();
+  const res = await db.query(
+    `SELECT 1 FROM jobs WHERE type=$1 AND status IN ('PENDING','PROCESSING')
+       AND payload->>'channelId'=$2 LIMIT 1`,
+    [GLM_CLASSIFY_JOB_TYPE, channelId],
+  );
+  return res.rowCount > 0;
+}
+
+export interface GlmEnqueueContext {
+  targetCountry?: string;
+  source?: string;
+  enrichmentStage?: number;
+  quotaOrigin?: string;
+  /** Bounded evidence snapshot committed with the job (worker preference). */
+  snapshot?: QwenEvidenceSnapshot | null;
+  /** Bounded original pipeline candidate for handoff reconstruction. */
+  candidate?: Record<string, unknown> | null;
+}
+
+export function glmMaxPending(env: NodeJS.ProcessEnv = process.env): number {
+  const parsed = Number(env.GLM_MAX_PENDING);
+  if (!Number.isFinite(parsed) || parsed <= 0) return 500;
+  return Math.min(5000, Math.max(50, Math.floor(parsed)));
+}
+
+/**
+ * Bound a snapshot for durable job-payload storage. Normalize whitespace
+ * BEFORE truncating so the stored projection survives formatGlmChannelLine
+ * unchanged (raw truncation first would let a whitespace run manufacture a
+ * different prompt line — and a different checksum — at lookup time).
+ */
+export function boundGlmSnapshot(snapshot: QwenEvidenceSnapshot): QwenEvidenceSnapshot {
+  return {
+    channelName: sanitizeGlmField(String(snapshot.channelName || '')).slice(0, 200),
+    description: sanitizeGlmField(String(snapshot.description || '')).slice(0, 1000),
+    titles: (snapshot.titles || []).slice(0, 12).map((title) => sanitizeGlmField(String(title)).slice(0, 200)),
+    descriptions: (snapshot.descriptions || []).slice(0, 6).map((text) => sanitizeGlmField(String(text)).slice(0, 500)),
+    playlists: [],
+    languages: snapshot.languages || [],
+  };
+}
+
+/** Bound the original pipeline candidate for durable handoff reconstruction. */
+export function boundGlmCandidate(candidate: Record<string, unknown>): Record<string, unknown> {
+  const strArray = (value: unknown, max: number, charMax: number): string[] =>
+    (Array.isArray(value) ? value.slice(0, max).map((item) => String(item ?? '').slice(0, charMax)) : []);
+  const videos = (Array.isArray(candidate.videos) ? candidate.videos : []).slice(0, 12).map((video: any) => ({
+    id: video?.id ? String(video.id) : undefined,
+    title: String(video?.title || '').slice(0, 200),
+    description: String(video?.description || '').slice(0, 1000),
+    published_at: video?.published_at ? String(video.published_at) : undefined,
+  }));
+  return {
+    channelId: String(candidate.channelId || ''),
+    channelName: String(candidate.channelName || '').slice(0, 200),
+    youtubeUrl: String(candidate.youtubeUrl || '').slice(0, 500),
+    description: String(candidate.description || '').slice(0, 2000),
+    videoTitles: strArray(candidate.videoTitles, 15, 200),
+    videoDescriptions: strArray(candidate.videoDescriptions, 6, 1000),
+    // Empty array is truthy and would suppress the pipeline's videoTitles
+    // fallback (zero structured videos): preserve undefined for empty.
+    videos: videos.length ? videos : undefined,
+    channelLinks: strArray(candidate.channelLinks, 20, 500),
+    subscriberCount: candidate.subscriberCount ?? undefined,
+    channelThumbnailUrl: candidate.channelThumbnailUrl ? String(candidate.channelThumbnailUrl).slice(0, 500) : undefined,
+    enrichmentStage: Number(candidate.enrichmentStage || 0),
+    locationTag: candidate.locationTag ? String(candidate.locationTag).slice(0, 100) : undefined,
+  };
+}
+
+/**
+ * Durable GLM lane enqueue (idempotent per channel/day, never reopens).
+ * Returns an id ONLY for genuinely queued PENDING/PROCESSING work, so the
+ * seam never parks a channel on a completed/failed row that created no work.
+ * Carries target country/source/stage and a bounded evidence snapshot in the
+ * payload: the worker scores exactly what was committed at park time.
+ */
+export async function enqueueGlmClassification(
+  channelId: string,
+  reason = 'cascade_abstained',
+  context: GlmEnqueueContext = {},
+): Promise<string | null> {
+  if (!channelId) return null;
+  if (await glmPendingJobExists(channelId).catch(() => false)) return null;
+  const db = await getDb();
+  // Atomic cap: serialize count+enqueue under a session advisory lock so
+  // concurrent admissions cannot collectively overshoot GLM_MAX_PENDING.
+  const lockClient = await db.connect().catch(() => null);
+  try {
+    if (lockClient) {
+      await lockClient.query(`SELECT pg_advisory_lock(hashtext('glm_classify_pending_cap'))`).catch(() => undefined);
+    }
+    const active = await db.query(
+      `SELECT count(*)::int AS n FROM jobs WHERE type=$1 AND status IN ('PENDING','PROCESSING')`,
+      [GLM_CLASSIFY_JOB_TYPE],
+    ).catch(() => null);
+    if (active && Number(active.rows[0]?.n || 0) >= glmMaxPending()) {
+      console.warn(`[GlmLane] pending cap reached; channel ${channelId} falls through to engine`);
+      return null;
+    }
+    const day = new Date().toISOString().slice(0, 10);
+    const idempotencyKey = `glm-classify:${channelId}:${day}`;
+    const existing = await getJobByIdempotencyKey(idempotencyKey).catch(() => null);
+    if (existing && (existing.status === 'PENDING' || existing.status === 'PROCESSING')) return existing.id;
+    if (existing) return null; // terminal row today created no new work: fail open
+    const job = await enqueueJob(GLM_CLASSIFY_JOB_TYPE, {
+      channelId,
+      reason,
+      targetCountry: context.targetCountry || '',
+      source: context.source || '',
+      enrichmentStage: context.enrichmentStage ?? 0,
+      quotaOrigin: context.quotaOrigin || '',
+      snapshot: context.snapshot ? boundGlmSnapshot(context.snapshot) : null,
+      candidate: context.candidate ? boundGlmCandidate(context.candidate) : null,
+    }, {
+      priority: GLM_CLASSIFY_PRIORITY,
+      maxAttempts: 2,
+      idempotencyKey,
+      preventReopen: true,
+    });
+    return job && (job.status === 'PENDING' || job.status === 'PROCESSING') ? job.id : null;
+  } finally {
+    if (lockClient) {
+      await lockClient.query(`SELECT pg_advisory_unlock(hashtext('glm_classify_pending_cap'))`).catch(() => undefined);
+      lockClient.release();
+    }
+  }
+}
+
+/** Mark active GLM jobs for a channel invalidated (superseding manual scan). */
+export async function invalidatePendingGlmJobs(channelId: string): Promise<number> {
+  const db = await getDb();
+  const res = await db.query(
+    `UPDATE jobs
+       SET payload = COALESCE(payload,'{}'::jsonb) || '{"glmInvalidated":true}'::jsonb, updated_at=now()
+     WHERE type=$1 AND status IN ('PENDING','PROCESSING') AND payload->>'channelId'=$2`,
+    [GLM_CLASSIFY_JOB_TYPE, channelId],
+  );
+  return res.rowCount || 0;
+}
+
+export interface GlmHandoffDeps {
+  loadChannelRow?: (channelId: string) => Promise<any | null>;
+  loadTargetCountry?: (channelId: string) => Promise<string>;
+  loadSnapshot?: (channelId: string) => Promise<QwenEvidenceSnapshot | null>;
+  enqueueAtomic?: typeof enqueueClassificationJobAtomic;
+}
+
+/**
+ * Forced-classification handoff after a GLM batch verdict (mirrors the Qwen
+ * handoff): the reclassification job's seam applies a DIRECT_TRADING GLM row
+ * or proceeds to the existing Gemini/Groq engine. Enqueued BEFORE the GLM
+ * job completes so a channel is never stranded between lanes.
+ */
+export interface GlmHandoffOptions extends GlmEnqueueContext {
+  /** True when this handoff carries a DIRECT_TRADING GLM verdict (claim-gate bypass marker). */
+  directTrading?: boolean;
+  /** GLM job creation time: only COMPLETED successors newer than it count. */
+  glmCreatedAtMs?: number;
+}
+
+export async function enqueueGlmHandoff(
+  channelId: string,
+  glmJobId?: string,
+  deps: GlmHandoffDeps = {},
+  options: GlmHandoffOptions = {},
+): Promise<string | null> {
+  if (!channelId) return null;
+  const db = await getDb();
+  const loadChannelRow = deps.loadChannelRow ?? (async (id: string) => {
+    const res = await db.query(
+      `SELECT channel_id, channel_name, youtube_url, country, country_status,
+              discovery_source, quota_origin, subscriber_count, channel_thumbnail_url
+       FROM channels WHERE channel_id=$1`,
+      [id],
+    );
+    return res.rowCount ? res.rows[0] : null;
+  });
+  const loadTargetCountry = deps.loadTargetCountry ?? (async (id: string) => {
+    const sighting = await db.query(
+      `SELECT metadata->>'targetCountry' AS target_country
+       FROM channel_sightings
+       WHERE channel_id=$1 AND metadata->>'targetCountry' IS NOT NULL
+       ORDER BY observed_at DESC LIMIT 1`,
+      [id],
+    );
+    return String(sighting.rows[0]?.target_country || '').trim();
+  });
+  const loadSnapshot = deps.loadSnapshot ?? loadQwenEvidence;
+  const enqueueAtomic = deps.enqueueAtomic ?? enqueueClassificationJobAtomic;
+  const row = await loadChannelRow(channelId);
+  if (!row) throw new Error(`GLM_HANDOFF_UNAVAILABLE: channel ${channelId} not found`);
+  // Payload-carried provenance first (probe channels may have no sighting);
+  // sighting lookup remains the fallback for legacy payloads.
+  const targetCountry = String(options.targetCountry || await loadTargetCountry(channelId) || '').trim();
+  if (!targetCountry) throw new Error(`GLM_HANDOFF_UNAVAILABLE: no recorded target country for ${channelId}`);
+  const snapshot = options.snapshot ?? await loadSnapshot(channelId).catch((error) => {
+    throw new Error(`GLM_HANDOFF_UNAVAILABLE: evidence snapshot load failed: ${error instanceof Error ? error.message : String(error)}`);
+  });
+  // Prefer the original candidate committed with the GLM job (links,
+  // playlists context, video identities, provenance) over reconstructing a
+  // reduced candidate from the evidence store.
+  const retained = options.candidate && typeof options.candidate === 'object' ? options.candidate : null;
+  const candidate = {
+    channelId: String(row.channel_id),
+    channelName: String(row.channel_name || retained?.channelName || ''),
+    youtubeUrl: String(row.youtube_url || retained?.youtubeUrl || ''),
+    description: String(retained?.description ?? snapshot?.description ?? ''),
+    videoTitles: (Array.isArray(retained?.videoTitles) && retained.videoTitles.length ? retained.videoTitles : snapshot?.titles || []) as string[],
+    videoDescriptions: (Array.isArray(retained?.videoDescriptions) && retained.videoDescriptions.length ? retained.videoDescriptions : snapshot?.descriptions || []) as string[],
+    videos: Array.isArray(retained?.videos) && retained.videos.length ? retained.videos : undefined,
+    channelLinks: Array.isArray(retained?.channelLinks) ? retained.channelLinks as string[] : [],
+    subscriberCount: (retained?.subscriberCount as number | undefined) ?? row.subscriber_count ?? undefined,
+    channelThumbnailUrl: (retained?.channelThumbnailUrl as string | undefined) || row.channel_thumbnail_url || undefined,
+    enrichmentStage: options.enrichmentStage ?? 1,
+  } as unknown as DiscoveredChannelRaw;
+  const builtPayload = buildClassificationJobPayload({
+    candidate,
+    targetCountry,
+    source: (options.source || row.discovery_source || 'glm-lane') as DiscoverySource,
+    queryScopeKey: `glm:${channelId}`,
+    discoveryJobId: `glm-handoff:${channelId}`,
+    quotaOrigin: (options.quotaOrigin || row.quota_origin) === 'PROBE' ? 'PROBE' : 'NORMAL',
+    forceExtraction: false,
+    forceClassification: true,
+  });
+  const payload = options.directTrading
+    ? { ...builtPayload, glmCascadeDirect: true }
+    : builtPayload;
+  const day = new Date().toISOString().slice(0, 10);
+  const baseKey = `glm-handoff-classify:${channelId}:${day}:${glmJobId || 'manual'}`;
+  let queued = await enqueueAtomic(channelId, payload, {
+    priority: 21,
+    maxAttempts: 4,
+    idempotencyKey: baseKey,
+    preventReopen: true,
+  });
+  if (!queued) {
+    // Atomic admission returned null: a classification job already exists.
+    // Durable only if PENDING (or a COMPLETED handoff created by THIS GLM
+    // job's earlier attempt). A still-PROCESSING predecessor will complete
+    // without consuming the verdict -> short retry. An older COMPLETED job
+    // from an unrelated earlier run proves nothing -> unavailable.
+    const active = await db.query(
+      `SELECT status FROM jobs
+         WHERE type IN ('CLASSIFY_DISCOVERED_CHANNEL','PROCESS_DISCOVERED_CHANNEL')
+           AND payload->>'channelId'=$1 AND status IN ('PENDING','PROCESSING')
+         ORDER BY created_at DESC LIMIT 1`,
+      [channelId],
+    ).catch(() => null);
+    const activeStatus = String(active?.rows?.[0]?.status || '').toUpperCase();
+    if (activeStatus === 'PROCESSING') {
+      throw new Error('GLM_HANDOFF_PREDECESSOR_PROCESSING: classification predecessor still running');
+    }
+    if (activeStatus === 'PENDING') return 'already-queued';
+    const completed = await db.query(
+      `SELECT created_at FROM jobs
+         WHERE type IN ('CLASSIFY_DISCOVERED_CHANNEL','PROCESS_DISCOVERED_CHANNEL')
+           AND payload->>'channelId'=$1 AND status='COMPLETED'
+         ORDER BY created_at DESC LIMIT 1`,
+      [channelId],
+    ).catch(() => null);
+    const completedAt = completed?.rows?.[0]?.created_at ? Date.parse(completed.rows[0].created_at) : NaN;
+    if (Number.isFinite(completedAt) && options.glmCreatedAtMs != null && completedAt >= options.glmCreatedAtMs) {
+      return 'already-queued';
+    }
+    throw new Error('GLM_HANDOFF_UNAVAILABLE: no durable classification successor');
+  }
+  if (queued.status === 'FAILED') {
+    queued = await enqueueAtomic(channelId, payload, {
+      priority: 21,
+      maxAttempts: 4,
+      idempotencyKey: `${baseKey}:retry-${Date.now()}`,
+      preventReopen: true,
+    });
+    if (!queued) return 'already-queued';
+  }
+  if (queued.status === 'COMPLETED') return 'already-queued';
+  return queued.id;
+}
+
+export interface GlmBatchDeps {
+  claimJobs?: (workerId: string, limit: number) => Promise<DurableJob[]>;
+  loadEvidence?: typeof loadQwenEvidence;
+  callGlm?: typeof callGlmBatch;
+  record?: (record: GlmResultRecord) => Promise<unknown>;
+  getLatestRow?: (channelId: string) => Promise<LatestGlmResultRow | null>;
+  handoff?: (channelId: string, glmJobId?: string, options?: GlmHandoffOptions) => Promise<string | null>;
+  heartbeat?: (jobId: string, workerId: string) => Promise<void>;
+  complete?: (jobId: string) => Promise<void>;
+  reschedule?: (jobId: string, whenIso: string, reason: string) => Promise<unknown>;
+  env?: NodeJS.ProcessEnv;
+  nowMs?: () => number;
+}
+
+export interface GlmBatchSummary {
+  claimed: number;
+  directTrading: number;
+  fallthrough: number;
+  failedAttempts: number;
+  oldestWaitMs: number;
+  wallMs: number;
+  glmLatencyMs: number;
+}
+
+async function defaultClaimGlmJobs(workerId: string, limit: number): Promise<DurableJob[]> {
+  const jobs: DurableJob[] = [];
+  for (let i = 0; i < limit; i += 1) {
+    const job = await claimNextJob(workerId, [GLM_CLASSIFY_JOB_TYPE]);
+    if (!job) break;
+    jobs.push(job);
+  }
+  return jobs;
+}
+
+/**
+ * Process one claimed GLM batch. Every channel ends with a recorded row and
+ * a handoff enqueue before its GLM job completes: T verdicts apply at the
+ * seam, everything else (N/U/missing/exhausted retries/no key) fails open
+ * to the existing Gemini/Groq engine in the handoff job.
+ */
+export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmBatchSummary> {
+  const env = deps.env || process.env;
+  const nowMs = deps.nowMs || Date.now;
+  const startedAt = nowMs();
+  const workerId = `glm-lane-${process.pid}`;
+  const claimJobs = deps.claimJobs || defaultClaimGlmJobs;
+  const loadEvidence = deps.loadEvidence || loadQwenEvidence;
+  const callGlm = deps.callGlm || callGlmBatch;
+  const record = deps.record || recordGlmResult;
+  const getLatestRow = deps.getLatestRow || getLatestGlmResultRow;
+  const handoff = deps.handoff || ((channelId: string, glmJobId?: string, options?: GlmHandoffOptions) =>
+    enqueueGlmHandoff(channelId, glmJobId, {}, options));
+  const complete = deps.complete || completeJob;
+  const reschedule = deps.reschedule || ((jobId: string, whenIso: string, reason: string) =>
+    rescheduleJob(jobId, whenIso, reason, { workerId }));
+
+  const jobs = await claimJobs(workerId, glmBatchSize(env));
+  if (!jobs.length) {
+    return { claimed: 0, directTrading: 0, fallthrough: 0, failedAttempts: 0, oldestWaitMs: 0, wallMs: nowMs() - startedAt, glmLatencyMs: 0 };
+  }
+  const oldestWaitMs = Math.max(
+    0,
+    ...jobs.map((job) => startedAt - Date.parse(job.created_at)).filter((value) => Number.isFinite(value)),
+  );
+
+  // Renew claimed-job leases for the whole batch (provider retries + writes
+  // can exceed the stale-lock window); cleared in the finally below so a
+  // slow batch is never reclaimed and run twice.
+  const heartbeat = deps.heartbeat || heartbeatJob;
+  const heartbeatTimer = setInterval(() => {
+    for (const job of jobs) void heartbeat(job.id, workerId).catch(() => undefined);
+  }, 60_000);
+  heartbeatTimer.unref?.();
+
+  try {
+  const snapshots: Array<QwenEvidenceSnapshot | null> = [];
+  for (const job of jobs) {
+    const channelId = String((job.payload as any)?.channelId || '');
+    if (!channelId) {
+      snapshots.push(null);
+      continue;
+    }
+    // Prefer the snapshot committed with the durable job at park time; the
+    // evidence store is the fallback for legacy payloads.
+    const committed = (job.payload as any)?.snapshot;
+    if (committed && typeof committed === 'object' && Array.isArray(committed.titles)) {
+      snapshots.push(committed as QwenEvidenceSnapshot);
+      continue;
+    }
+    snapshots.push(await loadEvidence(channelId).catch(() => null));
+  }
+
+  const invalidated = jobs.map((job) => Boolean((job.payload as any)?.glmInvalidated));
+  const present = snapshots
+    .map((snapshot, index) => ({ snapshot, index }))
+    .filter((entry) => entry.snapshot && !invalidated[entry.index]);
+  // Disabling the cascade flag stops NEW GLM calls even if a key remains:
+  // queued jobs drain fail-open to the engine without spending provider calls.
+  const missingKey = !glmApiKey(env);
+  const cascadeDisabled = !glmEnabled(env);
+  let verdicts = new Map<number, GlmVerdict>();
+  let callLatencyMs = 0;
+  let failedAttempts = 0;
+  let promptTokens: number | undefined;
+  let completionTokens: number | undefined;
+  let callError: string | null = null;
+  let callAttempts = 0;
+  if (!missingKey && !cascadeDisabled && present.length) {
+    const result = await callGlm(present.map((entry) => entry.snapshot as QwenEvidenceSnapshot), { env })
+      .catch((error): GlmBatchCallResult => ({
+        ok: false,
+        verdicts: new Map<number, GlmVerdict>(),
+        attempts: 0,
+        failures: [],
+        latencyMs: 0,
+        error: error instanceof Error ? error.message.slice(0, 200) : String(error).slice(0, 200),
+      }));
+    callLatencyMs = result.latencyMs;
+    callAttempts = result.attempts;
+    failedAttempts = result.failures.length;
+    promptTokens = result.promptTokens;
+    completionTokens = result.completionTokens;
+    if (result.ok) {
+      for (const [localIndex, verdict] of result.verdicts) {
+        const global = present[localIndex];
+        if (global) verdicts.set(global.index, verdict);
+      }
+    } else {
+      callError = result.error || 'GLM_CALL_FAILED';
+    }
+  } else if (cascadeDisabled) {
+    callError = 'GLM_CASCADE_DISABLED';
+  } else if (missingKey) {
+    callError = 'GLM_API_KEY_MISSING';
+  }
+
+  let directTrading = 0;
+  let fallthrough = 0;
+  for (let i = 0; i < jobs.length; i += 1) {
+    const job = jobs[i];
+    const channelId = String((job.payload as any)?.channelId || '');
+    if (!channelId || invalidated[i]) {
+      // Invalidated by a superseding manual scan (or malformed): the fresher
+      // operator verdict already exists — complete silently, no GLM record,
+      // no handoff that could re-apply older evidence.
+      await complete(job.id).catch(() => undefined);
+      continue;
+    }
+    const snapshot = snapshots[i];
+    const route = routeGlmVerdict(verdicts.get(i));
+    const failureReason = snapshot ? callError : 'NO_EVIDENCE';
+    try {
+      await record({
+        channelId,
+        jobId: job.id,
+        evidenceChecksum: snapshot ? glmEvidenceChecksum(snapshot) : 'none',
+        modelVersion: glmModelVersion(env),
+        promptVersion: GLM_PROMPT_VERSION,
+        status: route.status,
+        routeAction: route.routeAction,
+        failureReason: route.routeAction === 'FALLTHROUGH' ? (failureReason || route.reasons[0]) : null,
+        sufficiencyTier: snapshot ? assessQwenSufficiency(snapshot).tier : 'sparse',
+        languageGroup: snapshot ? languageGroupOf(snapshot.languages) : 'unknown',
+        latencyMs: callLatencyMs || undefined,
+        // Request-wide token totals are logged once per batch (flush line),
+        // never copied onto every channel row (would multiply usage by 50).
+        promptTokens: undefined,
+        completionTokens: undefined,
+        attempts: callAttempts || undefined,
+      });
+    } catch (error) {
+      console.warn(`[GlmLane] record failed for ${channelId}:`, error instanceof Error ? error.message : String(error));
+      await reschedule(job.id, new Date(nowMs() + 300_000).toISOString(), 'GLM_RECORD_FAILED').catch(() => undefined);
+      continue;
+    }
+    // Marker/counts follow the PERSISTED row: on a handoff-failure retry the
+    // original DIRECT row survives ON CONFLICT DO NOTHING even if this
+    // attempt re-derives a different verdict for the same checksum.
+    const persisted = await getLatestRow(channelId).catch(() => null);
+    const currentChecksum = snapshot ? glmEvidenceChecksum(snapshot) : 'none';
+    const persistedDirect = persisted?.route_action === 'DIRECT_TRADING'
+      && persisted.evidence_checksum === currentChecksum;
+    const effectiveDirect = route.routeAction === 'DIRECT_TRADING' || persistedDirect;
+    try {
+      await handoff(channelId, job.id, {
+        targetCountry: String((job.payload as any)?.targetCountry || ''),
+        source: String((job.payload as any)?.source || ''),
+        enrichmentStage: Number((job.payload as any)?.enrichmentStage ?? 1),
+        quotaOrigin: String((job.payload as any)?.quotaOrigin || ''),
+        snapshot: snapshot || undefined,
+        candidate: (job.payload as any)?.candidate || undefined,
+        directTrading: effectiveDirect,
+        glmCreatedAtMs: Date.parse(job.created_at),
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.warn(`[GlmLane] handoff unavailable for ${channelId}:`, message);
+      // A still-processing predecessor clears in moments: retry soon.
+      // Other handoff failures keep the long park.
+      const delayMs = message.includes('GLM_HANDOFF_PREDECESSOR_PROCESSING') ? 120_000 : 3_600_000;
+      await reschedule(job.id, new Date(nowMs() + delayMs).toISOString(), 'GLM_HANDOFF_UNAVAILABLE').catch(() => undefined);
+      continue;
+    }
+    if (effectiveDirect) directTrading += 1;
+    else fallthrough += 1;
+    await complete(job.id).catch(() => undefined);
+  }
+
+  const summary: GlmBatchSummary = {
+    claimed: jobs.length,
+    directTrading,
+    fallthrough,
+    failedAttempts,
+    oldestWaitMs,
+    wallMs: nowMs() - startedAt,
+    glmLatencyMs: callLatencyMs,
+  };
+  console.log(
+    `[GlmLane] batch flushed claimed=${summary.claimed} directTrading=${summary.directTrading} fallthrough=${summary.fallthrough} ` +
+    `failedAttempts=${summary.failedAttempts} attempts=${callAttempts} oldestWaitMs=${summary.oldestWaitMs} glmLatencyMs=${summary.glmLatencyMs} wallMs=${summary.wallMs} ` +
+    `promptTokens=${promptTokens ?? ''} completionTokens=${completionTokens ?? ''}` +
+    `${callError ? ` callError=${callError}` : ''}`,
+  );
+  return summary;
+  } finally {
+    clearInterval(heartbeatTimer);
+  }
+}
+
+let glmLaneStopped = false;
+
+export function stopGlmLane(): void {
+  glmLaneStopped = true;
+}
+
+async function glmPendingStats(): Promise<{ count: number; oldestCreatedAtMs: number | null }> {
+  const db = await getDb();
+  // Claimable rows only (run_after<=now, like the claim query), aged by the
+  // durable enqueue clock — deferred retries must not flush undersized batches.
+  const res = await db.query(
+    `SELECT count(*)::int AS n, min(COALESCE(first_enqueued_at, created_at)) AS oldest FROM jobs
+     WHERE type=$1 AND status='PENDING' AND run_after<=now()`,
+    [GLM_CLASSIFY_JOB_TYPE],
+  );
+  const oldest = res.rows[0]?.oldest ? Date.parse(res.rows[0].oldest) : null;
+  return { count: Number(res.rows[0]?.n || 0), oldestCreatedAtMs: Number.isFinite(oldest) ? oldest : null };
+}
+
+/**
+ * Async GLM lane sweeper. Always started: with GLM_CASCADE_ENABLED=true it
+ * accepts the normal flush cadence; with the flag off it DRAINS already
+ * queued jobs (processing them fail-open to the engine when no key is
+ * configured) so disabling the lane can never strand parked channels.
+ * The seam enqueues new work only when the lane is operational.
+ * Flushes at GLM_BATCH_SIZE queued or GLM_FLUSH_MAX_WAIT_MS oldest-wait.
+ */
+export function startGlmLane(): boolean {
+  if (glmLaneStopped) glmLaneStopped = false;
+  const enabledAtStart = glmEnabled();
+  console.log(enabledAtStart
+    ? '[GlmLane] cascade lane enabled (durable async batches; discovery never blocked)'
+    : '[GlmLane] cascade disabled; sweeper drains already-queued GLM jobs fail-open only');
+  const tick = async (): Promise<void> => {
+    if (glmLaneStopped) return;
+    try {
+      const stats = await glmPendingStats().catch(() => ({ count: 0, oldestCreatedAtMs: null }));
+      if (stats.count > 0) {
+        const oldestWaitMs = stats.oldestCreatedAtMs != null ? Date.now() - stats.oldestCreatedAtMs : 0;
+        if (stats.count >= glmBatchSize() || oldestWaitMs >= glmFlushMaxWaitMs()) {
+          await processGlmBatchJobs();
+        }
+      }
+    } catch (error) {
+      console.warn('[GlmLane] tick failed:', error instanceof Error ? error.message : String(error));
+    }
+    if (!glmLaneStopped) setTimeout(() => { void tick(); }, glmSweepIntervalMs()).unref?.();
+  };
+  void tick();
+  return true;
+}

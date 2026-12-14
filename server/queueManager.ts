@@ -176,7 +176,8 @@ import { enqueueAdmissionVerification, getAdmissionMode, hasActiveAdmissionJob, 
 import { admissionRediscoveryDisposition, isWaitingAdmissionStatus } from './channelAdmission/types';
 import { ADMISSION_VERIFICATION_JOB_TYPE, processAdmissionVerificationJob } from './channelAdmission/worker';
 import { startQwenLane, stopQwenLane } from './qwenLane/worker';
-export { stopQwenLane };
+import { startGlmLane, stopGlmLane } from './glmLane/worker';
+export { stopQwenLane, stopGlmLane };
 import { evaluateQueryAdmissionGuard } from './channelAdmission/queryGuard';
 import { allRoutesCoolingDown, groqFallbackCoolingDown } from './channelAdmission/routeHealth';
 export { allRoutesCoolingDown, groqFallbackCoolingDown, judgeRoutePoolHealthy } from './channelAdmission/routeHealth';
@@ -2197,7 +2198,16 @@ export async function processNextSearchJob(
     }
     // Classification and process lanes are separate from ENRICH backfill, so
     // their own overrides must be accepted outside the ENRICH-only block.
-    if (claimableOverride?.includes(CLASSIFICATION_JOB_TYPE) && !(await semanticRoutesCooling()) && await semanticCapacity()) {
+    // GLM-direct handoffs (payload marker) need no semantic call: allow the
+    // classification type during semantic cooldown when one is pending, so
+    // a recorded GLM T verdict is never parked behind an unrelated cooldown.
+    // Handoff jobs carry the lane's highest priority, so they claim first;
+    // any other classification work claimed in this window still goes
+    // through the existing in-pipeline provider-deferral paths.
+    const glmDirectHandoffPending = claimableOverride?.includes(CLASSIFICATION_JOB_TYPE)
+      ? await (await getDb()).query(`SELECT 1 FROM jobs WHERE type=$1 AND status='PENDING' AND run_after<=now() AND payload->>'glmCascadeDirect'='true' LIMIT 1`, [CLASSIFICATION_JOB_TYPE]).then((res) => res.rowCount > 0).catch(() => false)
+      : false;
+    if (claimableOverride?.includes(CLASSIFICATION_JOB_TYPE) && ((!(await semanticRoutesCooling()) && await semanticCapacity()) || glmDirectHandoffPending)) {
       claimableTypes.push(CLASSIFICATION_JOB_TYPE);
     }
     // Dedicated process lane: separate worker capacity removes classification
@@ -4313,6 +4323,8 @@ export interface ProcessDiscoveredChannelOutcome {
   discordStatus: DiscordStatus;
   discordInvite: string | null;
   channelRecord?: ChannelRecord;
+  /** Async-lane pending (GLM batch): sightings stay CLASSIFICATION_PENDING until the handoff resolves. */
+  classificationPending?: boolean;
 }
 
 /** Channel attempts count lifecycle executions. Provider/candidate attempts are
@@ -4488,6 +4500,9 @@ async function reconcileClassificationResult(input: {
   outcome?: ProcessDiscoveredChannelOutcome | null;
   persisted: boolean;
 }): Promise<void> {
+  // Async-lane parks (GLM batch pending) must not finalize sightings: they
+  // stay CLASSIFICATION_PENDING until the lane's handoff job resolves them.
+  if (input.outcome?.classificationPending) return;
   const countryStatus = input.channel?.country_status || input.outcome?.countryStatus || 'UNCERTAIN';
   const tradingStatus = input.channel?.trading_status || input.outcome?.tradingStatus || 'UNCERTAIN';
   try {
@@ -6859,7 +6874,8 @@ async function startDiscoveryWorkerLanes(): Promise<void> {
     + 1 // deferred AI adjudication
     + Math.min(4, positiveWorkers(process.env.DEFERRED_ENRICHMENT_BACKFILL_WORKERS, 2))
     + 4 // corpus pipeline, official recheck, country-boundary recovery, false-negative recovery
-    + (String(process.env.QWEN_LANE_ENABLED || '').trim().toLowerCase() === 'true' ? 1 : 0); // Qwen lane (shared pool)
+    + (String(process.env.QWEN_LANE_ENABLED || '').trim().toLowerCase() === 'true' ? 1 : 0) // Qwen lane (shared pool)
+    + (String(process.env.GLM_CASCADE_ENABLED || '').trim().toLowerCase() === 'true' ? 1 : 0); // GLM cascade lane (shared pool)
   if (plan.total + auxiliaryWorkers > poolMax) {
     console.warn(JSON.stringify({
       event: 'discovery_lane_pool_underprovisioned',
@@ -6911,4 +6927,7 @@ export function startSearchWorkers(): void {
   // Qwen lane: separate idle-only lane, no-op unless QWEN_LANE_ENABLED=true.
   // It never shares a claim path with discovery or cloud classification.
   startQwenLane();
+  // GLM cascade lane: durable async batch lane, no-op unless
+  // GLM_CASCADE_ENABLED=true. Never blocks admission/discovery claims.
+  startGlmLane();
 }

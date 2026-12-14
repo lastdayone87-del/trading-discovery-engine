@@ -125,9 +125,12 @@ test('confirmed admission branch precedes the legacy classifier in the pipeline 
   assert.ok(start > -1 && end > start, 'classification branch must exist');
   const slice = pipeline.slice(start, end);
   const confirmed = slice.indexOf('admissionShortcutEligible(candidate');
-  const classifier = slice.indexOf('await classifyTradingRelevanceDetailed(classifierInput)');
+  // Cascade seam: the legacy engine is invoked via classifyWithCascadeRss()
+  // (RSS-before-engine for sparse channels), selected last in the ternary.
+  const classifier = slice.indexOf('await classifyWithCascadeRss()');
   assert.ok(confirmed > -1 && classifier > confirmed, 'confirmed admission must be selected before the full classifier');
   assert.match(slice, /buildAdmissionConfirmedClassification/);
+  assert.match(slice, /classifyTradingRelevanceDetailed\(enrichedInput\)/, 'legacy engine still invoked after RSS enrichment');
   assert.match(slice, /admissionShortcutEligible\(candidate, await getAdmissionMode\(\)\)/);
   assert.match(pipeline, /admissionDecisionSource === 'DETERMINISTIC'/);
   assert.match(pipeline, /admissionDecisionSource === 'HUMAN'/);

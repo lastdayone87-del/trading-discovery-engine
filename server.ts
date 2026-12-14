@@ -62,6 +62,7 @@ import {
   executeFullManualSearch,
   startSearchWorkers,
   stopQwenLane,
+  stopGlmLane,
   stopDiscoveryWorkers,
   auditExistingChannelsWithExclusionEngine,
   enqueueRelationshipCanaryRun
@@ -934,6 +935,7 @@ async function startServer() {
       shuttingDown = true;
       console.log(`[Shutdown] ${signal} received; draining HTTP server.`);
       stopQwenLane();
+      stopGlmLane();
       stopDiscoveryWorkers();
       stopAutonomousDiscoveryScheduler();
       const force = setTimeout(() => process.exit(0), 10_000);

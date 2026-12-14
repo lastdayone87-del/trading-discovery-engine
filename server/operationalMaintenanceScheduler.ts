@@ -483,6 +483,7 @@ function createDefaultDependencies(): OperationalMaintenanceDependencies {
       const db = await getDb();
       await db.query(`DELETE FROM semantic_prefilter_outcomes WHERE id IN (SELECT id FROM semantic_prefilter_outcomes WHERE created_at < now()-interval '30 days' LIMIT 1000)`);
       await db.query(`DELETE FROM qwen_classification_results WHERE id IN (SELECT id FROM qwen_classification_results WHERE created_at < now()-interval '90 days' LIMIT 1000)`);
+      await db.query(`DELETE FROM glm_classification_results WHERE id IN (SELECT id FROM glm_classification_results WHERE created_at < now()-interval '90 days' LIMIT 1000)`);
       // Terminal jobs retention: 30 days, small batched loop. Only
       // COMPLETED/FAILED rows past the horizon are deleted — PENDING
       // (including deferred run_after), PROCESSING (actively claimed), and
@@ -494,7 +495,7 @@ function createDefaultDependencies(): OperationalMaintenanceDependencies {
       // RESTRICT foreign keys or by non-terminal query runs are excluded
       // before LIMIT so one protected row cannot stall the batch;
       // job_attempts cascades from jobs.
-      const pruneTypes = ['SEARCH_YOUTUBE','VERIFY_CHANNEL_ADMISSION','RETRY_COMMUNITY_ACQUISITION','QWEN_CLASSIFY_CHANNEL','TERM_HARVEST','SCORE_CANDIDATES','AI_ADJUDICATE_CANDIDATE','MANUAL_SEARCH_PAGE'];
+      const pruneTypes = ['SEARCH_YOUTUBE','VERIFY_CHANNEL_ADMISSION','RETRY_COMMUNITY_ACQUISITION','QWEN_CLASSIFY_CHANNEL','GLM_CLASSIFY_CHANNEL','TERM_HARVEST','SCORE_CANDIDATES','AI_ADJUDICATE_CANDIDATE','MANUAL_SEARCH_PAGE'];
       for (let batch = 0; batch < 10; batch++) {
         let deleted = 0;
         try {

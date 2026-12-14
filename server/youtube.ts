@@ -1464,6 +1464,38 @@ async function fetchRssEntries(channelId: string): Promise<Array<{ videoId: stri
   }
 }
 
+/**
+ * Quota-free RSS video titles (Atom entry titles) for sparse channels.
+ * Best-effort: any failure returns [] so callers fall through unchanged.
+ */
+export async function fetchRssVideoTitles(channelId: string, limit = 15): Promise<string[]> {
+  if (limit <= 0) return [];
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8_000);
+    try {
+      const res = await fetch(`https://www.youtube.com/feeds/videos.xml?channel_id=${encodeURIComponent(channelId)}`, {
+        signal: controller.signal,
+        headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/122.0.0.0 Safari/537.36' },
+      });
+      if (!res.ok) return [];
+      const xml = await res.text();
+      const titles: string[] = [];
+      for (const match of xml.matchAll(/<entry>([\s\S]*?)<\/entry>/g)) {
+        const title = /<title>([\s\S]*?)<\/title>/.exec(match[1])?.[1] || '';
+        const decoded = decodeXmlEntities(title).replace(/\s+/g, ' ').trim();
+        if (decoded) titles.push(decoded);
+        if (titles.length >= limit) break;
+      }
+      return titles;
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    return [];
+  }
+}
+
 async function cachedDescriptionsByVideoId(channelId: string, videoIds: string[]): Promise<Map<string, string>> {
   const found = new Map<string, string>();
   if (!videoIds.length) return found;
