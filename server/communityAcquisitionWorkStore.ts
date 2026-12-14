@@ -378,6 +378,11 @@ export async function materializeCommunityWorkForChannel(
                  OR (
                    community_acquisition_url_state.terminal_reason='MAX_ATTEMPTS'
                    AND community_acquisition_url_state.lease_token IS NULL
+                   AND community_acquisition_url_state.last_failure_class IN (
+                     'RENDERED_FALLBACK_SATURATED','BROWSER_GATE_SATURATION','CAPACITY',
+                     'CAPACITY_ADMISSION_UNAVAILABLE','COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE',
+                     'QUOTA_ALLOCATION_EXHAUSTED'
+                   )
                    AND EXCLUDED.attempts < EXCLUDED.max_attempts
                  )
                )
