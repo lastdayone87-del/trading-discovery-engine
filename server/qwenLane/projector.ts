@@ -54,6 +54,9 @@ export async function runQwenProjectorSweep(options: {
                          WHERE j.type='QWEN_CLASSIFY_CHANNEL' AND j.status='FAILED'
                            AND j.payload->>'channelId' = c.channel_id
                            AND j.updated_at > now()-interval '7 days')
+         AND NOT EXISTS (SELECT 1 FROM jobs j
+                         WHERE j.type='GLM_CLASSIFY_CHANNEL' AND j.status IN ('PENDING','PROCESSING')
+                           AND j.payload->>'channelId' = c.channel_id)
        ORDER BY c.created_at ASC, c.channel_id ASC
        LIMIT $1`,
       [batch, process.env.QWEN_MODEL_VERSION || QWEN_MODEL_VERSION_DEFAULT, QWEN_PROMPT_VERSION],

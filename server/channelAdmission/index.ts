@@ -8,6 +8,10 @@ import { assertCountryAllowed } from '../countryExclusion';
 import { admissionEvidenceChecksum, fetchAdmissionEvidence, isProviderEvidenceFailure } from './evidence';
 import { ADMISSION_POLICY_VERSION, DEFAULT_AMBIGUOUS_RATE_CAP } from './policy';
 import { classifyTradingRelevanceDetailed } from '../tradingRelevanceClassifier';
+import { buildQwenDirectClassification } from '../qwenLane/directClassification';
+import { buildDirectLookupCandidates, directDecisionFromRow, dominantScriptLanguage, getLatestQwenResultRow } from '../qwenLane/worker';
+import { buildClassifierV12DirectClassification } from '../classifierV12/directClassification';
+import { ADMISSION_V12_TAU_T, admissionEvidenceToSnapshot, evaluatePreSemanticGate, withAdmissionEvidenceFields } from './preSemanticGate';
 import { hasMeaningfulCreatorFields } from '../evidenceEngine/creatorText';
 import { recordProductionClassification } from '../classificationDiagnostics';
 import type { VerificationDecision } from '../evidenceEngine/types';
@@ -239,10 +243,12 @@ export function candidateFromAdmissionRow(row: AdmissionCandidateRow): Discovere
 export function resumeAdmissionDecisionSource(input: {
   decisionKey?: string | null;
   semanticOutput?: Record<string, any> | null;
-}): 'HUMAN' | 'DETERMINISTIC' | 'SEMANTIC' {
+}): 'HUMAN' | 'DETERMINISTIC' | 'SEMANTIC' | 'CLASSIFIER_V12' | 'QWEN' {
   if (String(input.decisionKey || '').includes(':HUMAN:')) return 'HUMAN';
   if (String(input.decisionKey || '').includes(':DETERMINISTIC_AMBIGUOUS:')) return 'DETERMINISTIC';
   if (input.semanticOutput?.model === 'deterministic-first-v1') return 'DETERMINISTIC';
+  if (input.semanticOutput?.model === 'classifier-v12') return 'CLASSIFIER_V12';
+  if (String(input.semanticOutput?.model || '').toLowerCase().startsWith('qwen')) return 'QWEN';
   return 'SEMANTIC';
 }
 
@@ -862,7 +868,7 @@ export async function verifyAdmissionCandidate(
     };
   }
 
-  let decisionSource: 'DETERMINISTIC' | 'SEMANTIC' = 'SEMANTIC';
+  let decisionSource: 'DETERMINISTIC' | 'SEMANTIC' | 'CLASSIFIER_V12' | 'QWEN' = 'SEMANTIC';
   let deterministicRoute: string | null = null;
   let judgment: SemanticJudgment | undefined;
   let secondJudgment: SemanticJudgment | undefined;
@@ -972,13 +978,62 @@ export async function verifyAdmissionCandidate(
 
     let preCatalogError: string | null = null;
     const resolvedJobId = options.jobId || input.discoveryJobId;
-    const classified = await classifyTradingRelevanceDetailed(evidenceToInput(evidence, {
+    const admissionInput = evidenceToInput(evidence, {
       jobId: resolvedJobId,
       runId: options.runId || input.queryRunId,
-    })).catch(error => {
-      preCatalogError = error instanceof Error ? error.message : String(error);
-      return null;
     });
+    // Unified pre-semantic gate (same precedence as Gate-2): Qwen validated
+    // direct lookup (existing rows only, no inference) → v12 auto-T (local,
+    // evidence-floored) → semantic judge. Any gate failure falls through to
+    // the judge unchanged; admission outcomes remain citation-backed below.
+    let classified: Awaited<ReturnType<typeof classifyTradingRelevanceDetailed>> | null = null;
+    let preSemanticDecisionSource: 'CLASSIFIER_V12' | 'QWEN' | null = null;
+    try {
+      const gateSnapshot = admissionEvidenceToSnapshot(evidence);
+      const gate = await evaluatePreSemanticGate(gateSnapshot, {
+        lookupQwenDirect: async () => {
+          const latest = await getLatestQwenResultRow(evidence.channelId);
+          if (!latest) return null;
+          // Stored rows were checksummed against worker-side snapshots whose
+          // language metadata may differ from admission evidence. Try the
+          // declared languages, no languages, and the worker's script-inferred
+          // language so a validated row is never missed on metadata alone.
+          const inferred = dominantScriptLanguage([
+            gateSnapshot.channelName || '',
+            gateSnapshot.description || '',
+            ...(gateSnapshot.titles || []),
+          ]);
+          const variants = [gateSnapshot, { ...gateSnapshot, languages: [] }];
+          if (inferred) variants.push({ ...gateSnapshot, languages: [inferred] });
+          for (const variant of variants) {
+            const row = directDecisionFromRow(latest, buildDirectLookupCandidates(variant));
+            if (row) return row;
+          }
+          return null;
+        },
+      });
+      if (gate.kind === 'QWEN_DIRECT') {
+        const built = buildQwenDirectClassification(admissionInput, gate.row);
+        built.decision = withAdmissionEvidenceFields(built.decision, evidence);
+        classified = built;
+        preSemanticDecisionSource = 'QWEN';
+        console.log(`[PreSemanticGate] Qwen validated direct applied for ${evidence.channelId} stratum=${gate.row.stratumKey}`);
+      } else if (gate.kind === 'V12_AUTO_T') {
+        const built = buildClassifierV12DirectClassification(admissionInput, gate.scores, ADMISSION_V12_TAU_T);
+        built.decision = withAdmissionEvidenceFields(built.decision, evidence);
+        classified = built;
+        preSemanticDecisionSource = 'CLASSIFIER_V12';
+        console.log(`[PreSemanticGate] v12 auto-T for ${evidence.channelId} pT=${gate.scores.pT.toFixed(4)}`);
+      }
+    } catch (error) {
+      console.warn(`[PreSemanticGate] gate failed for ${evidence.channelId}; falling through to semantic judge:`, error instanceof Error ? error.message : String(error));
+    }
+    if (!classified) {
+      classified = await classifyTradingRelevanceDetailed(admissionInput).catch(error => {
+        preCatalogError = error instanceof Error ? error.message : String(error);
+        return null;
+      });
+    }
     if (!classified) {
       const reasonCodes = ['EVIDENCE_PROVIDER_DEFERRED', 'PRE_CATALOG_CLASSIFIER_FAILED', preCatalogError || 'UNKNOWN'];
       if (!options.dryRun) {
@@ -1059,7 +1114,11 @@ export async function verifyAdmissionCandidate(
         : decision.classificationMethod === 'SEMANTIC_GEMINI'
           ? 'gemini_semantic'
           : undefined;
-    const semanticModel = decision.geminiSemanticSummary?.modelUsed || decision.versions?.geminiModelVersion || 'evidence-engine';
+    const semanticModel = preSemanticDecisionSource === 'CLASSIFIER_V12'
+      ? 'classifier-v12'
+      : preSemanticDecisionSource === 'QWEN'
+        ? (decision.positiveEvidence[0]?.provenance?.semantic?.modelVersion || decision.negativeEvidence[0]?.provenance?.semantic?.modelVersion || 'qwen')
+        : (decision.geminiSemanticSummary?.modelUsed || decision.versions?.geminiModelVersion || 'evidence-engine');
     const positiveCitations = tradingCitations(evidence, decision);
     let negativeCitations = unrelatedCitations(evidence, decision);
     const pending = async (reasonCodes: string[]): Promise<AdmissionVerificationResult> => {
@@ -1127,7 +1186,7 @@ export async function verifyAdmissionCandidate(
         independentTradingCitations: positiveCitations.length,
         effectiveRole: 'PRIMARY',
       };
-      decisionSource = 'SEMANTIC';
+      decisionSource = preSemanticDecisionSource ?? 'SEMANTIC';
     } else if (decision.status === 'NON_TRADING') {
       const taxonomyLabel = String(decision.geminiSemanticSummary?.taxonomyLabel || decision.category || '');
       const financeAdjacent = ['FINANCIAL_NEWS', 'PERSONAL_FINANCE'].includes(taxonomyLabel);
@@ -1163,7 +1222,7 @@ export async function verifyAdmissionCandidate(
         independentTradingCitations: 0,
         effectiveRole: 'PRIMARY',
       };
-      decisionSource = 'SEMANTIC';
+      decisionSource = preSemanticDecisionSource ?? 'SEMANTIC';
     } else {
       return pending([
         'PRE_CATALOG_CLASSIFICATION_UNCERTAIN',

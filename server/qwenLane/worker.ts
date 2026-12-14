@@ -71,7 +71,7 @@ export interface QwenResultRecord {
   loadAtCall?: number;
 }
 
-function dominantScriptLanguage(texts: string[]): string | undefined {
+export function dominantScriptLanguage(texts: string[]): string | undefined {
   const sample = texts.join(' ').slice(0, 4000);
   const ranges: Array<[string, RegExp]> = [
     ['ar', /[\u0600-\u06FF]/u], ['ru', /[\u0400-\u04FF]/u], ['zh', /[\u4E00-\u9FFF]/u],
@@ -302,12 +302,44 @@ export function buildDirectLookupCandidates(live: QwenEvidenceSnapshot): DirectL
     descriptions: (live.descriptions || []).slice(0, 3),
     playlists: (live.playlists || []).slice(0, 4),
   };
-  return [
+  const candidates: DirectLookupCandidate[] = [
     { evidenceChecksum: qwenEvidenceChecksum(l0), promptVersion: QWEN_LADDER_PROMPT_VERSION, matrix: ladderMatrix },
     { evidenceChecksum: qwenEvidenceChecksum(l1), promptVersion: QWEN_LADDER_PROMPT_VERSION, matrix: ladderMatrix },
     { evidenceChecksum: qwenEvidenceChecksum(l2), promptVersion: QWEN_LADDER_PROMPT_VERSION, matrix: ladderMatrix },
     { evidenceChecksum: qwenEvidenceChecksum(live), promptVersion: QWEN_PROMPT_VERSION, matrix: fullMatrix },
   ];
+  // Ladder worker records L2a/L2b verdicts against SELECTED-single-evidence
+  // snapshots (one description, optionally one playlist — see
+  // processQwenLadderJob stepSnapshot). Reconstruct those exact variants so
+  // validated L2a/L2b rows can match at either seam.
+  const l2Evidence: QwenEvidenceSnapshot = {
+    ...live,
+    titles: (live.titles || []).slice(0, 6),
+    descriptions: (live.descriptions || []).slice(0, 3),
+    playlists: (live.playlists || []).slice(0, 4),
+  };
+  const pick = selectMinimalEvidence(l2Evidence);
+  const selectedDescription = pick.videoIndex >= 0 ? l2Evidence.descriptions?.[pick.videoIndex] : undefined;
+  const selectedPlaylist = pick.playlistIndex >= 0 ? l2Evidence.playlists?.[pick.playlistIndex] : undefined;
+  candidates.push({
+    evidenceChecksum: qwenEvidenceChecksum({
+      ...l2Evidence,
+      descriptions: selectedDescription ? [selectedDescription] : [],
+      playlists: [],
+    }),
+    promptVersion: QWEN_LADDER_PROMPT_VERSION,
+    matrix: ladderMatrix,
+  });
+  candidates.push({
+    evidenceChecksum: qwenEvidenceChecksum({
+      ...l2Evidence,
+      descriptions: selectedDescription ? [selectedDescription] : [],
+      playlists: selectedPlaylist ? [selectedPlaylist] : [],
+    }),
+    promptVersion: QWEN_LADDER_PROMPT_VERSION,
+    matrix: ladderMatrix,
+  });
+  return candidates;
 }
 
 export async function findDirectQwenDecision(
@@ -900,16 +932,52 @@ export async function enqueueQwenCloudHandoff(
   return queued.id;
 }
 
-export async function enqueueQwenClassification(channelId: string, reason = 'parked_projection'): Promise<string | null> {
+export async function enqueueQwenClassification(
+  channelId: string,
+  reason = 'parked_projection',
+  deps: {
+    hasActiveGlmJob?: (channelId: string) => Promise<boolean>;
+    enqueue?: typeof enqueueJob;
+  } = {},
+): Promise<string | null> {
   const day = new Date().toISOString().slice(0, 10);
   const idempotencyKey = `qwen-classify:${channelId}:${day}`;
   const existing = await getJobByIdempotencyKey(idempotencyKey).catch(() => null);
   if (existing) return null;
-  const job = await enqueueJob(QWEN_CLASSIFY_JOB_TYPE, { channelId, reason }, {
-    priority: QWEN_CLASSIFY_PRIORITY,
-    maxAttempts: 2,
-    idempotencyKey,
-    preventReopen: true,
-  });
-  return job?.id || null;
+  // Single-owner park loop, FAIL CLOSED: the GLM-activity check and the
+  // enqueue run under the shared advisory lock on ONE held connection.
+  // Any lock/check failure returns null (a later sweep retries) — never a
+  // best-effort enqueue that could pair with an active GLM job.
+  const injected = Boolean(deps.hasActiveGlmJob || deps.enqueue);
+  let lockClient: any = null;
+  try {
+    if (!injected) {
+      lockClient = await getDb().then((db) => db.connect()).catch(() => null);
+      if (!lockClient) return null;
+      await lockClient.query(`SELECT pg_advisory_lock(hashtext('glm_classify_pending_cap'))`);
+    }
+    const hasActiveGlmJob = deps.hasActiveGlmJob || (async (id: string) => {
+      const res = await lockClient.query(
+        `SELECT 1 FROM jobs WHERE type='GLM_CLASSIFY_CHANNEL' AND status IN ('PENDING','PROCESSING') AND payload->>'channelId'=$1 LIMIT 1`,
+        [id],
+      );
+      return res.rowCount > 0;
+    });
+    if (await hasActiveGlmJob(channelId)) return null;
+    const job = await (deps.enqueue || enqueueJob)(QWEN_CLASSIFY_JOB_TYPE, { channelId, reason }, {
+      priority: QWEN_CLASSIFY_PRIORITY,
+      maxAttempts: 2,
+      idempotencyKey,
+      preventReopen: true,
+      ...(lockClient ? { clientOverride: lockClient } : {}),
+    });
+    return job?.id || null;
+  } catch {
+    return null;
+  } finally {
+    if (lockClient) {
+      await lockClient.query(`SELECT pg_advisory_unlock(hashtext('glm_classify_pending_cap'))`).catch(() => undefined);
+      lockClient.release();
+    }
+  }
 }

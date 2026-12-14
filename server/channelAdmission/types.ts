@@ -197,7 +197,7 @@ export interface AdmissionVerificationResult {
   evidence: AdmissionEvidence;
   judgment?: SemanticJudgment;
   secondJudgment?: SemanticJudgment;
-  decisionSource?: 'DETERMINISTIC' | 'SEMANTIC' | 'HUMAN';
+  decisionSource?: 'DETERMINISTIC' | 'SEMANTIC' | 'HUMAN' | 'CLASSIFIER_V12' | 'QWEN';
   deterministicRoute?: string | null;
   priority?: number;
   channelRecord?: unknown;
