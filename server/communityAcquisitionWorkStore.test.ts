@@ -75,10 +75,15 @@ function materializeDb(
             ledger.set(String(row.work_key), row);
             continue;
           }
+          const saturation = ['RENDERED_FALLBACK_SATURATED','BROWSER_GATE_SATURATION','CAPACITY','CAPACITY_ADMISSION_UNAVAILABLE','COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE','QUOTA_ALLOCATION_EXHAUSTED'].includes(String(existing.last_failure_class || ''));
           const recoverable = existing.state === 'RESOLVED'
-            || (existing.state === 'EXHAUSTED' && existing.terminal_reason === 'UNREACHED_SLICE');
-          const newer = String(existing.terminal_evidence?.latestObservedAt || '')
-            < String(row.terminal_evidence?.latestObservedAt || '');
+            || (existing.state === 'EXHAUSTED' && existing.terminal_reason === 'UNREACHED_SLICE')
+            || (existing.state === 'EXHAUSTED' && existing.terminal_reason === 'MAX_ATTEMPTS' && saturation && Number(row.attempts) < Number(row.max_attempts));
+          const existingLatest = String(existing.terminal_evidence?.latestObservedAt || '');
+          const rowLatest = String(row.terminal_evidence?.latestObservedAt || '');
+          const newer = existing.state === 'EXHAUSTED' && existing.terminal_reason === 'MAX_ATTEMPTS'
+            ? existingLatest <= rowLatest
+            : existingLatest < rowLatest;
           if (recoverable && ['PENDING','PARKED_INFRA'].includes(String(row.state)) && newer) {
             ledger.set(String(row.work_key), row);
           }
@@ -364,4 +369,100 @@ test('completeCommunityWorkSlice reports an exhausted row as exhausted and clear
   assert.equal(updates.length, 1);
   assert.equal(updates[0].params?.[1], 'EXHAUSTED');
   assert.equal(updates[0].params?.[11], false, 'EXHAUSTED must not stay retryable');
+});
+
+test('materialize reopens saturation-misbilled MAX_ATTEMPTS rows with unchanged timestamps and a stale lease token', async () => {
+  const url = 'https://stuck.example/join';
+  const workKey = communityAcquisitionWorkKey('UC-ledger', url, 'CREATOR_WEBSITES');
+  const at = '2026-11-01T00:00:00.000Z';
+  const db = materializeDb([
+    observation({
+      id: 'static-1', url, observedAt: at, outcome: 'INSPECTED_NO_MATCH', failureClass: null,
+      workLeaseToken: LEASE_A,
+      telemetry: { mode: 'STATIC', pagesInspected: 2, requestsFinished: 2, crawlStartedAt: at },
+    }),
+    observation({
+      id: 'rendered-1', url, observedAt: at, outcome: 'ACQUISITION_FAILED', failureClass: 'RENDERED_FALLBACK_SATURATED',
+      workLeaseToken: LEASE_A,
+      telemetry: { mode: 'RENDERED', pagesInspected: 0, requestsFinished: 0, crawlStartedAt: at },
+    }),
+  ], [{
+    work_key: workKey,
+    channel_id: 'UC-ledger',
+    url,
+    normalized_url: url,
+    surface: 'CREATOR_WEBSITES',
+    state: 'EXHAUSTED',
+    terminal_reason: 'MAX_ATTEMPTS',
+    last_failure_class: 'RENDERED_FALLBACK_SATURATED',
+    last_outcome: 'ACQUISITION_FAILED',
+    attempts: 5,
+    max_attempts: 5,
+    lease_token: LEASE_B,
+    never_executed: false,
+    browser_executed: false,
+    terminal_evidence: { latestObservedAt: at },
+  }]);
+
+  await materializeCommunityWorkForChannel('UC-ledger', { db });
+  const reopened: any = db.ledger.get(workKey);
+  assert.equal(reopened.state, 'PARKED_INFRA', 'saturation-misbilled row must reopen as claimable parked work');
+  assert.equal(reopened.max_attempts, 3);
+  assert.ok(Number(reopened.attempts) < 3, `recomputed genuine attempts must be under the cap, got ${reopened.attempts}`);
+});
+
+test('materialize preserves BOT_WALL_TERMINAL on required rows', async () => {
+  const db = materializeDb([
+    observation({
+      id: 'wall-1',
+      url: 'https://walled.example/join',
+      observedAt: '2026-11-01T00:00:00.000Z',
+      outcome: 'ACQUISITION_FAILED',
+      retryable: false,
+      failureClass: 'LOGIN_WALL',
+      telemetry: { mode: 'STATIC', pagesInspected: 1, requestsFinished: 1 },
+    }),
+  ]);
+  await materializeCommunityWorkForChannel('UC-ledger', { db });
+  const row = db.inserts.flat().find((entry: any) => String(entry.url).includes('walled.example'));
+  assert.equal(row.state, 'EXHAUSTED');
+  assert.equal(row.terminal_reason, 'BOT_WALL_TERMINAL');
+});
+
+test('completeCommunityWorkSlice clears the lease token and keeps saturation+processed constraint-consistent', async () => {
+  const url = 'https://mixed.example/join';
+  const workKey = communityAcquisitionWorkKey('UC-ledger', url, 'CREATOR_WEBSITES');
+  const claimed: CommunityWorkRow = {
+    workKey, channelId: 'UC-ledger', url, normalizedUrl: url, surface: 'CREATOR_WEBSITES',
+    state: 'RUNNING', leaseToken: LEASE_A, required: true, recall: false, priority: 100,
+    neverExecuted: true, neverBrowserExecuted: true,
+    attempts: 0, maxAttempts: 3,
+    firstObservedAt: '2026-11-01T00:00:00.000Z', lastAttemptAt: null,
+    nextEligibleAt: '2026-11-01T00:00:00.000Z', lastFailureClass: null, lastOutcome: null,
+    terminalReason: null, terminalEvidence: {},
+  };
+  const updates: Array<{ sql: string; params?: unknown[] }> = [];
+  const db = {
+    async query(sql: string, params?: unknown[]) {
+      if (sql.includes('FROM external_acquisition_observations')) {
+        return { rows: [observation({
+          id: 'sat-1', url, observedAt: '2026-11-01T00:01:00.000Z',
+          failureClass: 'RENDERED_FALLBACK_SATURATED', workLeaseToken: LEASE_A,
+          telemetry: { mode: 'STATIC', pagesInspected: 2, requestsFinished: 2 },
+        })] };
+      }
+      if (sql.includes('UPDATE community_acquisition_url_state')) {
+        updates.push({ sql, params });
+        return { rows: [{ state: 'PARKED_INFRA' }], rowCount: 1 };
+      }
+      throw new Error(`unexpected SQL: ${sql.slice(0, 80)}`);
+    },
+  };
+  const result = await completeCommunityWorkSlice('UC-ledger', [claimed], { db });
+  assert.equal(result.updated, 1);
+  assert.equal(updates.length, 1);
+  assert.match(updates[0].sql, /lease_token=NULL/);
+  assert.equal(updates[0].params?.[2], true, 'saturation-processed must stay never_executed (attempt-free)');
+  assert.equal(updates[0].params?.[4], 0, 'saturation must not bill an attempt');
+  assert.equal(updates[0].params?.[3], false, 'never_executed=true requires browser_executed=false');
 });

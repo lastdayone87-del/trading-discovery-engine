@@ -430,7 +430,9 @@ export function inSaturationDeferredGroup(
   observation: CommunityWorkObservation,
   keys: SaturationGroupKeys,
 ): boolean {
-  if (observation.workLeaseToken && keys.leases.has(observation.workLeaseToken)) return true;
+  // Leased observations group ONLY by lease: a different lease is a distinct
+  // claim even inside the 5-minute window of a saturation anchor.
+  if (observation.workLeaseToken) return keys.leases.has(observation.workLeaseToken);
   const provenance = asRecord(observation.provenance) || {};
   const telemetry = asRecord(provenance.crawlerTelemetry) || {};
   const startedAt = Date.parse(String(telemetry.crawlStartedAt || ''));
@@ -636,6 +638,21 @@ export function selectEffectiveInspectionObservation(
 ): CommunityWorkObservation | null {
   if (observations.length === 0) return null;
   const found = observations.filter(observation => observation.outcome === 'FOUND');
+  // Saturation-deferred claim: when the latest claim group contains a
+  // saturation deferral, the deferred rendered observation is effective —
+  // the static sibling's later timestamp must not resolve the URL as if
+  // the rendered inspection had completed cleanly.
+  if (found.length === 0) {
+    const saturation = observations.filter(observation => isSaturationFailureClass(observation.failureClass));
+    if (saturation.length > 0) {
+      const byTimeDesc = [...observations].sort((a, b) => observedAtMs(b) - observedAtMs(a));
+      const latestOverall = byTimeDesc[0];
+      const saturationKeys = saturationDeferredGroupKeys(observations);
+      if (latestOverall && inSaturationDeferredGroup(latestOverall, saturationKeys)) {
+        return [...saturation].sort((a, b) => observedAtMs(b) - observedAtMs(a))[0];
+      }
+    }
+  }
   let pool: readonly CommunityWorkObservation[];
   if (found.length > 0) {
     pool = found;
@@ -816,7 +833,8 @@ export function projectCommunityAcquisitionWork(
       // claim was for never ran, so the work re-enters as never-executed.
       if (hasDirectProcessedAcquisitionEvidence(observation)
         && !inSaturationDeferredGroup(observation, saturationKeys)) directProcessedExecutions++;
-      if (hasBrowserExecution(observation)) browserExecutions++;
+      if (hasBrowserExecution(observation)
+        && !inSaturationDeferredGroup(observation, saturationKeys)) browserExecutions++;
     }
     // One inspection can emit static and rendered observations for the same
     // URL. Count inspection claims, never raw rows, or three partial scans fill

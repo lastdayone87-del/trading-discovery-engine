@@ -4,6 +4,7 @@ import {
   billableInspectionAttempts,
   countsTowardAttemptBudget,
   MAX_GENUINE_INSPECTION_ATTEMPTS,
+  projectCommunityAcquisitionWork,
   resolveCommunityWorkState,
   type CommunityWorkObservation,
 } from './communityAcquisitionWorkLedger';
@@ -94,6 +95,55 @@ describe('Phase 1 attempt budget: saturation is attempt-free', () => {
       },
     });
     assert.equal(billableInspectionAttempts([processedStatic, deferredRendered, genuine]), 1);
+  });
+
+  it('a genuine leased attempt inside the saturation window under a different lease still bills', () => {
+    const saturated = obs({
+      failureClass: 'RENDERED_FALLBACK_SATURATED',
+      workLeaseToken: 'lease-A',
+      observedAt: '2026-12-14T00:00:00.000Z',
+      provenance: {
+        surface: 'CREATOR_WEBSITES', required: true,
+        crawlerTelemetry: { mode: 'RENDERED', pagesInspected: 0, requestsStarted: 0, requestsFinished: 0, clicksSucceeded: 0, crawlStartedAt: '2026-12-14T00:00:00.000Z' },
+      },
+    });
+    const genuine = obs({
+      outcome: 'INSPECTED_NO_MATCH',
+      failureClass: null,
+      workLeaseToken: 'lease-B',
+      observedAt: '2026-12-14T00:01:00.000Z',
+      provenance: {
+        surface: 'CREATOR_WEBSITES', required: true,
+        crawlerTelemetry: { mode: 'STATIC', pagesInspected: 2, requestsStarted: 2, requestsFinished: 2, clicksSucceeded: 0, crawlStartedAt: '2026-12-14T00:01:00.000Z' },
+      },
+    });
+    assert.equal(billableInspectionAttempts([saturated, genuine]), 1);
+  });
+
+  it('projection of a mixed saturation claim stays constraint-consistent (never executed, zero attempts)', () => {
+    const { rows } = projectCommunityAcquisitionWork([
+      obs({
+        outcome: 'INSPECTED_NO_MATCH', failureClass: null, workLeaseToken: 'lease-mixed',
+        observedAt: '2026-12-14T00:00:10.000Z',
+        provenance: {
+          surface: 'CREATOR_WEBSITES', required: true,
+          crawlerTelemetry: { mode: 'STATIC', pagesInspected: 2, requestsStarted: 2, requestsFinished: 2, clicksSucceeded: 0, crawlStartedAt: '2026-12-14T00:00:00.000Z' },
+        },
+      }),
+      obs({
+        failureClass: 'RENDERED_FALLBACK_SATURATED', workLeaseToken: 'lease-mixed',
+        observedAt: '2026-12-14T00:00:00.000Z',
+        provenance: {
+          surface: 'CREATOR_WEBSITES', required: true,
+          crawlerTelemetry: { mode: 'RENDERED', pagesInspected: 0, requestsStarted: 0, requestsFinished: 0, clicksSucceeded: 0, crawlStartedAt: '2026-12-14T00:00:00.000Z' },
+        },
+      }),
+    ]);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].attempts, 0);
+    assert.equal(rows[0].neverExecuted, true);
+    assert.equal(rows[0].neverBrowserExecuted, true);
+    assert.equal(rows[0].state, 'PARKED_INFRA');
   });
 
   it('upstream RATE_LIMIT after executed work is genuine work, not a deferral', () => {

@@ -237,7 +237,7 @@ export async function materializeCommunityWorkForChannel(
         : new Date().toISOString(),
       last_failure_class: row.lastFailureClass,
       last_outcome: row.lastOutcome,
-      terminal_reason: state === 'EXHAUSTED' ? 'MAX_ATTEMPTS' : classified.reason,
+      terminal_reason: state === 'EXHAUSTED' ? (classified.reason === 'BOT_WALL_TERMINAL' ? 'BOT_WALL_TERMINAL' : 'MAX_ATTEMPTS') : classified.reason,
       terminal_evidence: {
         materializedFrom: 'external_acquisition_observations',
         latestObservedAt: row.lastObservedAt,
@@ -369,28 +369,32 @@ export async function materializeCommunityWorkForChannel(
        terminal_reason=EXCLUDED.terminal_reason,
        terminal_evidence=EXCLUDED.terminal_evidence,
        updated_at=now()
-     WHERE (
-             community_acquisition_url_state.state='RESOLVED'
-             OR (
-               community_acquisition_url_state.state='EXHAUSTED'
-               AND (
-                 community_acquisition_url_state.terminal_reason='UNREACHED_SLICE'
+     WHERE EXCLUDED.state IN ('PENDING','PARKED_INFRA')
+       AND (
+             (
+               (
+                 community_acquisition_url_state.state='RESOLVED'
                  OR (
-                   community_acquisition_url_state.terminal_reason='MAX_ATTEMPTS'
-                   AND community_acquisition_url_state.lease_token IS NULL
-                   AND community_acquisition_url_state.last_failure_class IN (
-                     'RENDERED_FALLBACK_SATURATED','BROWSER_GATE_SATURATION','CAPACITY',
-                     'CAPACITY_ADMISSION_UNAVAILABLE','COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE',
-                     'QUOTA_ALLOCATION_EXHAUSTED'
-                   )
-                   AND EXCLUDED.attempts < EXCLUDED.max_attempts
+                   community_acquisition_url_state.state='EXHAUSTED'
+                   AND community_acquisition_url_state.terminal_reason='UNREACHED_SLICE'
                  )
                )
+               AND COALESCE(community_acquisition_url_state.terminal_evidence->>'latestObservedAt','')
+                   < COALESCE(EXCLUDED.terminal_evidence->>'latestObservedAt','')
              )
-           )
-       AND EXCLUDED.state IN ('PENDING','PARKED_INFRA')
-       AND COALESCE(community_acquisition_url_state.terminal_evidence->>'latestObservedAt','')
-           < COALESCE(EXCLUDED.terminal_evidence->>'latestObservedAt','')`,
+             OR (
+               community_acquisition_url_state.state='EXHAUSTED'
+               AND community_acquisition_url_state.terminal_reason='MAX_ATTEMPTS'
+               AND community_acquisition_url_state.last_failure_class IN (
+                 'RENDERED_FALLBACK_SATURATED','BROWSER_GATE_SATURATION','CAPACITY',
+                 'CAPACITY_ADMISSION_UNAVAILABLE','COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE',
+                 'QUOTA_ALLOCATION_EXHAUSTED'
+               )
+               AND EXCLUDED.attempts < EXCLUDED.max_attempts
+               AND COALESCE(community_acquisition_url_state.terminal_evidence->>'latestObservedAt','')
+                   <= COALESCE(EXCLUDED.terminal_evidence->>'latestObservedAt','')
+             )
+           )`,
     [JSON.stringify(rows)],
   );
   return { inserted: result.rowCount || 0, projected: rows.length };
@@ -661,7 +665,7 @@ export async function completeCommunityWorkSlice(
     // static evidence (the rendered inspection never executed).
     const saturation = isSaturationFailureClass(latest.failureClass);
     const attemptDelta = saturation ? 0 : (directProcessed || (latest.outcome === 'ACQUISITION_FAILED' && !infra)) ? 1 : 0;
-    const attempts = row.attempts + attemptDelta;
+    let attempts = row.attempts + attemptDelta;
 
     let state: CommunityWorkState;
     let reason: string | null = null;
@@ -686,8 +690,12 @@ export async function completeCommunityWorkSlice(
       nextEligibleAt = new Date(Date.now() + backoffSeconds(attempts, false) * 1000).toISOString();
     }
 
-    const neverExecuted = row.neverExecuted && !directProcessed;
-    const browserExecutedResult = row.neverBrowserExecuted ? browserExecuted : true;
+    // Saturation-deferred processed evidence does not count as executed:
+    // keeps (never_executed, attempts=0) constraint-consistent (0135/0166).
+    const effectiveDirectProcessed = directProcessed && !saturation;
+    const neverExecuted = row.neverExecuted && !effectiveDirectProcessed;
+    if (!neverExecuted && attempts === 0) attempts = 1;
+    const browserExecutedResult = neverExecuted ? false : (row.neverBrowserExecuted ? browserExecuted : true);
     const result = await db.query(
       `UPDATE community_acquisition_url_state
           SET state=$2,
@@ -701,6 +709,7 @@ export async function completeCommunityWorkSlice(
               terminal_reason=$10,
               terminal_evidence=$11::jsonb,
               retryable=$12,
+              lease_token=NULL,
               updated_at=now()
         WHERE work_key=$1
           AND state='RUNNING'
