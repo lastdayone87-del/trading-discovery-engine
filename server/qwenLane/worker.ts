@@ -312,23 +312,33 @@ export function buildDirectLookupCandidates(live: QwenEvidenceSnapshot): DirectL
   // snapshots (one description, optionally one playlist — see
   // processQwenLadderJob stepSnapshot). Reconstruct those exact variants so
   // validated L2a/L2b rows can match at either seam.
-  const l2Titles = (live.titles || []).slice(0, 6);
-  const l2Descriptions = live.descriptions || [];
-  const l2Playlists = live.playlists || [];
-  for (let d = 0; d < Math.min(l2Descriptions.length, 3); d += 1) {
-    candidates.push({
-      evidenceChecksum: qwenEvidenceChecksum({ ...live, titles: l2Titles, descriptions: [l2Descriptions[d]], playlists: [] }),
-      promptVersion: QWEN_LADDER_PROMPT_VERSION,
-      matrix: ladderMatrix,
-    });
-    for (let pl = 0; pl < Math.min(l2Playlists.length, 4); pl += 1) {
-      candidates.push({
-        evidenceChecksum: qwenEvidenceChecksum({ ...live, titles: l2Titles, descriptions: [l2Descriptions[d]], playlists: [l2Playlists[pl]] }),
-        promptVersion: QWEN_LADDER_PROMPT_VERSION,
-        matrix: ladderMatrix,
-      });
-    }
-  }
+  const l2Evidence: QwenEvidenceSnapshot = {
+    ...live,
+    titles: (live.titles || []).slice(0, 6),
+    descriptions: (live.descriptions || []).slice(0, 3),
+    playlists: (live.playlists || []).slice(0, 4),
+  };
+  const pick = selectMinimalEvidence(l2Evidence);
+  const selectedDescription = pick.videoIndex >= 0 ? l2Evidence.descriptions?.[pick.videoIndex] : undefined;
+  const selectedPlaylist = pick.playlistIndex >= 0 ? l2Evidence.playlists?.[pick.playlistIndex] : undefined;
+  candidates.push({
+    evidenceChecksum: qwenEvidenceChecksum({
+      ...l2Evidence,
+      descriptions: selectedDescription ? [selectedDescription] : [],
+      playlists: [],
+    }),
+    promptVersion: QWEN_LADDER_PROMPT_VERSION,
+    matrix: ladderMatrix,
+  });
+  candidates.push({
+    evidenceChecksum: qwenEvidenceChecksum({
+      ...l2Evidence,
+      descriptions: selectedDescription ? [selectedDescription] : [],
+      playlists: selectedPlaylist ? [selectedPlaylist] : [],
+    }),
+    promptVersion: QWEN_LADDER_PROMPT_VERSION,
+    matrix: ladderMatrix,
+  });
   return candidates;
 }
 
