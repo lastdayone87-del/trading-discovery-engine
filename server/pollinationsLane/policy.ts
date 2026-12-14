@@ -54,6 +54,12 @@ export function pollinationsMaxAttempts(env: NodeJS.ProcessEnv = process.env): n
   return Math.min(6, Math.max(1, Math.floor(parsed)));
 }
 
+export function pollinationsOverflowDeadlineMs(env: NodeJS.ProcessEnv = process.env): number {
+  const parsed = Number(env.POLLINATIONS_OVERFLOW_DEADLINE_MS);
+  if (!Number.isFinite(parsed) || parsed <= 0) return 600_000;
+  return Math.min(3_600_000, Math.max(60_000, Math.floor(parsed)));
+}
+
 export function pollinationsMinIntervalMs(env: NodeJS.ProcessEnv = process.env): number {
   const parsed = Number(env.POLLINATIONS_MIN_INTERVAL_MS);
   if (!Number.isFinite(parsed) || parsed < 0) return 45_000;
@@ -66,8 +72,12 @@ export function pollinationsMinIntervalMs(env: NodeJS.ProcessEnv = process.env):
  * pacing interval; everything is capped so a hostile/buggy header can
  * never park the lane.
  */
-export function parseRetryAfterMs(header: string | null | undefined, nowMs: number = Date.now()): number {
-  const fallback = 45_000;
+export function parseRetryAfterMs(
+  header: string | null | undefined,
+  nowMs: number = Date.now(),
+  fallbackMs: number = 45_000,
+): number {
+  const fallback = fallbackMs;
   if (!header) return fallback;
   const trimmed = String(header).trim();
   if (/^\d+$/.test(trimmed)) {

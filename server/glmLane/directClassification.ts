@@ -16,6 +16,7 @@ function baseDecisionShell(
     reasonCodes: string[];
     versionTag: string;
     fact: string;
+    provider?: EvidenceItem['source'];
   },
 ): { result: TradingClassificationResult; decision: VerificationDecision; input: RawChannelInput } {
   const trading = args.status === 'TRADING_CONFIRMED';
@@ -51,7 +52,7 @@ function baseDecisionShell(
       fieldsPresent: [trading ? 'glm_cascade_evidence' : 'glm_batch_pending'],
       reasonCodes: args.reasonCodes,
       providers: [{
-        provider: trading ? 'glm_cascade' : 'glm_lane',
+        provider: args.provider || (trading ? 'glm_cascade' : 'glm_lane'),
         availability: 'AVAILABLE',
         evidenceCount: 1,
         outcome: trading ? 'EXECUTED_WITH_EVIDENCE' : 'NOT_APPLICABLE',
@@ -115,17 +116,20 @@ function baseDecisionShell(
 /** GLM T-verdict direct classification. GLM N/U verdicts never reach this builder. */
 export function buildGlmDirectClassification(
   input: RawChannelInput,
-  record: { evidenceChecksum: string; modelVersion: string },
+  record: { evidenceChecksum: string; modelVersion: string; promptVersion?: string; overflow?: boolean },
 ): { result: TradingClassificationResult; decision: VerificationDecision; input: RawChannelInput } {
-  const versionTag = 'glm-cascade-direct-v1';
+  const versionTag = record.overflow ? 'pollinations-overflow-direct-v1' : 'glm-cascade-direct-v1';
+  const provider = record.overflow ? 'pollinations_overflow' : 'glm_cascade';
   const timestamp = new Date().toISOString();
   const confidence = 85;
   const evidence: EvidenceItem = {
     id: 'glm-cascade-direct-1',
-    source: 'glm_cascade',
+    source: provider as EvidenceItem['source'],
     polarity: 'POSITIVE',
     category: 'METHODOLOGY_CONCEPT',
-    fact: `GLM cascade (few-shot batch-50, T-only) verdict TRADING_CONFIRMED for evidence ${record.evidenceChecksum.slice(0, 12)}.`,
+        fact: record.overflow
+      ? `Pollinations overflow (C2 strict, T-only; GLM 1305-exhausted batch) verdict TRADING_CONFIRMED for evidence ${record.evidenceChecksum.slice(0, 12)}.`
+      : `GLM cascade (few-shot batch-50, T-only) verdict TRADING_CONFIRMED for evidence ${record.evidenceChecksum.slice(0, 12)}.`,
     rawMatches: ['glm_cascade_t'],
     confidence,
     reliability: 'HIGH',
@@ -133,13 +137,13 @@ export function buildGlmDirectClassification(
     rawWeight: 1,
     finalWeight: confidence / 100,
     provenance: {
-      provider: 'glm_cascade',
+      provider: provider as EvidenceItem['provenance']['provider'],
       type: 'glm_cascade_direct_decision',
       matchedTerm: 'T',
       sourceRef: `glm_cascade:${record.evidenceChecksum.slice(0, 12)}`,
       semantic: {
         modelVersion: record.modelVersion,
-        promptVersion: GLM_PROMPT_VERSION,
+        promptVersion: record.promptVersion || GLM_PROMPT_VERSION,
         featureVersion: versionTag,
         calibrationVersion: versionTag,
         taxonomyLabel: 'ACTIVE_TRADING',
@@ -152,6 +156,7 @@ export function buildGlmDirectClassification(
     timestamp,
   };
   return baseDecisionShell(input, {
+    provider: provider as EvidenceItem['source'],
     status: 'TRADING_CONFIRMED',
     confidence,
     evidence,
@@ -159,7 +164,9 @@ export function buildGlmDirectClassification(
     routingRoute: 'SEMANTIC_TRADING',
     reasonCodes: ['GLM_T_VERDICT'],
     versionTag,
-    fact: 'GLM cascade T-only verdict via async cloud batch (few-shot/batch-50).',
+    fact: record.overflow
+      ? 'Pollinations overflow T-only verdict (GLM 1305-exhausted batch) via async cloud batch.'
+      : 'GLM cascade T-only verdict via async cloud batch (few-shot/batch-50).',
   });
 }
 

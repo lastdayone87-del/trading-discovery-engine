@@ -531,6 +531,8 @@ test('1305-exhausted GLM batch overflows to Pollinations: T-only, overflow prove
   assert.equal(tRow.routeAction, 'DIRECT_TRADING');
   assert.match(tRow.promptVersion, /pollinations/);
   assert.equal(tRow.modelVersion, 'gpt-6-luna-classic');
+  const { pollinationsEvidenceChecksum } = await import('../pollinationsLane/policy.ts');
+  assert.equal(tRow.evidenceChecksum, pollinationsEvidenceChecksum(snapshot('UC_T')), 'overflow rows bind the compact-format checksum');
   const nRow = records.find((r) => r.channelId === 'UC_N')!;
   assert.equal(nRow.routeAction, 'FALLTHROUGH', 'Pollinations N verdicts never become direct decisions');
   assert.equal(nRow.promptVersion, GLM_PROMPT_VERSION);
@@ -539,6 +541,7 @@ test('1305-exhausted GLM batch overflows to Pollinations: T-only, overflow prove
 test('non-1305 GLM failures and GLM verdicts never reach Pollinations', async () => {
   for (const [label, callGlm] of [
     ['balance 1113', async () => ({ ok: false, verdicts: new Map(), attempts: 1, failures: [{ attempt: 0, status: 429, code: '1113', waitMs: 0 }], latencyMs: 5, error: 'GLM_HTTP_429_1113' })],
+    ['1305 then terminal 1113', async () => ({ ok: false, verdicts: new Map(), attempts: 2, failures: [{ attempt: 0, status: 429, code: '1305', waitMs: 5000 }, { attempt: 1, status: 429, code: '1113', waitMs: 0 }], latencyMs: 5, error: 'GLM_HTTP_429_1113' })],
     ['glm success N', async () => ({ ok: true, verdicts: new Map<number, 'T' | 'N' | 'U'>([[0, 'N']]), attempts: 1, failures: [], latencyMs: 5 })],
   ] as const) {
     let pollCalls = 0;
@@ -579,4 +582,47 @@ test('kill switch off: 1305-exhausted batches fail open without Pollinations', a
   });
   assert.equal(pollCalls, 0);
   assert.equal(records[0].routeAction, 'FALLTHROUGH');
+});
+
+test('413 overflow responses split down until both halves are handled', async () => {
+  const jobs = [
+    fakeJob('j1', 'UC_A', '2026-12-14T00:00:00Z'),
+    fakeJob('j2', 'UC_B', '2026-12-14T00:00:05Z'),
+    fakeJob('j3', 'UC_C', '2026-12-14T00:00:10Z'),
+    fakeJob('j4', 'UC_D', '2026-12-14T00:00:15Z'),
+  ];
+  const records: GlmResultRecord[] = [];
+  let pollCalls = 0;
+  const summary = await processGlmBatchJobs({
+    env: { GLM_API_KEY: 'test-key', GLM_CASCADE_ENABLED: 'true', POLLINATIONS_BATCH_SIZE: '4' } as NodeJS.ProcessEnv,
+    claimJobs: async () => jobs,
+    loadEvidence: async (channelId: string) => snapshot(channelId),
+    callGlm: async () => ({
+      ok: false, verdicts: new Map(), attempts: 4,
+      failures: [{ attempt: 3, status: 429, code: '1305', waitMs: 0 }],
+      latencyMs: 1000, error: 'GLM_HTTP_429_1305',
+    }),
+    callPollinations: async (snapshots: any[]) => {
+      pollCalls += 1;
+      if (snapshots.length > 2) {
+        return { ok: false, verdicts: new Map(), attempts: 1, failures: [{ attempt: 0, status: 413, code: 'PAYLOAD_TOO_LARGE', waitMs: 0 }], latencyMs: 5, error: 'POLLINATIONS_HTTP_413_PAYLOAD_TOO_LARGE' };
+      }
+      return {
+        ok: true,
+        verdicts: new Map(snapshots.map((_, idx) => [idx, 'T' as const])),
+        attempts: 1, failures: [], latencyMs: 50, modelResp: 'gpt-6-luna-classic',
+      };
+    },
+    record: async (record) => { records.push(record); return record.channelId; },
+    getLatestRow: async () => null,
+    getResultRowForJob: async () => null,
+    freshInvalidatedIds: async () => new Set(),
+    handoff: async () => 'h1',
+    complete: async () => undefined,
+    nowMs: () => Date.parse('2026-12-14T00:01:00Z'),
+  });
+  assert.ok(pollCalls >= 3, `expected split calls, got ${pollCalls}`);
+  assert.equal(summary.directTrading, 4);
+  assert.equal(records.length, 4);
+  assert.ok(records.every((r) => r.routeAction === 'DIRECT_TRADING'));
 });

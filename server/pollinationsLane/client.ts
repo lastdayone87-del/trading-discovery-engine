@@ -33,11 +33,15 @@ export interface PollinationsClientDeps {
 
 const defaultSleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** Module-level pacing state: the free tier allows 1 reply per 45s per IP. */
-let lastSuccessAtMs = 0;
+/** Module-level pacing state: the free tier allows 1 reply per 45s per IP.
+ * Any HTTP reply (complete, incomplete, or rate-limited) starts the window,
+ * so the next chunk/call can never slip inside the provider's cooldown.
+ * Single-process by design: production runs one app replica (multi-replica
+ * deploys would need a shared pacing store — documented limitation). */
+let lastReplyAtMs = 0;
 
 export function __resetPollinationsPacingForTests(): void {
-  lastSuccessAtMs = 0;
+  lastReplyAtMs = 0;
 }
 
 function errorCodeOf(body: unknown): string | null {
@@ -82,9 +86,9 @@ export async function callPollinationsBatch(
   let lastError = 'POLLINATIONS_CALL_FAILED';
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     // Proactive pacing: never send inside the free-tier 45s window.
-    const sinceSuccess = nowMs() - lastSuccessAtMs;
-    if (lastSuccessAtMs > 0 && sinceSuccess < minIntervalMs) {
-      await sleep(minIntervalMs - sinceSuccess);
+    const sinceReply = nowMs() - lastReplyAtMs;
+    if (lastReplyAtMs > 0 && sinceReply < minIntervalMs) {
+      await sleep(minIntervalMs - sinceReply);
     }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -105,6 +109,14 @@ export async function callPollinationsBatch(
       } catch {
         bodyReadFailed = true;
       }
+      lastReplyAtMs = nowMs();
+      if (response.status === 413) {
+        // Payload too large: never retry as-is (caller splits the batch),
+        // regardless of whether the error body parsed.
+        failures.push({ attempt, status: response.status, code: errorCodeOf(payload), waitMs: 0 });
+        lastError = `POLLINATIONS_HTTP_413${errorCodeOf(payload) ? `_${errorCodeOf(payload)}` : ''}`;
+        break;
+      }
       if (response.ok && !bodyReadFailed) {
         const content = String(
           (payload as { choices?: Array<{ message?: { content?: unknown } }> })?.choices?.[0]?.message?.content || '',
@@ -123,7 +135,6 @@ export async function callPollinationsBatch(
           await sleep(waitMs);
           continue;
         }
-        lastSuccessAtMs = nowMs();
         const usage = (payload as { usage?: { prompt_tokens?: number; completion_tokens?: number } })?.usage;
         clearTimeout(timer);
         return {
@@ -132,12 +143,12 @@ export async function callPollinationsBatch(
           attempts: attempt + 1,
           failures,
           latencyMs: nowMs() - startedAt,
-          modelResp: String((payload as { model?: unknown })?.model || POLLINATIONS_MODEL_ALIAS),
+          modelResp: String((payload as { model?: unknown })?.model || 'unknown'),
           promptTokens: Number(usage?.prompt_tokens) || undefined,
           completionTokens: Number(usage?.completion_tokens) || undefined,
         };
       }
-      if (bodyReadFailed) {
+      if (bodyReadFailed && (response.status < 400 || response.status >= 500)) {
         lastError = 'POLLINATIONS_RESPONSE_BODY_READ_FAILED';
         if (attempt + 1 >= maxAttempts) {
           failures.push({ attempt, status: response.status, code: 'BODY_READ_FAILED', waitMs: 0 });
@@ -151,18 +162,13 @@ export async function callPollinationsBatch(
       const code = errorCodeOf(payload);
       lastError = `POLLINATIONS_HTTP_${response.status}${code ? `_${code}` : ''}`;
       const rateLimited = response.status === 402 || response.status === 429;
-      if (response.status === 413) {
-        // Caller splits the batch; a payload-too-large is never retried as-is.
-        failures.push({ attempt, status: response.status, code, waitMs: 0 });
-        break;
-      }
       const retryable = rateLimited || response.status >= 500;
       if (!retryable || attempt + 1 >= maxAttempts) {
         failures.push({ attempt, status: response.status, code, waitMs: 0 });
         break;
       }
       const waitMs = rateLimited
-        ? parseRetryAfterMs(response.headers?.get?.('retry-after'), nowMs())
+        ? parseRetryAfterMs(response.headers?.get?.('retry-after'), nowMs(), minIntervalMs)
         : Math.min(120_000, minIntervalMs * 2 ** attempt);
       failures.push({ attempt, status: response.status, code, waitMs });
       await sleep(waitMs);
