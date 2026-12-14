@@ -68,8 +68,8 @@ export interface LatestGlmResultRow {
   created_at: string;
 }
 
-export async function recordGlmResult(record: GlmResultRecord): Promise<string | null> {
-  const db = await getDb();
+export async function recordGlmResult(record: GlmResultRecord, client?: any): Promise<string | null> {
+  const db = client || (await getDb());
   const inserted = await db.query(
     `INSERT INTO glm_classification_results
        (channel_id, job_id, evidence_checksum, model_version, prompt_version, status,
@@ -87,8 +87,8 @@ export async function recordGlmResult(record: GlmResultRecord): Promise<string |
   return inserted.rows[0]?.id || null;
 }
 
-export async function getLatestGlmResultRow(channelId: string): Promise<LatestGlmResultRow | null> {
-  const db = await getDb();
+export async function getLatestGlmResultRow(channelId: string, client?: any): Promise<LatestGlmResultRow | null> {
+  const db = client || (await getDb());
   const res = await db.query(
     `SELECT status, route_action, evidence_checksum, model_version, prompt_version, failure_reason, created_at
      FROM glm_classification_results WHERE channel_id=$1 ORDER BY created_at DESC LIMIT 1`,
@@ -300,6 +300,8 @@ export async function invalidatePendingGlmJobs(channelId: string): Promise<numbe
 }
 
 export interface GlmHandoffDeps {
+  /** Run handoff-internal queries on this client (held advisory-lock client). */
+  client?: any;
   loadChannelRow?: (channelId: string) => Promise<any | null>;
   loadTargetCountry?: (channelId: string) => Promise<string>;
   loadSnapshot?: (channelId: string) => Promise<QwenEvidenceSnapshot | null>;
@@ -326,7 +328,7 @@ export async function enqueueGlmHandoff(
   options: GlmHandoffOptions = {},
 ): Promise<string | null> {
   if (!channelId) return null;
-  const db = await getDb();
+  const db = deps.client || (await getDb());
   const loadChannelRow = deps.loadChannelRow ?? (async (id: string) => {
     const res = await db.query(
       `SELECT channel_id, channel_name, youtube_url, country, country_status,
@@ -443,12 +445,12 @@ export interface GlmBatchDeps {
   claimJobs?: (workerId: string, limit: number) => Promise<DurableJob[]>;
   loadEvidence?: typeof loadQwenEvidence;
   callGlm?: typeof callGlmBatch;
-  record?: (record: GlmResultRecord) => Promise<unknown>;
-  getLatestRow?: (channelId: string) => Promise<LatestGlmResultRow | null>;
-  freshInvalidatedIds?: (jobIds: string[]) => Promise<Set<string>>;
+  record?: (record: GlmResultRecord, client?: any) => Promise<unknown>;
+  getLatestRow?: (channelId: string, client?: any) => Promise<LatestGlmResultRow | null>;
+  freshInvalidatedIds?: (jobIds: string[], client?: any) => Promise<Set<string>>;
   /** Advisory-lock acquisition for the invalidation critical section; null = proceed unlocked (test injection). */
-  acquireChannelLock?: (channelId: string) => Promise<null | (() => Promise<void>)>;
-  handoff?: (channelId: string, glmJobId?: string, options?: GlmHandoffOptions) => Promise<string | null>;
+  acquireChannelLock?: (channelId: string) => Promise<null | { client: any; release: () => Promise<void> }>;
+  handoff?: (channelId: string, glmJobId?: string, options?: GlmHandoffOptions, lockClient?: any) => Promise<string | null>;
   heartbeat?: (jobId: string, workerId: string) => Promise<void>;
   complete?: (jobId: string) => Promise<void>;
   reschedule?: (jobId: string, whenIso: string, reason: string) => Promise<unknown>;
@@ -494,7 +496,7 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
   const getLatestRow = deps.getLatestRow || getLatestGlmResultRow;
   const acquireChannelLock = deps.acquireChannelLock || (deps.record
     ? async () => null
-    : async (channelId: string): Promise<null | (() => Promise<void>)> => {
+    : async (channelId: string) => {
         const db = await getDb();
         const client = await db.connect();
         try {
@@ -504,18 +506,21 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
           throw error;
         }
         let released = false;
-        return async () => {
-          if (released) return;
-          released = true;
-          await client.query(`SELECT pg_advisory_unlock(hashtext($1))`, [`glm-inval:${channelId}`]).catch(() => undefined);
-          client.release();
+        return {
+          client,
+          release: async () => {
+            if (released) return;
+            released = true;
+            await client.query(`SELECT pg_advisory_unlock(hashtext($1))`, [`glm-inval:${channelId}`]).catch(() => undefined);
+            client.release();
+          },
         };
       });
   const freshInvalidatedIds = deps.freshInvalidatedIds || (deps.record
     ? async (): Promise<Set<string>> => new Set()
-    : async (jobIds: string[]): Promise<Set<string>> => {
+    : async (jobIds: string[], client?: any): Promise<Set<string>> => {
     if (!jobIds.length) return new Set();
-    const db = await getDb();
+    const db = client || (await getDb());
     const res = await db.query(
       `SELECT id, payload FROM jobs WHERE id = ANY($1::uuid[])`,
       [jobIds],
@@ -524,8 +529,34 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
       .filter((row: any) => row.payload?.glmInvalidated === true)
       .map((row: any) => String(row.id)));
       });
-  const handoff = deps.handoff || ((channelId: string, glmJobId?: string, options?: GlmHandoffOptions) =>
-    enqueueGlmHandoff(channelId, glmJobId, {}, options));
+  const handoff = deps.handoff || (async (channelId: string, glmJobId?: string, options?: GlmHandoffOptions, lockClient?: any) => {
+    if (!lockClient) return enqueueGlmHandoff(channelId, glmJobId, {}, options);
+    // Inside the invalidation critical section: every DB touch runs on the
+    // lock client (session advisory lock; the atomic enqueue's own
+    // transaction commits independently and leaves the session lock held).
+    return enqueueGlmHandoff(channelId, glmJobId, {
+      client: lockClient,
+      // No pool checkout for snapshot reload while holding the lock: NO_EVIDENCE
+      // jobs hand off with row-only candidate fields (engine fall-through).
+      loadSnapshot: async () => null,
+      loadChannelRow: async (id: string) => {
+        const res = await lockClient.query(
+          `SELECT channel_id, channel_name, youtube_url, country, country_status, discovery_source, quota_origin, subscriber_count, channel_thumbnail_url FROM channels WHERE channel_id=$1`,
+          [id],
+        );
+        return res.rowCount ? res.rows[0] : null;
+      },
+      loadTargetCountry: async (id: string) => {
+        const res = await lockClient.query(
+          `SELECT metadata->>'targetCountry' AS target_country FROM channel_sightings WHERE channel_id=$1 AND metadata->>'targetCountry' IS NOT NULL ORDER BY observed_at DESC LIMIT 1`,
+          [id],
+        );
+        return String(res.rows[0]?.target_country || '').trim();
+      },
+      enqueueAtomic: (cid: string, payload: any, opts: any) =>
+        enqueueClassificationJobAtomic(cid, payload, opts, { client: lockClient }),
+    }, options);
+  });
   const complete = deps.complete || completeJob;
   const reschedule = deps.reschedule || ((jobId: string, whenIso: string, reason: string) =>
     rescheduleJob(jobId, whenIso, reason, { workerId }));
@@ -629,9 +660,12 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
     // run is simply the newer classification). Recheck failures fail CLOSED:
     // no record/handoff is written on an unverified invalidation state.
     let releaseLock: (() => Promise<void>) | null = null;
+    let lockClient: any = null;
     try {
-      releaseLock = await acquireChannelLock(channelId);
-      const freshInvalidated = await freshInvalidatedIds([job.id]);
+      const acquired = await acquireChannelLock(channelId);
+      releaseLock = acquired?.release || null;
+      lockClient = acquired?.client || null;
+      const freshInvalidated = await freshInvalidatedIds([job.id], lockClient || undefined);
       if (freshInvalidated.has(job.id)) {
         await complete(job.id).catch(() => undefined);
         continue;
@@ -657,7 +691,7 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
         promptTokens: undefined,
         completionTokens: undefined,
         attempts: callAttempts || undefined,
-      });
+      }, lockClient || undefined);
     } catch (error) {
       console.warn(`[GlmLane] record failed for ${channelId}:`, error instanceof Error ? error.message : String(error));
       await reschedule(job.id, new Date(nowMs() + 300_000).toISOString(), 'GLM_RECORD_FAILED').catch(() => undefined);
@@ -666,7 +700,7 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
     // Marker/counts follow the PERSISTED row: on a handoff-failure retry the
     // original DIRECT row survives ON CONFLICT DO NOTHING even if this
     // attempt re-derives a different verdict for the same checksum.
-    const persisted = await getLatestRow(channelId).catch(() => null);
+    const persisted = await getLatestRow(channelId, lockClient || undefined).catch(() => null);
     const currentChecksum = snapshot ? glmEvidenceChecksum(snapshot) : 'none';
     const persistedDirect = persisted?.route_action === 'DIRECT_TRADING'
       && persisted.evidence_checksum === currentChecksum;
@@ -681,7 +715,7 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
         candidate: (job.payload as any)?.candidate || undefined,
         directTrading: effectiveDirect,
         glmCreatedAtMs: Date.parse(job.created_at),
-      });
+      }, lockClient || undefined);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       console.warn(`[GlmLane] handoff unavailable for ${channelId}:`, message);
