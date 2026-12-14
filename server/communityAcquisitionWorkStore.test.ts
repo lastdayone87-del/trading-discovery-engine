@@ -7,7 +7,7 @@ import {
   retireTerminalChannelCommunityWork,
   type CommunityWorkRow,
 } from './communityAcquisitionWorkStore';
-import { communityAcquisitionWorkKey } from './communityAcquisitionWorkLedger';
+import { communityAcquisitionWorkKey, SATURATION_FAILURE_CLASSES } from './communityAcquisitionWorkLedger';
 
 const LEASE_A = '11111111-1111-4111-8111-111111111111';
 const LEASE_B = '22222222-2222-4222-8222-222222222222';
@@ -75,7 +75,7 @@ function materializeDb(
             ledger.set(String(row.work_key), row);
             continue;
           }
-          const saturation = ['RENDERED_FALLBACK_SATURATED','BROWSER_GATE_SATURATION','CAPACITY','CAPACITY_ADMISSION_UNAVAILABLE','COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE','QUOTA_ALLOCATION_EXHAUSTED'].includes(String(existing.last_failure_class || ''));
+          const saturation = SATURATION_FAILURE_CLASSES.has(String(existing.last_failure_class || ''));
           const recoverable = existing.state === 'RESOLVED'
             || (existing.state === 'EXHAUSTED' && existing.terminal_reason === 'UNREACHED_SLICE')
             || (existing.state === 'EXHAUSTED' && existing.terminal_reason === 'MAX_ATTEMPTS' && saturation && Number(row.attempts) < Number(row.max_attempts));
@@ -309,8 +309,10 @@ test('a slice never claims two surfaces for the same normalized URL', async () =
   };
   const slice = await claimCommunityWorkSlice('UC-ledger', db, 8);
   assert.deepEqual(slice.map((row) => row.workKey), ['a', 'c']);
-  assert.equal(updates.length, 1, 'the duplicate surface claim is released, not processed');
-  assert.deepEqual(updates[0].params?.slice(0, 3), ['b', updates[0].params?.[1], LEASE_B]);
+  const releases = updates.filter(update => (update.params?.length || 0) >= 3);
+  assert.equal(releases.length, 1, 'the duplicate surface claim is released, not processed');
+  assert.deepEqual(releases[0].params?.slice(0, 3), ['b', releases[0].params?.[1], LEASE_B]);
+  assert.ok(updates.some(update => String(update.sql).includes("terminal_reason='MAX_ATTEMPTS'")), 'claim reconciles over-cap pending rows first');
 });
 
 test('completeCommunityWorkSlice reports an exhausted row as exhausted and clears retryable', async () => {
