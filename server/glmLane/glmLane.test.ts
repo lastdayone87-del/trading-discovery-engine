@@ -626,3 +626,33 @@ test('413 overflow responses split down until both halves are handled', async ()
   assert.equal(records.length, 4);
   assert.ok(records.every((r) => r.routeAction === 'DIRECT_TRADING'));
 });
+
+test('chunk returning after the overflow deadline is discarded, not recorded', async () => {
+  let clock = Date.parse('2026-12-14T00:01:00Z');
+  const records: GlmResultRecord[] = [];
+  const summary = await processGlmBatchJobs({
+    env: { GLM_API_KEY: 'test-key', GLM_CASCADE_ENABLED: 'true', POLLINATIONS_OVERFLOW_DEADLINE_MS: '60000' } as NodeJS.ProcessEnv,
+    claimJobs: async () => [fakeJob('j1', 'UC_A', '2026-12-14T00:00:00Z')],
+    loadEvidence: async (channelId: string) => snapshot(channelId),
+    callGlm: async () => ({
+      ok: false, verdicts: new Map(), attempts: 4,
+      failures: [{ attempt: 3, status: 429, code: '1305', waitMs: 0 }],
+      latencyMs: 1000, error: 'GLM_HTTP_429_1305',
+    }),
+    callPollinations: async () => {
+      clock += 120_000; // provider call straddles the 60s deadline
+      return { ok: true, verdicts: new Map<number, 'T' | 'N' | 'U'>([[0, 'T']]), attempts: 1, failures: [], latencyMs: 120000, modelResp: 'gpt-6-luna-classic' };
+    },
+    record: async (record) => { records.push(record); return record.channelId; },
+    getLatestRow: async () => null,
+    getResultRowForJob: async () => null,
+    freshInvalidatedIds: async () => new Set(),
+    handoff: async () => 'h1',
+    complete: async () => undefined,
+    nowMs: () => clock,
+  });
+  assert.equal(summary.directTrading, 0, 'late overflow verdict must be discarded');
+  assert.equal(summary.fallthrough, 1);
+  assert.equal(records[0].routeAction, 'FALLTHROUGH');
+  assert.equal(records[0].promptVersion, GLM_PROMPT_VERSION);
+});

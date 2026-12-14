@@ -722,6 +722,12 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
             queue.unshift({ offset, entries: entries.slice(0, mid) });
             continue;
           }
+          // Deadline enforced AFTER the await too: a chunk that straddles the
+          // deadline (long provider call) must not record late verdicts.
+          if (nowMs() > overflowDeadlineAt) {
+            console.warn(`[GlmLane] pollinations overflow chunk discarded after deadline (late return); ${entries.length} channels fail open`);
+            break;
+          }
           overflowAttemptsTotal += pollResult.attempts;
           overflowLatencyTotal += pollResult.latencyMs;
           if (pollResult.ok) {
