@@ -302,12 +302,34 @@ export function buildDirectLookupCandidates(live: QwenEvidenceSnapshot): DirectL
     descriptions: (live.descriptions || []).slice(0, 3),
     playlists: (live.playlists || []).slice(0, 4),
   };
-  return [
+  const candidates: DirectLookupCandidate[] = [
     { evidenceChecksum: qwenEvidenceChecksum(l0), promptVersion: QWEN_LADDER_PROMPT_VERSION, matrix: ladderMatrix },
     { evidenceChecksum: qwenEvidenceChecksum(l1), promptVersion: QWEN_LADDER_PROMPT_VERSION, matrix: ladderMatrix },
     { evidenceChecksum: qwenEvidenceChecksum(l2), promptVersion: QWEN_LADDER_PROMPT_VERSION, matrix: ladderMatrix },
     { evidenceChecksum: qwenEvidenceChecksum(live), promptVersion: QWEN_PROMPT_VERSION, matrix: fullMatrix },
   ];
+  // Ladder worker records L2a/L2b verdicts against SELECTED-single-evidence
+  // snapshots (one description, optionally one playlist — see
+  // processQwenLadderJob stepSnapshot). Reconstruct those exact variants so
+  // validated L2a/L2b rows can match at either seam.
+  const l2Titles = (live.titles || []).slice(0, 6);
+  const l2Descriptions = live.descriptions || [];
+  const l2Playlists = live.playlists || [];
+  for (let d = 0; d < Math.min(l2Descriptions.length, 3); d += 1) {
+    candidates.push({
+      evidenceChecksum: qwenEvidenceChecksum({ ...live, titles: l2Titles, descriptions: [l2Descriptions[d]], playlists: [] }),
+      promptVersion: QWEN_LADDER_PROMPT_VERSION,
+      matrix: ladderMatrix,
+    });
+    for (let pl = 0; pl < Math.min(l2Playlists.length, 4); pl += 1) {
+      candidates.push({
+        evidenceChecksum: qwenEvidenceChecksum({ ...live, titles: l2Titles, descriptions: [l2Descriptions[d]], playlists: [l2Playlists[pl]] }),
+        promptVersion: QWEN_LADDER_PROMPT_VERSION,
+        matrix: ladderMatrix,
+      });
+    }
+  }
+  return candidates;
 }
 
 export async function findDirectQwenDecision(
@@ -912,24 +934,26 @@ export async function enqueueQwenClassification(
   const idempotencyKey = `qwen-classify:${channelId}:${day}`;
   const existing = await getJobByIdempotencyKey(idempotencyKey).catch(() => null);
   if (existing) return null;
-  // Single-owner park loop: never enqueue Qwen compute while a GLM classify
-  // job owns the channel. The check runs under the same advisory lock the
-  // GLM enqueue path uses for its pending cap, serializing the handoff
-  // between lanes (the projector's read-time filter alone races).
-  const hasActiveGlmJob = deps.hasActiveGlmJob || (async (id: string) => {
-    const db = await getDb();
-    const res = await db.query(
-      `SELECT 1 FROM jobs WHERE type='GLM_CLASSIFY_CHANNEL' AND status IN ('PENDING','PROCESSING') AND payload->>'channelId'=$1 LIMIT 1`,
-      [id],
-    );
-    return res.rowCount > 0;
-  });
-  const lockClient = await getDb().then((db) => db.connect()).catch(() => null);
+  // Single-owner park loop, FAIL CLOSED: the GLM-activity check and the
+  // enqueue run under the shared advisory lock on ONE held connection.
+  // Any lock/check failure returns null (a later sweep retries) — never a
+  // best-effort enqueue that could pair with an active GLM job.
+  const injected = Boolean(deps.hasActiveGlmJob || deps.enqueue);
+  let lockClient: any = null;
   try {
-    if (lockClient) {
-      await lockClient.query(`SELECT pg_advisory_lock(hashtext('glm_classify_pending_cap'))`).catch(() => undefined);
+    if (!injected) {
+      lockClient = await getDb().then((db) => db.connect()).catch(() => null);
+      if (!lockClient) return null;
+      await lockClient.query(`SELECT pg_advisory_lock(hashtext('glm_classify_pending_cap'))`);
     }
-    if (await hasActiveGlmJob(channelId).catch(() => false)) return null;
+    const hasActiveGlmJob = deps.hasActiveGlmJob || (async (id: string) => {
+      const res = await lockClient.query(
+        `SELECT 1 FROM jobs WHERE type='GLM_CLASSIFY_CHANNEL' AND status IN ('PENDING','PROCESSING') AND payload->>'channelId'=$1 LIMIT 1`,
+        [id],
+      );
+      return res.rowCount > 0;
+    });
+    if (await hasActiveGlmJob(channelId)) return null;
     const job = await (deps.enqueue || enqueueJob)(QWEN_CLASSIFY_JOB_TYPE, { channelId, reason }, {
       priority: QWEN_CLASSIFY_PRIORITY,
       maxAttempts: 2,
@@ -938,6 +962,8 @@ export async function enqueueQwenClassification(
       ...(lockClient ? { clientOverride: lockClient } : {}),
     });
     return job?.id || null;
+  } catch {
+    return null;
   } finally {
     if (lockClient) {
       await lockClient.query(`SELECT pg_advisory_unlock(hashtext('glm_classify_pending_cap'))`).catch(() => undefined);

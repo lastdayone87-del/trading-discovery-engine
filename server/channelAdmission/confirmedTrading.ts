@@ -141,9 +141,9 @@ export function buildAdmissionConfirmedClassification(
         matchedTerm: citation.quote,
         sourceRef: `${citation.field}${citation.index == null ? '' : `:${citation.index}`}`,
         ...(mappedField ? { fields: [{ field: mappedField, index: citation.index }] } : {}),
-        ...(nonSemantic ? {} : {
+        ...(nonSemantic && !qwen ? {} : {
           semantic: {
-            modelVersion: candidate.admissionModel || 'semantic-admission-v1',
+            modelVersion: candidate.admissionModel || (qwen ? 'qwen' : 'semantic-admission-v1'),
             promptVersion: 'semantic-admission-v1',
             featureVersion: 'semantic-admission-v1',
             calibrationVersion: 'semantic-admission-v1',

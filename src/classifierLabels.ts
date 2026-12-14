@@ -24,6 +24,7 @@ const METHOD_LABELS: Record<string, string> = {
 
 /** Methods whose persisted ai_model actually denotes the deciding model. */
 const MODEL_BACKED_METHODS = new Set([
+  'CLASSIFIER_V12_DIRECT',
   'QWEN_DIRECT',
   'GLM_CASCADE_DIRECT',
   'POLLINATIONS_OVERFLOW_DIRECT',
@@ -46,7 +47,7 @@ export function classifierDisplayLabel(
   if (method === 'AI_SEMANTIC_CLASSIFIER') {
     const model = String(aiModel || '').toLowerCase();
     if (model.includes('gemini')) return 'Gemini';
-    if (model.includes('llama') || model.includes('groq')) return 'Groq';
+    if (model.includes('llama') || model.includes('groq') || model.includes('gpt-oss')) return 'Groq';
     return 'AI Verified';
   }
   return null;

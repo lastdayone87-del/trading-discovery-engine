@@ -109,12 +109,24 @@ export function withAdmissionEvidenceFields(
   const signalled = candidates.filter((c) => hasSignal(c.text));
   const chosen = (signalled.length ? signalled : candidates).slice(0, 4);
   const fields: Array<{ field: string; index?: number }> = chosen.map(({ field, index }) => ({ field, index }));
-  if (!fields.length) return decision;
-  const items = [...decision.positiveEvidence, ...decision.negativeEvidence];
-  for (const item of items) {
+  if (!fields.length && !candidates.length) return decision;
+  // Negative items must cite NON-signalling fields: attaching finance-bearing
+  // fields as UNRELATED proof would contradict the verdict. Positive items
+  // cite signal-bearing fields (fallback: any); negative items cite the
+  // complement (fallback: any, incl. channel_title for name-only decisions).
+  const nonSignalFields = candidates.filter((c) => !hasSignal(c.text)).slice(0, 4).map(({ field, index }) => ({ field, index }));
+  const positiveFields = fields.length ? fields : nonSignalFields;
+  const negativeFields = nonSignalFields.length ? nonSignalFields : fields;
+  for (const item of decision.positiveEvidence) {
     item.provenance = {
       ...item.provenance,
-      fields: [...(item.provenance?.fields || []), ...fields] as typeof item.provenance.fields,
+      fields: [...(item.provenance?.fields || []), ...positiveFields] as typeof item.provenance.fields,
+    };
+  }
+  for (const item of decision.negativeEvidence) {
+    item.provenance = {
+      ...item.provenance,
+      fields: [...(item.provenance?.fields || []), ...negativeFields] as typeof item.provenance.fields,
     };
   }
   return decision;
