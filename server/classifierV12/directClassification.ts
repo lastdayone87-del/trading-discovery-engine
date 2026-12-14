@@ -129,7 +129,8 @@ export function buildClassifierV12DirectClassification(
     breakdown: {
       stage_a_score: confidence,
       consistency_ratio: 1,
-      ai_reviewed: true,
+      // Local scorer served no semantic evidence: never claim AI review.
+      ai_reviewed: false,
       classification_method: CLASSIFIER_V12_DIRECT_METHOD,
       confidence_basis: 'HEURISTIC',
       reasoning: [

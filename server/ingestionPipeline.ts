@@ -1533,7 +1533,7 @@ async function processChannelThroughPipelineInContext(
     try {
       const scores = scoreClassifierV12Snapshot(buildClassifierV12Snapshot(scoringInput));
       if (scores.pT >= CLASSIFIER_V12_TAU_T) {
-        classifierV12Direct = buildClassifierV12DirectClassification(classifierInput, scores);
+        classifierV12Direct = buildClassifierV12DirectClassification(scoringInput, scores);
         console.log(`[ClassifierV12] auto-T for '${candidate.channelName}' pT=${scores.pT.toFixed(4)} pN=${scores.pN.toFixed(4)}`);
       }
     } catch (error) {
@@ -1561,7 +1561,7 @@ async function processChannelThroughPipelineInContext(
       const liveSnapshot = snapshotFromRawInput(scoringInput);
       const glmRow = await findGlmDecisionForSnapshot(candidate.channelId, liveSnapshot);
       if (glmRow?.route_action === 'DIRECT_TRADING') {
-        glmDirect = buildGlmDirectClassification(classifierInput, {
+        glmDirect = buildGlmDirectClassification(scoringInput, {
           evidenceChecksum: glmRow.evidence_checksum,
           modelVersion: glmRow.model_version,
         });
@@ -1573,7 +1573,11 @@ async function processChannelThroughPipelineInContext(
           enrichmentStage: candidate.enrichmentStage || 0,
           quotaOrigin: currentOfficialYouTubeQuotaOrigin(),
           snapshot: liveSnapshot,
-          candidate: boundGlmCandidate(candidate as unknown as Record<string, unknown>),
+          // Retrieval-only candidates: retain a SANITIZED candidate too, so the
+          // fail-open handoff cannot reintroduce search snippets via retention.
+          candidate: boundGlmCandidate((retrievalOnlyScoring
+            ? { ...candidate, videos: [], videoTitles: [], videoDescriptions: [] }
+            : candidate) as unknown as Record<string, unknown>),
         }).catch((error) => {
           console.warn(`[GlmLane] enqueue failed for ${candidate.channelId}; falling through to engine:`, error instanceof Error ? error.message : String(error));
           return null;

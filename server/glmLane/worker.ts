@@ -275,16 +275,28 @@ export async function enqueueGlmClassification(
   }
 }
 
-/** Mark active GLM jobs for a channel invalidated (superseding manual scan). */
+/**
+ * Mark active GLM jobs for a channel invalidated (superseding manual scan).
+ * Takes the same per-channel advisory lock the batch worker holds across
+ * recheck->record->handoff, making invalidation mutually exclusive with
+ * result application.
+ */
 export async function invalidatePendingGlmJobs(channelId: string): Promise<number> {
   const db = await getDb();
-  const res = await db.query(
-    `UPDATE jobs
-       SET payload = COALESCE(payload,'{}'::jsonb) || '{"glmInvalidated":true}'::jsonb, updated_at=now()
-     WHERE type=$1 AND status IN ('PENDING','PROCESSING') AND payload->>'channelId'=$2`,
-    [GLM_CLASSIFY_JOB_TYPE, channelId],
-  );
-  return res.rowCount || 0;
+  const client = await db.connect();
+  try {
+    await client.query(`SELECT pg_advisory_lock(hashtext($1))`, [`glm-inval:${channelId}`]);
+    const res = await client.query(
+      `UPDATE jobs
+         SET payload = COALESCE(payload,'{}'::jsonb) || '{"glmInvalidated":true}'::jsonb, updated_at=now()
+       WHERE type=$1 AND status IN ('PENDING','PROCESSING') AND payload->>'channelId'=$2`,
+      [GLM_CLASSIFY_JOB_TYPE, channelId],
+    );
+    return res.rowCount || 0;
+  } finally {
+    await client.query(`SELECT pg_advisory_unlock(hashtext($1))`, [`glm-inval:${channelId}`]).catch(() => undefined);
+    client.release();
+  }
 }
 
 export interface GlmHandoffDeps {
@@ -434,6 +446,8 @@ export interface GlmBatchDeps {
   record?: (record: GlmResultRecord) => Promise<unknown>;
   getLatestRow?: (channelId: string) => Promise<LatestGlmResultRow | null>;
   freshInvalidatedIds?: (jobIds: string[]) => Promise<Set<string>>;
+  /** Advisory-lock acquisition for the invalidation critical section; null = proceed unlocked (test injection). */
+  acquireChannelLock?: (channelId: string) => Promise<null | (() => Promise<void>)>;
   handoff?: (channelId: string, glmJobId?: string, options?: GlmHandoffOptions) => Promise<string | null>;
   heartbeat?: (jobId: string, workerId: string) => Promise<void>;
   complete?: (jobId: string) => Promise<void>;
@@ -478,7 +492,28 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
   const callGlm = deps.callGlm || callGlmBatch;
   const record = deps.record || recordGlmResult;
   const getLatestRow = deps.getLatestRow || getLatestGlmResultRow;
-  const freshInvalidatedIds = deps.freshInvalidatedIds || (async (jobIds: string[]): Promise<Set<string>> => {
+  const acquireChannelLock = deps.acquireChannelLock || (deps.record
+    ? async () => null
+    : async (channelId: string): Promise<null | (() => Promise<void>)> => {
+        const db = await getDb();
+        const client = await db.connect();
+        try {
+          await client.query(`SELECT pg_advisory_lock(hashtext($1))`, [`glm-inval:${channelId}`]);
+        } catch (error) {
+          client.release();
+          throw error;
+        }
+        let released = false;
+        return async () => {
+          if (released) return;
+          released = true;
+          await client.query(`SELECT pg_advisory_unlock(hashtext($1))`, [`glm-inval:${channelId}`]).catch(() => undefined);
+          client.release();
+        };
+      });
+  const freshInvalidatedIds = deps.freshInvalidatedIds || (deps.record
+    ? async (): Promise<Set<string>> => new Set()
+    : async (jobIds: string[]): Promise<Set<string>> => {
     if (!jobIds.length) return new Set();
     const db = await getDb();
     const res = await db.query(
@@ -488,7 +523,7 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
     return new Set(res.rows
       .filter((row: any) => row.payload?.glmInvalidated === true)
       .map((row: any) => String(row.id)));
-  });
+      });
   const handoff = deps.handoff || ((channelId: string, glmJobId?: string, options?: GlmHandoffOptions) =>
     enqueueGlmHandoff(channelId, glmJobId, {}, options));
   const complete = deps.complete || completeJob;
@@ -575,23 +610,32 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
     callError = 'GLM_API_KEY_MISSING';
   }
 
-  // Re-read invalidation state after the provider call: a manual rescan may
-  // have invalidated a job while this batch was in flight; its verdict must
-  // never be recorded or handed off over the fresher operator decision.
-  const freshInvalidated = await freshInvalidatedIds(jobs.map((job) => job.id)).catch(() => new Set<string>());
-
   let directTrading = 0;
   let fallthrough = 0;
   for (let i = 0; i < jobs.length; i += 1) {
     const job = jobs[i];
     const channelId = String((job.payload as any)?.channelId || '');
-    if (!channelId || invalidated[i] || freshInvalidated.has(job.id)) {
+    if (!channelId || invalidated[i]) {
       // Invalidated by a superseding manual scan (or malformed): the fresher
       // operator verdict already exists — complete silently, no GLM record,
       // no handoff that could re-apply older evidence.
       await complete(job.id).catch(() => undefined);
       continue;
     }
+    // Mutual exclusion with manual-scan invalidation: hold the per-channel
+    // advisory lock across recheck -> record -> handoff. Invalidation takes
+    // the same lock before writing glmInvalidated, so a rescan either lands
+    // before the recheck (job skipped) or after the handoff (its pipeline
+    // run is simply the newer classification). Recheck failures fail CLOSED:
+    // no record/handoff is written on an unverified invalidation state.
+    let releaseLock: (() => Promise<void>) | null = null;
+    try {
+      releaseLock = await acquireChannelLock(channelId);
+      const freshInvalidated = await freshInvalidatedIds([job.id]);
+      if (freshInvalidated.has(job.id)) {
+        await complete(job.id).catch(() => undefined);
+        continue;
+      }
     const snapshot = snapshots[i];
     const route = routeGlmVerdict(verdicts.get(i));
     const failureReason = snapshot ? callError : 'NO_EVIDENCE';
@@ -650,6 +694,14 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
     if (effectiveDirect) directTrading += 1;
     else fallthrough += 1;
     await complete(job.id).catch(() => undefined);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.warn(`[GlmLane] invalidation recheck/lock failed for ${channelId}; failing closed:`, message);
+      await reschedule(job.id, new Date(nowMs() + 300_000).toISOString(), 'GLM_INVALIDATION_RECHECK_FAILED').catch(() => undefined);
+      continue;
+    } finally {
+      if (releaseLock) await releaseLock().catch(() => undefined);
+    }
   }
 
   const summary: GlmBatchSummary = {

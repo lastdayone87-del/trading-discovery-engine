@@ -1465,8 +1465,10 @@ async function fetchRssEntries(channelId: string): Promise<Array<{ videoId: stri
 }
 
 /**
- * Quota-free RSS video titles (Atom entry titles) for sparse channels.
- * Best-effort: any failure returns [] so callers fall through unchanged.
+ * Quota-free RSS video entries (Atom entry titles + publication dates) for
+ * sparse channels. Best-effort: any failure returns [] so callers fall
+ * through unchanged. `publishedAt` is the raw Atom <published> timestamp
+ * when present, preserving the engine's recency signal.
  */
 export async function fetchRssVideoEntries(
   channelId: string,
