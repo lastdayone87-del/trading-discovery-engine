@@ -29,6 +29,9 @@ export interface BrowserEgressProxyOptions {
   lookup?: BrowserProxyLookup;
   dnsTimeoutMs?: number;
   requestTimeoutMs?: number;
+  /** Fixed listen port (default 0 = ephemeral). The Moli daemon needs a
+   * stable port because the supervisor passes --http-proxy at process start. */
+  port?: number;
 }
 
 const PUBLIC_PORTS = new Set([80, 443]);
@@ -289,7 +292,7 @@ export async function startBrowserEgressProxy(
   });
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => resolve());
+    server.listen(options.port ?? 0, '127.0.0.1', () => resolve());
   });
   const address = server.address();
   if (!address || typeof address === 'string') {

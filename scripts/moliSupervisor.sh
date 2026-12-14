@@ -31,15 +31,35 @@ window_start=$(date +%s)
 backoff=1
 
 start_moli() {
-  "$BIN" serve --host 127.0.0.1 --port "$PORT" >>/tmp/moli.log 2>&1 &
+  # All daemon traffic egresses through the app's DNS-pinning proxy when
+  # configured (MOLI_EGRESS_PROXY_URL), matching Chromium SSRF protections.
+  local proxy_args=()
+  if [ -n "${MOLI_EGRESS_PROXY_URL:-}" ]; then
+    proxy_args=(--http-proxy "$MOLI_EGRESS_PROXY_URL")
+  fi
+  # NO_PROXY is cleared so no hostname can bypass the egress proxy via the
+  # container environment (IP-literal destinations are additionally denied
+  # pre-request by the in-app route guard; Moli connects for literals direct).
+  env -u NO_PROXY -u no_proxy "$BIN" serve --host 127.0.0.1 --port "$PORT" ${proxy_args[@]+"${proxy_args[@]}"} >>/tmp/moli.log 2>&1 &
   pid=$!
   started_at=$(date +%s)
-  echo "$LOG_PREFIX started pid=$pid port=$PORT"
+  echo "$LOG_PREFIX started pid=$pid port=$PORT proxy=${MOLI_EGRESS_PROXY_URL:-none}"
 }
 
 stop_moli() {
+  # Bounded shutdown: SIGTERM, 10s grace, then SIGKILL escalation. A hung
+  # daemon that ignores SIGTERM must never wedge the supervisor's wait.
   if [ -n "$pid" ]; then
     kill "$pid" 2>/dev/null || true
+    local waited=0
+    while kill -0 "$pid" 2>/dev/null && [ "$waited" -lt 10 ]; do
+      sleep 1
+      waited=$((waited + 1))
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      echo "$LOG_PREFIX SIGTERM grace exhausted; SIGKILL pid=$pid"
+      kill -9 "$pid" 2>/dev/null || true
+    fi
     wait "$pid" 2>/dev/null || true
     pid=""
   fi
