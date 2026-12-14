@@ -115,9 +115,12 @@ test('v12 projection preserves per-video pairing across empty slots', () => {
   assert.ok(Number.isFinite(scores.pT));
 });
 
-test('kill-switch defaults off and requires exact true', () => {
-  assert.equal(classifierV12Enabled({} as NodeJS.ProcessEnv), false);
-  assert.equal(classifierV12Enabled({ CLASSIFIER_V12_ENABLED: 'false' } as NodeJS.ProcessEnv), false);
+test('kill-switch is opt-out: on by default, false/0 disables', () => {
+  assert.equal(classifierV12Enabled({} as NodeJS.ProcessEnv), true);
   assert.equal(classifierV12Enabled({ CLASSIFIER_V12_ENABLED: 'true' } as NodeJS.ProcessEnv), true);
-  assert.equal(classifierV12Enabled({ CLASSIFIER_V12_ENABLED: 'TRUE' } as NodeJS.ProcessEnv), true);
+  assert.equal(classifierV12Enabled({ CLASSIFIER_V12_ENABLED: 'false' } as NodeJS.ProcessEnv), false);
+  assert.equal(classifierV12Enabled({ CLASSIFIER_V12_ENABLED: '0' } as NodeJS.ProcessEnv), false);
+  assert.equal(classifierV12Enabled({ CLASSIFIER_V12_ENABLED: 'FALSE' } as NodeJS.ProcessEnv), false);
+  assert.equal(classifierV12Enabled({ CLASSIFIER_V12_ENABLED: 'off' } as NodeJS.ProcessEnv), false);
+  assert.equal(classifierV12Enabled({ CLASSIFIER_V12_ENABLED: 'disabled' } as NodeJS.ProcessEnv), false);
 });

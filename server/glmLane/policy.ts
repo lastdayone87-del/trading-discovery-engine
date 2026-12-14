@@ -24,8 +24,17 @@ Output ONLY a JSON array: [{"i":0,"l":"T"},{"i":1,"l":"N"}] covering every numbe
 Examples (same line format, label after =>):
 ${GLM_FEWSHOT_EXAMPLES.map((example) => `${example.line} => ${example.label}`).join('\n')}`;
 
+/**
+ * Kill switch (opt-out): enabled by default so the approved cascade stays
+ * active across restarts/redeploys/VPS migrations by construction. New GLM
+ * work additionally requires a configured key (glmCascadeOperational), and
+ * GLM_CASCADE_ENABLED=false drains queued jobs fail-open without calls.
+ */
 export function glmEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  return String(env.GLM_CASCADE_ENABLED || '').trim().toLowerCase() === 'true';
+  const value = String(env.GLM_CASCADE_ENABLED || '').trim().toLowerCase();
+  // Unset/blank = default ON (approved rollout). Explicit off-words from any
+  // previous opt-in-era configuration ('off', 'no', 'disabled') stay OFF.
+  return !['false', '0', 'off', 'no', 'disabled'].includes(value);
 }
 
 export function glmBatchSize(env: NodeJS.ProcessEnv = process.env): number {

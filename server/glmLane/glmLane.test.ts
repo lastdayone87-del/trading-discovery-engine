@@ -89,8 +89,10 @@ test('env clamps: batch <=50, attempts bounded, kill-switch exact', () => {
   assert.equal(glmMaxAttempts({ GLM_MAX_ATTEMPTS: '99' } as NodeJS.ProcessEnv), 8);
   assert.equal(glmBackoffBaseMs({} as NodeJS.ProcessEnv), 5000);
   assert.equal(glmFlushMaxWaitMs({} as NodeJS.ProcessEnv), 120_000);
-  assert.equal(glmEnabled({} as NodeJS.ProcessEnv), false);
+  assert.equal(glmEnabled({} as NodeJS.ProcessEnv), true, 'opt-out default on');
   assert.equal(glmEnabled({ GLM_CASCADE_ENABLED: 'true' } as NodeJS.ProcessEnv), true);
+  assert.equal(glmEnabled({ GLM_CASCADE_ENABLED: 'false' } as NodeJS.ProcessEnv), false);
+  assert.equal(glmEnabled({ GLM_CASCADE_ENABLED: '0' } as NodeJS.ProcessEnv), false);
 });
 
 function fakeResponse(status: number, body: unknown): Response {
@@ -377,7 +379,7 @@ test('disabled cascade drains queued jobs fail-open WITHOUT calling GLM', async 
   let calls = 0;
   const records: GlmResultRecord[] = [];
   const summary = await processGlmBatchJobs({
-    env: { GLM_API_KEY: 'test-key' } as NodeJS.ProcessEnv, // flag OFF
+    env: { GLM_API_KEY: 'test-key', GLM_CASCADE_ENABLED: 'false' } as NodeJS.ProcessEnv, // flag OFF
     claimJobs: async () => jobs,
     loadEvidence: async (channelId: string) => snapshot(channelId),
     callGlm: async () => { calls += 1; return { ok: true, verdicts: new Map(), attempts: 1, failures: [], latencyMs: 1 }; },
@@ -396,18 +398,21 @@ test('disabled cascade drains queued jobs fail-open WITHOUT calling GLM', async 
 test('invalidated jobs complete silently: no record, no handoff', async () => {
   const job = fakeJob('j1', 'UC_A', '2026-12-14T00:00:00Z');
   (job.payload as any).glmInvalidated = true;
+  const completedIds: string[] = [];
   let records = 0; let handoffs = 0;
   await processGlmBatchJobs({
     env: { GLM_API_KEY: 'test-key', GLM_CASCADE_ENABLED: 'true' } as NodeJS.ProcessEnv,
+    freshInvalidatedIds: async () => new Set(['j1']),
     claimJobs: async () => [job],
     loadEvidence: async (channelId: string) => snapshot(channelId),
     record: async () => { records += 1; return 'x'; },
     handoff: async () => { handoffs += 1; return 'h'; },
-    complete: async () => undefined,
+    complete: async (jobId) => { completedIds.push(jobId); },
     nowMs: () => Date.parse('2026-12-14T00:01:00Z'),
   });
   assert.equal(records, 0);
   assert.equal(handoffs, 0);
+  assert.deepEqual(completedIds, ['j1'], 'invalidated job must complete, not remain PROCESSING');
 });
 
 test('client rejects wrong-index complete-size responses ({1,2} for n=2)', async () => {
@@ -427,4 +432,49 @@ test('client rejects wrong-index complete-size responses ({1,2} for n=2)', async
   assert.equal(result.attempts, 3);
   assert.equal(result.verdicts.get(0), 'T');
   assert.equal(result.verdicts.get(1), 'U');
+});
+
+test('mid-batch invalidation recheck strands no verdict', async () => {
+  const job = fakeJob('j1', 'UC_A', '2026-12-14T00:00:00Z');
+  let records = 0; let handoffs = 0; let providerCalled = false;
+  await processGlmBatchJobs({
+    env: { GLM_API_KEY: 'test-key', GLM_CASCADE_ENABLED: 'true' } as NodeJS.ProcessEnv,
+    claimJobs: async () => [job],
+    loadEvidence: async (channelId: string) => snapshot(channelId),
+    callGlm: async () => { providerCalled = true; return { ok: true, verdicts: new Map<number, 'T' | 'N' | 'U'>([[0, 'T']]), attempts: 1, failures: [], latencyMs: 5 }; },
+    record: async () => { records += 1; return 'x'; },
+    getLatestRow: async () => null,
+    freshInvalidatedIds: async () => (providerCalled ? new Set(['j1']) : new Set()),
+    acquireChannelLock: async () => ({ client: { query: async () => ({ rows: [] }) }, release: async () => undefined }),
+    handoff: async () => { handoffs += 1; return 'h'; },
+    complete: async () => undefined,
+    nowMs: () => Date.parse('2026-12-14T00:01:00Z'),
+  });
+  assert.equal(providerCalled, true, 'provider must have been called before invalidation lands');
+  assert.equal(records, 0);
+  assert.equal(handoffs, 0);
+});
+
+test('invalidation recheck failure fails closed: reschedule, no record/handoff/complete', async () => {
+  const job = fakeJob('j1', 'UC_A', '2026-12-14T00:00:00Z');
+  let records = 0; let handoffs = 0; let completes = 0;
+  const rescheduled: string[] = [];
+  await processGlmBatchJobs({
+    env: { GLM_API_KEY: 'test-key', GLM_CASCADE_ENABLED: 'true' } as NodeJS.ProcessEnv,
+    claimJobs: async () => [job],
+    loadEvidence: async (channelId: string) => snapshot(channelId),
+    callGlm: async () => ({ ok: true, verdicts: new Map<number, 'T' | 'N' | 'U'>([[0, 'T']]), attempts: 1, failures: [], latencyMs: 5 }),
+    record: async () => { records += 1; return 'x'; },
+    getLatestRow: async () => null,
+    freshInvalidatedIds: async () => { throw new Error('db down'); },
+    acquireChannelLock: async () => ({ client: { query: async () => ({ rows: [] }) }, release: async () => undefined }),
+    handoff: async () => { handoffs += 1; return 'h'; },
+    reschedule: async (_jobId, _when, reason) => { rescheduled.push(reason); return null; },
+    complete: async () => { completes += 1; },
+    nowMs: () => Date.parse('2026-12-14T00:01:00Z'),
+  });
+  assert.equal(records, 0);
+  assert.equal(handoffs, 0);
+  assert.equal(completes, 0);
+  assert.deepEqual(rescheduled, ['GLM_INVALIDATION_RECHECK_FAILED']);
 });

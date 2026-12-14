@@ -1465,10 +1465,15 @@ async function fetchRssEntries(channelId: string): Promise<Array<{ videoId: stri
 }
 
 /**
- * Quota-free RSS video titles (Atom entry titles) for sparse channels.
- * Best-effort: any failure returns [] so callers fall through unchanged.
+ * Quota-free RSS video entries (Atom entry titles + publication dates) for
+ * sparse channels. Best-effort: any failure returns [] so callers fall
+ * through unchanged. `publishedAt` is the raw Atom <published> timestamp
+ * when present, preserving the engine's recency signal.
  */
-export async function fetchRssVideoTitles(channelId: string, limit = 15): Promise<string[]> {
+export async function fetchRssVideoEntries(
+  channelId: string,
+  limit = 15,
+): Promise<Array<{ title: string; publishedAt?: string }>> {
   if (limit <= 0) return [];
   try {
     const controller = new AbortController();
@@ -1480,20 +1485,26 @@ export async function fetchRssVideoTitles(channelId: string, limit = 15): Promis
       });
       if (!res.ok) return [];
       const xml = await res.text();
-      const titles: string[] = [];
+      const entries: Array<{ title: string; publishedAt?: string }> = [];
       for (const match of xml.matchAll(/<entry>([\s\S]*?)<\/entry>/g)) {
         const title = /<title>([\s\S]*?)<\/title>/.exec(match[1])?.[1] || '';
         const decoded = decodeXmlEntities(title).replace(/\s+/g, ' ').trim();
-        if (decoded) titles.push(decoded);
-        if (titles.length >= limit) break;
+        const published = /<published>([\s\S]*?)<\/published>/.exec(match[1])?.[1]?.trim();
+        if (decoded) entries.push(published ? { title: decoded, publishedAt: published } : { title: decoded });
+        if (entries.length >= limit) break;
       }
-      return titles;
+      return entries;
     } finally {
       clearTimeout(timer);
     }
   } catch {
     return [];
   }
+}
+
+export async function fetchRssVideoTitles(channelId: string, limit = 15): Promise<string[]> {
+  const entries = await fetchRssVideoEntries(channelId, limit);
+  return entries.map((entry) => entry.title);
 }
 
 async function cachedDescriptionsByVideoId(channelId: string, videoIds: string[]): Promise<Map<string, string>> {
