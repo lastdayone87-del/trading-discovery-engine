@@ -129,14 +129,28 @@ function parseUrl(raw: string): URL | null {
 }
 
 /** True for URLs whose path names a binary/document payload. Query strings
- * and fragments never count; extension match is on the final path segment. */
+ * and fragments never count; extension match is on the final path segment.
+ * The segment is percent-decoded (bounded, fail-soft) so encoded spellings
+ * like /report%2Epdf cannot bypass the guard. */
 export function isBinaryOrDocumentUrl(raw: string): boolean {
   const parsed = parseUrl(raw);
   if (!parsed) return false;
-  const lastSegment = parsed.pathname.split('/').filter(Boolean).pop() || '';
+  let decodedPath = parsed.pathname;
+  try { decodedPath = decodeURIComponent(parsed.pathname); } catch { /* keep raw path */ }
+  const lastSegment = decodedPath.split('/').filter(Boolean).pop() || '';
   const dot = lastSegment.lastIndexOf('.');
   if (dot < 0) return false;
   return BINARY_EXTENSIONS.has(lastSegment.slice(dot + 1).toLowerCase());
+}
+
+/** Exact-or-subdomain match for platform families (tenant sites such as
+ * creator.carrd.co receive the same guard as the bare platform host). */
+function hostMatchesFamily(host: string, bases: ReadonlySet<string>): boolean {
+  if (bases.has(host)) return true;
+  for (const base of bases) {
+    if (host.endsWith(`.${base}`)) return true;
+  }
+  return false;
 }
 
 function isBrokerHost(host: string): boolean {
@@ -170,10 +184,10 @@ export function classifyAdmissionRoute(input: AdmissionRouteInput): AdmissionRou
     if (input.communityHint) return decision('BROWSER_ELIGIBLE', 'community-hint:guard');
     if (input.contextMatches) return decision('BROWSER_ELIGIBLE', 'context-match:guard');
     if (input.wrapperPresent) return decision('BROWSER_ELIGIBLE', 'redirect-wrapper:needs-acquisition');
-    if (LINK_HUB_HOSTS.has(fullHost) || LINK_HUB_HOSTS.has(host)) {
+    if (hostMatchesFamily(host, LINK_HUB_HOSTS) || hostMatchesFamily(fullHost, LINK_HUB_HOSTS)) {
       return decision('BROWSER_ELIGIBLE', 'link-hub-family:guard');
     }
-    if (COMMUNITY_PLATFORM_HOSTS.has(fullHost) || COMMUNITY_PLATFORM_HOSTS.has(host)) {
+    if (hostMatchesFamily(host, COMMUNITY_PLATFORM_HOSTS) || hostMatchesFamily(fullHost, COMMUNITY_PLATFORM_HOSTS)) {
       return decision('BROWSER_ELIGIBLE', 'community-platform-family:guard');
     }
     if (isBrokerHost(host)) return decision('BROWSER_ELIGIBLE', 'broker-family:guard');
@@ -181,11 +195,11 @@ export function classifyAdmissionRoute(input: AdmissionRouteInput): AdmissionRou
     // 4. Deterministic unrelated destinations, no positive signal present.
     if (CLEARLY_UNRELATED_HOSTS.has(fullHost)
       || CLEARLY_UNRELATED_HOSTS.has(host)
-      || isNonTradingReferenceOrApplicationUrl(raw)) {
+      || isNonTradingReferenceOrApplicationUrl(parsed.toString())) {
       return decision('REJECT_CLEARLY_UNRELATED', 'deterministic-unrelated-destination:no-positive-signal');
     }
     // 5. Static-only demotions.
-    if (SHORTENER_HOST_RE.test(fullHost)) {
+    if (SHORTENER_HOST_RE.test(host)) {
       return decision('STATIC_ONLY', 'shortener:static-redirect-resolution-only');
     }
     if (NEWS_ARTICLE_PATH.test(parsed.pathname)) {
@@ -200,11 +214,4 @@ export function classifyAdmissionRoute(input: AdmissionRouteInput): AdmissionRou
   } catch {
     return decision('BROWSER_ELIGIBLE', 'classifier-error:fail-open-eligible');
   }
-}
-
-/** Convenience for callers holding only a URL (escalation gates): no
- * positive-signal knowledge, so guards 3 cannot fire. Used only where the
- * caller has no stored context (never for seed admission). */
-export function classifyAdmissionRouteForUrl(url: string): AdmissionRouteDecision {
-  return classifyAdmissionRoute({ url });
 }

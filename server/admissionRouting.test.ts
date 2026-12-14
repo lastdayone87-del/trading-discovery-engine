@@ -8,7 +8,7 @@ const route = (input: Parameters<typeof classifyAdmissionRoute>[0]) => classifyA
 describe('admission routing (Phase 1)', () => {
   it('fails open on missing/unparseable input', () => {
     assert.equal(route({ url: '' }), 'BROWSER_ELIGIBLE');
-    assert.equal(route({ url: 'ht!tp://[bad' }), 'BROWSER_ELIGIBLE');
+    assert.equal(route({ url: 'https://[bad' }), 'BROWSER_ELIGIBLE');
   });
 
   it('routes binary/document URLs to static-only, even creator-canonical', () => {
@@ -66,6 +66,16 @@ describe('admission routing (Phase 1)', () => {
     assert.equal(route({ url: 'https://unknown.example/page', priority: 10 }), 'STATIC_ONLY');
     assert.equal(route({ url: 'https://unknown.example/page', priority: 10, contextMatches: true }), 'BROWSER_ELIGIBLE');
     assert.equal(route({ url: 'https://unknown.example/news/story', communityHint: true }), 'BROWSER_ELIGIBLE');
+  });
+
+  it('review regressions: tenant subdomains, trailing-dot shorteners, encoded extensions, scheme-less hosts', () => {
+    // Carrd tenant with a news-like path keeps the link-hub guard.
+    assert.equal(route({ url: 'https://creator.carrd.co/news/story' }), 'BROWSER_ELIGIBLE');
+    assert.equal(route({ url: 'https://creator.beacons.ai/news/story' }), 'BROWSER_ELIGIBLE');
+    assert.equal(route({ url: 'https://bit.ly./abc123' }), 'STATIC_ONLY');
+    assert.equal(route({ url: 'https://x.example/report%2Epdf' }), 'STATIC_ONLY');
+    assert.equal(route({ url: 'github.com/some/repo' }), 'REJECT_CLEARLY_UNRELATED');
+    assert.equal(route({ url: 'open.spotify.com/show/abc' }), 'REJECT_CLEARLY_UNRELATED');
   });
 
   it('per-URL semantics: an unrelated link never taints the creator site', () => {
