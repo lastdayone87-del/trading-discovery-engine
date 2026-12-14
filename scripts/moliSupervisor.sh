@@ -66,7 +66,9 @@ stop_moli() {
 }
 
 healthy() {
-  curl -fsS -m 5 "$URL" >/dev/null 2>&1
+  # --noproxy: the loopback probe must never route through any configured
+  # egress proxy (the daemon itself egresses via --http-proxy when set).
+  curl --noproxy '*' -fsS -m 5 "$URL" >/dev/null 2>&1
 }
 
 while true; do
@@ -94,6 +96,11 @@ while true; do
     stop_moli
     backoff=1
     continue
+  fi
+
+  # Sustained healthy uptime clears the crash backoff for next time.
+  if [ $((now - started_at)) -ge 600 ]; then
+    backoff=1
   fi
 
   if ! healthy; then

@@ -4521,9 +4521,11 @@ export function moliTierConfigFromEnv(env: NodeJS.ProcessEnv = process.env): Mol
   const connectTimeoutMs = Number.isFinite(connectRaw) ? Math.min(30000, Math.max(1000, connectRaw)) : 10000;
   const portRaw = Number.parseInt(String(env.MOLI_EGRESS_PROXY_PORT || ''), 10);
   const egressProxyPort = Number.isFinite(portRaw) && portRaw >= 1024 && portRaw <= 65535 ? portRaw : 18080;
+  const moliPortRaw = Number.parseInt(String(env.MOLI_PORT || ''), 10);
+  const moliPort = Number.isFinite(moliPortRaw) && moliPortRaw >= 1 && moliPortRaw <= 65535 ? moliPortRaw : 9223;
   return {
     enabled,
-    cdpUrl: String(env.MOLI_CDP_URL || 'http://127.0.0.1:9223').trim() || 'http://127.0.0.1:9223',
+    cdpUrl: String(env.MOLI_CDP_URL || '').trim() || `http://127.0.0.1:${moliPort}`,
     concurrency,
     pageTimeoutMs,
     queueWaitMs: 15000,
@@ -4577,13 +4579,13 @@ export class BoundedSemaphore {
     if (this.active < this.max) { this.active++; return true; }
     return new Promise<boolean>((resolve) => {
       const waiter = (granted: boolean) => {
-        if (granted) { this.active++; resolve(true); }
+        if (granted) { clearTimeout(timer); this.active++; resolve(true); }
       };
-      this.waiters.push(waiter);
-      setTimeout(() => {
+      const timer = setTimeout(() => {
         const index = this.waiters.indexOf(waiter);
         if (index >= 0) { this.waiters.splice(index, 1); resolve(false); }
       }, Math.max(0, waitMs));
+      this.waiters.push(waiter);
     });
   }
   release(): void {
@@ -4634,7 +4636,7 @@ export interface MoliTierOptions extends MoliTierLimits {
 export async function attemptMoliTier(
   seedUrl: string,
   options: MoliTierOptions = {},
-): Promise<{ candidates: DiscordCandidate[]; finalUrl: string } | null> {
+): Promise<{ candidates: DiscordCandidate[]; finalUrl: string; truncated: boolean } | null> {
   const config = moliTierConfigFromEnv();
   if (!config.enabled) return null;
   const tierStartedAt = Date.now();
@@ -4664,6 +4666,22 @@ export async function attemptMoliTier(
     if (!(await ensureMoliEgressProxy(config))) return null;
     const plan = moliBudgetPlan(config, options, Date.now() - tierStartedAt);
     if (plan.gotoTimeoutMs <= 0) return null;
+    // Overall tier deadline: a hung CDP call must fail fast (page-level
+    // timeout, shared browser preserved) instead of holding the slot.
+    const totalBudgetMs = options.totalTimeoutMs && options.totalTimeoutMs > 0
+      ? options.totalTimeoutMs
+      : config.pageTimeoutMs + config.queueWaitMs + config.settleMs;
+    const deadlineAt = tierStartedAt + totalBudgetMs + config.connectTimeoutMs;
+    const bounded = async <T>(pending: Promise<T>): Promise<T> => {
+      const remaining = deadlineAt - Date.now();
+      if (remaining <= 0) throw new Error('MOLI_PAGE_TIMEOUT');
+      return Promise.race([
+        pending,
+        new Promise<never>((_resolve, reject) => {
+          setTimeout(() => reject(new Error('MOLI_PAGE_TIMEOUT')), remaining);
+        }),
+      ]);
+    };
     const playwright = await import('playwright');
     if (!moliBrowserPromise) {
       moliBrowserPromise = (playwright as { chromium: { connectOverCDP: (url: string) => Promise<unknown> } })
@@ -4678,16 +4696,16 @@ export async function attemptMoliTier(
       newContext: (options?: { serviceWorkers?: string }) => Promise<typeof context>;
     };
     try {
-      context = await browser.newContext({ serviceWorkers: 'block' });
+      context = await bounded(browser.newContext({ serviceWorkers: 'block' }));
     } catch {
-      context = await browser.newContext();
+      context = await bounded(browser.newContext());
     }
     if (!context) throw new Error('moli-context-unavailable');
     // Per-request guard (defense in depth over the egress proxy): every
     // navigation/redirect/subrequest is re-validated public + robots for
     // documents. Fail-closed: any check error aborts the request. If route
     // interception itself is unavailable, fail closed to Chromium.
-    await context.route('**/*', async (route) => {
+    await bounded(context.route('**/*', async (route) => {
       try {
         const request = route.request();
         const dest = await assessPublicDestination(request.url(), options.resolveHost);
@@ -4701,10 +4719,10 @@ export async function attemptMoliTier(
       } catch {
         await route.abort().catch(() => { /* settled */ });
       }
-    });
-    const page = await context.newPage();
+    }));
+    const page = await bounded(context.newPage());
     try {
-      await page.goto(seedUrl, { waitUntil: 'domcontentloaded', timeout: plan.gotoTimeoutMs });
+      await bounded(page.goto(seedUrl, { waitUntil: 'domcontentloaded', timeout: plan.gotoTimeoutMs }));
       const settleMs = Math.min(config.settleMs, Math.max(0, plan.remainingMs - (Date.now() - tierStartedAt)));
       if (settleMs > 0) await page.waitForTimeout(settleMs);
       const finalUrl = page.url();
@@ -4716,15 +4734,16 @@ export async function attemptMoliTier(
         const frameDest = await assessPublicDestination(frameUrl, options.resolveHost);
         if (!frameDest.allowed) return null;
       }
-      const html = await page.content().catch(() => '');
-      const hrefs = await page.evaluate(() => [...document.querySelectorAll('a[href]')].map(a => (a as HTMLAnchorElement).href)).catch(() => [] as string[]);
+      const html = await bounded(page.content()).catch(() => '');
+      const hrefs = await bounded(page.evaluate(() => [...document.querySelectorAll('a[href]')].map(a => (a as HTMLAnchorElement).href))).catch(() => [] as string[]);
       // Hrefs first so the bounded slice can never truncate them away.
       const hrefText = hrefs.join('\n');
       const htmlBudget = Math.max(0, 8 * 1024 * 1024 - hrefText.length);
+      const truncated = html.length > htmlBudget;
       const text = `${hrefText}\n${html.slice(0, htmlBudget)}`;
       const candidates = extractDiscordCandidates(text, 'CREATOR_WEBSITES', finalUrl)
         .filter(candidate => candidate.nativeInviteCode);
-      return candidates.length > 0 ? { candidates, finalUrl } : null;
+      return candidates.length > 0 ? { candidates, finalUrl, truncated } : null;
     } finally {
       await page.close().catch(() => { /* page close is best-effort */ });
     }
@@ -4737,6 +4756,9 @@ export async function attemptMoliTier(
   }
 }
 
+/** Governed rendered acquisition: Moli lightweight tier first (Phase 2),
+ * then the Chromium gate/lease path with full route-guard, egress-proxy,
+ * robots, required-set, scroll/click coverage semantics. */
 export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Partial<BrowserFallbackBudget> = {}): Promise<BrowserFallbackResult> {
   const limits = { ...DEFAULT_BROWSER_FALLBACK_BUDGET, ...budget };
   // The rendered tier is a separate network client (Chromium), not covered by
@@ -5026,7 +5048,7 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
   // every miss mode (including a clean no-match) falls through to the
   // existing Chromium path below unchanged.
   try {
-    const robotsVerdict = await renderedRobotsAllowed(seedUrl);
+    const robotsVerdict = moliTierConfigFromEnv().enabled ? await renderedRobotsAllowed(seedUrl) : 'disallow';
     if (robotsVerdict === 'allow') {
       const moliStartedAt = Date.now();
       const moliHit = await attemptMoliTier(seedUrl, {
@@ -5042,14 +5064,7 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
         limits.totalTimeoutMs = Math.max(5000, limits.totalTimeoutMs - moliElapsedMs);
       }
       if (moliHit && moliHit.candidates.length > 0) {
-        const seenCodes = new Set<string>();
-        const merged: DiscordCandidate[] = [];
-        for (const candidate of [...discovered, ...moliHit.candidates]) {
-          const key = `${candidate.nativeInviteCode || ''}|${candidate.sourceUrl || ''}`;
-          if (seenCodes.has(key)) continue;
-          seenCodes.add(key);
-          merged.push(candidate);
-        }
+        const merged = mergeDiscordCandidates([...discovered, ...moliHit.candidates]);
         telemetry.requestsStarted = 1;
         telemetry.requestsFinished = 1;
         telemetry.lastLifecycleStage = 'PAGE_PROCESSED';
@@ -5060,10 +5075,14 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
           inspectedPages: 1,
           scrolls: 0,
           clicks: 0,
-          complete: true,
-          retryable: false,
+          // Seed snapshot only: required links/controls were not followed, so
+          // coverage is honestly incomplete and retry-owned (bounded
+          // follow-up), never a clean complete negative/positive.
+          complete: false,
+          coverageGapRetryable: true,
+          retryable: true,
           timedOut: false,
-          detail: `Moli lightweight tier recovered ${merged.length} invite candidate(s) from full document HTML.`,
+          detail: `Moli lightweight tier recovered ${merged.length} invite candidate(s) from full document HTML${moliHit.truncated ? ' (snapshot truncated)' : ''}; required-set follow-up remains retry-owned.`,
           telemetry,
         };
       }
