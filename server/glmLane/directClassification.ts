@@ -12,7 +12,7 @@ function baseDecisionShell(
     confidence: number;
     evidence: EvidenceItem;
     semanticPolicy: 'SKIP' | 'BOUNDED_WAIT';
-    routingRoute: 'DETERMINISTIC_TRADING' | 'ENRICH';
+    routingRoute: 'SEMANTIC_TRADING' | 'ENRICH';
     reasonCodes: string[];
     versionTag: string;
     fact: string;
@@ -82,9 +82,10 @@ function baseDecisionShell(
       version: args.versionTag,
       route: args.routingRoute,
       fastTrack: trading,
-      // Local/direct lanes spend no cloud semantic call: never claim usage.
-      semanticUsed: false,
-      semanticAttempted: false,
+      // GLM verdicts ARE cloud semantic calls (async batch): report usage so
+      // resolution monitoring attributes them; parked rows spend none.
+      semanticUsed: trading,
+      semanticAttempted: trading,
       humanReview: false,
       enrich: !trading,
       confidence: args.confidence,
@@ -155,7 +156,7 @@ export function buildGlmDirectClassification(
     confidence,
     evidence,
     semanticPolicy: 'SKIP',
-    routingRoute: 'DETERMINISTIC_TRADING',
+    routingRoute: 'SEMANTIC_TRADING',
     reasonCodes: ['GLM_T_VERDICT'],
     versionTag,
     fact: 'GLM cascade T-only verdict (few-shot/batch-50); no cloud semantic call spent.',

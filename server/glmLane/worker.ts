@@ -186,34 +186,59 @@ export async function enqueueGlmClassification(
   if (!channelId) return null;
   if (await glmPendingJobExists(channelId).catch(() => false)) return null;
   const db = await getDb();
-  const active = await db.query(
-    `SELECT count(*)::int AS n FROM jobs WHERE type=$1 AND status IN ('PENDING','PROCESSING')`,
-    [GLM_CLASSIFY_JOB_TYPE],
-  ).catch(() => null);
-  if (active && Number(active.rows[0]?.n || 0) >= glmMaxPending()) {
-    console.warn(`[GlmLane] pending cap reached; channel ${channelId} falls through to engine`);
-    return null;
+  // Atomic cap: serialize count+enqueue under a session advisory lock so
+  // concurrent admissions cannot collectively overshoot GLM_MAX_PENDING.
+  const lockClient = await db.connect().catch(() => null);
+  try {
+    if (lockClient) {
+      await lockClient.query(`SELECT pg_advisory_lock(hashtext('glm_classify_pending_cap'))`).catch(() => undefined);
+    }
+    const active = await db.query(
+      `SELECT count(*)::int AS n FROM jobs WHERE type=$1 AND status IN ('PENDING','PROCESSING')`,
+      [GLM_CLASSIFY_JOB_TYPE],
+    ).catch(() => null);
+    if (active && Number(active.rows[0]?.n || 0) >= glmMaxPending()) {
+      console.warn(`[GlmLane] pending cap reached; channel ${channelId} falls through to engine`);
+      return null;
+    }
+    const day = new Date().toISOString().slice(0, 10);
+    const idempotencyKey = `glm-classify:${channelId}:${day}`;
+    const existing = await getJobByIdempotencyKey(idempotencyKey).catch(() => null);
+    if (existing && (existing.status === 'PENDING' || existing.status === 'PROCESSING')) return existing.id;
+    if (existing) return null; // terminal row today created no new work: fail open
+    const job = await enqueueJob(GLM_CLASSIFY_JOB_TYPE, {
+      channelId,
+      reason,
+      targetCountry: context.targetCountry || '',
+      source: context.source || '',
+      enrichmentStage: context.enrichmentStage ?? 0,
+      quotaOrigin: context.quotaOrigin || '',
+      snapshot: context.snapshot ? boundGlmSnapshot(context.snapshot) : null,
+    }, {
+      priority: GLM_CLASSIFY_PRIORITY,
+      maxAttempts: 2,
+      idempotencyKey,
+      preventReopen: true,
+    });
+    return job && (job.status === 'PENDING' || job.status === 'PROCESSING') ? job.id : null;
+  } finally {
+    if (lockClient) {
+      await lockClient.query(`SELECT pg_advisory_unlock(hashtext('glm_classify_pending_cap'))`).catch(() => undefined);
+      lockClient.release();
+    }
   }
-  const day = new Date().toISOString().slice(0, 10);
-  const idempotencyKey = `glm-classify:${channelId}:${day}`;
-  const existing = await getJobByIdempotencyKey(idempotencyKey).catch(() => null);
-  if (existing && (existing.status === 'PENDING' || existing.status === 'PROCESSING')) return existing.id;
-  if (existing) return null; // terminal row today created no new work: fail open
-  const job = await enqueueJob(GLM_CLASSIFY_JOB_TYPE, {
-    channelId,
-    reason,
-    targetCountry: context.targetCountry || '',
-    source: context.source || '',
-    enrichmentStage: context.enrichmentStage ?? 0,
-    quotaOrigin: context.quotaOrigin || '',
-    snapshot: context.snapshot ? boundGlmSnapshot(context.snapshot) : null,
-  }, {
-    priority: GLM_CLASSIFY_PRIORITY,
-    maxAttempts: 2,
-    idempotencyKey,
-    preventReopen: true,
-  });
-  return job && (job.status === 'PENDING' || job.status === 'PROCESSING') ? job.id : null;
+}
+
+/** Mark active GLM jobs for a channel invalidated (superseding manual scan). */
+export async function invalidatePendingGlmJobs(channelId: string): Promise<number> {
+  const db = await getDb();
+  const res = await db.query(
+    `UPDATE jobs
+       SET payload = COALESCE(payload,'{}'::jsonb) || '{"glmInvalidated":true}'::jsonb, updated_at=now()
+     WHERE type=$1 AND status IN ('PENDING','PROCESSING') AND payload->>'channelId'=$2`,
+    [GLM_CLASSIFY_JOB_TYPE, channelId],
+  );
+  return res.rowCount || 0;
 }
 
 export interface GlmHandoffDeps {
@@ -311,7 +336,7 @@ export async function enqueueGlmHandoff(
     // predecessor (e.g. the parking admission itself) will complete without
     // consuming the verdict, so signal a short retry instead of completing.
     const successor = await db.query(
-      `SELECT status FROM jobs WHERE type='CLASSIFY_DISCOVERED_CHANNEL'
+      `SELECT status FROM jobs WHERE type IN ('CLASSIFY_DISCOVERED_CHANNEL','PROCESS_DISCOVERED_CHANNEL')
          AND payload->>'channelId'=$1 ORDER BY created_at DESC LIMIT 1`,
       [channelId],
     ).catch(() => null);
@@ -425,8 +450,14 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
     snapshots.push(await loadEvidence(channelId).catch(() => null));
   }
 
-  const present = snapshots.map((snapshot, index) => ({ snapshot, index })).filter((entry) => entry.snapshot);
+  const invalidated = jobs.map((job) => Boolean((job.payload as any)?.glmInvalidated));
+  const present = snapshots
+    .map((snapshot, index) => ({ snapshot, index }))
+    .filter((entry) => entry.snapshot && !invalidated[entry.index]);
+  // Disabling the cascade flag stops NEW GLM calls even if a key remains:
+  // queued jobs drain fail-open to the engine without spending provider calls.
   const missingKey = !glmApiKey(env);
+  const cascadeDisabled = !glmEnabled(env);
   let verdicts = new Map<number, GlmVerdict>();
   let callLatencyMs = 0;
   let failedAttempts = 0;
@@ -434,7 +465,7 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
   let completionTokens: number | undefined;
   let callError: string | null = null;
   let callAttempts = 0;
-  if (!missingKey && present.length) {
+  if (!missingKey && !cascadeDisabled && present.length) {
     const result = await callGlm(present.map((entry) => entry.snapshot as QwenEvidenceSnapshot), { env })
       .catch((error): GlmBatchCallResult => ({
         ok: false,
@@ -457,6 +488,8 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
     } else {
       callError = result.error || 'GLM_CALL_FAILED';
     }
+  } else if (cascadeDisabled) {
+    callError = 'GLM_CASCADE_DISABLED';
   } else if (missingKey) {
     callError = 'GLM_API_KEY_MISSING';
   }
@@ -466,7 +499,10 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
   for (let i = 0; i < jobs.length; i += 1) {
     const job = jobs[i];
     const channelId = String((job.payload as any)?.channelId || '');
-    if (!channelId) {
+    if (!channelId || invalidated[i]) {
+      // Invalidated by a superseding manual scan (or malformed): the fresher
+      // operator verdict already exists — complete silently, no GLM record,
+      // no handoff that could re-apply older evidence.
       await complete(job.id).catch(() => undefined);
       continue;
     }

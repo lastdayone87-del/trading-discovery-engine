@@ -47,7 +47,7 @@ import { buildQwenDirectClassification } from './qwenLane/directClassification';
 import { CLASSIFIER_V12_TAU_T, classifierV12Enabled, scoreClassifierV12Snapshot } from './classifierV12/scorer';
 import { buildClassifierV12DirectClassification } from './classifierV12/directClassification';
 import { buildGlmDirectClassification, buildGlmParkedClassification } from './glmLane/directClassification';
-import { enqueueGlmClassification, findGlmDecisionForSnapshot, glmModelVersion, glmPendingJobExists } from './glmLane/worker';
+import { enqueueGlmClassification, findGlmDecisionForSnapshot, glmModelVersion, glmPendingJobExists, invalidatePendingGlmJobs } from './glmLane/worker';
 import { glmCascadeOperational, glmEnabled } from './glmLane/policy';
 import { buildDirectLookupCandidates, directDecisionFromRow, getLatestQwenResultRow } from './qwenLane/worker';
 import { loadQwenValidationMatrix, qwenEvidenceChecksum, snapshotFromRawInput, QWEN_PROMPT_VERSION } from './qwenLane/policy';
@@ -1508,7 +1508,15 @@ async function processChannelThroughPipelineInContext(
   let glmDirect: ReturnType<typeof buildGlmDirectClassification> | null = null;
   let glmParkedForBatch = false;
   // Manual rescans are synchronous operator actions: never park them behind
-  // an async batch; they run the engine inline exactly as before.
+  // an async batch; they run the engine inline exactly as before. Any GLM
+  // job queued earlier for this channel is invalidated so its later handoff
+  // cannot re-apply pre-scan evidence over the operator's fresher verdict.
+  if (!admissionShortcut && !qwenDirect && !classifierV12Direct && cascadeGlmEnabled && isManualScan) {
+    await invalidatePendingGlmJobs(candidate.channelId).catch((error) => {
+      console.warn(`[GlmLane] manual-scan invalidation failed for ${candidate.channelId}:`, error instanceof Error ? error.message : String(error));
+      return 0;
+    });
+  }
   if (!admissionShortcut && !qwenDirect && !classifierV12Direct && cascadeGlmEnabled && !isManualScan) {
     try {
       const liveSnapshot = snapshotFromRawInput(classifierInput);

@@ -239,7 +239,7 @@ test('batch processing records T as DIRECT and N/U as FALLTHROUGH, handoff+compl
   const completed: string[] = [];
   const events: string[] = [];
   const summary = await processGlmBatchJobs({
-    env: { GLM_API_KEY: 'test-key' } as NodeJS.ProcessEnv,
+    env: { GLM_API_KEY: 'test-key', GLM_CASCADE_ENABLED: 'true' } as NodeJS.ProcessEnv,
     claimJobs: async () => jobs,
     loadEvidence: async (channelId: string) => snapshot(channelId),
     callGlm: async () => ({
@@ -282,7 +282,7 @@ test('batch processing fails open on exhausted GLM calls: all FALLTHROUGH + hand
   const completed: string[] = [];
   const handedOff: string[] = [];
   const summary = await processGlmBatchJobs({
-    env: { GLM_API_KEY: 'test-key' } as NodeJS.ProcessEnv,
+    env: { GLM_API_KEY: 'test-key', GLM_CASCADE_ENABLED: 'true' } as NodeJS.ProcessEnv,
     claimJobs: async () => jobs,
     loadEvidence: async (channelId: string) => snapshot(channelId),
     callGlm: async () => ({
@@ -308,7 +308,7 @@ test('handoff rejection reschedules the GLM job and never completes it', async (
   const rescheduled: Array<{ jobId: string; reason: string }> = [];
   const completed: string[] = [];
   const summary = await processGlmBatchJobs({
-    env: { GLM_API_KEY: 'test-key' } as NodeJS.ProcessEnv,
+    env: { GLM_API_KEY: 'test-key', GLM_CASCADE_ENABLED: 'true' } as NodeJS.ProcessEnv,
     claimJobs: async () => jobs,
     loadEvidence: async (channelId: string) => snapshot(channelId),
     callGlm: async () => ({
@@ -334,7 +334,7 @@ test('missing-evidence job does not shift batch verdict indices for other channe
   ];
   const records: GlmResultRecord[] = [];
   const summary = await processGlmBatchJobs({
-    env: { GLM_API_KEY: 'test-key' } as NodeJS.ProcessEnv,
+    env: { GLM_API_KEY: 'test-key', GLM_CASCADE_ENABLED: 'true' } as NodeJS.ProcessEnv,
     claimJobs: async () => jobs,
     loadEvidence: async (channelId: string) => (channelId === 'UC_MISSING' ? null : snapshot(channelId)),
     callGlm: async (snapshots) => ({
@@ -367,4 +367,41 @@ test('GLM row matching requires checksum, prompt, and model version', () => {
   assert.equal(matchGlmResultRow({ ...row, prompt_version: 'old' }, candidates, {} as NodeJS.ProcessEnv), null);
   assert.equal(matchGlmResultRow({ ...row, model_version: 'glm-other' }, candidates, {} as NodeJS.ProcessEnv), null);
   assert.equal(matchGlmResultRow(null, candidates, {} as NodeJS.ProcessEnv), null);
+});
+
+test('disabled cascade drains queued jobs fail-open WITHOUT calling GLM', async () => {
+  const jobs = [fakeJob('j1', 'UC_A', '2026-12-14T00:00:00Z')];
+  let calls = 0;
+  const records: GlmResultRecord[] = [];
+  const summary = await processGlmBatchJobs({
+    env: { GLM_API_KEY: 'test-key' } as NodeJS.ProcessEnv, // flag OFF
+    claimJobs: async () => jobs,
+    loadEvidence: async (channelId: string) => snapshot(channelId),
+    callGlm: async () => { calls += 1; return { ok: true, verdicts: new Map(), attempts: 1, failures: [], latencyMs: 1 }; },
+    record: async (record) => { records.push(record); return record.channelId; },
+    handoff: async () => 'h1',
+    complete: async () => undefined,
+    nowMs: () => Date.parse('2026-12-14T00:01:00Z'),
+  });
+  assert.equal(calls, 0);
+  assert.equal(summary.fallthrough, 1);
+  assert.equal(records[0].routeAction, 'FALLTHROUGH');
+  assert.equal(records[0].failureReason, 'GLM_CASCADE_DISABLED');
+});
+
+test('invalidated jobs complete silently: no record, no handoff', async () => {
+  const job = fakeJob('j1', 'UC_A', '2026-12-14T00:00:00Z');
+  (job.payload as any).glmInvalidated = true;
+  let records = 0; let handoffs = 0;
+  await processGlmBatchJobs({
+    env: { GLM_API_KEY: 'test-key', GLM_CASCADE_ENABLED: 'true' } as NodeJS.ProcessEnv,
+    claimJobs: async () => [job],
+    loadEvidence: async (channelId: string) => snapshot(channelId),
+    record: async () => { records += 1; return 'x'; },
+    handoff: async () => { handoffs += 1; return 'h'; },
+    complete: async () => undefined,
+    nowMs: () => Date.parse('2026-12-14T00:01:00Z'),
+  });
+  assert.equal(records, 0);
+  assert.equal(handoffs, 0);
 });
