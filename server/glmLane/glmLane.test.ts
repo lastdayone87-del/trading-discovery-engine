@@ -6,6 +6,7 @@ import {
   glmBackoffBaseMs,
   glmBatchSize,
   glmEnabled,
+  glmApiKey,
   glmFlushMaxWaitMs,
   glmMaxAttempts,
   parseGlmBatchOutput,
@@ -93,6 +94,10 @@ test('env clamps: batch <=50, attempts bounded, kill-switch exact', () => {
   assert.equal(glmEnabled({ GLM_CASCADE_ENABLED: 'true' } as NodeJS.ProcessEnv), true);
   assert.equal(glmEnabled({ GLM_CASCADE_ENABLED: 'false' } as NodeJS.ProcessEnv), false);
   assert.equal(glmEnabled({ GLM_CASCADE_ENABLED: '0' } as NodeJS.ProcessEnv), false);
+  assert.equal(glmApiKey({ GLM_API_KEY: 'a', ZAI_API_KEY: 'b' } as NodeJS.ProcessEnv), 'a', 'GLM_API_KEY takes precedence');
+  assert.equal(glmApiKey({ ZAI_API_KEY: 'b' } as NodeJS.ProcessEnv), 'b', 'deployment ZAI_API_KEY convention accepted');
+  assert.equal(glmApiKey({} as NodeJS.ProcessEnv), '');
+  assert.equal(glmApiKey({ GLM_API_KEY: '   ', ZAI_API_KEY: 'b' } as NodeJS.ProcessEnv), 'b', 'whitespace-only canonical must not hide fallback');
 });
 
 function fakeResponse(status: number, body: unknown): Response {

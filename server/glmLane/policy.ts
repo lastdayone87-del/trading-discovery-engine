@@ -68,7 +68,12 @@ export function glmSweepIntervalMs(env: NodeJS.ProcessEnv = process.env): number
 }
 
 export function glmApiKey(env: NodeJS.ProcessEnv = process.env): string {
-  return String(env.GLM_API_KEY || '').trim();
+  // GLM_API_KEY is canonical; ZAI_API_KEY is this deployment's existing
+  // provider convention (already configured in Coolify env), accepted as a
+  // fallback so activation needs no secret rename/redeploy of values.
+  // Trim BEFORE selecting: a whitespace-only canonical value must not hide
+  // a valid fallback credential.
+  return String(env.GLM_API_KEY || '').trim() || String(env.ZAI_API_KEY || '').trim();
 }
 
 /**
