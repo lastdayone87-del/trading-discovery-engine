@@ -525,7 +525,7 @@ export const ResultsTable: React.FC<Props> = ({ channels, onRecheck, onInspect, 
                           // rows show their label without it.
                           const sparkle = c.trading_relevance_breakdown?.ai_reviewed ? '✦ ' : '';
                           return (
-                            <span className="text-[9px] text-indigo-500 dark:text-indigo-400 font-semibold">
+                            <span className="text-[9px] text-indigo-600 dark:text-indigo-400 font-semibold">
                               {sparkle}{label}
                             </span>
                           );
