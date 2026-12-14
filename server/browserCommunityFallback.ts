@@ -4665,6 +4665,7 @@ export async function attemptMoliTier(
   try {
     if (!(await ensureMoliEgressProxy(config))) return null;
     const plan = moliBudgetPlan(config, options, Date.now() - tierStartedAt);
+    const planAt = Date.now();
     if (plan.gotoTimeoutMs <= 0) return null;
     // Overall tier deadline: a hung CDP call must fail fast (page-level
     // timeout, shared browser preserved) instead of holding the slot.
@@ -4723,15 +4724,19 @@ export async function attemptMoliTier(
     const page = await bounded(context.newPage());
     try {
       await bounded(page.goto(seedUrl, { waitUntil: 'domcontentloaded', timeout: plan.gotoTimeoutMs }));
-      const settleMs = Math.min(config.settleMs, Math.max(0, plan.remainingMs - (Date.now() - tierStartedAt)));
+      const settleMs = Math.min(config.settleMs, Math.max(0, plan.remainingMs - (Date.now() - planAt)));
       if (settleMs > 0) await page.waitForTimeout(settleMs);
       const finalUrl = page.url();
       const finalDest = await assessPublicDestination(finalUrl, options.resolveHost);
       if (!finalDest.allowed) return null;
-      for (const frame of page.frames?.() || []) {
+      // Bounded frame revalidation inside the remaining tier budget.
+      const frames = (page.frames?.() || []).slice(0, 20);
+      for (const frame of frames) {
         const frameUrl = frame.url();
         if (!frameUrl || frameUrl === 'about:blank') continue;
-        const frameDest = await assessPublicDestination(frameUrl, options.resolveHost);
+        const remaining = deadlineAt - Date.now();
+        if (remaining <= 0) return null;
+        const frameDest = await assessPublicDestination(frameUrl, options.resolveHost, Math.max(250, remaining));
         if (!frameDest.allowed) return null;
       }
       const html = await bounded(page.content()).catch(() => '');
@@ -5048,8 +5053,10 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
   // every miss mode (including a clean no-match) falls through to the
   // existing Chromium path below unchanged.
   try {
-    const robotsVerdict = moliTierConfigFromEnv().enabled ? await renderedRobotsAllowed(seedUrl) : 'disallow';
-    if (robotsVerdict === 'allow') {
+    // No caller-side robots pre-check: the tier's route guard enforces
+    // document robots itself, so disabled/saturated tiers never charge
+    // shared robots pacing twice.
+    if (moliTierConfigFromEnv().enabled) {
       const moliStartedAt = Date.now();
       const moliHit = await attemptMoliTier(seedUrl, {
         navigationTimeoutMs: limits.navigationTimeoutMs,
@@ -5061,7 +5068,20 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
       // must not receive a fresh full totalTimeoutMs after a Moli miss.
       const moliElapsedMs = Date.now() - moliStartedAt;
       if (moliElapsedMs > 0) {
-        limits.totalTimeoutMs = Math.max(5000, limits.totalTimeoutMs - moliElapsedMs);
+        limits.totalTimeoutMs = Math.max(0, limits.totalTimeoutMs - moliElapsedMs);
+      }
+      if (limits.totalTimeoutMs <= 0 && !moliHit) {
+        return {
+          foundInvite: null,
+          inspectedPages: 0,
+          scrolls: 0,
+          clicks: 0,
+          complete: false,
+          retryable: true,
+          timedOut: true,
+          detail: 'Rendered inspection budget exhausted by the lightweight tier; retryable timeout deferral.',
+          telemetry,
+        };
       }
       if (moliHit && moliHit.candidates.length > 0) {
         const merged = mergeDiscordCandidates([...discovered, ...moliHit.candidates]);

@@ -43,8 +43,7 @@ ENV NODE_ENV=production \
     SEARCH_WORKER_CONCURRENCY=4 \
     CRAWLEE_MEMORY_MBYTES=3072 \
     NODE_OPTIONS=--max-old-space-size=3072 \
-    MOLI_EGRESS_PROXY_PORT=18080 \
-    MOLI_EGRESS_PROXY_URL=http://127.0.0.1:18080
+    MOLI_EGRESS_PROXY_PORT=18080
 
 WORKDIR /app
 
@@ -60,7 +59,7 @@ RUN apt-get update \
     && apt-get install --no-install-recommends -y tini curl ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# Phase 2: pinned Moli lightweight renderer (native ARM64 Linux, CDP).
+# Phase 2: pinned Moli lightweight renderer (native Linux aarch64 + x86_64, CDP).
 # Build-time install is fail-open by design: download/checksum/arch failure
 # logs MOLI_INSTALL_DEGRADED and leaves the binary absent, so the container
 # still starts and acquisition falls back to Chromium. The entrypoint

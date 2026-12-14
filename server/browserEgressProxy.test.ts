@@ -102,3 +102,20 @@ test('browser proxy blocks private CONNECT destinations and disallowed ports', a
     await proxy.close();
   }
 });
+
+test('fixed-port bind uses the requested port and a second bind rejects (Moli fail-closed contract)', async () => {
+  const { createServer } = await import('node:http');
+  const probe = createServer();
+  await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', () => resolve()));
+  const address = probe.address();
+  assert.ok(address && typeof address === 'object');
+  const port = (address as { port: number }).port;
+  await new Promise<void>((resolve) => probe.close(() => resolve()));
+  const proxy = await startBrowserEgressProxy({ port });
+  try {
+    assert.equal(proxy.url, `http://127.0.0.1:${port}`);
+    await assert.rejects(() => startBrowserEgressProxy({ port }));
+  } finally {
+    await proxy.close();
+  }
+});

@@ -34,16 +34,17 @@ start_moli() {
   # All daemon traffic egresses through the app's DNS-pinning proxy when
   # configured (MOLI_EGRESS_PROXY_URL), matching Chromium SSRF protections.
   local proxy_args=()
-  if [ -n "${MOLI_EGRESS_PROXY_URL:-}" ]; then
-    proxy_args=(--http-proxy "$MOLI_EGRESS_PROXY_URL")
-  fi
+  # Single source of truth: derive the proxy URL from the port (the app
+  # binds the same port); an explicit URL override wins when set.
+  local proxy_url="${MOLI_EGRESS_PROXY_URL:-http://127.0.0.1:${MOLI_EGRESS_PROXY_PORT:-18080}}"
+  proxy_args=(--http-proxy "$proxy_url")
   # NO_PROXY is cleared so no hostname can bypass the egress proxy via the
   # container environment (IP-literal destinations are additionally denied
   # pre-request by the in-app route guard; Moli connects for literals direct).
   env -u NO_PROXY -u no_proxy "$BIN" serve --host 127.0.0.1 --port "$PORT" ${proxy_args[@]+"${proxy_args[@]}"} >>/tmp/moli.log 2>&1 &
   pid=$!
   started_at=$(date +%s)
-  echo "$LOG_PREFIX started pid=$pid port=$PORT proxy=${MOLI_EGRESS_PROXY_URL:-none}"
+  echo "$LOG_PREFIX started pid=$pid port=$PORT proxy=$proxy_url"
 }
 
 stop_moli() {
