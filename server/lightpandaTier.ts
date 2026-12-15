@@ -81,7 +81,6 @@ let lightpandaSemaphore: LightpandaSemaphore | null = null;
 let lightpandaBrowserPromise: Promise<unknown> | null = null;
 let lightpandaContextPromise: Promise<unknown> | null = null;
 let lightpandaRouteGuardReady = false;
-let lightpandaRouteOptions: LightpandaTierOptions = {};
 
 function resetLightpandaCache(): void {
   const pending = lightpandaBrowserPromise;
@@ -132,7 +131,6 @@ export async function attemptLightpandaTier(
     lightpandaSemaphore.release();
     return { kind: 'transient-failure', reason: 'cooldown' };
   }
-  lightpandaRouteOptions = options;
   const bounded = async <T>(pending: Promise<T>): Promise<T> => {
     const remaining = deadlineAt - Date.now();
     if (remaining <= 0) throw new Error('LIGHTPANDA_PAGE_TIMEOUT');
@@ -178,6 +176,11 @@ export async function attemptLightpandaTier(
         url: () => string;
         title: () => Promise<string>;
         frames?: () => Array<{ url: () => string }>;
+        route: (pattern: string, handler: (route: {
+          request: () => { url: () => string; resourceType: () => string };
+          abort: () => Promise<unknown>;
+          continue: () => Promise<unknown>;
+        }) => Promise<void>) => Promise<void>;
         close: () => Promise<void>;
       }>;
       route: (pattern: string, handler: (route: {
@@ -186,17 +189,20 @@ export async function attemptLightpandaTier(
         continue: () => Promise<unknown>;
       }) => Promise<void>) => Promise<void>;
     };
-    if (!lightpandaRouteGuardReady) {
+    const page = await bounded(context.newPage());
+    try {
+      // Per-page route guard closing over THIS attempt's options (the shared
+      // context handler would freeze the first crawl's robots/resolver).
+      // Fail closed when interception is unavailable on this daemon build.
       try {
-        await bounded(context.route('**/*', async (route) => {
+        await bounded(page.route('**/*', async (route) => {
           try {
             const request = route.request();
-            const currentOptions = lightpandaRouteOptions;
-            const dest = await assessPublicDestination(request.url(), currentOptions.resolveHost);
+            const dest = await assessPublicDestination(request.url(), options.resolveHost);
             if (!dest.allowed) { await route.abort().catch(() => { /* settled */ }); return; }
             const resourceType = typeof request.resourceType === 'function' ? request.resourceType() : '';
-            if (resourceType === 'document' && currentOptions.robotsAllowed) {
-              const verdict = await currentOptions.robotsAllowed(request.url());
+            if (resourceType === 'document' && options.robotsAllowed) {
+              const verdict = await options.robotsAllowed(request.url());
               if (verdict !== 'allow') { await route.abort().catch(() => { /* settled */ }); return; }
             }
             await route.continue().catch(() => { /* settled */ });
@@ -204,16 +210,9 @@ export async function attemptLightpandaTier(
             await route.abort().catch(() => { /* settled */ });
           }
         }));
-        lightpandaRouteGuardReady = true;
       } catch {
-        // Fail closed: without per-request interception there is no SSRF
-        // guard (final/frame checks run after navigation). Escalate to the
-        // next tier instead of browsing unguarded.
         return { kind: 'incomplete', reason: 'route-guard-unavailable' };
       }
-    }
-    const page = await bounded(context.newPage());
-    try {
       const navTimeout = Math.max(0, Math.min(
         config.pageTimeoutMs,
         options.navigationTimeoutMs && options.navigationTimeoutMs > 0 ? options.navigationTimeoutMs : config.pageTimeoutMs,

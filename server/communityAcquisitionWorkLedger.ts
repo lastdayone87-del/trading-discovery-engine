@@ -182,6 +182,7 @@ export interface CommunityWorkObservation {
   id?: string;
   provenance?: unknown;
   workLeaseToken?: string;
+  retryAt?: string;
 }
 
 /**

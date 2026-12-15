@@ -5220,16 +5220,19 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
       });
       telemetry.tierTrail = tierTrail;
     };
-    const stampTier = (startedAt: number) => {
+    const stampTier = (startedAt: number, coverageReason?: string) => {
       telemetry.requestsStarted = 1;
       telemetry.requestsFinished = 1;
       telemetry.crawlStartedAt = new Date(startedAt).toISOString();
       telemetry.crawlFinishedAt = new Date().toISOString();
+      if (coverageReason) telemetry.coverageReason = coverageReason as typeof telemetry.coverageReason;
       telemetry.lastLifecycleStage = 'PAGE_PROCESSED';
     };
     const hitReturn = (tierName: string, hit: { candidates: DiscordCandidate[]; finalUrl: string; truncated: boolean }, startedAt: number): BrowserFallbackResult => {
       const merged = mergeDiscordCandidates([...discovered, ...hit.candidates]);
-      stampTier(startedAt);
+      // BOUNDED coverage: seed snapshot only, required follow-up remains —
+      // gives the FOUND row a recognized retryable gap class downstream.
+      stampTier(startedAt, 'BOUNDED');
       return {
         foundInvite: merged[0]?.nativeInviteCode || null,
         foundLocation: hit.finalUrl,

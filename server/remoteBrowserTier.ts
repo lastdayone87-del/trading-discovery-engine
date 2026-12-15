@@ -294,7 +294,12 @@ export async function attemptRemoteBrowserTier(
         await bounded(page.evaluate(() => window.scrollTo(0, document.body?.scrollHeight || 0))).catch(() => { /* scroll best-effort */ });
         await bounded(page.waitForTimeout(700)).catch(() => { /* settle best-effort */ });
         const targets = await bounded(page.evaluate(() => [...document.querySelectorAll('a,button,[role="button"]')]
-          .filter(el => /discord|community|join|sign up|register/i.test(((el as HTMLElement).textContent || '') + ' ' + (el.getAttribute('aria-label') || '')))
+          .filter(el => {
+            const btn = el as HTMLButtonElement;
+            if (btn.type === 'submit' || btn.type === 'reset') return false;
+            if (el.tagName === 'BUTTON' && el.closest('form')) return false;
+            return /discord|community|join|sign up|register/i.test(((el as HTMLElement).textContent || '') + ' ' + (el.getAttribute('aria-label') || ''));
+          })
           .slice(0, 3)
           .map(el => { const r = (el as HTMLElement).getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })
           .filter(t => t.x > 0 && t.y > 0))).catch(() => [] as Array<{ x: number; y: number }>);
@@ -353,7 +358,10 @@ export async function attemptRemoteBrowserTier(
       if (truncated) return { kind: 'incomplete', reason: 'truncated', finalUrl };
       return { kind: 'complete-no-match', finalUrl, interactiveEvidence: false };
     } finally {
-      await page.close().catch(() => { /* page close is best-effort */ });
+      await Promise.race([
+        page.close().catch(() => { /* page close is best-effort */ }),
+        new Promise<void>((resolve) => setTimeout(resolve, 5000)),
+      ]);
     }
   } catch (error) {
     const message = String((error as { message?: unknown } | null)?.message ?? error ?? '');

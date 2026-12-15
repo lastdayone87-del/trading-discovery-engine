@@ -147,6 +147,7 @@ export async function loadCommunityWorkObservations(
     id: row.id ? String(row.id) : undefined,
     provenance: row.provenance,
     workLeaseToken: (row.provenance?.workLeaseToken ? String(row.provenance.workLeaseToken) : undefined),
+    retryAt: (row.provenance?.retryAt ? String(row.provenance.retryAt) : undefined),
   }));
 }
 
@@ -732,7 +733,10 @@ export async function completeCommunityWorkSlice(
     } else if (infra) {
       state = 'PARKED_INFRA';
       reason = String(latest.failureClass || 'CAPACITY');
-      nextEligibleAt = new Date(Date.now() + backoffSeconds(row.attempts, true) * 1000).toISOString();
+      const retryAtMs = latest.retryAt ? Date.parse(latest.retryAt) : NaN;
+      nextEligibleAt = Number.isFinite(retryAtMs) && retryAtMs > Date.now()
+        ? new Date(retryAtMs).toISOString()
+        : new Date(Date.now() + backoffSeconds(row.attempts, true) * 1000).toISOString();
     } else {
       state = 'PENDING';
       nextEligibleAt = new Date(Date.now() + backoffSeconds(attempts, false) * 1000).toISOString();
