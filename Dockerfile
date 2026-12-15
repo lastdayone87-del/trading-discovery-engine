@@ -87,6 +87,26 @@ RUN arch="$(uname -m)"; \
     else echo MOLI_UNSUPPORTED_ARCH "$arch": Chromium fallback only; fi; \
     true
 
+# Phase 3: pinned Lightpanda local JS tier (fail-open like Moli above).
+ARG LIGHTPANDA_VERSION=1.0.9
+ARG LIGHTPANDA_SHA256_AARCH64=af6c0a208abc64420b9d328e7eda5cf5da8e46d61862a74a4358b2368859a6b5
+ARG LIGHTPANDA_SHA256_X86_64=539417b087307056f3291b0792bfc4e50bec3cb408415b1fbc9af8ad66d58b06
+RUN arch="$(uname -m)"; \
+    case "$arch" in \
+      aarch64|arm64) asset="lightpanda-aarch64-linux"; sha="$LIGHTPANDA_SHA256_AARCH64" ;; \
+      x86_64|amd64) asset="lightpanda-x86_64-linux"; sha="$LIGHTPANDA_SHA256_X86_64" ;; \
+      *) asset=""; sha="" ;; \
+    esac; \
+    if [ -n "$asset" ]; then \
+      url="https://github.com/lightpanda-io/browser/releases/download/${LIGHTPANDA_VERSION}/${asset}"; \
+      if curl -fsSL -m 900 -o /tmp/lightpanda-bin "$url" && echo "${sha}  /tmp/lightpanda-bin" | sha256sum -c -; then \
+        chmod 0755 /tmp/lightpanda-bin && /tmp/lightpanda-bin --version >/dev/null 2>&1 && install -m 0755 /tmp/lightpanda-bin /usr/local/bin/lightpanda && /usr/local/bin/lightpanda --version && echo LIGHTPANDA_INSTALLED_OK "$arch" \
+        || echo LIGHTPANDA_INSTALL_DEGRADED: binary failed arch/exec check; \
+      else echo LIGHTPANDA_DOWNLOAD_OR_CHECKSUM_FAILED; fi; \
+      rm -f /tmp/lightpanda-bin; \
+    else echo LIGHTPANDA_UNSUPPORTED_ARCH "$arch"; fi; \
+    true
+
 USER pwuser
 
 ENTRYPOINT ["/usr/bin/tini", "--"]

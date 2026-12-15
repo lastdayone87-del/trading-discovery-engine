@@ -2,7 +2,7 @@ import * as cheerio from 'cheerio';
 import { resolveDocumentBaseUrlFromRoot } from './documentBase';
 import { assessCrawlAdmission } from './communitySurfacePolicy';
 import { classifyAdmissionRoute, type AdmissionRouteDecision } from './admissionRouting';
-import { decodeCommunityHost, decodeCommunityPath, MULTILINGUAL_CONTROL_HINTS, MULTILINGUAL_HOST_COMMUNITY_EVIDENCE, MULTILINGUAL_URL_COMMUNITY_EVIDENCE } from './multilingualCommunityLexicon';
+import { decodeCommunityHost, decodeCommunityPath, hasCommunityLinkEvidence, MULTILINGUAL_CONTROL_HINTS, MULTILINGUAL_HOST_COMMUNITY_EVIDENCE, MULTILINGUAL_URL_COMMUNITY_EVIDENCE } from './multilingualCommunityLexicon';
 import { shouldFollowDestination, DISCORD_DESTINATION_HOSTS } from './destinationPolicy';
 import { RobotsCrawlPolicy, isRobotsCrawlEnforcementEnabled } from './robotsCrawlPolicy';
 import { markRobotsRequestStarted, paceRobotsOrigin } from './robotsPacing';
@@ -10,6 +10,10 @@ import { assessPublicDestination, type DnsResolver } from './publicDestination';
 import { candidateFromNativeInvite, extractDiscordCandidates, mergeDiscordCandidates, type DiscordCandidate } from './discordCandidates';
 import { browserLaunchOptions, browserRuntimeConcurrency, classifyBrowserFailure, isBrowserRuntimeFailure, markBrowserCapabilityReady, markBrowserCapabilityUnavailable, withBrowserRuntimeLease, type BrowserFailureClass } from './browserCapability';
 import { startBrowserEgressProxy, type BrowserEgressProxy } from './browserEgressProxy';
+import { chromium } from 'playwright';
+import { attemptLightpandaTier, lightpandaTierConfigFromEnv } from './lightpandaTier';
+import type { TierTrailEntry } from './crawlerTelemetry';
+import { attemptRemoteBrowserTier, localChromiumFallbackEnabled, remoteBrowserEndpointConfigured, remoteBrowserTierConfigFromEnv } from './remoteBrowserTier';
 import type {
   RenderedLifecycleStage,
   RenderedZeroPageReason,
@@ -62,6 +66,11 @@ export interface BrowserFallbackBudget {
    * before.
    */
   alreadyVisited?: string[];
+  /** Caller's admission-routing creator-canonical verdict for this seed.
+   * Lightweight-tier complete-no-match results escalate to full Chromium
+   * for creator-canonical seeds (interactive depth plausible on own sites);
+   * absent = false (legacy behavior). */
+  creatorCanonical?: boolean;
   /** Rotate which evidence controls get the bounded click budget on retries.
    * Stable across a single page; callers may seed from scan attempts so a
    * retry can examine controls beyond the first budget window. */
@@ -96,6 +105,7 @@ export interface BrowserFallbackBudget {
 }
 
 export interface BrowserFallbackTelemetry {
+  tierTrail?: TierTrailEntry[];
   requestsStarted: number;
   requestsFinished: number;
   requestsFailed: number;
@@ -348,7 +358,7 @@ export interface BrowserFallbackResult {
    * alongside (not inside) BrowserFailureClass so retry accounting can defer
    * it attempt-free without tripping browser-capability health marking.
    */
-  failureClass?: BrowserFailureClass | 'NO_PAGE_PROCESSED' | 'RENDERED_FALLBACK_SATURATED' | 'SSRF_BLOCKED';
+  failureClass?: BrowserFailureClass | 'NO_PAGE_PROCESSED' | 'RENDERED_FALLBACK_SATURATED' | 'SSRF_BLOCKED' | 'REMOTE_BROWSER_UNAVAILABLE' | 'BROWSER_RUNTIME_UNAVAILABLE' | 'RENDERED_PARTIAL_COVERAGE' | 'RENDERED_TIMEOUT';
   telemetry?: BrowserFallbackTelemetry;
   detail: string;
   /**
@@ -4518,7 +4528,7 @@ export function moliTierConfigFromEnv(env: NodeJS.ProcessEnv = process.env): Mol
   const timeoutRaw = Number.parseInt(String(env.MOLI_PAGE_TIMEOUT_MS || ''), 10);
   const pageTimeoutMs = Number.isFinite(timeoutRaw) ? Math.min(120000, Math.max(5000, timeoutRaw)) : 30000;
   const connectRaw = Number.parseInt(String(env.MOLI_CONNECT_TIMEOUT_MS || ''), 10);
-  const connectTimeoutMs = Number.isFinite(connectRaw) ? Math.min(30000, Math.max(1000, connectRaw)) : 10000;
+  const connectTimeoutMs = Number.isFinite(connectRaw) ? Math.min(30000, Math.max(1000, connectRaw)) : 3000;
   const portRaw = Number.parseInt(String(env.MOLI_EGRESS_PROXY_PORT || ''), 10);
   const egressProxyPort = Number.isFinite(portRaw) && portRaw >= 1024 && portRaw <= 65535 ? portRaw : 18080;
   const moliPortRaw = Number.parseInt(String(env.MOLI_PORT || ''), 10);
@@ -4603,10 +4613,24 @@ let moliEgressProxyPromise: Promise<BrowserEgressProxy | null> | null = null;
  * Chromium path is unaffected). */
 let moliConnectBlockedUntil = 0;
 const MOLI_CONNECT_BLOCK_MS = 60_000;
+/** Attempts currently holding a page/context from the shared CDP browser.
+ * A stalled cleanup must not close that browser while siblings still use it,
+ * so retirement is deferred until the last active lease drains. */
+let moliActiveLeases = 0;
+let moliRetireRequested = false;
+let moliDrainWaiters: Array<() => void> = [];
+
+function waitForMoliDrain(): Promise<void> {
+  if (moliActiveLeases === 0) return Promise.resolve();
+  return new Promise<void>(resolve => { moliDrainWaiters.push(resolve); });
+}
 
 function resetMoliBrowserCache(): void {
+  moliRetireRequested = false;
   const pending = moliBrowserPromise;
   moliBrowserPromise = null;
+  const waiters = moliDrainWaiters.splice(0);
+  for (const wake of waiters) wake();
   void pending?.then((browser) => {
     try { void (browser as { close?: () => Promise<void> }).close?.(); } catch { /* cache reset only */ }
   }).catch(() => { /* ignore */ });
@@ -4633,37 +4657,126 @@ export interface MoliTierOptions extends MoliTierLimits {
 }
 
 /**
- * Attempt the Moli tier for one seed. Returns invite candidates plus the
- * actual final URL after redirects on a hit, or null for every miss mode
- * (fall through to Chromium). Never throws. Page-level failures never
- * reset the shared CDP browser; only connection failures do.
+ * Shared lightweight-tier outcome taxonomy (Moli / Lightpanda / remote
+ * Browserless). Completion semantics are explicit per tier:
+ * - hit: invite candidates recovered (caller may still follow up retry-owned)
+ * - complete-no-match: page loaded and fully extracted, no invite — the
+ *   inspection is COMPLETE at this tier unless interactive evidence,
+ *   creator-canonical depth, truncation, or audit sampling escalates it
+ * - incomplete: load/extraction did not finish (truncation, guard failure)
+ * - transient-failure: timeout/connect class failures worth one in-tier retry
+ * - bot-wall: challenge shell served instead of content
+ * - deferred: remote capacity unavailable (cooldown/waking/queue) — the
+ *   caller records an attempt-free deferral, never a consumed attempt
+ */
+export type LightweightTierOutcome =
+  | { kind: 'hit'; candidates: DiscordCandidate[]; finalUrl: string; truncated: boolean }
+  | { kind: 'complete-no-match'; finalUrl: string; interactiveEvidence: boolean }
+  | { kind: 'incomplete'; reason: string; finalUrl?: string }
+  | { kind: 'transient-failure'; reason: string }
+  | { kind: 'bot-wall'; finalUrl?: string }
+  | { kind: 'deferred'; reason: string; retryAfterMs?: number };
+
+/** Deterministic audit sampling over complete-no-match misses (FNV-1a). */
+export function isAuditSample(url: string, pct: number): boolean {
+  const clamped = Math.max(0, Math.min(100, Math.trunc(pct) || 0));
+  if (clamped <= 0) return false;
+  if (clamped >= 100) return true;
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < url.length; i++) {
+    hash ^= url.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash % 100 < clamped;
+}
+
+export function auditSamplePctFromEnv(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = Number.parseInt(String(env.MOLI_AUDIT_SAMPLE_PCT || ''), 10);
+  return Number.isFinite(raw) ? Math.max(0, Math.min(50, raw)) : 5;
+}
+
+/** Bot-wall/challenge detection shared by lightweight tiers. */
+export function looksLikeBotWall(title: string, html: string): boolean {
+  if (/cloudflare|just a moment|attention required|verify you are (a )?human|checking your browser/i.test(title)) return true;
+  return html.length < 8000
+    && /cloudflare|just a moment|attention required|verify you are|enable javascript and cookies|challenge-platform/i.test(html.slice(0, 8000));
+}
+
+/**
+ * Attempt the Moli tier for one seed. Returns a classified outcome (see
+ * LightweightTierOutcome). Transient failures (connect/goto timeout) get
+ * exactly one in-tier retry within the caller's budget. Never throws.
+ * Page-level failures never reset the shared CDP browser; only connection
+ * failures do.
  */
 export async function attemptMoliTier(
   seedUrl: string,
   options: MoliTierOptions = {},
-): Promise<{ candidates: DiscordCandidate[]; finalUrl: string; truncated: boolean } | null> {
+): Promise<LightweightTierOutcome> {
   const config = moliTierConfigFromEnv();
-  if (!config.enabled) return null;
-  if (Date.now() < moliConnectBlockedUntil) return null;
+  if (!config.enabled) return { kind: 'incomplete', reason: 'disabled' };
+  if (Date.now() < moliConnectBlockedUntil) return { kind: 'transient-failure', reason: 'cooldown' };
   const tierStartedAt = Date.now();
-  const initialPlan = moliBudgetPlan(config, options, 0);
+  const first = await attemptMoliOnce(seedUrl, options, tierStartedAt);
+  const retryableReason = first.kind === 'transient-failure'
+    && (first.reason === 'connect-failed' || first.reason === 'goto-timeout' || first.reason === 'page-timeout');
+  if (!retryableReason) return first;
+  const spent = Date.now() - tierStartedAt;
+  const plan = moliBudgetPlan(config, options, spent);
+  if (plan.gotoTimeoutMs <= 3000) return first;
+  const second = await attemptMoliOnce(seedUrl, options, tierStartedAt, true);
+  return second.kind === 'transient-failure' ? first : second;
+}
+
+async function attemptMoliOnce(
+  seedUrl: string,
+  options: MoliTierOptions,
+  tierStartedAt: number,
+  ignoreCooldown = false,
+): Promise<LightweightTierOutcome> {
+  const config = moliTierConfigFromEnv();
+  const initialPlan = moliBudgetPlan(config, options, Date.now() - tierStartedAt);
   if (!moliSemaphore) moliSemaphore = new BoundedSemaphore(config.concurrency);
   moliSemaphore.max = config.concurrency;
   const acquired = await moliSemaphore.acquire(initialPlan.queueWaitMs).catch(() => false);
-  if (!acquired) return null;
+  if (!acquired) return { kind: 'incomplete', reason: 'semaphore-timeout' };
   // Re-check cooldown after queueing: another slot may have marked the
   // daemon down while this call waited.
-  if (Date.now() < moliConnectBlockedUntil) {
+  if (!ignoreCooldown && Date.now() < moliConnectBlockedUntil) {
     moliSemaphore.release();
-    return null;
+    return { kind: 'transient-failure', reason: 'cooldown' };
+  }
+  // A stalled sibling cleanup marks the shared browser for retirement. Wait
+  // for that generation's leases to drain (bounded by this attempt's budget)
+  // before creating a page on a browser that is about to be closed.
+  if (moliRetireRequested) {
+    const waitMs = Math.min(5000, Math.max(0, initialPlan.remainingMs));
+    let drainTimer: ReturnType<typeof setTimeout> | undefined;
+    const drained = waitMs > 0 && await Promise.race([
+      waitForMoliDrain().then(() => true),
+      new Promise<boolean>(resolve => { drainTimer = setTimeout(() => resolve(false), waitMs); }),
+    ]).finally(() => { if (drainTimer) clearTimeout(drainTimer); });
+    if (!drained) {
+      moliSemaphore.release();
+      return { kind: 'incomplete', reason: 'browser-retire-timeout' };
+    }
+    // The drain may have been woken by a sibling connection failure, which
+    // resets the cache and only then sets the cooldown: recheck it before
+    // reconnecting (unless this is the deliberate in-tier retry).
+    if (!ignoreCooldown && Date.now() < moliConnectBlockedUntil) {
+      moliSemaphore.release();
+      return { kind: 'transient-failure', reason: 'cooldown' };
+    }
+    if (moliRetireRequested) resetMoliBrowserCache();
   }
   let context: {
     newPage: () => Promise<{
       goto: (url: string, opts: unknown) => Promise<unknown>;
       waitForTimeout: (ms: number) => Promise<unknown>;
       content: () => Promise<string>;
-      evaluate: (fn: () => string[]) => Promise<string[]>;
+      evaluate: <T>(fn: () => T) => Promise<T>;
       url: () => string;
+      title: () => Promise<string>;
       frames?: () => Array<{ url: () => string }>;
       close: () => Promise<void>;
     }>;
@@ -4674,11 +4787,14 @@ export async function attemptMoliTier(
     }) => Promise<void>) => Promise<void>;
     close: () => Promise<void>;
   } | null = null;
+  let pageCleanupIncomplete = false;
+  let contextCleanupIncomplete = false;
+  let leaseHeld = false;
   try {
-    if (!(await ensureMoliEgressProxy(config))) return null;
+    if (!(await ensureMoliEgressProxy(config))) return { kind: 'incomplete', reason: 'egress-proxy-unavailable' };
     const plan = moliBudgetPlan(config, options, Date.now() - tierStartedAt);
     const planAt = Date.now();
-    if (plan.gotoTimeoutMs <= 0) return null;
+    if (plan.gotoTimeoutMs <= 0) return { kind: 'incomplete', reason: 'budget-exhausted' };
     // Overall tier deadline: a hung CDP call must fail fast (page-level
     // timeout, shared browser preserved) instead of holding the slot.
     const totalBudgetMs = options.totalTimeoutMs && options.totalTimeoutMs > 0
@@ -4700,10 +4816,8 @@ export async function attemptMoliTier(
         if (timer) clearTimeout(timer);
       }
     };
-    const playwright = await import('playwright');
     if (!moliBrowserPromise) {
-      moliBrowserPromise = (playwright as { chromium: { connectOverCDP: (url: string) => Promise<unknown> } })
-        .chromium.connectOverCDP(config.cdpUrl);
+      moliBrowserPromise = chromium.connectOverCDP(config.cdpUrl) as Promise<unknown>;
     }
     let connectTimer: ReturnType<typeof setTimeout> | undefined;
     const browser = await Promise.race([
@@ -4714,51 +4828,87 @@ export async function attemptMoliTier(
     ]).finally(() => { if (connectTimer) clearTimeout(connectTimer); }) as {
       newContext: (options?: { serviceWorkers?: string }) => Promise<typeof context>;
     };
+    moliActiveLeases++;
+    leaseHeld = true;
+    moliConnectBlockedUntil = 0;
     try {
       context = await bounded(browser.newContext({ serviceWorkers: 'block' }));
     } catch {
       context = await bounded(browser.newContext());
     }
-    if (!context) throw new Error('moli-context-unavailable');
+    if (!context) return { kind: 'transient-failure', reason: 'connect-failed' };
     // Per-request guard (defense in depth over the egress proxy): every
     // navigation/redirect/subrequest is re-validated public + robots for
     // documents. Fail-closed: any check error aborts the request. If route
-    // interception itself is unavailable, fail closed to Chromium.
-    await bounded(context.route('**/*', async (route) => {
-      try {
-        const request = route.request();
-        const dest = await assessPublicDestination(request.url(), options.resolveHost);
-        if (!dest.allowed) { await route.abort().catch(() => { /* settled */ }); return; }
-        const resourceType = typeof request.resourceType === 'function' ? request.resourceType() : '';
-        if (resourceType === 'document' && options.robotsAllowed) {
-          const verdict = await options.robotsAllowed(request.url());
-          if (verdict !== 'allow') { await route.abort().catch(() => { /* settled */ }); return; }
+    // interception itself is unavailable, fail closed to the next tier.
+    try {
+      await bounded(context.route('**/*', async (route) => {
+        try {
+          const request = route.request();
+          const dest = await assessPublicDestination(request.url(), options.resolveHost);
+          if (!dest.allowed) { await route.abort().catch(() => { /* settled */ }); return; }
+          const resourceType = typeof request.resourceType === 'function' ? request.resourceType() : '';
+          if (resourceType === 'document' && options.robotsAllowed) {
+            const verdict = await options.robotsAllowed(request.url());
+            if (verdict !== 'allow') { await route.abort().catch(() => { /* settled */ }); return; }
+          }
+          await route.continue().catch(() => { /* settled */ });
+        } catch {
+          await route.abort().catch(() => { /* settled */ });
         }
-        await route.continue().catch(() => { /* settled */ });
-      } catch {
-        await route.abort().catch(() => { /* settled */ });
-      }
-    }));
+      }));
+    } catch {
+      return { kind: 'incomplete', reason: 'route-guard-unavailable' };
+    }
     const page = await bounded(context.newPage());
     try {
-      await bounded(page.goto(seedUrl, { waitUntil: 'domcontentloaded', timeout: plan.gotoTimeoutMs }));
+      let gotoStatus: number | undefined;
+      try {
+        const gotoResp = await bounded(page.goto(seedUrl, { waitUntil: 'domcontentloaded', timeout: plan.gotoTimeoutMs })) as { status?: () => number } | null;
+        gotoStatus = typeof gotoResp?.status === 'function' ? gotoResp.status() : undefined;
+      } catch (error) {
+        if (isMoliConnectionFailure(error)) throw error;
+        return { kind: 'transient-failure', reason: 'goto-timeout' };
+      }
       const settleMs = Math.min(config.settleMs, Math.max(0, plan.remainingMs - (Date.now() - planAt)));
-      if (settleMs > 0) await page.waitForTimeout(settleMs);
+      if (settleMs > 0) {
+        try {
+          await bounded(page.waitForTimeout(settleMs));
+        } catch (error) {
+          const message = String((error as { message?: unknown } | null)?.message ?? error ?? '');
+          if (/MOLI_PAGE_TIMEOUT/.test(message)) throw error;
+        }
+      }
       const finalUrl = page.url();
       const finalDest = await assessPublicDestination(finalUrl, options.resolveHost);
-      if (!finalDest.allowed) return null;
+      if (!finalDest.allowed) return { kind: 'incomplete', reason: 'private-final-url', finalUrl };
       // Bounded frame revalidation inside the remaining tier budget.
       const frames = (page.frames?.() || []).slice(0, 20);
       for (const frame of frames) {
         const frameUrl = frame.url();
         if (!frameUrl || frameUrl === 'about:blank') continue;
         const remaining = deadlineAt - Date.now();
-        if (remaining <= 0) return null;
-        const frameDest = await assessPublicDestination(frameUrl, options.resolveHost, Math.max(250, remaining));
-        if (!frameDest.allowed) return null;
+        if (remaining <= 0) return { kind: 'incomplete', reason: 'budget-exhausted', finalUrl };
+        const frameDest = await assessPublicDestination(frameUrl, options.resolveHost, Math.max(1, remaining));
+        if (!frameDest.allowed) return { kind: 'incomplete', reason: 'private-frame-url', finalUrl };
       }
-      const html = await bounded(page.content()).catch(() => '');
-      const hrefs = await bounded(page.evaluate(() => [...document.querySelectorAll('a[href]')].map(a => (a as HTMLAnchorElement).href))).catch(() => [] as string[]);
+      let html = '';
+      let hrefs: string[] = [];
+      try {
+        html = await bounded(page.content());
+        hrefs = await bounded(page.evaluate(() => [...document.querySelectorAll('a[href]')].map(a => (a as HTMLAnchorElement).href)));
+      } catch {
+        return { kind: 'incomplete', reason: 'extract-failed', finalUrl };
+      }
+      let title = '';
+      try {
+        title = await bounded(page.title());
+      } catch (error) {
+        const message = String((error as { message?: unknown } | null)?.message ?? error ?? '');
+        if (/MOLI_PAGE_TIMEOUT/.test(message)) throw error;
+        title = '';
+      }
+      if (looksLikeBotWall(title, html)) return { kind: 'bot-wall', finalUrl };
       // Hrefs first so the bounded slice can never truncate them away.
       const hrefText = hrefs.join('\n');
       const htmlBudget = Math.max(0, 8 * 1024 * 1024 - hrefText.length);
@@ -4766,19 +4916,81 @@ export async function attemptMoliTier(
       const text = `${hrefText}\n${html.slice(0, htmlBudget)}`;
       const candidates = extractDiscordCandidates(text, 'CREATOR_WEBSITES', finalUrl)
         .filter(candidate => candidate.nativeInviteCode);
-      return candidates.length > 0 ? { candidates, finalUrl, truncated } : null;
+      if (candidates.length > 0) return { kind: 'hit', candidates, finalUrl, truncated };
+      if (gotoStatus !== undefined && gotoStatus >= 400 && gotoStatus !== 404 && gotoStatus !== 410) {
+        return { kind: 'incomplete', reason: `http-${gotoStatus}`, finalUrl };
+      }
+      if (truncated) return { kind: 'incomplete', reason: 'truncated', finalUrl };
+      let interactiveEvidence = false;
+      try {
+        interactiveEvidence = (await bounded(page.evaluate(() => {
+          const controls = [...document.querySelectorAll('button,[role="button"],a')];
+          return controls.some(el => /discord|community|join|sign up|register/i.test(((el as HTMLElement).textContent || '') + ' ' + (el.getAttribute('aria-label') || '')));
+        }))) === true;
+      } catch (error) {
+        const message = String((error as { message?: unknown } | null)?.message ?? error ?? '');
+        if (/MOLI_PAGE_TIMEOUT|MOLI_CONNECT_TIMEOUT/.test(message)) throw error;
+        // Controls could not be examined: fail closed instead of certifying
+        // a clean absence from an incomplete interaction probe.
+        return { kind: 'incomplete', reason: 'interaction-probe-failed', finalUrl };
+      }
+      return {
+        kind: 'complete-no-match',
+        finalUrl,
+        interactiveEvidence: interactiveEvidence || hasCommunityLinkEvidence(hrefs),
+      };
     } finally {
-      await page.close().catch(() => { /* page close is best-effort */ });
+      // Bound cleanup so a stalled CDP close cannot hold the Moli semaphore.
+      let closeTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          Promise.resolve().then(() => page.close()).catch(() => { pageCleanupIncomplete = true; }),
+          new Promise<void>(resolve => {
+            closeTimer = setTimeout(() => { pageCleanupIncomplete = true; resolve(); }, 3000);
+          }),
+        ]);
+      } finally {
+        if (closeTimer) clearTimeout(closeTimer);
+      }
     }
   } catch (error) {
     if (isMoliConnectionFailure(error)) {
       resetMoliBrowserCache();
       moliConnectBlockedUntil = Date.now() + MOLI_CONNECT_BLOCK_MS;
+      return { kind: 'transient-failure', reason: 'connect-failed' };
     }
-    return null;
+    const message = String((error as { message?: unknown } | null)?.message ?? error ?? '');
+    if (/MOLI_PAGE_TIMEOUT|MOLI_CONNECT_TIMEOUT/.test(message)) {
+      return { kind: 'transient-failure', reason: 'page-timeout' };
+    }
+    return { kind: 'incomplete', reason: 'page-error' };
   } finally {
-    if (context) await context.close().catch(() => { /* context close is best-effort */ });
-    moliSemaphore.release();
+    try {
+      if (context) {
+        let contextCloseTimer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            Promise.resolve().then(() => context!.close()).catch(() => { contextCleanupIncomplete = true; }),
+            new Promise<void>(resolve => {
+              contextCloseTimer = setTimeout(() => { contextCleanupIncomplete = true; resolve(); }, 3000);
+            }),
+          ]);
+        } finally {
+          if (contextCloseTimer) clearTimeout(contextCloseTimer);
+        }
+      }
+    } finally {
+      // Stalled page/context cleanup leaves CDP objects alive after the
+      // semaphore is released. Retire the shared browser, but only once every
+      // sibling lease drains: closing it immediately would abort unrelated
+      // inspections that still share the CDP connection.
+      if (pageCleanupIncomplete || contextCleanupIncomplete) moliRetireRequested = true;
+      if (leaseHeld) {
+        moliActiveLeases = Math.max(0, moliActiveLeases - 1);
+        if (moliActiveLeases === 0 && moliRetireRequested) resetMoliBrowserCache();
+      }
+      moliSemaphore.release();
+    }
   }
 }
 
@@ -5069,70 +5281,362 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
   };
   retain(seedUrl,seedUrl);
 
-  // Phase 2: Moli lightweight tier runs BEFORE the governed Chromium gate.
-  // A hit returns immediately and never consumes Chromium governor budget;
-  // every miss mode (including a clean no-match) falls through to the
-  // existing Chromium path below unchanged.
-  try {
-    // No caller-side robots pre-check: the tier's route guard enforces
-    // document robots itself, so disabled/saturated tiers never charge
-    // shared robots pacing twice.
-    if (moliTierConfigFromEnv().enabled) {
-      const moliStartedAt = Date.now();
-      const moliHit = await attemptMoliTier(seedUrl, {
-        navigationTimeoutMs: limits.navigationTimeoutMs,
-        totalTimeoutMs: limits.totalTimeoutMs,
-        robotsAllowed: renderedRobotsAllowed,
-        resolveHost: limits.resolveHost,
-      }).catch(() => null);
-      // Moli time comes out of the same inspection budget: Chromium below
-      // must not receive a fresh full totalTimeoutMs after a Moli miss.
-      const moliElapsedMs = Date.now() - moliStartedAt;
-      if (moliElapsedMs > 0) {
-        limits.totalTimeoutMs = Math.max(0, limits.totalTimeoutMs - moliElapsedMs);
+  const tierTrail: TierTrailEntry[] = [];
+  const tierEngines = ['moli', 'lightpanda', 'browserless', 'chromium-local'] as const;
+  const moliTierEnabled = moliTierConfigFromEnv().enabled;
+  const lightpandaTierEnabled = lightpandaTierConfigFromEnv().enabled;
+  const remoteTierEnabled = remoteBrowserTierConfigFromEnv().enabled;
+  const remoteConfigured = remoteBrowserEndpointConfigured();
+  const localFallback = localChromiumFallbackEnabled();
+  let lastBotWall: { tier: string; finalUrl?: string; startedAt: number } | null = null;
+  const hasTierTrail = (engine: string): boolean => tierTrail.some(entry => entry.engine === engine);
+  const pushTierTrail = (entry: TierTrailEntry): void => {
+    if (tierTrail.length >= 8 || hasTierTrail(entry.engine)) return;
+    tierTrail.push(entry);
+    telemetry.tierTrail = tierTrail;
+  };
+  const appendNotStartedTier = (engine: string, reason: string, outcome: string): void => {
+    pushTierTrail({ engine, disposition: 'not-started', outcome, reason });
+  };
+  const finishTierTrail = (reason: string): void => {
+    for (const engine of tierEngines) {
+      if (hasTierTrail(engine)) continue;
+      if (engine === 'chromium-local') {
+        // Local policy wins over budget accounting: when local fallback is
+        // disabled it was never eligible to run, regardless of elapsed budget.
+        if (!localFallback) appendNotStartedTier(engine, 'local-disabled', 'incomplete');
+        else if (reason === 'budget-exhausted') appendNotStartedTier(engine, 'budget-exhausted', 'incomplete');
+        else appendNotStartedTier(engine, reason, 'skipped');
+        continue;
       }
-      if (limits.totalTimeoutMs <= 0 && !moliHit) {
-        return {
-          foundInvite: null,
-          inspectedPages: 0,
-          scrolls: 0,
-          clicks: 0,
-          complete: false,
-          retryable: true,
-          timedOut: true,
-          detail: 'Rendered inspection budget exhausted by the lightweight tier; retryable timeout deferral.',
-          telemetry,
-        };
-      }
-      if (moliHit && moliHit.candidates.length > 0) {
-        const merged = mergeDiscordCandidates([...discovered, ...moliHit.candidates]);
-        telemetry.requestsStarted = 1;
-        telemetry.requestsFinished = 1;
-        telemetry.crawlStartedAt = new Date(moliStartedAt).toISOString();
-        telemetry.crawlFinishedAt = new Date().toISOString();
-        telemetry.lastLifecycleStage = 'PAGE_PROCESSED';
-        return {
-          foundInvite: merged[0]?.nativeInviteCode || null,
-          foundLocation: moliHit.finalUrl,
-          candidates: merged,
-          inspectedPages: 1,
-          scrolls: 0,
-          clicks: 0,
-          // Seed snapshot only: required links/controls were not followed, so
-          // coverage is honestly incomplete and retry-owned (bounded
-          // follow-up), never a clean complete negative/positive.
-          complete: false,
-          coverageGapRetryable: true,
-          retryable: true,
-          timedOut: false,
-          detail: `Moli lightweight tier recovered ${merged.length} invite candidate(s) from full document HTML${moliHit.truncated ? ' (snapshot truncated)' : ''}; required-set follow-up remains retry-owned.`,
-          telemetry,
-        };
-      }
+      const disabled = engine === 'moli' ? !moliTierEnabled
+        : engine === 'lightpanda' ? !lightpandaTierEnabled
+        : !remoteTierEnabled;
+      if (disabled) appendNotStartedTier(engine, 'disabled', 'incomplete');
+      else if (reason === 'budget-exhausted') appendNotStartedTier(engine, 'budget-exhausted', 'incomplete');
+      else appendNotStartedTier(engine, reason, 'skipped');
     }
-  } catch { /* Moli tier is opportunistic; Chromium path below is authoritative */ }
+    telemetry.tierTrail = tierTrail;
+  };
+  telemetry.tierTrail = tierTrail;
+  // Phase 3 tier chain: Moli -> Lightpanda -> remote Browserless -> local
+  // Chromium (emergency fallback only, env-gated). Each lightweight tier
+  // completes clean inspections independently; escalation happens only on
+  // load failure, truncation, bot-wall, interactive evidence, creator-
+  // canonical depth, or audit sampling. Remote capacity failures are
+  // attempt-free deferrals (jobs stay queued, never sent to a saturated
+  // local gate that cannot execute them).
+  try {
+    const makeTierOpts = () => ({
+      navigationTimeoutMs: limits.navigationTimeoutMs,
+      totalTimeoutMs: limits.totalTimeoutMs,
+      robotsAllowed: renderedRobotsAllowed,
+      resolveHost: limits.resolveHost,
+    });
+    const creatorCanonical = budget.creatorCanonical === true;
+    // Deduct tier elapsed time from the shared budget beyond a 2s grace
+    // per tier (connection setup overhead is not inspection work; substantial
+    // tier navigation time still counts against the total).
+    const deductTierTime = (startedAt: number) => {
+      limits.totalTimeoutMs = Math.max(0, limits.totalTimeoutMs - Math.max(0, Date.now() - startedAt - 2000));
+    };
+    const recordTier = (engine: string, oc: LightweightTierOutcome | null, startedAt: number) => {
+      if (!oc) {
+        pushTierTrail({
+          engine,
+          disposition: 'attempted-failed',
+          outcome: 'tier-error',
+          reason: 'tier-error',
+          startedAt: new Date(startedAt).toISOString(),
+          finishedAt: new Date().toISOString(),
+        });
+        return;
+      }
+      const notStartedReasons = new Set(['disabled', 'semaphore-timeout', 'egress-proxy-unavailable', 'budget-exhausted']);
+      const disposition: TierTrailEntry['disposition'] = oc.kind === 'hit' || oc.kind === 'complete-no-match' || oc.kind === 'bot-wall'
+        ? 'inspected'
+        : (oc.kind === 'incomplete' && notStartedReasons.has(oc.reason))
+          || oc.kind === 'deferred'
+          || (oc.kind === 'transient-failure' && oc.reason === 'cooldown')
+          ? 'not-started'
+          : 'attempted-failed';
+      pushTierTrail({
+        engine,
+        disposition,
+        outcome: oc.kind,
+        ...('reason' in oc && oc.reason ? { reason: oc.reason } : {}),
+        ...('finalUrl' in oc && oc.finalUrl ? { finalUrl: oc.finalUrl } : {}),
+        startedAt: new Date(startedAt).toISOString(),
+        finishedAt: new Date().toISOString(),
+      });
+    };
+    const stampTier = (startedAt: number, coverageReason?: string) => {
+      telemetry.requestsStarted = 1;
+      telemetry.requestsFinished = 1;
+      telemetry.crawlStartedAt = new Date(startedAt).toISOString();
+      telemetry.crawlFinishedAt = new Date().toISOString();
+      if (coverageReason) telemetry.coverageReason = coverageReason as typeof telemetry.coverageReason;
+      telemetry.lastLifecycleStage = 'PAGE_PROCESSED';
+    };
+    const hitReturn = (tierName: string, hit: { candidates: DiscordCandidate[]; finalUrl: string; truncated: boolean }, startedAt: number): BrowserFallbackResult => {
+      const merged = mergeDiscordCandidates([...discovered, ...hit.candidates]);
+      // BOUNDED coverage: seed snapshot only, required follow-up remains —
+      // gives the FOUND row a recognized retryable gap class downstream.
+      stampTier(startedAt, 'BOUNDED');
+      return {
+        foundInvite: merged[0]?.nativeInviteCode || null,
+        foundLocation: hit.finalUrl,
+        candidates: merged,
+        inspectedPages: 1,
+        scrolls: 0,
+        clicks: 0,
+        // Seed snapshot only: required links/controls were not followed, so
+        // coverage is honestly incomplete and retry-owned (bounded
+        // follow-up), never a clean complete negative/positive.
+        complete: false,
+        coverageGapRetryable: true,
+        retryable: true,
+        timedOut: false,
+        detail: `${tierName} lightweight tier recovered ${merged.length} invite candidate(s) from full document HTML${hit.truncated ? ' (snapshot truncated)' : ''}; required-set follow-up remains retry-owned.`,
+        telemetry,
+      };
+    };
+    const completeNoMatchReturn = (tierName: string, finalUrl: string, startedAt: number): BrowserFallbackResult => {
+      stampTier(startedAt);
+      const merged = mergeDiscordCandidates([...discovered]);
+      return {
+        foundInvite: merged[0]?.nativeInviteCode || null,
+        foundLocation: finalUrl,
+        candidates: merged,
+        inspectedPages: 1,
+        scrolls: 0,
+        clicks: 0,
+        complete: true,
+        retryable: false,
+        timedOut: false,
+        detail: `${tierName} completed inspection without a Discord invite (complete document extracted).`,
+        telemetry,
+      };
+    };
+    const escalationRequiredReturn = (tierName: string, finalUrl: string, startedAt: number): BrowserFallbackResult => {
+      stampTier(startedAt);
+      const merged = mergeDiscordCandidates([...discovered]);
+      return {
+        foundInvite: merged[0]?.nativeInviteCode || null,
+        foundLocation: finalUrl,
+        candidates: merged,
+        inspectedPages: 1,
+        scrolls: 0,
+        clicks: 0,
+        complete: false,
+        retryable: true,
+        timedOut: false,
+        failureClass: 'RENDERED_PARTIAL_COVERAGE',
+        detail: `${tierName} completed inspection without a Discord invite, but interactive/creator/audit evidence requires escalation and local Chromium is unavailable; absence is not certified.`,
+        telemetry,
+      };
+    };
+    const botWallReturn = (tierName: string, finalUrl: string | undefined, startedAt: number): BrowserFallbackResult => {
+      stampTier(startedAt);
+      return {
+        foundInvite: null,
+        foundLocation: finalUrl,
+        inspectedPages: 1,
+        scrolls: 0,
+        clicks: 0,
+        complete: false,
+        retryable: true,
+        timedOut: false,
+        failureClass: 'RENDERED_PARTIAL_COVERAGE',
+        detail: `${tierName} encountered a bot-wall/challenge page instead of content; retryable external block.`,
+        telemetry,
+      };
+    };
+    const deferralReturn = (detail: string, retryAfterMs: number): BrowserFallbackResult => ({
+      foundInvite: null,
+      inspectedPages: 0,
+      scrolls: 0,
+      clicks: 0,
+      complete: false,
+      retryable: true,
+      timedOut: false,
+      failureClass: 'REMOTE_BROWSER_UNAVAILABLE',
+      retryAt: Date.now() + Math.max(1000, retryAfterMs),
+      detail,
+      telemetry,
+    });
+    const attemptedFailureReturn = (tierName: string, reason: string, startedAt: number): BrowserFallbackResult => {
+      stampTier(startedAt);
+      const noPageEvidence = reason === 'goto-failed'
+        || reason === 'page-error'
+        || reason === 'connect-failed'
+        || reason === 'setup-failed'
+        || reason === 'route-guard-unavailable'
+        || reason === 'tier-error'
+        || reason === 'budget-exhausted';
+      const timedOut = /timeout|budget-exhausted/i.test(reason);
+      return {
+        foundInvite: null,
+        inspectedPages: noPageEvidence ? 0 : 1,
+        scrolls: 0,
+        clicks: 0,
+        complete: false,
+        retryable: true,
+        timedOut,
+        failureClass: timedOut ? 'RENDERED_TIMEOUT' : noPageEvidence ? 'NO_PAGE_PROCESSED' : 'RENDERED_PARTIAL_COVERAGE',
+        detail: `${tierName} attempted inspection failed (${reason}); genuine attempt, retry-owned until cap.`,
+        telemetry,
+      };
+    };
+    const budgetExhaustedReturn = (): BrowserFallbackResult => ({
+      foundInvite: null,
+      inspectedPages: 0,
+      scrolls: 0,
+      clicks: 0,
+      complete: false,
+      retryable: true,
+      timedOut: true,
+      failureClass: 'RENDERED_TIMEOUT',
+      detail: 'Rendered inspection budget exhausted by lightweight tiers; retryable timeout deferral.',
+      telemetry,
+    });
+    const shouldEscalateCompleteMiss = (outcome: { interactiveEvidence: boolean }): boolean =>
+      outcome.interactiveEvidence || creatorCanonical || isAuditSample(seedUrl, auditSamplePctFromEnv());
+    const noteTierOutcome = (oc: LightweightTierOutcome | null) => {
+      if (oc && oc.kind !== 'bot-wall') lastBotWall = null;
+    };
+    if (moliTierEnabled) {
+      const startedAt = Date.now();
+      const oc = await attemptMoliTier(seedUrl, makeTierOpts()).catch(() => null);
+      noteTierOutcome(oc);
+      recordTier('moli', oc, startedAt);
+      deductTierTime(startedAt);
+      if (oc?.kind === 'hit') { finishTierTrail('skipped-after-resolution'); return hitReturn('Moli', oc, startedAt); }
+      if (oc?.kind === 'bot-wall') lastBotWall = { tier: 'Moli', finalUrl: oc.finalUrl, startedAt };
+      if (oc?.kind === 'complete-no-match' && !shouldEscalateCompleteMiss(oc)) {
+        finishTierTrail('skipped-after-resolution');
+        return completeNoMatchReturn('Moli', oc.finalUrl, startedAt);
+      }
+      if (limits.totalTimeoutMs <= 0) { finishTierTrail('budget-exhausted'); return budgetExhaustedReturn(); }
+    } else {
+      appendNotStartedTier('moli', 'disabled', 'incomplete');
+    }
+    if (lightpandaTierEnabled) {
+      const startedAt = Date.now();
+      const oc = await attemptLightpandaTier(seedUrl, makeTierOpts()).catch(() => null);
+      noteTierOutcome(oc);
+      recordTier('lightpanda', oc, startedAt);
+      deductTierTime(startedAt);
+      if (oc?.kind === 'hit') { finishTierTrail('skipped-after-resolution'); return hitReturn('Lightpanda', oc, startedAt); }
+      if (oc?.kind === 'bot-wall') lastBotWall = { tier: 'Lightpanda', finalUrl: oc.finalUrl, startedAt };
+      if (oc?.kind === 'complete-no-match' && !shouldEscalateCompleteMiss(oc)) {
+        finishTierTrail('skipped-after-resolution');
+        return completeNoMatchReturn('Lightpanda', oc.finalUrl, startedAt);
+      }
+      if (limits.totalTimeoutMs <= 0) { finishTierTrail('budget-exhausted'); return budgetExhaustedReturn(); }
+    } else {
+      appendNotStartedTier('lightpanda', 'disabled', 'incomplete');
+    }
+    if (remoteTierEnabled) {
+      const startedAt = Date.now();
+      const oc = await attemptRemoteBrowserTier(seedUrl, makeTierOpts()).catch(() => null);
+      noteTierOutcome(oc);
+      recordTier('browserless', oc, startedAt);
+      deductTierTime(startedAt);
+      if (oc?.kind === 'hit') { finishTierTrail('skipped-after-resolution'); return hitReturn('Browserless', oc, startedAt); }
+      if (oc?.kind === 'complete-no-match') {
+        if (!shouldEscalateCompleteMiss(oc)) {
+          finishTierTrail('skipped-after-resolution');
+          return completeNoMatchReturn('Browserless', oc.finalUrl, startedAt);
+        }
+        if (!localFallback) {
+          finishTierTrail('skipped-after-resolution');
+          return escalationRequiredReturn('Browserless', oc.finalUrl, startedAt);
+        }
+      }
+      if (oc?.kind === 'bot-wall' && !localFallback) {
+        finishTierTrail('skipped-after-resolution');
+        return botWallReturn('Browserless', oc.finalUrl, startedAt);
+      }
+      if (oc?.kind === 'deferred' && !localFallback) {
+        finishTierTrail('skipped-after-resolution');
+        return deferralReturn(`Remote browser tier deferred (${oc.reason}); attempt-free, job stays queued.`, oc.retryAfterMs ?? 600000);
+      }
+      if (!localFallback) {
+        finishTierTrail('skipped-after-resolution');
+        const reason = oc && (oc.kind === 'incomplete' || oc.kind === 'transient-failure') ? oc.reason : 'tier-error';
+        return attemptedFailureReturn('Browserless', reason, startedAt);
+      }
+      // Explicit emergency fallback (LOCAL_CHROMIUM_FALLBACK=true): remote
+      // deferrals/incomplete/bot-wall/evidence-escalated misses all fall
+      // through to the governed local Chromium path below.
+    } else {
+      appendNotStartedTier('browserless', 'disabled', 'incomplete');
+    }
+  } catch {
+    // Tiers are opportunistic; Chromium path below remains authoritative when
+    // fallback is enabled. Record any lightweight tier that never produced an
+    // outcome as not-started/tier-error, but leave chromium-local open so the
+    // hard gate or the actual local execution path records it truthfully.
+    for (const engine of ['moli', 'lightpanda', 'browserless'] as const) {
+      if (hasTierTrail(engine)) continue;
+      const disabled = engine === 'moli' ? !moliTierEnabled
+        : engine === 'lightpanda' ? !lightpandaTierEnabled
+        : !remoteTierEnabled;
+      if (disabled) appendNotStartedTier(engine, 'disabled', 'incomplete');
+      else appendNotStartedTier(engine, 'tier-error', 'incomplete');
+    }
+    telemetry.tierTrail = tierTrail;
+  }
+  // All lightweight tiers bot-walled: return the bot-wall outcome when local
+  // fallback is disabled (remote terminal semantics); legacy local path may
+  // still attempt when fallback is enabled.
+  if (lastBotWall && remoteConfigured && !localFallback) {
+    finishTierTrail('skipped-after-resolution');
+    telemetry.requestsStarted = 1;
+    telemetry.requestsFinished = 1;
+    telemetry.crawlStartedAt = new Date(lastBotWall.startedAt).toISOString();
+    telemetry.crawlFinishedAt = new Date().toISOString();
+    telemetry.lastLifecycleStage = 'PAGE_PROCESSED';
+    return {
+      foundInvite: null,
+      foundLocation: lastBotWall.finalUrl,
+      inspectedPages: 1,
+      scrolls: 0,
+      clicks: 0,
+      complete: false,
+      retryable: true,
+      timedOut: false,
+      failureClass: 'RENDERED_PARTIAL_COVERAGE',
+      detail: `${lastBotWall.tier} encountered a bot-wall/challenge page instead of content; retryable external block.`,
+      telemetry,
+    };
+  }
+  // Hard gate: local Chromium runs only when the local-fallback policy
+  // permits it (legacy all-local with no remote endpoint, or explicit manual
+  // opt-in). An explicit opt-out is honored even with no remote endpoint, and
+  // remote outages never auto-activate local launches.
+  if (!localFallback) {
+    finishTierTrail('local-disabled');
+    return {
+      foundInvite: null,
+      inspectedPages: 0,
+      scrolls: 0,
+      clicks: 0,
+      complete: false,
+      retryable: true,
+      timedOut: false,
+      failureClass: remoteConfigured ? 'REMOTE_BROWSER_UNAVAILABLE' : 'BROWSER_RUNTIME_UNAVAILABLE',
+      retryAt: Date.now() + 600000,
+      detail: remoteConfigured
+        ? 'Remote browser endpoint configured but unavailable/disabled; local Chromium opt-out prevents local launch — attempt-free deferral.'
+        : 'Local Chromium fallback disabled and no remote browser endpoint configured — attempt-free deferral.',
+      telemetry,
+    };
+  }
 
   try {
+    telemetry.tierTrail = tierTrail;
     const gateRequestedAtMs = Date.now();
     return await renderedFallbackGate.run<BrowserFallbackResult>((gateAdmittedAtMs) => (async () => {
       // Admission wait is capacity evidence, measured before lifecycle
@@ -6826,6 +7330,7 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
         if (zeroPageReason) telemetry.zeroPageReason=zeroPageReason;
         const candidates=mergeDiscordCandidates(discovered);
         const first=candidates[0];
+        pushTierTrail({engine:'chromium-local',disposition:'inspected',outcome:completion.complete?'complete':'incomplete',finalUrl:first?.sourceUrl||seedUrl,startedAt:telemetry.crawlStartedAt,finishedAt:new Date().toISOString()});
         if (completion.queueComplete && !pageBudgetExhausted && inspectedPages < limits.maxPages) drops.count('queue-exhausted');
         // Persist the bounded control-coverage certificate alongside the
         // crawler telemetry so production can distinguish 64-overflow from
@@ -6898,6 +7403,7 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
         // processed the reason is BOUNDED (an abort cut the remaining
         // navigation); zero pages resolves to UNKNOWN.
         publishEvidenceControlCertificate(true);
+        pushTierTrail({engine:'chromium-local',disposition:inspectedPages>0?'attempted-failed':'not-started',outcome:'failed',reason:String(failureClass||'crawl-error'),finalUrl:candidates[0]?.sourceUrl||seedUrl,finishedAt:new Date().toISOString()});
         return {foundInvite:candidates[0]?.nativeInviteCode||null,foundLocation:candidates[0]?.sourceUrl,candidates,inspectedPages,scrolls,clicks,complete:false,retryable:true,timedOut:false,coverageGapRetryable:true,failureClass,telemetry,dropReasons:drops.snapshot(),interactionGap:interactionGap||undefined,evidenceControlsTotal:evidenceControlsSeen||undefined,evidenceControlsClicked:evidenceControlsClicked||undefined,evidenceControlsFailed:evidenceControlsFailed||undefined,evidenceControlsSkipped:evidenceControlsSkipped||undefined,evidenceControlsNavigableOnly:(evidenceControlsNavigableOnly&&!evidenceControlsClickableWindow)||undefined,evidenceControlsUncertified:(evidenceControlsUncertified||uncertifiedRequestKeys.size>0)||undefined,evidenceControlsOffsetAdvance:evidenceControlsOffsetAdvance||undefined,detail:`Rendered acquisition unavailable or failed${causeSnippet?` (cause: ${causeSnippet})`:''}: ${browserFallbackTelemetrySummary(telemetry)}`};
       } finally {
         telemetry.crawlFinishedAt = new Date().toISOString();
@@ -6954,6 +7460,7 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
     // P0.2 diagnostic: a gate/browser rejection processed no page, so coverage
     // is unknown rather than complete. P1.7 owns any outcome consequence.
     telemetry.coverageReason = resolveRenderedCoverageReason({ pagesInspected: 0 });
+    pushTierTrail({engine:'chromium-local',disposition:saturated?'not-started':'attempted-failed',outcome:'failed',reason:saturated?'gate-saturated':String(failureClass||'crawl-failed'),finalUrl:candidates[0]?.sourceUrl||seedUrl,finishedAt:new Date().toISOString()});
     return {foundInvite:candidates[0]?.nativeInviteCode||null,foundLocation:candidates[0]?.sourceUrl,candidates,inspectedPages,scrolls,clicks,complete:false,retryable:true,timedOut:false,failureClass,retryAt,telemetry,detail:saturated?`Rendered acquisition deferred because the process-wide browser launch gate is saturated; ${browserFallbackTelemetrySummary(telemetry)}`:`Rendered acquisition unavailable or failed${causeSnippet?` (cause: ${causeSnippet})`:''}: ${browserFallbackTelemetrySummary(telemetry)}`};
   }
 }

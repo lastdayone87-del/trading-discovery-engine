@@ -275,3 +275,101 @@ test('community retry directives that own durable work are identified', async ()
   assert.equal(communityRetryDirectiveOwnsDurableWork({ retryReason: 'UPSTREAM_REQUIRED_ACQUISITION_FAILURE' }), false);
   assert.equal(communityRetryDirectiveOwnsDurableWork(undefined), false);
 });
+
+test('remote-browser-only deferral preserves REMOTE_BROWSER_UNAVAILABLE while keeping attempt-free retryReason', async () => {
+  const { communityAcquisitionRetryDirective, isAttemptFreeCommunityFailure } = await import('./communityRetryPolicy');
+  const zeroEvidence = { pagesInspected: 0, requestsStarted: 0, redirectsFollowed: 0 };
+  const directive = communityAcquisitionRetryDirective([
+    { surface: 'CREATOR_WEBSITES', required: true, outcome: 'ACQUISITION_FAILED', retryable: true, failureClass: 'REMOTE_BROWSER_UNAVAILABLE', telemetry: zeroEvidence },
+  ]);
+  assert.deepEqual(directive, {
+    attemptFree: true,
+    code: 'REMOTE_BROWSER_UNAVAILABLE',
+    retryAt: undefined,
+    reason: 'REMOTE_BROWSER_UNAVAILABLE',
+    retryReason: 'BROWSER_RUNTIME_UNAVAILABLE',
+  });
+  assert.equal(isAttemptFreeCommunityFailure(Object.assign(new Error('remote deferred'), { code: 'REMOTE_BROWSER_UNAVAILABLE', retryable: true })), true);
+
+  const mixed = communityAcquisitionRetryDirective([
+    { surface: 'CREATOR_WEBSITES', required: true, outcome: 'ACQUISITION_FAILED', retryable: true, failureClass: 'REMOTE_BROWSER_UNAVAILABLE', telemetry: zeroEvidence },
+    { surface: 'CREATOR_WEBSITES', required: true, outcome: 'ACQUISITION_FAILED', retryable: true, failureClass: 'BROWSER_RUNTIME_UNAVAILABLE', telemetry: zeroEvidence },
+  ]);
+  assert.equal(mixed?.retryReason, 'BROWSER_RUNTIME_UNAVAILABLE');
+  assert.equal(mixed?.code, 'BROWSER_RUNTIME_UNAVAILABLE');
+});
+
+test('unstarted capacity proof requires explicit finite numeric zeros in every counter', async () => {
+  const { isProvenUnstartedCapacityObservation } = await import('./communityRetryPolicy');
+  const base = { surface: 'CREATOR_WEBSITES', required: true, outcome: 'ACQUISITION_FAILED', retryable: true, failureClass: 'REMOTE_BROWSER_UNAVAILABLE' };
+  assert.equal(isProvenUnstartedCapacityObservation({ ...base, telemetry: { pagesInspected: 0, requestsStarted: 0, redirectsFollowed: 0 } }), true);
+  for (const telemetry of [
+    undefined,
+    {},
+    { pagesInspected: 0, requestsStarted: 0 },
+    { pagesInspected: 0, requestsStarted: 0, redirectsFollowed: '0' as never },
+    { pagesInspected: 0, requestsStarted: null as never, redirectsFollowed: 0 },
+    { pagesInspected: 0, requestsStarted: 0, redirectsFollowed: NaN },
+    { pagesInspected: 0, requestsStarted: 0, redirectsFollowed: Infinity },
+    { pagesInspected: 1, requestsStarted: 0, redirectsFollowed: 0 },
+  ]) {
+    assert.equal(isProvenUnstartedCapacityObservation({ ...base, telemetry }), false, JSON.stringify(telemetry));
+  }
+  const directive = communityAcquisitionRetryDirective([
+    { ...base, telemetry: { pagesInspected: 0, requestsStarted: 0 } },
+  ]);
+  assert.equal(directive?.code, 'COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE');
+  assert.equal(directive?.retryReason, 'COMMUNITY_REQUIRED_ACQUISITION_FAILURE');
+});
+
+test('persisted retryAt is validated and clamped to the fifteen-minute ceiling', async () => {
+  const { clampPersistedRetryAt } = await import('./communityRetryPolicy');
+  const now = Date.UTC(2026, 11, 15, 12, 0, 0);
+  assert.equal(clampPersistedRetryAt(undefined, now), undefined);
+  assert.equal(clampPersistedRetryAt(null, now), undefined);
+  assert.equal(clampPersistedRetryAt('not-a-date', now), undefined);
+  assert.equal(clampPersistedRetryAt('', now), undefined);
+  assert.equal(clampPersistedRetryAt(Number.NaN, now), undefined);
+  assert.equal(clampPersistedRetryAt(0, now), undefined);
+  assert.equal(clampPersistedRetryAt(-5, now), undefined);
+  assert.equal(clampPersistedRetryAt(1e300, now), undefined);
+  assert.equal(clampPersistedRetryAt(now + 60_000, now), new Date(now + 60_000).toISOString());
+  assert.equal(clampPersistedRetryAt(new Date(now + 60_000).toISOString(), now), new Date(now + 60_000).toISOString());
+  assert.equal(clampPersistedRetryAt(now + 31_536_000_000, now), new Date(now + 900_000).toISOString());
+  assert.equal(clampPersistedRetryAt(new Date(now + 31_536_000_000).toISOString(), now), new Date(now + 900_000).toISOString());
+  assert.equal(clampPersistedRetryAt(now - 1000, now), new Date(now - 1000).toISOString());
+});
+
+test('community deferral code preserves remote unavailability from error or cause', async () => {
+  const { communityDeferralCodeForError, COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE } = await import('./communityRetryPolicy');
+  assert.equal(communityDeferralCodeForError({ code: 'REMOTE_BROWSER_UNAVAILABLE' }), 'REMOTE_BROWSER_UNAVAILABLE');
+  assert.equal(communityDeferralCodeForError({ code: ' remote_browser_unavailable ' }), 'REMOTE_BROWSER_UNAVAILABLE');
+  assert.equal(communityDeferralCodeForError({ cause: { code: 'remote_browser_unavailable' } }), 'REMOTE_BROWSER_UNAVAILABLE');
+  assert.equal(communityDeferralCodeForError({ code: 'BROWSER_RUNTIME_UNAVAILABLE' }), COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE);
+  assert.equal(communityDeferralCodeForError(new Error('plain')), COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE);
+  assert.equal(communityDeferralCodeForError(null), COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE);
+  assert.equal(
+    communityDeferralCodeForError({ code: 'COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE', cause: { code: 'REMOTE_BROWSER_UNAVAILABLE' } }),
+    'REMOTE_BROWSER_UNAVAILABLE',
+    'a generic wrapper code must not mask remote capacity in the cause',
+  );
+});
+
+test('wrapped remote errors retain browser-runtime retry attribution and attempt-free status', async () => {
+  const { retryReasonFromError, isAttemptFreeCommunityFailure } = await import('./communityRetryPolicy');
+  const wrapped = {
+    code: 'COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE',
+    cause: { code: 'REMOTE_BROWSER_UNAVAILABLE' },
+    retryable: true,
+  };
+  assert.equal(retryReasonFromError(wrapped), 'BROWSER_RUNTIME_UNAVAILABLE');
+  assert.equal(isAttemptFreeCommunityFailure(wrapped), true, 'the remote cause is still attempt-free');
+
+  const genericClassWrapper = {
+    code: 'COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE',
+    errorClass: 'TIMEOUT',
+    cause: { errorClass: 'REMOTE_BROWSER_UNAVAILABLE' },
+    retryable: true,
+  };
+  assert.equal(retryReasonFromError(genericClassWrapper), 'BROWSER_RUNTIME_UNAVAILABLE');
+});

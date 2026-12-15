@@ -153,3 +153,33 @@ test('retry worker counts saturation on the attempt-free deferral branch', () =>
   assert.match(queue, /includes\('RENDERED_FALLBACK_SATURATED'\)\)bumpCommunitySaturationDeferral\(\)/);
   assert.match(queue, /directive\.retryReason===COMMUNITY_RETRY_REASON\.BROWSER_RUNTIME_UNAVAILABLE/);
 });
+
+test('remote browser prop retry enqueue persists remote code and reason metadata', async () => {
+  const { resetOperationsTelemetry } = await import('./operationsTelemetry');
+  resetOperationsTelemetry();
+  const client = mockClient();
+  const directive = {
+    attemptFree: true as const,
+    code: 'REMOTE_BROWSER_UNAVAILABLE',
+    reason: 'REMOTE_BROWSER_UNAVAILABLE',
+    retryReason: 'BROWSER_RUNTIME_UNAVAILABLE' as const,
+    retryAt: Date.now() + 120_000,
+  };
+  await enqueueCommunityAcquisitionRetry('UC_REMOTE', directive, 'INSPECTION', client as any);
+  const insert = client.queries.find(q => q.sql.includes('INSERT INTO jobs'));
+  assert.ok(insert);
+  const payload = JSON.parse(String(insert!.values?.[1]));
+  assert.equal(payload.retryCode, 'REMOTE_BROWSER_UNAVAILABLE');
+  assert.equal(payload.retryReason, 'BROWSER_RUNTIME_UNAVAILABLE');
+  assert.equal(payload.retryLifecycleVersion, 2);
+  assert.equal(insert!.values?.[3], 5);
+  const runAfter = String(insert!.values?.[4] ?? '');
+  assert.ok(Date.parse(runAfter) >= Date.now() + 100_000, 'retryAt becomes the durable run_after time');
+  assert.equal(operationsTelemetrySnapshot().communitySaturationDeferralsTotal, 0);
+});
+
+test('retry worker preserves directive code through the attempt-free throw and direct catch', () => {
+  const queue = readFileSync(new URL('./queueManager.ts', import.meta.url), 'utf8');
+  assert.match(queue, /const deferred=Object\.assign\(new Error\(`Community acquisition deferred: \$\{directive\.reason\}`\),\{code:directive\.code,retryable:true,retryAt:directive\.retryAt/);
+  assert.match(queue, /retryDirective=attemptFree\?\{attemptFree:true,code:communityDeferralCodeForError\(err\),reason:String\(err\?\.message\|\|err\),retryAt:retryAtFromUnknown\(err\),retryReason:retryReasonFromError\(err\)\}:undefined/);
+});

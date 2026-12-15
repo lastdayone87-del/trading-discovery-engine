@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { DEFAULT_BROWSER_FALLBACK_BUDGET, DECLARATIVE_SHADOW_SCAN_MAX_BYTES, advanceRenderedLifecycleStage, beginRenderedDeclarativeShadowScan, browserCauseSnippet, browserFallbackTelemetrySummary, buildRenderedLinkBaseline, classifyCrawlCatch, classifyRenderedPopupDestination, collectRenderedCrossOriginCandidates, countDeclarativeClosedShadowRoots, createRenderedRouteGuard, disposeRenderedRouteGuards, installRenderedRouteCloseCleanup, isDiscordDestinationUrl, isNativeDiscordInviteUrl, isExpectedRenderedRouteShutdownError, isTelegramPostPermalink, mergeRenderedPageContextCounts, planRevealedSameOriginEnqueues, popupMarkupEvidenceSourceUrl, readRenderedDeclarativeShadowScan, renderedCrawlStarted, renderedPopupWaitTimeoutMs, RenderedFallbackGate, renderedFallbackGate, resolveRenderedZeroPageReason, retainSkippableAnchorEvidence, shouldEnqueueRenderedCommunityLink, shouldEscalateToRenderedFallback, shouldRecordSaturatedBaselineGap, shouldSkipPreexistingSiblingPage, sumRenderedPageContextCounts, type BrowserFallbackTelemetry, type RenderedRouteLike } from './browserCommunityFallback';
+import { chromium } from 'playwright';
+import { crawlRenderedCommunitySurface, DEFAULT_BROWSER_FALLBACK_BUDGET, DECLARATIVE_SHADOW_SCAN_MAX_BYTES, advanceRenderedLifecycleStage, beginRenderedDeclarativeShadowScan, browserCauseSnippet, browserFallbackTelemetrySummary, buildRenderedLinkBaseline, classifyCrawlCatch, classifyRenderedPopupDestination, collectRenderedCrossOriginCandidates, countDeclarativeClosedShadowRoots, createRenderedRouteGuard, disposeRenderedRouteGuards, installRenderedRouteCloseCleanup, isDiscordDestinationUrl, isNativeDiscordInviteUrl, isExpectedRenderedRouteShutdownError, isTelegramPostPermalink, mergeRenderedPageContextCounts, planRevealedSameOriginEnqueues, popupMarkupEvidenceSourceUrl, readRenderedDeclarativeShadowScan, renderedCrawlStarted, renderedPopupWaitTimeoutMs, RenderedFallbackGate, renderedFallbackGate, resolveRenderedZeroPageReason, retainSkippableAnchorEvidence, shouldEnqueueRenderedCommunityLink, shouldEscalateToRenderedFallback, shouldRecordSaturatedBaselineGap, shouldSkipPreexistingSiblingPage, sumRenderedPageContextCounts, type BrowserFallbackTelemetry, type RenderedRouteLike } from './browserCommunityFallback';
 import { RenderedAdmissionGovernor } from './renderedAdmissionGovernor';
 import { inferDiscordOwnership, makeDiscordCandidate } from './discordCandidates';
 import { redactCauseSnippet } from './crawlerTelemetry';
@@ -1552,4 +1553,328 @@ test('a filled cross-origin overflow sample is never treated as fully classified
   assert.equal(truncatedCollection.candidates.length, 500);
   assert.equal(truncatedCollection.overflowCandidates.length, 500);
   assert.equal(truncatedCollection.overflowSampleFilled, true, 'the unclassified remainder keeps coverage partial');
+});
+
+const TIER_CHAIN_ENV_KEYS = [
+  'MOLI_ENABLED',
+  'MOLI_CDP_URL',
+  'MOLI_EGRESS_PROXY_PORT',
+  'MOLI_CONNECT_TIMEOUT_MS',
+  'MOLI_PAGE_TIMEOUT_MS',
+  'MOLI_CONCURRENCY',
+  'MOLI_AUDIT_SAMPLE_PCT',
+  'LIGHTPANDA_ENABLED',
+  'LIGHTPANDA_CDP_URL',
+  'LIGHTPANDA_PAGE_TIMEOUT_MS',
+  'LIGHTPANDA_CONCURRENCY',
+  'BROWSERLESS_WS_URL',
+  'BROWSERLESS_BASE_URL',
+  'BROWSERLESS_TOKEN',
+  'BROWSERLESS_ENABLED',
+  'LOCAL_CHROMIUM_FALLBACK',
+];
+
+async function withTierChainEnv(env: Record<string, string | undefined>, fn: () => Promise<void>): Promise<void> {
+  const saved = new Map(TIER_CHAIN_ENV_KEYS.map(key => [key, process.env[key]]));
+  for (const key of TIER_CHAIN_ENV_KEYS) delete process.env[key];
+  process.env.MOLI_AUDIT_SAMPLE_PCT = '0';
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  try {
+    await fn();
+  } finally {
+    for (const key of TIER_CHAIN_ENV_KEYS) {
+      const value = saved.get(key);
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+const tierPublicResolver = async () => ['93.184.216.1'];
+
+type RemoteBehavior = { html?: string; probe?: unknown; hrefs?: string[] };
+async function withFakeRemoteBrowser(behavior: RemoteBehavior, fn: () => Promise<void>): Promise<void> {
+  const original = chromium.connectOverCDP;
+  let popupHandler: ((popup: unknown) => void) | undefined;
+  const page = {
+    goto: async () => ({ status: () => 200 }),
+    waitForTimeout: async () => {},
+    content: async () => behavior.html ?? '<html><body>Creator page without invites</body></html>',
+    evaluate: async (cb: () => unknown) => {
+      const source = String(cb);
+      if (source.includes('scrollTo')) return undefined;
+      if (source.includes('matchingCount')) return behavior.probe ?? { matchingCount: 0, clickableCount: 0, targets: [] };
+      if (source.includes('a[href]')) return behavior.hrefs ?? [];
+      return undefined;
+    },
+    mouse: { click: async () => {} },
+    on: (event: string, handler: (popup: unknown) => void) => {
+      if (event === 'popup') popupHandler = handler;
+    },
+    frames: () => [],
+    url: () => 'https://creator.example/community',
+    title: async () => 'Creator Community',
+    close: async () => {},
+  };
+  const context = { route: async () => {}, newPage: async () => page };
+  const browser = {
+    contexts: () => [context],
+    newContext: async () => context,
+    close: async () => { void popupHandler; },
+  };
+  chromium.connectOverCDP = (async () => browser) as unknown as typeof chromium.connectOverCDP;
+  try {
+    await fn();
+  } finally {
+    chromium.connectOverCDP = original;
+  }
+}
+
+test('tier chain records disabled tiers and local-disabled remote hard gate', async () => {
+  await withTierChainEnv({
+    MOLI_ENABLED: 'false',
+    LIGHTPANDA_ENABLED: 'false',
+    BROWSERLESS_WS_URL: 'wss://remote.test/chromium?token=t',
+    BROWSERLESS_ENABLED: 'false',
+    LOCAL_CHROMIUM_FALLBACK: 'false',
+  }, async () => {
+    const result = await crawlRenderedCommunitySurface('https://creator.example/community', { resolveHost: tierPublicResolver });
+    assert.equal(result.failureClass, 'REMOTE_BROWSER_UNAVAILABLE');
+    assert.equal(result.inspectedPages, 0);
+    assert.equal(result.retryable, true);
+    assert.ok(result.retryAt && result.retryAt > Date.now() + 500_000, 'hard gate returns attempt-free deferred retryAt');
+    const trail = result.telemetry?.tierTrail || [];
+    assert.deepEqual(trail.map(entry => entry.engine), ['moli', 'lightpanda', 'browserless', 'chromium-local']);
+    assert.deepEqual(trail.map(entry => entry.disposition), ['not-started', 'not-started', 'not-started', 'not-started']);
+    assert.deepEqual(trail.map(entry => entry.reason), ['disabled', 'disabled', 'disabled', 'local-disabled']);
+    assert.equal(trail.some(entry => entry.disposition === 'inspected'), false);
+  });
+});
+
+test('tier chain explicit local opt-out without remote endpoint never launches local Chromium', async () => {
+  await withTierChainEnv({
+    MOLI_ENABLED: 'false',
+    LIGHTPANDA_ENABLED: 'false',
+    BROWSERLESS_WS_URL: undefined,
+    BROWSERLESS_BASE_URL: undefined,
+    BROWSERLESS_ENABLED: undefined,
+    LOCAL_CHROMIUM_FALLBACK: 'false',
+  }, async () => {
+    const result = await crawlRenderedCommunitySurface('https://creator.example/community', { resolveHost: tierPublicResolver });
+    assert.equal(result.failureClass, 'BROWSER_RUNTIME_UNAVAILABLE');
+    assert.equal(result.inspectedPages, 0);
+    assert.equal(result.retryable, true);
+    const trail = result.telemetry?.tierTrail || [];
+    assert.deepEqual(trail.map(entry => [entry.engine, entry.disposition, entry.reason]), [
+      ['moli', 'not-started', 'disabled'],
+      ['lightpanda', 'not-started', 'disabled'],
+      ['browserless', 'not-started', 'disabled'],
+      ['chromium-local', 'not-started', 'local-disabled'],
+    ]);
+  });
+});
+
+test('remote capacity deferral is attempt-free with local fallback disabled', async () => {
+  const original = chromium.connectOverCDP;
+  chromium.connectOverCDP = (async () => { throw new Error('409 machine_cooldown retry after 600 seconds'); }) as typeof chromium.connectOverCDP;
+  try {
+    await withTierChainEnv({
+      MOLI_ENABLED: 'false',
+      LIGHTPANDA_ENABLED: 'false',
+      BROWSERLESS_WS_URL: 'wss://remote.test/chromium?token=t',
+      BROWSERLESS_ENABLED: 'true',
+      LOCAL_CHROMIUM_FALLBACK: 'false',
+    }, async () => {
+      const before = Date.now();
+      const result = await crawlRenderedCommunitySurface('https://creator.example/community', { resolveHost: tierPublicResolver });
+      assert.equal(result.failureClass, 'REMOTE_BROWSER_UNAVAILABLE');
+      assert.equal(result.inspectedPages, 0);
+      assert.equal(result.retryable, true);
+      assert.ok(result.retryAt && result.retryAt >= before + 590_000, 'retryAt reflects the remote cooldown');
+      assert.match(result.detail, /Remote browser tier deferred \(machine-cooldown\)/);
+      assert.equal(result.telemetry?.requestsStarted, 0);
+      assert.equal(result.telemetry?.requestsFinished, 0);
+      assert.equal(result.telemetry?.clicksStarted, 0);
+      const trail = result.telemetry?.tierTrail || [];
+      assert.deepEqual(trail.map(entry => [entry.engine, entry.disposition, entry.outcome]), [
+        ['moli', 'not-started', 'incomplete'],
+        ['lightpanda', 'not-started', 'incomplete'],
+        ['browserless', 'not-started', 'deferred'],
+        ['chromium-local', 'not-started', 'incomplete'],
+      ]);
+      assert.equal(trail.find(entry => entry.engine === 'browserless')?.reason, 'machine-cooldown');
+      assert.equal(trail.find(entry => entry.engine === 'chromium-local')?.reason, 'local-disabled');
+      assert.equal(trail.some(entry => entry.disposition === 'inspected'), false);
+    });
+  } finally {
+    chromium.connectOverCDP = original;
+  }
+});
+
+test('Browserless escalation-required miss stays retryable when local fallback is unavailable', async () => {
+  await withTierChainEnv({
+    MOLI_ENABLED: 'false',
+    LIGHTPANDA_ENABLED: 'false',
+    BROWSERLESS_WS_URL: 'wss://remote.test/chromium?token=t',
+    BROWSERLESS_ENABLED: 'true',
+    LOCAL_CHROMIUM_FALLBACK: 'false',
+  }, async () => {
+    await withFakeRemoteBrowser({
+      probe: { matchingCount: 1, clickableCount: 1, targets: [{ x: 10, y: 10 }] },
+    }, async () => {
+      const result = await crawlRenderedCommunitySurface('https://creator.example/community', { resolveHost: tierPublicResolver });
+      assert.equal(result.complete, false, 'an evidence-escalated miss is not a certified clean absence');
+      assert.equal(result.retryable, true);
+      assert.equal(result.failureClass, 'RENDERED_PARTIAL_COVERAGE');
+      assert.match(result.detail, /requires escalation and local Chromium is unavailable/);
+      const trail = result.telemetry?.tierTrail || [];
+      assert.deepEqual(trail.map(entry => [entry.engine, entry.disposition, entry.outcome]), [
+        ['moli', 'not-started', 'incomplete'],
+        ['lightpanda', 'not-started', 'incomplete'],
+        ['browserless', 'inspected', 'complete-no-match'],
+        ['chromium-local', 'not-started', 'incomplete'],
+      ]);
+      assert.equal(trail.find(entry => entry.engine === 'chromium-local')?.reason, 'local-disabled');
+    });
+  });
+});
+
+test('early tier resolution marks later tiers skipped after resolution', async () => {
+  await withTierChainEnv({
+    MOLI_ENABLED: 'false',
+    LIGHTPANDA_ENABLED: 'false',
+    BROWSERLESS_WS_URL: 'wss://remote.test/chromium?token=t',
+    BROWSERLESS_ENABLED: 'true',
+    LOCAL_CHROMIUM_FALLBACK: 'true',
+  }, async () => {
+    await withFakeRemoteBrowser({
+      html: '<html><body><a href="https://discord.gg/AbCdEf">Join community</a></body></html>',
+    }, async () => {
+      const result = await crawlRenderedCommunitySurface('https://creator.example/community', { resolveHost: tierPublicResolver });
+      assert.equal(result.foundInvite, 'AbCdEf');
+      assert.equal(result.complete, false, 'lightweight hit snapshot remains bounded/retryable');
+      const trail = result.telemetry?.tierTrail || [];
+      assert.deepEqual(trail.map(entry => [entry.engine, entry.disposition, entry.outcome]), [
+        ['moli', 'not-started', 'incomplete'],
+        ['lightpanda', 'not-started', 'incomplete'],
+        ['browserless', 'inspected', 'hit'],
+        ['chromium-local', 'not-started', 'skipped'],
+      ]);
+      assert.equal(trail.find(entry => entry.engine === 'chromium-local')?.reason, 'skipped-after-resolution');
+      assert.equal(trail.find(entry => entry.engine === 'browserless')?.finalUrl, 'https://creator.example/community');
+    });
+  });
+});
+
+test('remote deferral with explicit local fallback falls through to the local gate', async () => {
+  const original = chromium.connectOverCDP;
+  chromium.connectOverCDP = (async () => { throw new Error('409 machine_cooldown retry after 600 seconds'); }) as typeof chromium.connectOverCDP;
+  const releases: Array<() => void> = [];
+  const holds: Array<Promise<unknown>> = [];
+  let started = 0;
+  let notifyStarted!: () => void;
+  const allStarted = new Promise<void>(resolve => { notifyStarted = resolve; });
+  const slots = renderedFallbackGate.concurrency;
+  for (let i = 0; i < slots; i++) {
+    holds.push(renderedFallbackGate.run(() => new Promise<void>(resolve => {
+      releases.push(resolve);
+      started++;
+      if (started === slots) notifyStarted();
+    }), 'UNKNOWN'));
+  }
+  try {
+    await allStarted;
+    await withTierChainEnv({
+      MOLI_ENABLED: 'false',
+      LIGHTPANDA_ENABLED: 'false',
+      BROWSERLESS_WS_URL: 'wss://remote.test/chromium?token=t',
+      BROWSERLESS_ENABLED: 'true',
+      LOCAL_CHROMIUM_FALLBACK: 'true',
+    }, async () => {
+      const result = await crawlRenderedCommunitySurface('https://creator.example/community', {
+        resolveHost: tierPublicResolver,
+        maxGateWaitMs: 1,
+      });
+      assert.equal(result.failureClass, 'RENDERED_FALLBACK_SATURATED');
+      assert.equal(result.inspectedPages, 0);
+      const trail = result.telemetry?.tierTrail || [];
+      assert.equal(trail.find(entry => entry.engine === 'browserless')?.reason, 'machine-cooldown');
+      assert.deepEqual(
+        trail.find(entry => entry.engine === 'chromium-local'),
+        {
+          engine: 'chromium-local',
+          disposition: 'not-started',
+          outcome: 'failed',
+          reason: 'gate-saturated',
+          finalUrl: 'https://creator.example/community',
+          finishedAt: trail.find(entry => entry.engine === 'chromium-local')?.finishedAt,
+        },
+      );
+      assert.equal(result.telemetry?.zeroPageReason, 'GATE_SATURATED');
+    });
+  } finally {
+    for (const release of releases) release();
+    await Promise.allSettled(holds);
+    chromium.connectOverCDP = original;
+  }
+});
+
+test('Moli budget exhaustion marks later tiers budget-skipped without inspecting them', async () => {
+  const original = chromium.connectOverCDP;
+  const proxyPort = String(21000 + (process.pid % 20000));
+  const fakeBrowser = {
+    newContext: async () => ({
+      route: async () => { throw new Error('route unsupported'); },
+      newPage: async () => { throw new Error('page must not be created after route guard failure'); },
+      close: async () => {},
+    }),
+  };
+  chromium.connectOverCDP = (async () => fakeBrowser) as unknown as typeof chromium.connectOverCDP;
+  try {
+    await withTierChainEnv({
+      MOLI_ENABLED: 'true',
+      MOLI_CDP_URL: 'http://127.0.0.1:9',
+      MOLI_EGRESS_PROXY_PORT: proxyPort,
+      MOLI_PAGE_TIMEOUT_MS: '5000',
+      MOLI_CONNECT_TIMEOUT_MS: '1000',
+      MOLI_CONCURRENCY: '1',
+      LIGHTPANDA_ENABLED: 'true',
+      BROWSERLESS_WS_URL: 'wss://remote.test/chromium?token=t',
+      BROWSERLESS_ENABLED: 'true',
+      LOCAL_CHROMIUM_FALLBACK: 'false',
+    }, async () => {
+      const result = await crawlRenderedCommunitySurface('https://creator.example/community', {
+        resolveHost: tierPublicResolver,
+        totalTimeoutMs: 0,
+      });
+      assert.equal(result.failureClass, 'RENDERED_TIMEOUT');
+      assert.equal(result.timedOut, true);
+      assert.equal(result.inspectedPages, 0);
+      const trail = result.telemetry?.tierTrail || [];
+      assert.deepEqual(trail.map(entry => [entry.engine, entry.disposition, entry.outcome, entry.reason]), [
+        ['moli', 'attempted-failed', 'incomplete', 'route-guard-unavailable'],
+        ['lightpanda', 'not-started', 'incomplete', 'budget-exhausted'],
+        ['browserless', 'not-started', 'incomplete', 'budget-exhausted'],
+        ['chromium-local', 'not-started', 'incomplete', 'local-disabled'],
+      ]);
+      assert.equal(trail.some(entry => entry.disposition === 'inspected'), false);
+    });
+  } finally {
+    chromium.connectOverCDP = original;
+  }
+});
+
+test('outer tier-chain catch records tier-error without marking chromium-local', () => {
+  const source = fs.readFileSync(new URL('./browserCommunityFallback.ts', import.meta.url), 'utf8');
+  const start = source.indexOf('// Tiers are opportunistic; Chromium path below remains authoritative when');
+  assert.ok(start > 0, 'tier-chain outer catch marker exists');
+  const end = source.indexOf('// All lightweight tiers bot-walled', start);
+  const catchBlock = source.slice(start, end > start ? end : start + 1600);
+  assert.match(catchBlock, /for \(const engine of \['moli', 'lightpanda', 'browserless'\] as const\)/);
+  assert.match(catchBlock, /appendNotStartedTier\(engine, 'tier-error', 'incomplete'\)/);
+  assert.doesNotMatch(catchBlock, /engine:\s*'chromium-local'/);
+  assert.doesNotMatch(catchBlock, /pushTierTrail\(\{[^}]*chromium-local/);
 });

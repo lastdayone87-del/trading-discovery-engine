@@ -204,7 +204,7 @@ import {recordAdmissionShadow} from './candidateAdmission/shadowEvaluator';
 import { bumpCommunitySaturationDeferral } from './operationsTelemetry';
 import { acquisitionEvidenceFromObservations } from './acquisitionFailureClassification';
 import { canContinueCommunityInspectionAfterDegradedManualClassification } from './manualRecheckPolicy';
-import {COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE, COMMUNITY_ACQUISITION_REQUIRED, COMMUNITY_RETRY_REASON, FOUND_GAP_RETRYABLE_FAILURE_CLASSES, buildCommunityRetryJobMetadata, isAttemptFreeCommunityFailure, attemptFreeDiscordValidation, communityRetryDirectiveOwnsDurableWork, retryAtFromUnknown, retryReasonFromError, type CommunityRetryDirective} from './communityRetryPolicy';
+import {COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE, COMMUNITY_ACQUISITION_REQUIRED, COMMUNITY_RETRY_REASON, FOUND_GAP_RETRYABLE_FAILURE_CLASSES, buildCommunityRetryJobMetadata, isAttemptFreeCommunityFailure, attemptFreeDiscordValidation, communityDeferralCodeForError, communityRetryDirectiveOwnsDurableWork, retryAtFromUnknown, retryReasonFromError, type CommunityRetryDirective} from './communityRetryPolicy';
 import { classifyProviderRunOutcome, type ProviderRunOutcome } from './providerCapacityDiagnostics';
 import { discordCandidateCompositeRank } from './discordOwnershipSelection';
 import { admitDiscordCandidates, buildLegacyDiscordCandidate, canonicalDiscordInviteId, detectDiscordInviteCaseCollisions, discordInviteCodeOf, extractDiscordInviteCodeRaw, inferDiscordOwnership, isUnownedSurfaceDiscordCandidate, mergeDiscordCandidates, type DiscordCandidate } from './discordCandidates';
@@ -5437,7 +5437,7 @@ export async function inspectAndValidateChannel(
     applyCommunityIntentEvidence(channel, inspection?.communityIntent);
     reconcileDiscordDiscoveryFromInspection(channel,admittedInspection??inspection,{validationProjected:false});
     attemptFree=isAttemptFreeCommunityFailure(err);
-    retryDirective=attemptFree?{attemptFree:true,code:COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE,reason:String(err?.message||err),retryAt:retryAtFromUnknown(err),retryReason:retryReasonFromError(err)}:undefined;
+    retryDirective=attemptFree?{attemptFree:true,code:communityDeferralCodeForError(err),reason:String(err?.message||err),retryAt:retryAtFromUnknown(err),retryReason:retryReasonFromError(err)}:undefined;
     if(retryDirective&&inspection?.nextClickOffsets&&Object.keys(inspection.nextClickOffsets).length)retryDirective={...retryDirective,clickOffsets:inspection.nextClickOffsets};
     if(!attemptFree)channel.scan_attempts++;
     // Durable RETRY_COMMUNITY_ACQUISITION owns the retry budget. Keep channel

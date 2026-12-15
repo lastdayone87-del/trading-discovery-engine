@@ -316,3 +316,36 @@ test('finalize query without a classification remains byte-for-byte legacy', () 
   );
   assert.deepEqual(query.values, ['boom', 'attempt-row-A']);
 });
+
+test('remote browser deferral fails capacity attempt-free and persists CAPACITY classification', async () => {
+  process.env[ACQUISITION_JOB_CLOCK_V2_ENABLED_ENV] = 'true';
+  resetOperationsTelemetry();
+  try {
+    const db = makeDb();
+    const now = Date.UTC(2026, 11, 15, 12);
+    const error = Object.assign(new Error('Community acquisition deferred: REMOTE_BROWSER_UNAVAILABLE'), {
+      code: 'REMOTE_BROWSER_UNAVAILABLE',
+      retryable: true,
+      retryAt: now + 120_000,
+      // The retry worker lifts zero-work evidence from the deferral
+      // observation rows onto the thrown error before failJob classifies it.
+      acquisitionEvidence: { pagesInspected: 0, requestsStarted: 0, redirectsFollowed: 0 },
+    });
+    const disposition = await failJob('job-remote-deferred', error, { db, now });
+    assert.equal(disposition, 'RETRYING_WITHOUT_ATTEMPT');
+    const jobsUpdate = db.queries.find(query => query.sql.startsWith("UPDATE jobs SET status='PENDING'"));
+    assert.ok(jobsUpdate);
+    assert.match(jobsUpdate!.sql, /capacity_deferrals=capacity_deferrals\+1/);
+    assert.match(jobsUpdate!.sql, /attempts=GREATEST\(0,attempts-1\)/);
+    assert.deepEqual(finalizeQuery(db.queries)!.values!.slice(1, 5), [
+      'CAPACITY',
+      'COMMUNITY_CAPACITY_DEFERRAL',
+      true,
+      'PROVEN_UNSTARTED',
+    ]);
+    assert.equal(operationsTelemetrySnapshot().jobFailureDispositionsTotal.RETRYING_WITHOUT_ATTEMPT, 1);
+  } finally {
+    delete process.env[ACQUISITION_JOB_CLOCK_V2_ENABLED_ENV];
+    resetOperationsTelemetry();
+  }
+});

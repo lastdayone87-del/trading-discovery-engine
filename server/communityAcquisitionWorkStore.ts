@@ -147,6 +147,7 @@ export async function loadCommunityWorkObservations(
     id: row.id ? String(row.id) : undefined,
     provenance: row.provenance,
     workLeaseToken: (row.provenance?.workLeaseToken ? String(row.provenance.workLeaseToken) : undefined),
+    retryAt: (row.provenance?.retryAt ? String(row.provenance.retryAt) : undefined),
   }));
 }
 
@@ -389,7 +390,7 @@ export async function materializeCommunityWorkForChannel(
                AND community_acquisition_url_state.last_failure_class IN (
                  'RENDERED_FALLBACK_SATURATED','BROWSER_GATE_SATURATION','CAPACITY',
                  'CAPACITY_ADMISSION_UNAVAILABLE','COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE',
-                 'QUOTA_ALLOCATION_EXHAUSTED'
+                 'QUOTA_ALLOCATION_EXHAUSTED','REMOTE_BROWSER_UNAVAILABLE'
                )
                AND EXCLUDED.attempts < EXCLUDED.max_attempts
                AND community_acquisition_url_state.first_observed_at >= now() - interval '90 days'
@@ -732,7 +733,10 @@ export async function completeCommunityWorkSlice(
     } else if (infra) {
       state = 'PARKED_INFRA';
       reason = String(latest.failureClass || 'CAPACITY');
-      nextEligibleAt = new Date(Date.now() + backoffSeconds(row.attempts, true) * 1000).toISOString();
+      const retryAtMs = latest.retryAt ? Date.parse(latest.retryAt) : NaN;
+      nextEligibleAt = Number.isFinite(retryAtMs) && retryAtMs > Date.now()
+        ? new Date(retryAtMs).toISOString()
+        : new Date(Date.now() + backoffSeconds(row.attempts, true) * 1000).toISOString();
     } else {
       state = 'PENDING';
       nextEligibleAt = new Date(Date.now() + backoffSeconds(attempts, false) * 1000).toISOString();

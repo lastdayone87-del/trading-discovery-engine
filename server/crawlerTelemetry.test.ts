@@ -523,6 +523,7 @@ test('ledger persists sanitized telemetry wholesale into observation provenance'
   // it), then the whole object is serialized at the provenance boundary.
   assert.match(dbCore, /const telemetryWithAttribution=telemetry&&laneAttribution\?\{\.\.\.telemetry,acquisitionLane:laneAttribution\.lane/);
   assert.match(dbCore, /\.\.\.\(telemetryWithAttribution\?\{crawlerTelemetry:telemetryWithAttribution\}:\{\}\)/);
+  assert.match(dbCore, /\.\.\.\(observation\.retryAt\?\{retryAt:clampPersistedRetryAt\(observation\.retryAt\)\}:\{\}\)/);
 });
 
 test('sanitizer redacts sensitive cause text independently of callers', () => {
@@ -597,4 +598,80 @@ test('experiment attribution passes through bounded treatment records, absent by
   });
   assert.deepEqual(capped?.experimentAttribution?.policies, ['a', 'b', 'c', 'd']);
   assert.equal(capped?.experimentAttribution?.admittedSeeds, 1);
+});
+
+test('tier trail sanitizer validates past malformed leading rows and caps output at eight', () => {
+  const valid = (engine: string, extra: Record<string, unknown> = {}) => ({
+    engine,
+    disposition: 'inspected',
+    outcome: 'complete-no-match',
+    ...extra,
+  });
+  const malformedLeading: unknown[] = [
+    null,
+    'bad',
+    { engine: '', disposition: 'inspected' },
+    { engine: 'moli', disposition: 'bogus' },
+    { engine: 'lightpanda', disposition: 'not-started', finalUrl: 'javascript:alert(1)' },
+  ];
+  const cleaned = safeCrawlerTelemetry({
+    mode: 'RENDERED',
+    pagesInspected: 1,
+    tierTrail: [...malformedLeading, valid('moli'), valid('browserless', { finalUrl: 'https://example.com/community?token=secret#frag' })],
+  });
+  assert.deepEqual(cleaned?.tierTrail?.map(entry => entry.engine), ['lightpanda', 'moli', 'browserless']);
+  assert.equal(cleaned?.tierTrail?.[2].finalUrl, 'https://example.com/community');
+  assert.equal('finalUrl' in (cleaned?.tierTrail?.[0] || {}), false);
+  assert.equal('finalUrl' in (cleaned?.tierTrail?.[1] || {}), false);
+
+  const nine = Array.from({ length: 9 }, (_, index) => valid(`engine-${index}`));
+  const capped = safeCrawlerTelemetry({ mode: 'RENDERED', pagesInspected: 1, tierTrail: nine });
+  assert.deepEqual(capped?.tierTrail?.map(entry => entry.engine), Array.from({ length: 8 }, (_, index) => `engine-${index}`));
+
+  const sixtyFive = Array.from({ length: 65 }, (_, index) => valid(`engine-${index}`));
+  const bounded = safeCrawlerTelemetry({ mode: 'RENDERED', pagesInspected: 1, tierTrail: sixtyFive });
+  assert.equal(bounded?.tierTrail?.length, 8);
+  const sixtyFour = Array.from({ length: 63 }, () => ({ engine: '', disposition: 'inspected' }))
+    .concat([valid('at-63'), valid('at-64')]);
+  const beforeCap = safeCrawlerTelemetry({ mode: 'RENDERED', pagesInspected: 1, tierTrail: sixtyFour });
+  assert.deepEqual(beforeCap?.tierTrail?.map(entry => entry.engine), ['at-63'], 'entries beyond the raw 64-row bound are ignored');
+});
+
+test('rendered deferral telemetry carries explicit zero counters', () => {
+  const telemetry = renderedCrawlerTelemetry({
+    inspectedPages: 0,
+    clicks: 0,
+    complete: false,
+    timedOut: false,
+    telemetry: {
+      requestsStarted: 0,
+      requestsFinished: 0,
+      requestsFailed: 0,
+      navigationTimeouts: 0,
+      clicksStarted: 0,
+      clicksSucceeded: 0,
+      clicksFailed: 0,
+    },
+  });
+  for (const key of [
+    'redirectsFollowed',
+    'pagesInspected',
+    'requestsStarted',
+    'requestsFinished',
+    'requestsFailed',
+    'navigationTimeouts',
+    'clicksStarted',
+    'clicksSucceeded',
+    'clicksFailed',
+    'blockedRequests',
+    'rateLimitedRequests',
+    'hostBackoffsApplied',
+  ] as const) {
+    assert.equal(telemetry[key], 0, `${key} is an explicit zero`);
+  }
+  const sanitized = safeCrawlerTelemetry(telemetry);
+  assert.equal(sanitized?.mode, 'RENDERED');
+  assert.equal(sanitized?.pagesInspected, 0);
+  assert.equal(sanitized?.requestsStarted, 0);
+  assert.equal(sanitized?.redirectsFollowed, 0);
 });

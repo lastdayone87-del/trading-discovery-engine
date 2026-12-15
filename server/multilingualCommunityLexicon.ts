@@ -211,6 +211,37 @@ export function hasMultilingualStrongCommunityEvidence(text: string): boolean {
   return MULTILINGUAL_STRONG_COMMUNITY_EVIDENCE.test(String(text || ''));
 }
 
+/**
+ * True when a rendered page snapshot links to a community destination:
+ * multilingual URL-slug evidence or an explicit Discord invite host. Shared by
+ * every browser tier so snapshot-evidence semantics cannot drift.
+ */
+export function hasCommunityLinkEvidence(hrefs: readonly string[]): boolean {
+  return hrefs.some(href => {
+    try {
+      const url = new URL(href);
+      if (DISCORD_INVITE_HOST.test(url.hostname)) return true;
+      let decodedPath = url.pathname;
+      try { decodedPath = decodeURIComponent(url.pathname); } catch { /* keep raw path */ }
+      // A lookalike host such as discord.com.evil is not an invite destination;
+      // its leading "discord" label must not force escalation. Only its path
+      // may still carry independent community evidence.
+      if (DISCORD_LOOKALIKE_HOST.test(url.hostname)) {
+        return MULTILINGUAL_URL_COMMUNITY_EVIDENCE.test(`/${decodedPath}`);
+      }
+      // Decode both host and path so IDN community hosts are recognized
+      // instead of being compared as punycode.
+      return MULTILINGUAL_URL_COMMUNITY_EVIDENCE.test(decodeCommunityUrlPath(href))
+        || MULTILINGUAL_HOST_COMMUNITY_EVIDENCE.test(decodeCommunityHost(href));
+    } catch {
+      return false;
+    }
+  });
+}
+
+const DISCORD_INVITE_HOST = /(?:^|\.)discord\.(?:gg|com)\.?$/i;
+const DISCORD_LOOKALIKE_HOST = /(?:^|\.)discord\.(?:gg|com)\./i;
+
 /** True when text carries weak community evidence in any supported language. */
 export function hasMultilingualWeakCommunityEvidence(text: string): boolean {
   return MULTILINGUAL_WEAK_COMMUNITY_EVIDENCE.test(String(text || ''));

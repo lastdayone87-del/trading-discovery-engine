@@ -77,6 +77,7 @@ export interface CommunityRetryJobMetadata {
 const ATTEMPT_FREE_CODES = new Set([
   'COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE',
   'BROWSER_RUNTIME_UNAVAILABLE',
+  'REMOTE_BROWSER_UNAVAILABLE',
   'BROWSER_BINARY_MISSING',
   'BROWSER_LINUX_DEPENDENCY_MISSING',
   'BROWSER_PERMISSION_DENIED',
@@ -101,6 +102,10 @@ const ATTEMPT_FREE_CODES = new Set([
 const ATTEMPT_FREE_CLASSES = new Set(['TIMEOUT', 'RATE_LIMIT', 'TRANSIENT', 'CREDENTIALS_EXHAUSTED']);
 const BROWSER_RUNTIME_FAILURES = new Set([
   'BROWSER_BINARY_MISSING',
+  // Remote Browserless deferral (cooldown/waking/queue-full/connect): no
+  // acquisition work started on the target, so it defers attempt-free like
+  // other browser-runtime/capacity waits.
+  'REMOTE_BROWSER_UNAVAILABLE',
   'BROWSER_LINUX_DEPENDENCY_MISSING',
   'BROWSER_PERMISSION_DENIED',
   'BROWSER_LAUNCH_FAILED',
@@ -150,8 +155,30 @@ export function retryReasonForFailureClass(failureClass: unknown, surface?: unkn
   return surfaceAwareRetryReason(surface, failureClass);
 }
 
+function normalizedErrorCodes(error: any): string[] {
+  return [error?.code, error?.cause?.code]
+    .map(value => String(value ?? '').trim().toUpperCase())
+    .filter(Boolean);
+}
+
+function normalizedErrorClasses(error: any): string[] {
+  return [error?.errorClass, error?.cause?.errorClass]
+    .map(value => String(value ?? '').trim().toUpperCase())
+    .filter(Boolean);
+}
+
 export function retryReasonFromError(error: any, surface?: unknown): CommunityRetryReason {
-  return retryReasonForFailureClass(error?.code ?? error?.errorClass ?? error?.cause?.code ?? error?.cause?.errorClass, surface);
+  // Wrapped errors may carry a generic top-level code while the cause holds
+  // the authoritative browser-runtime class. Prefer any browser-runtime value
+  // across both code fields before falling back to the first available one.
+  const candidates = [
+    error?.code,
+    error?.cause?.code,
+    error?.errorClass,
+    error?.cause?.errorClass,
+  ].filter(value => value !== undefined && value !== null && value !== '');
+  const failureClass = candidates.find(value => isBrowserRuntimeFailureClass(value)) ?? candidates[0];
+  return retryReasonForFailureClass(failureClass, surface);
 }
 
 export function buildCommunityRetryJobMetadata(args: {
@@ -174,12 +201,12 @@ export function buildCommunityRetryJobMetadata(args: {
 
 export function isAttemptFreeCommunityFailure(error: any): boolean {
   if (!error) return false;
-  const code = String(error.code ?? error.cause?.code ?? '').toUpperCase();
-  const errorClass = String(error.errorClass ?? error.cause?.errorClass ?? '').toUpperCase();
+  const codes = normalizedErrorCodes(error);
+  const errorClasses = normalizedErrorClasses(error);
   const status = Number(error.status ?? error.statusCode ?? error.response?.status ?? error.cause?.status);
   return error.retryable === true && (
-    ATTEMPT_FREE_CODES.has(code) ||
-    ATTEMPT_FREE_CLASSES.has(errorClass) ||
+    codes.some(code => ATTEMPT_FREE_CODES.has(code)) ||
+    errorClasses.some(errorClass => ATTEMPT_FREE_CLASSES.has(errorClass)) ||
     [408, 425, 429, 500, 502, 503, 504].includes(status)
   );
 }
@@ -206,6 +233,34 @@ export function retryAtFromUnknown(error: any, now = Date.now()): number | undef
   const retryAfterMs = Number(error?.retryAfterMs ?? error?.cause?.retryAfterMs);
   if (Number.isFinite(retryAfterMs) && retryAfterMs > 0) return clampRetryAtTimestamp(now + retryAfterMs, now);
   return undefined;
+}
+
+/**
+ * Bound a persisted retry timestamp (number epoch-ms or parseable date string)
+ * to the same 15-minute ceiling used by queue backoff. Invalid/out-of-range
+ * values are dropped rather than producing an Invalid Date or an unbounded
+ * future run_after.
+ */
+export function clampPersistedRetryAt(value: unknown, now = Date.now()): string | undefined {
+  if (typeof value !== 'number' && typeof value !== 'string') return undefined;
+  const numeric = typeof value === 'number'
+    ? value
+    : (() => { const parsed = Date.parse(value); return Number.isFinite(parsed) ? parsed : NaN; })();
+  if (!Number.isFinite(numeric) || Math.abs(numeric) > 8640000000000000) return undefined;
+  const clamped = clampRetryAtTimestamp(numeric, now);
+  return clamped === undefined ? undefined : new Date(clamped).toISOString();
+}
+
+/**
+ * Preserve the specific remote-capacity code through the queue's direct
+ * catch path; every other attempt-free failure keeps the generic capacity
+ * deferral code. Case-insensitive because wrapped errors may carry either
+ * casing in `code`/`cause.code`.
+ */
+export function communityDeferralCodeForError(error: any): string {
+  return normalizedErrorCodes(error).includes('REMOTE_BROWSER_UNAVAILABLE')
+    ? 'REMOTE_BROWSER_UNAVAILABLE'
+    : COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE;
 }
 
 /**
@@ -398,9 +453,14 @@ export function communityAcquisitionRetryDirective(
   // telemetry-less rows count as evidenced and consume, since absence of a
   // signal is not a signal of absence).
   const browserRuntimeUnavailable = requiredFailures.every(isProvenUnstartedCapacityObservation);
+  // Preserve the remote capacity code in durable metadata when every retry-
+  // owning failure is a remote-browser deferral; retryReason stays
+  // BROWSER_RUNTIME_UNAVAILABLE so the retry worker's attempt-free gate works.
+  const remoteDeferralOnly = browserRuntimeUnavailable
+    && requiredFailures.every(item => String(item.failureClass || '').toUpperCase() === 'REMOTE_BROWSER_UNAVAILABLE');
   return {
     attemptFree: true,
-    code: browserRuntimeUnavailable ? 'BROWSER_RUNTIME_UNAVAILABLE' : COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE,
+    code: remoteDeferralOnly ? 'REMOTE_BROWSER_UNAVAILABLE' : browserRuntimeUnavailable ? 'BROWSER_RUNTIME_UNAVAILABLE' : COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE,
     retryAt: retryTimes.length ? clampRetryAtTimestamp(Math.min(...retryTimes)) : undefined,
     reason: requiredFailures.map(item => item.failureClass || 'TRANSIENT_ACQUISITION_FAILURE').join(', '),
     retryReason: browserRuntimeUnavailable
@@ -420,9 +480,14 @@ export function isProvenUnstartedCapacityObservation(item: CommunityRetryObserva
   if (!isBrowserRuntimeFailureClass(item.failureClass)) return false;
   const telemetry = item.telemetry;
   if (!telemetry) return false;
-  return (Number(telemetry.pagesInspected) || 0) === 0
-    && (Number(telemetry.requestsStarted) || 0) === 0
-    && (Number(telemetry.redirectsFollowed) || 0) === 0;
+  // Require explicit finite numeric zeros in all three counters: absence of a
+  // counter is not proof that no work started (matches
+  // classifyWorkStartedEvidence), so telemetry-less/partial rows consume an
+  // attempt.
+  const zero = (value: unknown): boolean => typeof value === 'number' && Number.isFinite(value) && value === 0;
+  return zero(telemetry.pagesInspected)
+    && zero(telemetry.requestsStarted)
+    && zero(telemetry.redirectsFollowed);
 }
 
 export function attemptFreeDiscordValidation(outcome: string, retryable: boolean): boolean {

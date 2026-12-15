@@ -369,6 +369,12 @@ export function classifyAcquisitionFailure(
     return classification('CAPACITY', 'CAPACITY_ADMISSION_UNAVAILABLE', fields, existingCapacityLease, workStarted);
   }
 
+  // Remote Browserless unavailability is capacity/runtime saturation charged
+  // to no acquisition attempt: keep it explicitly in the capacity bucket.
+  if (fields.code === 'REMOTE_BROWSER_UNAVAILABLE') {
+    return classification('CAPACITY', 'COMMUNITY_CAPACITY_DEFERRAL', fields, existingCapacityLease, workStarted);
+  }
+
   if (isBrowserRuntimeFailure(error) || BROWSER_RUNTIME_CODES.has(fields.code)) {
     const browserFailureClass = classifyBrowserFailure(error);
     if (workStarted === 'PROVEN_STARTED') {
