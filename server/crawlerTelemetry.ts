@@ -845,9 +845,10 @@ function sanitizeTierTrail(input: unknown): TierTrailEntry[] | undefined {
     if (!text) return undefined;
     try {
       const u = new URL(text);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return undefined;
       return `${u.origin}${u.pathname}`;
     } catch {
-      return text.split(/[?#]/)[0];
+      return undefined;
     }
   };
   const out: TierTrailEntry[] = [];

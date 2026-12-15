@@ -4823,7 +4823,8 @@ async function attemptMoliOnce(
       try {
         const gotoResp = await bounded(page.goto(seedUrl, { waitUntil: 'domcontentloaded', timeout: plan.gotoTimeoutMs })) as { status?: () => number } | null;
         gotoStatus = typeof gotoResp?.status === 'function' ? gotoResp.status() : undefined;
-      } catch {
+      } catch (error) {
+        if (isMoliConnectionFailure(error)) throw error;
         return { kind: 'transient-failure', reason: 'goto-timeout' };
       }
       const settleMs = Math.min(config.settleMs, Math.max(0, plan.remainingMs - (Date.now() - planAt)));
@@ -4867,7 +4868,7 @@ async function attemptMoliOnce(
         const controls = [...document.querySelectorAll('button,[role="button"],a')];
         return controls.some(el => /discord|community|join|sign up|register/i.test(((el as HTMLElement).textContent || '') + ' ' + (el.getAttribute('aria-label') || '')));
       })).then(v => v === true).catch(() => false);
-      const snapshotCommunityLinks = hrefs.some(h => { try { return /\/(community|discord|join|members|chat)(\/|$)/i.test(new URL(h).pathname); } catch { return false; } });
+      const snapshotCommunityLinks = hrefs.some(h => MULTILINGUAL_URL_COMMUNITY_EVIDENCE.test(h) || /discord\.(gg|com)/i.test(h));
       return { kind: 'complete-no-match', finalUrl, interactiveEvidence: interactiveEvidence || snapshotCommunityLinks };
     } finally {
       await page.close().catch(() => { /* page close is best-effort */ });
@@ -5298,9 +5299,10 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
     });
     const attemptedFailureReturn = (tierName: string, reason: string, startedAt: number): BrowserFallbackResult => {
       stampTier(startedAt);
+      const noPageEvidence = reason === 'goto-failed' || reason === 'page-error' || reason === 'connect-failed';
       return {
         foundInvite: null,
-        inspectedPages: 1,
+        inspectedPages: noPageEvidence ? 0 : 1,
         scrolls: 0,
         clicks: 0,
         complete: false,
@@ -5323,9 +5325,13 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
     });
     const shouldEscalateCompleteMiss = (outcome: { interactiveEvidence: boolean }): boolean =>
       outcome.interactiveEvidence || creatorCanonical || isAuditSample(seedUrl, auditSamplePctFromEnv());
+    const noteTierOutcome = (oc: LightweightTierOutcome | null) => {
+      if (oc && oc.kind !== 'bot-wall') lastBotWall = null;
+    };
     if (moliTierConfigFromEnv().enabled) {
       const startedAt = Date.now();
       const oc = await attemptMoliTier(seedUrl, makeTierOpts()).catch(() => null);
+      noteTierOutcome(oc);
       recordTier('moli', oc, startedAt);
       deductTierTime(startedAt);
       if (oc?.kind === 'hit') return hitReturn('Moli', oc, startedAt);
@@ -5338,6 +5344,7 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
     if (lightpandaTierConfigFromEnv().enabled) {
       const startedAt = Date.now();
       const oc = await attemptLightpandaTier(seedUrl, makeTierOpts()).catch(() => null);
+      noteTierOutcome(oc);
       recordTier('lightpanda', oc, startedAt);
       deductTierTime(startedAt);
       if (oc?.kind === 'hit') return hitReturn('Lightpanda', oc, startedAt);

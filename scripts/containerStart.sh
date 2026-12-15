@@ -36,8 +36,9 @@ case "$(printf '%s' "${LIGHTPANDA_ENABLED:-true}" | tr -d '[:space:]' | tr '[:up
       if [ -n "${LIGHTPANDA_CDP_URL:-}" ]; then
         lp_port="$(printf '%s' "$LIGHTPANDA_CDP_URL" | sed -n 's|.*:\([0-9][0-9]*\)\(/.*\)\?$|\1|p')"
         [ -n "$lp_port" ] || lp_port=9222
-        case "$LIGHTPANDA_CDP_URL" in
-          *127.0.0.1*|*localhost*) ;;
+        lp_host="$(printf '%s' "$LIGHTPANDA_CDP_URL" | sed -n 's|^[a-zA-Z][a-zA-Z0-9+.-]*://\([^/:]*\).*|\1|p')"
+        case "$lp_host" in
+          127.0.0.1|localhost|'[::1]') ;;
           *) lp_port="" ;;
         esac
       fi

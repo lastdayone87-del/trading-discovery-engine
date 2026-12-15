@@ -212,10 +212,15 @@ export async function attemptRemoteBrowserTier(
   const closeSession = async (): Promise<void> => {
     if (sessionClosed || !browser) return;
     sessionClosed = true;
-    await Promise.race([
-      browser.close().catch(() => { /* session release best-effort */ }),
-      new Promise<void>((resolve) => setTimeout(resolve, 5000)),
-    ]);
+    let closeTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        browser.close().catch(() => { /* session release best-effort */ }),
+        new Promise<void>((resolve) => { closeTimer = setTimeout(resolve, 5000); }),
+      ]);
+    } finally {
+      if (closeTimer) clearTimeout(closeTimer);
+    }
   };
   try {
     // Connect phase (the ONLY phase whose errors classify as capacity).
@@ -278,7 +283,9 @@ export async function attemptRemoteBrowserTier(
       const gotoStatus = typeof gotoResp?.status === 'function' ? gotoResp.status() : undefined;
       await bounded(page.waitForTimeout(1200)).catch(() => { /* settle best-effort */ });
       const preFinalUrl = page.url();
-      const preDest = await assessPublicDestination(preFinalUrl, options.resolveHost);
+      const preRemaining = deadlineAt - Date.now();
+      if (preRemaining <= 0) return { kind: 'incomplete', reason: 'budget-exhausted', finalUrl: preFinalUrl };
+      const preDest = await assessPublicDestination(preFinalUrl, options.resolveHost, Math.max(250, preRemaining));
       if (!preDest.allowed) return { kind: 'incomplete', reason: 'private-final-url', finalUrl: preFinalUrl };
       // Pre-click snapshot: retain original evidence before any interaction.
       let preHtml = '';
@@ -297,7 +304,7 @@ export async function attemptRemoteBrowserTier(
           .filter(el => {
             const btn = el as HTMLButtonElement;
             if (btn.type === 'submit' || btn.type === 'reset') return false;
-            if (el.tagName === 'BUTTON' && el.closest('form')) return false;
+            if (el.hasAttribute('download')) return false;
             return /discord|community|join|sign up|register/i.test(((el as HTMLElement).textContent || '') + ' ' + (el.getAttribute('aria-label') || ''));
           })
           .slice(0, 3)
@@ -319,11 +326,14 @@ export async function attemptRemoteBrowserTier(
           if (pHtml) popupTexts.push(pHtml);
           const pHrefs = await bounded(popup.evaluate(() => [...document.querySelectorAll('a[href]')].map(a => (a as HTMLAnchorElement).href))).catch(() => [] as string[]);
           popupTexts.push(...pHrefs);
+          if (popupTexts.join('\n').length > 1024 * 1024) popupTexts.splice(0, popupTexts.length);
         } catch { /* popup extraction best-effort */ }
         await popup.close().catch(() => { /* popup close best-effort */ });
       }
       const finalUrl = page.url() || preFinalUrl;
-      const finalDest = await assessPublicDestination(finalUrl, options.resolveHost);
+      const finalRemaining = deadlineAt - Date.now();
+      if (finalRemaining <= 0) return { kind: 'incomplete', reason: 'budget-exhausted', finalUrl };
+      const finalDest = await assessPublicDestination(finalUrl, options.resolveHost, Math.max(250, finalRemaining));
       if (!finalDest.allowed) return { kind: 'incomplete', reason: 'private-final-url', finalUrl };
       const frames = (page.frames?.() || []).slice(0, 20);
       for (const frame of frames) {
@@ -344,9 +354,11 @@ export async function attemptRemoteBrowserTier(
       }
       const title = await bounded(page.title()).catch(() => '');
       if (looksLikeBotWall(title, html)) return { kind: 'bot-wall', finalUrl };
-      const hrefText = [...preHrefs, ...hrefs, ...popupTexts].join('\n');
+      const popupJoined = popupTexts.join('\n').slice(0, 1024 * 1024);
+      const popupTruncated = popupTexts.join('\n').length > 1024 * 1024;
+      const hrefText = [...preHrefs, ...hrefs, popupJoined].join('\n');
       const htmlBudget = Math.max(0, 8 * 1024 * 1024 - hrefText.length - preHtml.length);
-      const truncated = html.length > htmlBudget;
+      const truncated = html.length > htmlBudget || popupTruncated;
       const candidates = [
         ...extractDiscordCandidates(`${preHrefs.join('\n')}\n${preHtml.slice(0, htmlBudget)}`, 'CREATOR_WEBSITES', preFinalUrl),
         ...extractDiscordCandidates(`${popupTexts.join('\n')}\n${html.slice(0, htmlBudget)}`, 'CREATOR_WEBSITES', finalUrl),
@@ -358,10 +370,15 @@ export async function attemptRemoteBrowserTier(
       if (truncated) return { kind: 'incomplete', reason: 'truncated', finalUrl };
       return { kind: 'complete-no-match', finalUrl, interactiveEvidence: false };
     } finally {
-      await Promise.race([
-        page.close().catch(() => { /* page close is best-effort */ }),
-        new Promise<void>((resolve) => setTimeout(resolve, 5000)),
-      ]);
+      let pageCloseTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          page.close().catch(() => { /* page close is best-effort */ }),
+          new Promise<void>((resolve) => { pageCloseTimer = setTimeout(resolve, 5000); }),
+        ]);
+      } finally {
+        if (pageCloseTimer) clearTimeout(pageCloseTimer);
+      }
     }
   } catch (error) {
     const message = String((error as { message?: unknown } | null)?.message ?? error ?? '');

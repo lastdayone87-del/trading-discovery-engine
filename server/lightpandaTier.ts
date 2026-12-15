@@ -17,6 +17,7 @@
 import { assessPublicDestination, type DnsResolver } from './publicDestination';
 import { chromium } from 'playwright';
 import { extractDiscordCandidates, type DiscordCandidate } from './discordCandidates';
+import { MULTILINGUAL_URL_COMMUNITY_EVIDENCE } from './multilingualCommunityLexicon';
 
 export type LightpandaTierOutcome =
   | { kind: 'hit'; candidates: DiscordCandidate[]; finalUrl: string; truncated: boolean }
@@ -81,6 +82,8 @@ let lightpandaSemaphore: LightpandaSemaphore | null = null;
 let lightpandaBrowserPromise: Promise<unknown> | null = null;
 let lightpandaContextPromise: Promise<unknown> | null = null;
 let lightpandaRouteGuardReady = false;
+const lightpandaPageOptions = new WeakMap<object, LightpandaTierOptions>();
+let lightpandaCurrentOptions: LightpandaTierOptions = {};
 
 function resetLightpandaCache(): void {
   const pending = lightpandaBrowserPromise;
@@ -131,6 +134,7 @@ export async function attemptLightpandaTier(
     lightpandaSemaphore.release();
     return { kind: 'transient-failure', reason: 'cooldown' };
   }
+  lightpandaCurrentOptions = options;
   const bounded = async <T>(pending: Promise<T>): Promise<T> => {
     const remaining = deadlineAt - Date.now();
     if (remaining <= 0) throw new Error('LIGHTPANDA_PAGE_TIMEOUT');
@@ -181,6 +185,7 @@ export async function attemptLightpandaTier(
           abort: () => Promise<unknown>;
           continue: () => Promise<unknown>;
         }) => Promise<void>) => Promise<void>;
+        on: (event: string, handler: (page: unknown) => void) => void;
         close: () => Promise<void>;
       }>;
       route: (pattern: string, handler: (route: {
@@ -191,27 +196,38 @@ export async function attemptLightpandaTier(
     };
     const page = await bounded(context.newPage());
     try {
-      // Per-page route guard closing over THIS attempt's options (the shared
-      // context handler would freeze the first crawl's robots/resolver).
-      // Fail closed when interception is unavailable on this daemon build.
-      try {
-        await bounded(page.route('**/*', async (route) => {
-          try {
-            const request = route.request();
-            const dest = await assessPublicDestination(request.url(), options.resolveHost);
-            if (!dest.allowed) { await route.abort().catch(() => { /* settled */ }); return; }
-            const resourceType = typeof request.resourceType === 'function' ? request.resourceType() : '';
-            if (resourceType === 'document' && options.robotsAllowed) {
-              const verdict = await options.robotsAllowed(request.url());
-              if (verdict !== 'allow') { await route.abort().catch(() => { /* settled */ }); return; }
+      // Context-wide guard with per-page dispatch: popup/new-tab first
+      // requests are covered too, and each attempt's options are selected
+      // by originating page (registered below + on popup events). Fail
+      // closed when interception cannot be installed at all.
+      lightpandaPageOptions.set(page, options);
+      try { page.on('popup', (popup: unknown) => { lightpandaPageOptions.set(popup as object, options); }); } catch { /* popup registration best-effort */ }
+      if (!lightpandaRouteGuardReady) {
+        try {
+          await bounded(context.route('**/*', async (route) => {
+            try {
+              const request = route.request();
+              let pageOptions = lightpandaCurrentOptions;
+              try {
+                const framePage = (request as unknown as { frame?: () => { page?: () => object } }).frame?.().page?.();
+                if (framePage) pageOptions = lightpandaPageOptions.get(framePage) || pageOptions;
+              } catch { /* fall back to current attempt options */ }
+              const dest = await assessPublicDestination(request.url(), pageOptions.resolveHost);
+              if (!dest.allowed) { await route.abort().catch(() => { /* settled */ }); return; }
+              const resourceType = typeof request.resourceType === 'function' ? request.resourceType() : '';
+              if (resourceType === 'document' && pageOptions.robotsAllowed) {
+                const verdict = await pageOptions.robotsAllowed(request.url());
+                if (verdict !== 'allow') { await route.abort().catch(() => { /* settled */ }); return; }
+              }
+              await route.continue().catch(() => { /* settled */ });
+            } catch {
+              await route.abort().catch(() => { /* settled */ });
             }
-            await route.continue().catch(() => { /* settled */ });
-          } catch {
-            await route.abort().catch(() => { /* settled */ });
-          }
-        }));
-      } catch {
-        return { kind: 'incomplete', reason: 'route-guard-unavailable' };
+          }));
+          lightpandaRouteGuardReady = true;
+        } catch {
+          return { kind: 'incomplete', reason: 'route-guard-unavailable' };
+        }
       }
       const navTimeout = Math.max(0, Math.min(
         config.pageTimeoutMs,
@@ -223,12 +239,16 @@ export async function attemptLightpandaTier(
       try {
         const gotoResp = await bounded(page.goto(seedUrl, { waitUntil: 'domcontentloaded', timeout: navTimeout })) as { status?: () => number } | null;
         gotoStatus = typeof gotoResp?.status === 'function' ? gotoResp.status() : undefined;
-      } catch {
+      } catch (error) {
+        const message = String((error as { message?: unknown } | null)?.message ?? error ?? '');
+        if (/Target page, context or browser has been closed|Connection closed|browser has been closed|Protocol error/i.test(message)) throw error;
         return { kind: 'transient-failure', reason: 'goto-timeout' };
       }
       await bounded(page.waitForTimeout(1200)).catch(() => { /* settle best-effort */ });
       const finalUrl = page.url();
-      const finalDest = await assessPublicDestination(finalUrl, options.resolveHost);
+      const finalRemaining = deadlineAt - Date.now();
+      if (finalRemaining <= 0) return { kind: 'incomplete', reason: 'budget-exhausted', finalUrl };
+      const finalDest = await assessPublicDestination(finalUrl, options.resolveHost, Math.max(250, finalRemaining));
       if (!finalDest.allowed) return { kind: 'incomplete', reason: 'private-final-url', finalUrl };
       const frames = (page.frames?.() || []).slice(0, 20);
       for (const frame of frames) {
@@ -264,7 +284,7 @@ export async function attemptLightpandaTier(
         const controls = [...document.querySelectorAll('button,[role="button"],a')];
         return controls.some(el => /discord|community|join|sign up|register/i.test(((el as HTMLElement).textContent || '') + ' ' + (el.getAttribute('aria-label') || '')));
       })).then(v => v === true).catch(() => false);
-      const snapshotCommunityLinks = hrefs.some(h => { try { return /\/(community|discord|join|members|chat)(\/|$)/i.test(new URL(h).pathname); } catch { return false; } });
+      const snapshotCommunityLinks = hrefs.some(h => MULTILINGUAL_URL_COMMUNITY_EVIDENCE.test(h) || /discord\.(gg|com)/i.test(h));
       return { kind: 'complete-no-match', finalUrl, interactiveEvidence: interactiveEvidence || snapshotCommunityLinks };
     } finally {
       await page.close().catch(() => { /* page close is best-effort */ });
