@@ -656,7 +656,16 @@ export function selectEffectiveInspectionObservation(
       const latestOverall = byTimeDesc[0];
       const saturationKeys = saturationDeferredGroupKeys(observations);
       if (latestOverall && inSaturationDeferredGroup(latestOverall, saturationKeys)) {
-        return [...saturation].sort((a, b) => observedAtMs(b) - observedAtMs(a))[0];
+        const latestSaturation = [...saturation].sort((a, b) => observedAtMs(b) - observedAtMs(a))[0];
+        // A stale claim finishing late must not hide a newer claim's FOUND:
+        // if a FOUND from a different lease is at least as recent as the
+        // saturation observation, normal FOUND precedence applies.
+        const newerForeignFound = found.some(candidate =>
+          Boolean(candidate.workLeaseToken)
+          && Boolean(latestSaturation.workLeaseToken)
+          && candidate.workLeaseToken !== latestSaturation.workLeaseToken
+          && observedAtMs(candidate) >= observedAtMs(latestSaturation));
+        if (!newerForeignFound) return latestSaturation;
       }
     }
   }
