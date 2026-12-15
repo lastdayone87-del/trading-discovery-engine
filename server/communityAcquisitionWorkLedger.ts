@@ -123,6 +123,7 @@ const INFRA_FAILURE_CLASSES: ReadonlySet<string> = new Set([
   'QUOTA_ALLOCATION_EXHAUSTED',
   'BROWSER_GATE_SATURATION',
   'RENDERED_FALLBACK_SATURATED',
+  'REMOTE_BROWSER_UNAVAILABLE',
   'RATE_LIMIT',
   'RATE_LIMITED',
 ]);
@@ -143,6 +144,7 @@ export const SATURATION_FAILURE_CLASSES: ReadonlySet<string> = new Set([
   'CAPACITY_ADMISSION_UNAVAILABLE',
   'COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE',
   'QUOTA_ALLOCATION_EXHAUSTED',
+  'REMOTE_BROWSER_UNAVAILABLE',
   // RATE_LIMIT/RATE_LIMITED deliberately absent: upstream HTTP 429 after
   // executed request work is genuine inspected work (billed when processed,
   // parked via the infra path otherwise), not a local admission deferral.

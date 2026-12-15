@@ -83,3 +83,32 @@ describe('BoundedSemaphore', () => {
     sem.release();
   });
 });
+
+import { classifyRemoteCapacityError, localChromiumFallbackEnabled, remoteBrowserTierConfigFromEnv } from './remoteBrowserTier';
+import { SATURATION_FAILURE_CLASSES } from './communityAcquisitionWorkLedger';
+
+describe('remote tier capacity classification', () => {
+  it('409 cooldown parses retry hint and defers', () => {
+    const c = classifyRemoteCapacityError('409 machine_cooldown retry after 900 seconds');
+    assert.equal(c?.reason, 'machine-cooldown');
+    assert.ok((c?.retryAfterMs || 0) >= 60000);
+  });
+  it('503 waking and 429 queue-full defer shortly', () => {
+    assert.equal(classifyRemoteCapacityError('503 Sandbox is waking up')?.reason, 'machine-waking');
+    assert.equal(classifyRemoteCapacityError('429 Too Many Requests queue full')?.reason, 'remote-queue-full');
+  });
+  it('connect failures defer long; unrelated errors do not classify', () => {
+    assert.equal(classifyRemoteCapacityError('connect ECONNREFUSED 127.0.0.1:3000')?.reason, 'remote-connect-failed');
+    assert.equal(classifyRemoteCapacityError('page.goto: net::ERR_NAME_NOT_RESOLVED'), null);
+  });
+  it('local Chromium fallback is manual opt-in only when remote configured', () => {
+    assert.equal(localChromiumFallbackEnabled({ BROWSERLESS_WS_URL: 'wss://x' } as NodeJS.ProcessEnv), false);
+    assert.equal(localChromiumFallbackEnabled({ BROWSERLESS_WS_URL: 'wss://x', LOCAL_CHROMIUM_FALLBACK: 'true' } as NodeJS.ProcessEnv), true);
+    assert.equal(localChromiumFallbackEnabled({ LOCAL_CHROMIUM_FALLBACK: 'false' } as NodeJS.ProcessEnv), false);
+    assert.equal(localChromiumFallbackEnabled({} as NodeJS.ProcessEnv), true, 'legacy all-local when no remote configured');
+    assert.equal(remoteBrowserTierConfigFromEnv({ BROWSERLESS_BASE_URL: 'https://h', BROWSERLESS_TOKEN: 't' } as NodeJS.ProcessEnv).endpoint, 'wss://h/chromium?token=t');
+  });
+  it('remote unavailability is a saturation (attempt-free) class', () => {
+    assert.equal(SATURATION_FAILURE_CLASSES.has('REMOTE_BROWSER_UNAVAILABLE'), true);
+  });
+});

@@ -364,6 +364,16 @@ export function createDropCounter(): DropCounter {
   };
 }
 
+export interface TierTrailEntry {
+  engine: string;
+  disposition: 'inspected' | 'attempted-failed' | 'not-started';
+  outcome?: string;
+  reason?: string;
+  finalUrl?: string;
+  startedAt?: string;
+  finishedAt?: string;
+}
+
 export interface CrawlerTelemetry {
   mode: CrawlerAcquisitionMode;
   redirectsFollowed: number;
@@ -373,6 +383,11 @@ export interface CrawlerTelemetry {
   crawlStartedAt?: string;
   /** ISO crawl-finish stamp paired with crawlStartedAt. */
   crawlFinishedAt?: string;
+  /** Per-engine inspection trail (static/moli/lightpanda/browserless/
+   * chromium-local): only engines that actually started an attempt are
+   * recorded as inspected/attempted; queued/skipped tiers are explicit
+   * not-started entries. Bounded and sanitized on persistence. */
+  tierTrail?: TierTrailEntry[];
   /**
    * True only when a named ceiling actually cut coverage short (see
    * `ceiling`). Derived, never set directly by crawlers: terminal failures
@@ -814,6 +829,32 @@ export function sanitizeClickFailureSample(value: unknown): string | undefined {
   return redacted.slice(0, 200) || undefined;
 }
 
+
+function sanitizeTierTrail(input: unknown): TierTrailEntry[] | undefined {
+  if (!Array.isArray(input) || input.length === 0) return undefined;
+  const str = (v: unknown, max: number): string | undefined =>
+    typeof v === 'string' && v.trim() ? v.replace(/\s+/g, ' ').trim().slice(0, max) || undefined : undefined;
+  const out: TierTrailEntry[] = [];
+  for (const raw of input.slice(0, 8)) {
+    if (!raw || typeof raw !== 'object') continue;
+    const e = raw as Partial<TierTrailEntry>;
+    const engine = str(e.engine, 40);
+    if (!engine) continue;
+    const disposition = e.disposition === 'inspected' || e.disposition === 'attempted-failed' || e.disposition === 'not-started'
+      ? e.disposition : 'attempted-failed';
+    out.push({
+      engine,
+      disposition,
+      ...(str(e.outcome, 60) ? { outcome: str(e.outcome, 60) } : {}),
+      ...(str(e.reason, 120) ? { reason: str(e.reason, 120) } : {}),
+      ...(str(e.finalUrl, 300) ? { finalUrl: str(e.finalUrl, 300) } : {}),
+      ...(str(e.startedAt, 40) ? { startedAt: str(e.startedAt, 40) } : {}),
+      ...(str(e.finishedAt, 40) ? { finishedAt: str(e.finishedAt, 40) } : {}),
+    });
+  }
+  return out.length ? out : undefined;
+}
+
 export function safeCrawlerTelemetry(input: unknown): CrawlerTelemetry | undefined {
   if (!input || typeof input !== 'object') return undefined;
   const candidate = input as Partial<CrawlerTelemetry>;
@@ -1006,6 +1047,7 @@ export function safeCrawlerTelemetry(input: unknown): CrawlerTelemetry | undefin
     ...(gateWaitMs !== undefined ? { gateWaitMs } : {}),
     ...(crawlStartedAt !== undefined ? { crawlStartedAt } : {}),
     ...(crawlFinishedAt !== undefined ? { crawlFinishedAt } : {}),
+    ...(sanitizeTierTrail(candidate.tierTrail) ? { tierTrail: sanitizeTierTrail(candidate.tierTrail) } : {}),
     ...(ceiling ? { ceiling } : {}),
     ...(sanitizeClickFailureDetail(
       (candidate as { clickFailureDetail?: unknown }).clickFailureDetail,

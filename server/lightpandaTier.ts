@@ -1,0 +1,262 @@
+/**
+ * Lightpanda lightweight tier (Phase 3 pipeline position 3, local).
+ *
+ * Sits between Moli and remote Browserless: absorbs residual JavaScript/DOM
+ * workload locally so the scarce remote Chromium tier is reserved for
+ * interactive cases. Lightpanda supports a single CDP browser context, so
+ * pages share one context (each attempt still gets its own page). Completion
+ * semantics mirror the Moli tier outcome taxonomy (structurally identical
+ * `LightweightTierOutcome` from browserCommunityFallback).
+ *
+ * SSRF note: Lightpanda's CDP surface may not support Playwright route
+ * interception; the tier therefore relies on seed + final/frame destination
+ * validation (assessPublicDestination) and fails closed on any private
+ * final or frame URL. Route guard is installed best-effort when available.
+ * Env kill-switch: LIGHTPANDA_ENABLED=false/0/off/no/disabled.
+ */
+import { assessPublicDestination, type DnsResolver } from './publicDestination';
+import { extractDiscordCandidates, type DiscordCandidate } from './discordCandidates';
+
+export type LightpandaTierOutcome =
+  | { kind: 'hit'; candidates: DiscordCandidate[]; finalUrl: string; truncated: boolean }
+  | { kind: 'complete-no-match'; finalUrl: string; interactiveEvidence: boolean }
+  | { kind: 'incomplete'; reason: string; finalUrl?: string }
+  | { kind: 'transient-failure'; reason: string }
+  | { kind: 'bot-wall'; finalUrl?: string }
+  | { kind: 'deferred'; reason: string; retryAfterMs?: number };
+
+export interface LightpandaTierConfig {
+  enabled: boolean;
+  cdpUrl: string;
+  concurrency: number;
+  pageTimeoutMs: number;
+  connectTimeoutMs: number;
+}
+
+export function lightpandaTierConfigFromEnv(env: NodeJS.ProcessEnv = process.env): LightpandaTierConfig {
+  const flag = String(env.LIGHTPANDA_ENABLED ?? '').trim().toLowerCase();
+  const enabled = !(flag === 'false' || flag === '0' || flag === 'off' || flag === 'no' || flag === 'disabled');
+  const concRaw = Number.parseInt(String(env.LIGHTPANDA_CONCURRENCY || ''), 10);
+  const concurrency = Number.isFinite(concRaw) ? Math.min(8, Math.max(1, concRaw)) : 4;
+  const timeoutRaw = Number.parseInt(String(env.LIGHTPANDA_PAGE_TIMEOUT_MS || ''), 10);
+  const pageTimeoutMs = Number.isFinite(timeoutRaw) ? Math.min(120000, Math.max(5000, timeoutRaw)) : 30000;
+  return {
+    enabled,
+    cdpUrl: String(env.LIGHTPANDA_CDP_URL || 'http://127.0.0.1:9222').trim() || 'http://127.0.0.1:9222',
+    concurrency,
+    pageTimeoutMs,
+    connectTimeoutMs: 10000,
+  };
+}
+
+class LightpandaSemaphore {
+  private active = 0;
+  private readonly waiters: Array<(granted: boolean) => void> = [];
+  max: number;
+  constructor(max: number) { this.max = Math.max(1, max); }
+  async acquire(waitMs: number): Promise<boolean> {
+    if (this.active < this.max) { this.active++; return true; }
+    return new Promise<boolean>((resolve) => {
+      const waiter = (granted: boolean) => {
+        if (granted) { clearTimeout(timer); this.active++; resolve(true); }
+      };
+      const timer = setTimeout(() => {
+        const index = this.waiters.indexOf(waiter);
+        if (index >= 0) { this.waiters.splice(index, 1); resolve(false); }
+      }, Math.max(0, waitMs));
+      this.waiters.push(waiter);
+    });
+  }
+  release(): void {
+    this.active = Math.max(0, this.active - 1);
+    const next = this.waiters.shift();
+    if (next) next(true);
+  }
+}
+
+let lightpandaSemaphore: LightpandaSemaphore | null = null;
+let lightpandaBrowserPromise: Promise<unknown> | null = null;
+let lightpandaContextPromise: Promise<unknown> | null = null;
+let lightpandaRouteGuardReady = false;
+
+function resetLightpandaCache(): void {
+  const pending = lightpandaBrowserPromise;
+  lightpandaBrowserPromise = null;
+  lightpandaContextPromise = null;
+  lightpandaRouteGuardReady = false;
+  void pending?.then((browser) => {
+    try { void (browser as { close?: () => Promise<void> }).close?.(); } catch { /* cache reset only */ }
+  }).catch(() => { /* ignore */ });
+}
+
+function looksLikeBotWall(title: string, html: string): boolean {
+  if (/cloudflare|just a moment|attention required|verify you are (a )?human|checking your browser/i.test(title)) return true;
+  return html.length < 8000
+    && /cloudflare|just a moment|attention required|verify you are|enable javascript and cookies|challenge-platform/i.test(html.slice(0, 8000));
+}
+
+export interface LightpandaTierOptions {
+  navigationTimeoutMs?: number;
+  totalTimeoutMs?: number;
+  robotsAllowed?: (url: string) => Promise<'allow' | 'disallow' | 'budget'>;
+  resolveHost?: DnsResolver;
+}
+
+/**
+ * Attempt the Lightpanda tier for one seed. Never throws; page-level
+ * failures never reset the shared daemon connection (only connection
+ * failures do).
+ */
+export async function attemptLightpandaTier(
+  seedUrl: string,
+  options: LightpandaTierOptions = {},
+): Promise<LightpandaTierOutcome> {
+  const config = lightpandaTierConfigFromEnv();
+  if (!config.enabled) return { kind: 'incomplete', reason: 'disabled' };
+  const tierStartedAt = Date.now();
+  const totalBudgetMs = options.totalTimeoutMs && options.totalTimeoutMs > 0
+    ? options.totalTimeoutMs
+    : config.pageTimeoutMs + 15000;
+  const deadlineAt = tierStartedAt + totalBudgetMs + config.connectTimeoutMs;
+  if (!lightpandaSemaphore) lightpandaSemaphore = new LightpandaSemaphore(config.concurrency);
+  lightpandaSemaphore.max = config.concurrency;
+  const queueWaitMs = Math.min(15000, Math.max(0, deadlineAt - Date.now()));
+  const acquired = await lightpandaSemaphore.acquire(queueWaitMs).catch(() => false);
+  if (!acquired) return { kind: 'incomplete', reason: 'semaphore-timeout' };
+  const bounded = async <T>(pending: Promise<T>): Promise<T> => {
+    const remaining = deadlineAt - Date.now();
+    if (remaining <= 0) throw new Error('LIGHTPANDA_PAGE_TIMEOUT');
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        pending,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error('LIGHTPANDA_PAGE_TIMEOUT')), remaining);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+  try {
+    const playwright = await import('playwright');
+    if (!lightpandaBrowserPromise) {
+      lightpandaBrowserPromise = (playwright as { chromium: { connectOverCDP: (url: string) => Promise<unknown> } })
+        .chromium.connectOverCDP(config.cdpUrl);
+    }
+    let connectTimer: ReturnType<typeof setTimeout> | undefined;
+    const browser = await Promise.race([
+      lightpandaBrowserPromise,
+      new Promise<never>((_resolve, reject) => {
+        connectTimer = setTimeout(() => reject(new Error('LIGHTPANDA_CONNECT_TIMEOUT')), config.connectTimeoutMs);
+      }),
+    ]).finally(() => { if (connectTimer) clearTimeout(connectTimer); }) as {
+      newContext: () => Promise<unknown>;
+      contexts: () => unknown[];
+    };
+    if (!lightpandaContextPromise) {
+      // Lightpanda supports a single browser context: create once, share.
+      lightpandaContextPromise = (async () => {
+        const existing = typeof browser.contexts === 'function' ? browser.contexts()[0] : null;
+        return existing || await browser.newContext();
+      })();
+    }
+    const context = await bounded(lightpandaContextPromise) as {
+      newPage: () => Promise<{
+        goto: (url: string, opts: unknown) => Promise<unknown>;
+        waitForTimeout: (ms: number) => Promise<unknown>;
+        content: () => Promise<string>;
+        evaluate: <T>(fn: () => T) => Promise<T>;
+        url: () => string;
+        title: () => Promise<string>;
+        frames?: () => Array<{ url: () => string }>;
+        close: () => Promise<void>;
+      }>;
+      route: (pattern: string, handler: (route: {
+        request: () => { url: () => string; resourceType: () => string };
+        abort: () => Promise<unknown>;
+        continue: () => Promise<unknown>;
+      }) => Promise<void>) => Promise<void>;
+    };
+    if (!lightpandaRouteGuardReady) {
+      try {
+        await bounded(context.route('**/*', async (route) => {
+          try {
+            const request = route.request();
+            const dest = await assessPublicDestination(request.url(), options.resolveHost);
+            if (!dest.allowed) { await route.abort().catch(() => { /* settled */ }); return; }
+            const resourceType = typeof request.resourceType === 'function' ? request.resourceType() : '';
+            if (resourceType === 'document' && options.robotsAllowed) {
+              const verdict = await options.robotsAllowed(request.url());
+              if (verdict !== 'allow') { await route.abort().catch(() => { /* settled */ }); return; }
+            }
+            await route.continue().catch(() => { /* settled */ });
+          } catch {
+            await route.abort().catch(() => { /* settled */ });
+          }
+        }));
+        lightpandaRouteGuardReady = true;
+      } catch {
+        // Route interception unavailable on this daemon build: proceed with
+        // final/frame destination validation below (documented limitation).
+        lightpandaRouteGuardReady = true;
+      }
+    }
+    const page = await bounded(context.newPage());
+    try {
+      const navTimeout = Math.max(0, Math.min(
+        config.pageTimeoutMs,
+        options.navigationTimeoutMs && options.navigationTimeoutMs > 0 ? options.navigationTimeoutMs : config.pageTimeoutMs,
+        deadlineAt - Date.now(),
+      ));
+      if (navTimeout <= 0) return { kind: 'incomplete', reason: 'budget-exhausted' };
+      try {
+        await bounded(page.goto(seedUrl, { waitUntil: 'domcontentloaded', timeout: navTimeout }));
+      } catch {
+        return { kind: 'transient-failure', reason: 'goto-timeout' };
+      }
+      await bounded(page.waitForTimeout(1200)).catch(() => { /* settle best-effort */ });
+      const finalUrl = page.url();
+      const finalDest = await assessPublicDestination(finalUrl, options.resolveHost);
+      if (!finalDest.allowed) return { kind: 'incomplete', reason: 'private-final-url', finalUrl };
+      const frames = (page.frames?.() || []).slice(0, 20);
+      for (const frame of frames) {
+        const frameUrl = frame.url();
+        if (!frameUrl || frameUrl === 'about:blank') continue;
+        const remaining = deadlineAt - Date.now();
+        if (remaining <= 0) return { kind: 'incomplete', reason: 'budget-exhausted', finalUrl };
+        const frameDest = await assessPublicDestination(frameUrl, options.resolveHost, Math.max(250, remaining));
+        if (!frameDest.allowed) return { kind: 'incomplete', reason: 'private-frame-url', finalUrl };
+      }
+      const html = await bounded(page.content()).catch(() => '');
+      const hrefs = await bounded(page.evaluate(() => [...document.querySelectorAll('a[href]')].map(a => (a as HTMLAnchorElement).href))).catch(() => [] as string[]);
+      const title = await page.title().catch(() => '');
+      if (looksLikeBotWall(title, html)) return { kind: 'bot-wall', finalUrl };
+      const hrefText = hrefs.join('\n');
+      const htmlBudget = Math.max(0, 8 * 1024 * 1024 - hrefText.length);
+      const truncated = html.length > htmlBudget;
+      const text = `${hrefText}\n${html.slice(0, htmlBudget)}`;
+      const candidates = extractDiscordCandidates(text, 'CREATOR_WEBSITES', finalUrl)
+        .filter(candidate => candidate.nativeInviteCode);
+      if (candidates.length > 0) return { kind: 'hit', candidates, finalUrl, truncated };
+      if (truncated) return { kind: 'incomplete', reason: 'truncated', finalUrl };
+      const interactiveEvidence = await bounded(page.evaluate(() => {
+        const controls = [...document.querySelectorAll('button,[role="button"],a')];
+        return controls.some(el => /discord|community|join|sign up|register/i.test(((el as HTMLElement).textContent || '') + ' ' + (el.getAttribute('aria-label') || '')));
+      })).then(v => v === true).catch(() => false);
+      return { kind: 'complete-no-match', finalUrl, interactiveEvidence };
+    } finally {
+      await page.close().catch(() => { /* page close is best-effort */ });
+    }
+  } catch (error) {
+    const message = String((error as { message?: unknown } | null)?.message ?? error ?? '');
+    if (/Target page, context or browser has been closed|Connection closed|browser has been closed|Protocol error|ECONNREFUSED|ECONNRESET|socket hang up|LIGHTPANDA_CONNECT_TIMEOUT/i.test(message)) {
+      resetLightpandaCache();
+      return { kind: 'transient-failure', reason: 'connect-failed' };
+    }
+    if (/LIGHTPANDA_PAGE_TIMEOUT/.test(message)) return { kind: 'transient-failure', reason: 'page-timeout' };
+    return { kind: 'incomplete', reason: 'page-error' };
+  } finally {
+    lightpandaSemaphore.release();
+  }
+}

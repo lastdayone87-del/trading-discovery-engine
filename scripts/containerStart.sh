@@ -19,6 +19,11 @@ case "$(printf '%s' "${MOLI_ENABLED:-true}" | tr -d '[:space:]' | tr '[:upper:]'
       # Supervisor logs go to container stdout (docker logs / Coolify logs).
       nohup bash scripts/moliSupervisor.sh &
       echo "[container-start] moli supervisor launched (pid $!)"
+      # Lightpanda local tier daemon (single-context CDP on 9222), if installed.
+      if [ -x /usr/local/bin/lightpanda ]; then
+        nohup /usr/local/bin/lightpanda serve --host 127.0.0.1 --port 9222 >/tmp/lightpanda.log 2>&1 &
+        echo "[container-start] lightpanda launched (pid $!)"
+      fi
     else
       echo "[container-start] moli binary absent; Chromium fallback only"
     fi

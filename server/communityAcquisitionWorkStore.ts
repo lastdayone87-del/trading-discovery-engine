@@ -389,7 +389,7 @@ export async function materializeCommunityWorkForChannel(
                AND community_acquisition_url_state.last_failure_class IN (
                  'RENDERED_FALLBACK_SATURATED','BROWSER_GATE_SATURATION','CAPACITY',
                  'CAPACITY_ADMISSION_UNAVAILABLE','COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE',
-                 'QUOTA_ALLOCATION_EXHAUSTED'
+                 'QUOTA_ALLOCATION_EXHAUSTED','REMOTE_BROWSER_UNAVAILABLE'
                )
                AND EXCLUDED.attempts < EXCLUDED.max_attempts
                AND community_acquisition_url_state.first_observed_at >= now() - interval '90 days'
