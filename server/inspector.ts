@@ -54,14 +54,33 @@ import { assessStaticNotFoundBody, isConfirmedStaticTerminalNotFound, markConfir
 import { STATIC_BUDGET_GAP_FAILURE_CLASS } from './communityRetryPolicy';
 
 /**
- * Routing priority for admission decisions: durable url_state priority when
- * present, else undefined so `classifyAdmissionRoute` applies its default
- * 100/BROWSER_ELIGIBLE. The surface score (20/30/negative) is a different
- * scale and must never be reused as routing priority.
+ * Routing priority for admission decisions: durable url_state priority wins
+ * when present. Fresh seeds fall back to the same surface score used for crawl
+ * ordering, so low-context seeds demote to static-only under the shared
+ * LOW_PRIORITY_THRESHOLD instead of defaulting to browser-eligible. Returns
+ * undefined only when neither a valid priority nor a scoreable URL is present;
+ * `classifyAdmissionRoute` then applies its default 100/BROWSER_ELIGIBLE.
  */
 export function routingPriorityForAdmission(item: unknown): number | undefined {
-  const priority = (item as { priority?: unknown } | null | undefined)?.priority;
-  return typeof priority === 'number' && Number.isFinite(priority) ? priority : undefined;
+  const candidate = (item || {}) as {
+    priority?: unknown;
+    url?: unknown;
+    contextMatches?: unknown;
+    source?: unknown;
+  };
+  if (typeof candidate.priority === 'number' && Number.isFinite(candidate.priority)) {
+    return candidate.priority;
+  }
+  if (typeof candidate.url !== 'string' || !candidate.url) return undefined;
+  try {
+    return scoreCommunitySurface({
+      url: candidate.url,
+      contextMatches: candidate.contextMatches === true,
+      source: typeof candidate.source === 'string' ? candidate.source : '',
+    });
+  } catch {
+    return undefined;
+  }
 }
 
 /**

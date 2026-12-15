@@ -104,8 +104,8 @@ describe('rendered escalation respects admission routing', () => {
 });
 
 describe('admission routing priority scale', () => {
-  it('never reuses surface score; absent priority defaults to 100/BROWSER_ELIGIBLE', () => {
-    assert.equal(classifyAdmissionRoute({ url: 'https://creator.example/community' }).route, 'BROWSER_ELIGIBLE');
+  it('demotes low priority without context and keeps creator-canonical eligible', () => {
+    assert.equal(classifyAdmissionRoute({ url: 'https://creator.example/community' }).route, 'BROWSER_ELIGIBLE', 'absent priority defaults to 100');
     assert.equal(classifyAdmissionRoute({ url: 'https://creator.example/community', priority: 100 }).route, 'BROWSER_ELIGIBLE');
     assert.equal(classifyAdmissionRoute({ url: 'https://creator.example/community', priority: 10 }).route, 'STATIC_ONLY');
     // A positive creator-likely signal keeps low priority eligible via guard.

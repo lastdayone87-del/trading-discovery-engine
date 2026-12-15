@@ -136,6 +136,7 @@ describe('Moli runtime fail-closed and bounded cleanup', () => {
     title?: () => Promise<string>;
     waitForTimeout?: (ms: number) => Promise<unknown>;
     pageClose?: () => Promise<void>;
+    contextClose?: () => Promise<void>;
     closeCalls?: number;
   } = {};
 
@@ -162,7 +163,9 @@ describe('Moli runtime fail-closed and bounded cleanup', () => {
           if (behavior.pageClose) await behavior.pageClose();
         },
       }),
-      close: async () => {},
+      close: async () => {
+        if (behavior.contextClose) await behavior.contextClose();
+      },
     }),
   };
 
@@ -181,13 +184,17 @@ describe('Moli runtime fail-closed and bounded cleanup', () => {
     })) {
       process.env[key] = value;
     }
-    chromium.connectOverCDP = (async () => fakeBrowser) as unknown as typeof chromium.connectOverCDP;
+    let connectCalls = 0;
+    chromium.connectOverCDP = (async () => {
+      connectCalls++;
+      return fakeBrowser;
+    }) as unknown as typeof chromium.connectOverCDP;
     try {
       const outcome = await attemptMoliTier('https://creator.example/community', {
         resolveHost: publicResolver,
         totalTimeoutMs: options.totalTimeoutMs ?? 5000,
       });
-      return { outcome, closeCalls: behavior.closeCalls ?? 0 };
+      return { outcome, closeCalls: behavior.closeCalls ?? 0, connectCalls };
     } finally {
       chromium.connectOverCDP = originalConnect;
       for (const key of envKeys) {
@@ -233,18 +240,25 @@ describe('Moli runtime fail-closed and bounded cleanup', () => {
     assert.equal(closeCalls, 1);
   });
 
-  it('bounds a stalled page close so the Moli semaphore is released', async () => {
+  it('bounds a stalled page close, releases the semaphore, and retires the shared browser', async () => {
     const startedAt = Date.now();
-    const { outcome, closeCalls } = await runMoli({
+    const first = await runMoli({
       pageClose: () => new Promise<void>(() => {}),
     });
     const elapsed = Date.now() - startedAt;
-    assert.deepEqual(outcome, {
+    assert.deepEqual(first.outcome, {
       kind: 'complete-no-match',
       finalUrl: 'https://creator.example/community',
       interactiveEvidence: false,
     });
-    assert.equal(closeCalls, 1);
+    assert.equal(first.closeCalls, 1);
     assert.ok(elapsed >= 2800 && elapsed < 5000, `page close must be bounded near 3s (elapsed=${elapsed}ms)`);
+
+    // The timed-out close leaves the page alive inside the shared browser, so
+    // the cache must be retired and the next attempt must reconnect instead of
+    // reusing the leaked connection or timing out on the semaphore.
+    const second = await runMoli({});
+    assert.equal(second.connectCalls, 1, 'stalled cleanup must retire the shared browser');
+    assert.notEqual((second.outcome as { reason?: string }).reason, 'semaphore-timeout');
   });
 });

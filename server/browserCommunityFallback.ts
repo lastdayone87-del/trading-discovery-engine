@@ -2,7 +2,7 @@ import * as cheerio from 'cheerio';
 import { resolveDocumentBaseUrlFromRoot } from './documentBase';
 import { assessCrawlAdmission } from './communitySurfacePolicy';
 import { classifyAdmissionRoute, type AdmissionRouteDecision } from './admissionRouting';
-import { decodeCommunityHost, decodeCommunityPath, MULTILINGUAL_CONTROL_HINTS, MULTILINGUAL_HOST_COMMUNITY_EVIDENCE, MULTILINGUAL_URL_COMMUNITY_EVIDENCE } from './multilingualCommunityLexicon';
+import { decodeCommunityHost, decodeCommunityPath, hasCommunityLinkEvidence, MULTILINGUAL_CONTROL_HINTS, MULTILINGUAL_HOST_COMMUNITY_EVIDENCE, MULTILINGUAL_URL_COMMUNITY_EVIDENCE } from './multilingualCommunityLexicon';
 import { shouldFollowDestination, DISCORD_DESTINATION_HOSTS } from './destinationPolicy';
 import { RobotsCrawlPolicy, isRobotsCrawlEnforcementEnabled } from './robotsCrawlPolicy';
 import { markRobotsRequestStarted, paceRobotsOrigin } from './robotsPacing';
@@ -4750,6 +4750,8 @@ async function attemptMoliOnce(
     }) => Promise<void>) => Promise<void>;
     close: () => Promise<void>;
   } | null = null;
+  let pageCleanupIncomplete = false;
+  let contextCleanupIncomplete = false;
   try {
     if (!(await ensureMoliEgressProxy(config))) return { kind: 'incomplete', reason: 'egress-proxy-unavailable' };
     const plan = moliBudgetPlan(config, options, Date.now() - tierStartedAt);
@@ -4892,22 +4894,20 @@ async function attemptMoliOnce(
         // a clean absence from an incomplete interaction probe.
         return { kind: 'incomplete', reason: 'interaction-probe-failed', finalUrl };
       }
-      const snapshotCommunityLinks = hrefs.some(h => {
-        try {
-          const u = new URL(h);
-          let decodedPath = u.pathname;
-          try { decodedPath = decodeURIComponent(u.pathname); } catch { /* keep raw path */ }
-          return MULTILINGUAL_URL_COMMUNITY_EVIDENCE.test(`${u.origin}${decodedPath}`) || /discord\.(gg|com)/i.test(u.hostname);
-        } catch { return false; }
-      });
-      return { kind: 'complete-no-match', finalUrl, interactiveEvidence: interactiveEvidence || snapshotCommunityLinks };
+      return {
+        kind: 'complete-no-match',
+        finalUrl,
+        interactiveEvidence: interactiveEvidence || hasCommunityLinkEvidence(hrefs),
+      };
     } finally {
       // Bound cleanup so a stalled CDP close cannot hold the Moli semaphore.
       let closeTimer: ReturnType<typeof setTimeout> | undefined;
       try {
         await Promise.race([
-          Promise.resolve().then(() => page.close()).catch(() => { /* page close is best-effort */ }),
-          new Promise<void>(resolve => { closeTimer = setTimeout(resolve, 3000); }),
+          Promise.resolve().then(() => page.close()).catch(() => { pageCleanupIncomplete = true; }),
+          new Promise<void>(resolve => {
+            closeTimer = setTimeout(() => { pageCleanupIncomplete = true; resolve(); }, 3000);
+          }),
         ]);
       } finally {
         if (closeTimer) clearTimeout(closeTimer);
@@ -4930,14 +4930,20 @@ async function attemptMoliOnce(
         let contextCloseTimer: ReturnType<typeof setTimeout> | undefined;
         try {
           await Promise.race([
-            Promise.resolve().then(() => context!.close()).catch(() => { /* context close is best-effort */ }),
-            new Promise<void>(resolve => { contextCloseTimer = setTimeout(resolve, 3000); }),
+            Promise.resolve().then(() => context!.close()).catch(() => { contextCleanupIncomplete = true; }),
+            new Promise<void>(resolve => {
+              contextCloseTimer = setTimeout(() => { contextCleanupIncomplete = true; resolve(); }, 3000);
+            }),
           ]);
         } finally {
           if (contextCloseTimer) clearTimeout(contextCloseTimer);
         }
       }
     } finally {
+      // Stalled page/context cleanup leaves CDP objects alive after the
+      // semaphore is released. Retire the shared browser so a later attempt
+      // cannot exceed tier concurrency or accumulate orphaned pages.
+      if (pageCleanupIncomplete || contextCleanupIncomplete) resetMoliBrowserCache();
       moliSemaphore.release();
     }
   }
@@ -5367,6 +5373,24 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
         telemetry,
       };
     };
+    const escalationRequiredReturn = (tierName: string, finalUrl: string, startedAt: number): BrowserFallbackResult => {
+      stampTier(startedAt);
+      const merged = mergeDiscordCandidates([...discovered]);
+      return {
+        foundInvite: merged[0]?.nativeInviteCode || null,
+        foundLocation: finalUrl,
+        candidates: merged,
+        inspectedPages: 1,
+        scrolls: 0,
+        clicks: 0,
+        complete: false,
+        retryable: true,
+        timedOut: false,
+        failureClass: 'RENDERED_PARTIAL_COVERAGE',
+        detail: `${tierName} completed inspection without a Discord invite, but interactive/creator/audit evidence requires escalation and local Chromium is unavailable; absence is not certified.`,
+        telemetry,
+      };
+    };
     const botWallReturn = (tierName: string, finalUrl: string | undefined, startedAt: number): BrowserFallbackResult => {
       stampTier(startedAt);
       return {
@@ -5475,9 +5499,15 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
       recordTier('browserless', oc, startedAt);
       deductTierTime(startedAt);
       if (oc?.kind === 'hit') { finishTierTrail('skipped-after-resolution'); return hitReturn('Browserless', oc, startedAt); }
-      if (oc?.kind === 'complete-no-match' && (!shouldEscalateCompleteMiss(oc) || !localFallback)) {
-        finishTierTrail('skipped-after-resolution');
-        return completeNoMatchReturn('Browserless', oc.finalUrl, startedAt);
+      if (oc?.kind === 'complete-no-match') {
+        if (!shouldEscalateCompleteMiss(oc)) {
+          finishTierTrail('skipped-after-resolution');
+          return completeNoMatchReturn('Browserless', oc.finalUrl, startedAt);
+        }
+        if (!localFallback) {
+          finishTierTrail('skipped-after-resolution');
+          return escalationRequiredReturn('Browserless', oc.finalUrl, startedAt);
+        }
       }
       if (oc?.kind === 'bot-wall' && !localFallback) {
         finishTierTrail('skipped-after-resolution');

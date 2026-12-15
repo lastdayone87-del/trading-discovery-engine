@@ -5,6 +5,7 @@ import { communityNavigationScore } from './inspector';
 import {
   MULTILINGUAL_CONTROL_HINTS,
   MULTILINGUAL_PATH_HINTS,
+  hasCommunityLinkEvidence,
   hasMultilingualStrongCommunityEvidence,
 } from './multilingualCommunityLexicon';
 
@@ -35,6 +36,13 @@ test('localized join/community CTAs open a cross-origin community destination', 
     assert.equal(decision.eligible, true, phrase);
     assert.equal(decision.reason, 'community-evidence', phrase);
   }
+});
+
+test('shared community-link evidence covers multilingual paths and Discord hosts', () => {
+  assert.equal(hasCommunityLinkEvidence(['https://creator.example/comunidad-privada']), true);
+  assert.equal(hasCommunityLinkEvidence(['https://discord.gg/AbCdEf']), true);
+  assert.equal(hasCommunityLinkEvidence(['https://creator.example/about']), false);
+  assert.equal(hasCommunityLinkEvidence(['not a url']), false);
 });
 
 test('ordinary words do not become community evidence through substrings', () => {

@@ -17,7 +17,7 @@
 import { assessPublicDestination, type DnsResolver } from './publicDestination';
 import { chromium } from 'playwright';
 import { extractDiscordCandidates, type DiscordCandidate } from './discordCandidates';
-import { MULTILINGUAL_URL_COMMUNITY_EVIDENCE } from './multilingualCommunityLexicon';
+import { hasCommunityLinkEvidence } from './multilingualCommunityLexicon';
 
 export type LightpandaTierOutcome =
   | { kind: 'hit'; candidates: DiscordCandidate[]; finalUrl: string; truncated: boolean }
@@ -166,10 +166,15 @@ export async function attemptLightpandaTier(
     };
     if (!lightpandaContextPromise) {
       // Lightpanda supports a single browser context: create once, share.
+      // A rejected setup must not poison the cache: clear it so the next
+      // attempt can retry against the still-healthy browser connection.
       lightpandaContextPromise = (async () => {
         const existing = typeof browser.contexts === 'function' ? browser.contexts()[0] : null;
         return existing || await browser.newContext();
-      })();
+      })().catch((error) => {
+        lightpandaContextPromise = null;
+        throw error;
+      });
     }
     const context = await bounded(lightpandaContextPromise) as {
       newPage: () => Promise<{
@@ -194,6 +199,7 @@ export async function attemptLightpandaTier(
         continue: () => Promise<unknown>;
       }) => Promise<void>) => Promise<void>;
     };
+    let pageCleanupIncomplete = false;
     const page = await bounded(context.newPage());
     try {
       // Context-wide guard with per-page dispatch: popup/new-tab first
@@ -305,26 +311,27 @@ export async function attemptLightpandaTier(
         // a clean absence from an incomplete interaction probe.
         return { kind: 'incomplete', reason: 'interaction-probe-failed', finalUrl };
       }
-      const snapshotCommunityLinks = hrefs.some(h => {
-        try {
-          const u = new URL(h);
-          let decodedPath = u.pathname;
-          try { decodedPath = decodeURIComponent(u.pathname); } catch { /* keep raw path */ }
-          return MULTILINGUAL_URL_COMMUNITY_EVIDENCE.test(`${u.origin}${decodedPath}`) || /discord\.(gg|com)/i.test(u.hostname);
-        } catch { return false; }
-      });
-      return { kind: 'complete-no-match', finalUrl, interactiveEvidence: interactiveEvidence || snapshotCommunityLinks };
+      return {
+        kind: 'complete-no-match',
+        finalUrl,
+        interactiveEvidence: interactiveEvidence || hasCommunityLinkEvidence(hrefs),
+      };
     } finally {
       // Bound cleanup so a stalled CDP close cannot hold the semaphore slot.
+      // If the close cannot finish, retire the shared connection: the page is
+      // still alive in the single shared context and must not accumulate.
       let closeTimer: ReturnType<typeof setTimeout> | undefined;
       try {
         await Promise.race([
-          Promise.resolve().then(() => page.close()).catch(() => { /* page close is best-effort */ }),
-          new Promise<void>(resolve => { closeTimer = setTimeout(resolve, 3000); }),
+          Promise.resolve().then(() => page.close()).catch(() => { pageCleanupIncomplete = true; }),
+          new Promise<void>(resolve => {
+            closeTimer = setTimeout(() => { pageCleanupIncomplete = true; resolve(); }, 3000);
+          }),
         ]);
       } finally {
         if (closeTimer) clearTimeout(closeTimer);
       }
+      if (pageCleanupIncomplete) resetLightpandaCache();
     }
   } catch (error) {
     const message = String((error as { message?: unknown } | null)?.message ?? error ?? '');

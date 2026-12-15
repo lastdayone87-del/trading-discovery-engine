@@ -211,6 +211,25 @@ export function hasMultilingualStrongCommunityEvidence(text: string): boolean {
   return MULTILINGUAL_STRONG_COMMUNITY_EVIDENCE.test(String(text || ''));
 }
 
+/**
+ * True when a rendered page snapshot links to a community destination:
+ * multilingual URL-slug evidence or an explicit Discord invite host. Shared by
+ * every browser tier so snapshot-evidence semantics cannot drift.
+ */
+export function hasCommunityLinkEvidence(hrefs: readonly string[]): boolean {
+  return hrefs.some(href => {
+    try {
+      const url = new URL(href);
+      let decodedPath = url.pathname;
+      try { decodedPath = decodeURIComponent(url.pathname); } catch { /* keep raw path */ }
+      return MULTILINGUAL_URL_COMMUNITY_EVIDENCE.test(`${url.origin}${decodedPath}`)
+        || /discord\.(gg|com)/i.test(url.hostname);
+    } catch {
+      return false;
+    }
+  });
+}
+
 /** True when text carries weak community evidence in any supported language. */
 export function hasMultilingualWeakCommunityEvidence(text: string): boolean {
   return MULTILINGUAL_WEAK_COMMUNITY_EVIDENCE.test(String(text || ''));

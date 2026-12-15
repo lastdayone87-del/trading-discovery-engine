@@ -16,6 +16,8 @@ type Behavior = {
   waitForTimeout?: (ms: number) => Promise<unknown>;
   pageClose?: () => Promise<void>;
   closeCalls?: number;
+  contextsEmpty?: boolean;
+  newContext?: () => Promise<unknown>;
 };
 let behavior: Behavior = {};
 
@@ -44,8 +46,8 @@ const fakeContext = {
   }),
 };
 const fakeBrowser = {
-  contexts: () => [fakeContext],
-  newContext: async () => fakeContext,
+  contexts: () => behavior.contextsEmpty ? [] : [fakeContext],
+  newContext: async () => behavior.newContext ? behavior.newContext() : fakeContext,
   close: async () => {},
 };
 
@@ -55,13 +57,17 @@ async function runLightpanda(nextBehavior: Behavior, options: { totalTimeoutMs?:
   process.env.LIGHTPANDA_CDP_URL = 'http://127.0.0.1:9';
   process.env.LIGHTPANDA_PAGE_TIMEOUT_MS = '5000';
   process.env.LIGHTPANDA_CONCURRENCY = '1';
-  chromium.connectOverCDP = (async () => fakeBrowser) as unknown as typeof chromium.connectOverCDP;
+  let connectCalls = 0;
+  chromium.connectOverCDP = (async () => {
+    connectCalls++;
+    return fakeBrowser;
+  }) as unknown as typeof chromium.connectOverCDP;
   try {
     const outcome = await attemptLightpandaTier('https://creator.example/community', {
       resolveHost: publicResolver,
       totalTimeoutMs: options.totalTimeoutMs ?? 5000,
     });
-    return { outcome, closeCalls: behavior.closeCalls ?? 0 };
+    return { outcome, closeCalls: behavior.closeCalls ?? 0, connectCalls };
   } finally {
     chromium.connectOverCDP = originalConnect;
     for (const key of ENV_KEYS) {
@@ -71,6 +77,29 @@ async function runLightpanda(nextBehavior: Behavior, options: { totalTimeoutMs?:
     }
   }
 }
+
+test('Lightpanda retries context creation after a rejected newContext instead of caching it', async () => {
+  let newContextCalls = 0;
+  const first = await runLightpanda({
+    contextsEmpty: true,
+    newContext: async () => {
+      newContextCalls++;
+      throw new Error('context setup failed');
+    },
+  });
+  assert.deepEqual(first.outcome, { kind: 'incomplete', reason: 'page-error' });
+  assert.equal(newContextCalls, 1);
+
+  // The rejected setup promise must be evicted; the second attempt sees the
+  // healthy existing context instead of reusing the cached rejection.
+  const second = await runLightpanda({});
+  assert.deepEqual(second.outcome, {
+    kind: 'complete-no-match',
+    finalUrl: 'https://creator.example/community',
+    interactiveEvidence: false,
+  });
+  assert.equal(second.connectCalls, 0, 'the browser connection itself is still healthy and reused');
+});
 
 test('Lightpanda fails closed when the interaction probe throws', async () => {
   const { outcome, closeCalls } = await runLightpanda({
@@ -107,17 +136,24 @@ test('Lightpanda bounds a stalled title fetch by the tier budget', async () => {
   assert.equal(closeCalls, 1);
 });
 
-test('Lightpanda bounds a stalled page close so the semaphore is released', async () => {
+test('Lightpanda bounds a stalled page close, releases the semaphore, and retires the connection', async () => {
   const startedAt = Date.now();
-  const { outcome, closeCalls } = await runLightpanda({
+  const first = await runLightpanda({
     pageClose: () => new Promise<void>(() => {}),
   });
   const elapsed = Date.now() - startedAt;
-  assert.deepEqual(outcome, {
+  assert.deepEqual(first.outcome, {
     kind: 'complete-no-match',
     finalUrl: 'https://creator.example/community',
     interactiveEvidence: false,
   });
-  assert.equal(closeCalls, 1);
+  assert.equal(first.closeCalls, 1);
   assert.ok(elapsed >= 2800 && elapsed < 5000, `page close must be bounded near 3s (elapsed=${elapsed}ms)`);
+
+  // A stalled close leaves the page alive in the single shared context, so
+  // the connection must be retired; the follow-up attempt must also prove the
+  // semaphore was released rather than timing out.
+  const second = await runLightpanda({});
+  assert.equal(second.connectCalls, 1, 'stalled cleanup must retire the shared connection');
+  assert.notEqual((second.outcome as { reason?: string }).reason, 'semaphore-timeout');
 });

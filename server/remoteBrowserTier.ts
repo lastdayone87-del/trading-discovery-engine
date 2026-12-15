@@ -25,7 +25,7 @@
 import { chromium } from 'playwright';
 import { assessPublicDestination, type DnsResolver } from './publicDestination';
 import { extractDiscordCandidates, type DiscordCandidate } from './discordCandidates';
-import { MULTILINGUAL_URL_COMMUNITY_EVIDENCE } from './multilingualCommunityLexicon';
+import { hasCommunityLinkEvidence } from './multilingualCommunityLexicon';
 import type { LightweightTierOutcome } from './browserCommunityFallback';
 
 export type RemoteBrowserTierOutcome = LightweightTierOutcome;
@@ -105,17 +105,6 @@ function looksLikeBotWall(title: string, html: string): boolean {
   if (/cloudflare|just a moment|attention required|verify you are (a )?human|checking your browser/i.test(title)) return true;
   return html.length < 8000
     && /cloudflare|just a moment|attention required|verify you are|enable javascript and cookies|challenge-platform/i.test(html.slice(0, 8000));
-}
-
-function communityLinkEvidence(hrefs: string[]): boolean {
-  return hrefs.some(h => {
-    try {
-      const u = new URL(h);
-      let decodedPath = u.pathname;
-      try { decodedPath = decodeURIComponent(u.pathname); } catch { /* keep raw path */ }
-      return MULTILINGUAL_URL_COMMUNITY_EVIDENCE.test(`${u.origin}${decodedPath}`) || /discord\.(gg|com)/i.test(u.hostname);
-    } catch { return false; }
-  });
 }
 
 /**
@@ -590,7 +579,7 @@ export async function attemptRemoteBrowserTier(
       }
       if (truncated) return { kind: 'incomplete', reason: 'truncated', finalUrl };
       if (interactionFailure) return { kind: 'incomplete', reason: interactionFailure, finalUrl };
-      const snapshotCommunityLinks = communityLinkEvidence([...preHrefs, ...hrefs]);
+      const snapshotCommunityLinks = hasCommunityLinkEvidence([...preHrefs, ...hrefs]);
       return {
         kind: 'complete-no-match',
         finalUrl,

@@ -1714,6 +1714,34 @@ test('remote capacity deferral is attempt-free with local fallback disabled', as
   }
 });
 
+test('Browserless escalation-required miss stays retryable when local fallback is unavailable', async () => {
+  await withTierChainEnv({
+    MOLI_ENABLED: 'false',
+    LIGHTPANDA_ENABLED: 'false',
+    BROWSERLESS_WS_URL: 'wss://remote.test/chromium?token=t',
+    BROWSERLESS_ENABLED: 'true',
+    LOCAL_CHROMIUM_FALLBACK: 'false',
+  }, async () => {
+    await withFakeRemoteBrowser({
+      probe: { matchingCount: 1, clickableCount: 1, targets: [{ x: 10, y: 10 }] },
+    }, async () => {
+      const result = await crawlRenderedCommunitySurface('https://creator.example/community', { resolveHost: tierPublicResolver });
+      assert.equal(result.complete, false, 'an evidence-escalated miss is not a certified clean absence');
+      assert.equal(result.retryable, true);
+      assert.equal(result.failureClass, 'RENDERED_PARTIAL_COVERAGE');
+      assert.match(result.detail, /requires escalation and local Chromium is unavailable/);
+      const trail = result.telemetry?.tierTrail || [];
+      assert.deepEqual(trail.map(entry => [entry.engine, entry.disposition, entry.outcome]), [
+        ['moli', 'not-started', 'incomplete'],
+        ['lightpanda', 'not-started', 'incomplete'],
+        ['browserless', 'inspected', 'complete-no-match'],
+        ['chromium-local', 'not-started', 'incomplete'],
+      ]);
+      assert.equal(trail.find(entry => entry.engine === 'chromium-local')?.reason, 'local-disabled');
+    });
+  });
+});
+
 test('early tier resolution marks later tiers skipped after resolution', async () => {
   await withTierChainEnv({
     MOLI_ENABLED: 'false',

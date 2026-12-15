@@ -155,8 +155,30 @@ export function retryReasonForFailureClass(failureClass: unknown, surface?: unkn
   return surfaceAwareRetryReason(surface, failureClass);
 }
 
+function normalizedErrorCodes(error: any): string[] {
+  return [error?.code, error?.cause?.code]
+    .map(value => String(value ?? '').trim().toUpperCase())
+    .filter(Boolean);
+}
+
+function normalizedErrorClasses(error: any): string[] {
+  return [error?.errorClass, error?.cause?.errorClass]
+    .map(value => String(value ?? '').trim().toUpperCase())
+    .filter(Boolean);
+}
+
 export function retryReasonFromError(error: any, surface?: unknown): CommunityRetryReason {
-  return retryReasonForFailureClass(error?.code ?? error?.errorClass ?? error?.cause?.code ?? error?.cause?.errorClass, surface);
+  // Wrapped errors may carry a generic top-level code while the cause holds
+  // the authoritative browser-runtime class. Prefer any browser-runtime value
+  // across both code fields before falling back to the first available one.
+  const candidates = [
+    error?.code,
+    error?.cause?.code,
+    error?.errorClass,
+    error?.cause?.errorClass,
+  ].filter(value => value !== undefined && value !== null && value !== '');
+  const failureClass = candidates.find(value => isBrowserRuntimeFailureClass(value)) ?? candidates[0];
+  return retryReasonForFailureClass(failureClass, surface);
 }
 
 export function buildCommunityRetryJobMetadata(args: {
@@ -179,12 +201,12 @@ export function buildCommunityRetryJobMetadata(args: {
 
 export function isAttemptFreeCommunityFailure(error: any): boolean {
   if (!error) return false;
-  const code = String(error.code ?? error.cause?.code ?? '').toUpperCase();
-  const errorClass = String(error.errorClass ?? error.cause?.errorClass ?? '').toUpperCase();
+  const codes = normalizedErrorCodes(error);
+  const errorClasses = normalizedErrorClasses(error);
   const status = Number(error.status ?? error.statusCode ?? error.response?.status ?? error.cause?.status);
   return error.retryable === true && (
-    ATTEMPT_FREE_CODES.has(code) ||
-    ATTEMPT_FREE_CLASSES.has(errorClass) ||
+    codes.some(code => ATTEMPT_FREE_CODES.has(code)) ||
+    errorClasses.some(errorClass => ATTEMPT_FREE_CLASSES.has(errorClass)) ||
     [408, 425, 429, 500, 502, 503, 504].includes(status)
   );
 }
@@ -236,8 +258,9 @@ export function clampPersistedRetryAt(value: unknown, now = Date.now()): string 
  * casing in `code`/`cause.code`.
  */
 export function communityDeferralCodeForError(error: any): string {
-  const code = String(error?.code ?? error?.cause?.code ?? '').trim().toUpperCase();
-  return code === 'REMOTE_BROWSER_UNAVAILABLE' ? 'REMOTE_BROWSER_UNAVAILABLE' : COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE;
+  return normalizedErrorCodes(error).includes('REMOTE_BROWSER_UNAVAILABLE')
+    ? 'REMOTE_BROWSER_UNAVAILABLE'
+    : COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE;
 }
 
 /**

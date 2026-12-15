@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { attachStaticTierTrail, routingPriorityForAdmission, runChannelInspection as runChannelInspectionImpl, staticTierTrailEntry } from './inspector';
+import { classifyAdmissionRoute } from './admissionRouting';
 import { runChannelInspectionForTest as runChannelInspection } from './testCrawlHelpers';
 import type { BrowserFallbackResult } from './browserCommunityFallback';
 
@@ -125,6 +126,17 @@ test('routingPriorityForAdmission returns only finite numeric priority', () => {
   assert.equal(routingPriorityForAdmission({ priority: 100 }), 100);
   assert.equal(routingPriorityForAdmission({ priority: 0 }), 0);
   assert.equal(routingPriorityForAdmission({ priority: -5 }), -5);
+});
+
+test('fresh seed admission priority falls back to the surface score when ledger priority is absent', () => {
+  const low = { url: 'https://creator.example/video/abc', source: 'VIDEO_1_DESCRIPTION' };
+  const lowPriority = routingPriorityForAdmission(low);
+  assert.equal(lowPriority, 30);
+  assert.equal(classifyAdmissionRoute({ url: low.url, priority: lowPriority }).route, 'STATIC_ONLY');
+
+  const ledger = { ...low, priority: 100 };
+  assert.equal(routingPriorityForAdmission(ledger), 100);
+  assert.equal(classifyAdmissionRoute({ url: ledger.url, priority: routingPriorityForAdmission(ledger) }).route, 'BROWSER_ELIGIBLE');
 });
 
 test('attachStaticTierTrail preserves valid static and rendered telemetry', () => {

@@ -348,4 +348,28 @@ test('community deferral code preserves remote unavailability from error or caus
   assert.equal(communityDeferralCodeForError({ code: 'BROWSER_RUNTIME_UNAVAILABLE' }), COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE);
   assert.equal(communityDeferralCodeForError(new Error('plain')), COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE);
   assert.equal(communityDeferralCodeForError(null), COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE);
+  assert.equal(
+    communityDeferralCodeForError({ code: 'COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE', cause: { code: 'REMOTE_BROWSER_UNAVAILABLE' } }),
+    'REMOTE_BROWSER_UNAVAILABLE',
+    'a generic wrapper code must not mask remote capacity in the cause',
+  );
+});
+
+test('wrapped remote errors retain browser-runtime retry attribution and attempt-free status', async () => {
+  const { retryReasonFromError, isAttemptFreeCommunityFailure } = await import('./communityRetryPolicy');
+  const wrapped = {
+    code: 'COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE',
+    cause: { code: 'REMOTE_BROWSER_UNAVAILABLE' },
+    retryable: true,
+  };
+  assert.equal(retryReasonFromError(wrapped), 'BROWSER_RUNTIME_UNAVAILABLE');
+  assert.equal(isAttemptFreeCommunityFailure(wrapped), true, 'the remote cause is still attempt-free');
+
+  const genericClassWrapper = {
+    code: 'COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE',
+    errorClass: 'TIMEOUT',
+    cause: { errorClass: 'REMOTE_BROWSER_UNAVAILABLE' },
+    retryable: true,
+  };
+  assert.equal(retryReasonFromError(genericClassWrapper), 'BROWSER_RUNTIME_UNAVAILABLE');
 });
