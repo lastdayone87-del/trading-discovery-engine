@@ -84,12 +84,26 @@ let lightpandaContextPromise: Promise<unknown> | null = null;
 let lightpandaRouteGuardReady = false;
 const lightpandaPageOptions = new WeakMap<object, LightpandaTierOptions>();
 let lightpandaCurrentOptions: LightpandaTierOptions = {};
+/** Attempts currently holding a page from the shared Lightpanda browser.
+ * Stalled cleanup must not close the connection while sibling pages are
+ * still inspecting; retirement is deferred until the last lease drains. */
+let lightpandaActiveLeases = 0;
+let lightpandaRetireRequested = false;
+let lightpandaDrainWaiters: Array<() => void> = [];
+
+function waitForLightpandaDrain(): Promise<void> {
+  if (lightpandaActiveLeases === 0) return Promise.resolve();
+  return new Promise<void>(resolve => { lightpandaDrainWaiters.push(resolve); });
+}
 
 function resetLightpandaCache(): void {
+  lightpandaRetireRequested = false;
   const pending = lightpandaBrowserPromise;
   lightpandaBrowserPromise = null;
   lightpandaContextPromise = null;
   lightpandaRouteGuardReady = false;
+  const waiters = lightpandaDrainWaiters.splice(0);
+  for (const wake of waiters) wake();
   void pending?.then((browser) => {
     try { void (browser as { close?: () => Promise<void> }).close?.(); } catch { /* cache reset only */ }
   }).catch(() => { /* ignore */ });
@@ -134,6 +148,22 @@ export async function attemptLightpandaTier(
     lightpandaSemaphore.release();
     return { kind: 'transient-failure', reason: 'cooldown' };
   }
+  // A stalled sibling cleanup marks the shared connection for retirement.
+  // Wait for its leases to drain (bounded) before creating a page that would
+  // be closed with the old generation.
+  if (lightpandaRetireRequested) {
+    const waitMs = Math.min(5000, Math.max(0, deadlineAt - Date.now()));
+    let drainTimer: ReturnType<typeof setTimeout> | undefined;
+    const drained = waitMs > 0 && await Promise.race([
+      waitForLightpandaDrain().then(() => true),
+      new Promise<boolean>(resolve => { drainTimer = setTimeout(() => resolve(false), waitMs); }),
+    ]).finally(() => { if (drainTimer) clearTimeout(drainTimer); });
+    if (!drained) {
+      lightpandaSemaphore.release();
+      return { kind: 'incomplete', reason: 'browser-retire-timeout' };
+    }
+    if (lightpandaRetireRequested) resetLightpandaCache();
+  }
   lightpandaCurrentOptions = options;
   const bounded = async <T>(pending: Promise<T>): Promise<T> => {
     const remaining = deadlineAt - Date.now();
@@ -150,6 +180,8 @@ export async function attemptLightpandaTier(
       if (timer) clearTimeout(timer);
     }
   };
+  let leaseHeld = false;
+  let pageCleanupIncomplete = false;
   try {
     if (!lightpandaBrowserPromise) {
       lightpandaBrowserPromise = chromium.connectOverCDP(config.cdpUrl) as Promise<unknown>;
@@ -164,6 +196,8 @@ export async function attemptLightpandaTier(
       newContext: () => Promise<unknown>;
       contexts: () => unknown[];
     };
+    lightpandaActiveLeases++;
+    leaseHeld = true;
     if (!lightpandaContextPromise) {
       // Lightpanda supports a single browser context: create once, share.
       // A rejected setup must not poison the cache: clear it so the next
@@ -199,7 +233,6 @@ export async function attemptLightpandaTier(
         continue: () => Promise<unknown>;
       }) => Promise<void>) => Promise<void>;
     };
-    let pageCleanupIncomplete = false;
     const page = await bounded(context.newPage());
     try {
       // Context-wide guard with per-page dispatch: popup/new-tab first
@@ -331,7 +364,6 @@ export async function attemptLightpandaTier(
       } finally {
         if (closeTimer) clearTimeout(closeTimer);
       }
-      if (pageCleanupIncomplete) resetLightpandaCache();
     }
   } catch (error) {
     const message = String((error as { message?: unknown } | null)?.message ?? error ?? '');
@@ -343,6 +375,14 @@ export async function attemptLightpandaTier(
     if (/LIGHTPANDA_PAGE_TIMEOUT/.test(message)) return { kind: 'transient-failure', reason: 'page-timeout' };
     return { kind: 'incomplete', reason: 'page-error' };
   } finally {
+    // Retire a connection whose page cleanup stalled, but only when every
+    // sibling page lease has drained; closing it earlier aborts unrelated
+    // inspections that share the single Lightpanda browser.
+    if (pageCleanupIncomplete) lightpandaRetireRequested = true;
+    if (leaseHeld) {
+      lightpandaActiveLeases = Math.max(0, lightpandaActiveLeases - 1);
+      if (lightpandaActiveLeases === 0 && lightpandaRetireRequested) resetLightpandaCache();
+    }
     lightpandaSemaphore.release();
   }
 }

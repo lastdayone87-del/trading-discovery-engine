@@ -38,10 +38,15 @@ test('localized join/community CTAs open a cross-origin community destination', 
   }
 });
 
-test('shared community-link evidence covers multilingual paths and Discord hosts', () => {
+test('shared community-link evidence covers multilingual paths, IDN hosts, and exact Discord hosts', () => {
   assert.equal(hasCommunityLinkEvidence(['https://creator.example/comunidad-privada']), true);
   assert.equal(hasCommunityLinkEvidence(['https://discord.gg/AbCdEf']), true);
+  assert.equal(hasCommunityLinkEvidence(['https://foo.discord.com/invite']), true);
+  assert.equal(hasCommunityLinkEvidence(['https://communauté.example/page']), true);
   assert.equal(hasCommunityLinkEvidence(['https://creator.example/about']), false);
+  assert.equal(hasCommunityLinkEvidence(['https://notdiscord.gg/AbCdEf']), false);
+  assert.equal(hasCommunityLinkEvidence(['https://discord.com.evil/AbCdEf']), false);
+  assert.equal(hasCommunityLinkEvidence(['https://discord.gg.evil/AbCdEf']), false);
   assert.equal(hasCommunityLinkEvidence(['not a url']), false);
 });
 

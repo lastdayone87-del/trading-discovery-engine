@@ -4613,10 +4613,24 @@ let moliEgressProxyPromise: Promise<BrowserEgressProxy | null> | null = null;
  * Chromium path is unaffected). */
 let moliConnectBlockedUntil = 0;
 const MOLI_CONNECT_BLOCK_MS = 60_000;
+/** Attempts currently holding a page/context from the shared CDP browser.
+ * A stalled cleanup must not close that browser while siblings still use it,
+ * so retirement is deferred until the last active lease drains. */
+let moliActiveLeases = 0;
+let moliRetireRequested = false;
+let moliDrainWaiters: Array<() => void> = [];
+
+function waitForMoliDrain(): Promise<void> {
+  if (moliActiveLeases === 0) return Promise.resolve();
+  return new Promise<void>(resolve => { moliDrainWaiters.push(resolve); });
+}
 
 function resetMoliBrowserCache(): void {
+  moliRetireRequested = false;
   const pending = moliBrowserPromise;
   moliBrowserPromise = null;
+  const waiters = moliDrainWaiters.splice(0);
+  for (const wake of waiters) wake();
   void pending?.then((browser) => {
     try { void (browser as { close?: () => Promise<void> }).close?.(); } catch { /* cache reset only */ }
   }).catch(() => { /* ignore */ });
@@ -4732,6 +4746,22 @@ async function attemptMoliOnce(
     moliSemaphore.release();
     return { kind: 'transient-failure', reason: 'cooldown' };
   }
+  // A stalled sibling cleanup marks the shared browser for retirement. Wait
+  // for that generation's leases to drain (bounded by this attempt's budget)
+  // before creating a page on a browser that is about to be closed.
+  if (moliRetireRequested) {
+    const waitMs = Math.min(5000, Math.max(0, initialPlan.remainingMs));
+    let drainTimer: ReturnType<typeof setTimeout> | undefined;
+    const drained = waitMs > 0 && await Promise.race([
+      waitForMoliDrain().then(() => true),
+      new Promise<boolean>(resolve => { drainTimer = setTimeout(() => resolve(false), waitMs); }),
+    ]).finally(() => { if (drainTimer) clearTimeout(drainTimer); });
+    if (!drained) {
+      moliSemaphore.release();
+      return { kind: 'incomplete', reason: 'browser-retire-timeout' };
+    }
+    if (moliRetireRequested) resetMoliBrowserCache();
+  }
   let context: {
     newPage: () => Promise<{
       goto: (url: string, opts: unknown) => Promise<unknown>;
@@ -4752,6 +4782,7 @@ async function attemptMoliOnce(
   } | null = null;
   let pageCleanupIncomplete = false;
   let contextCleanupIncomplete = false;
+  let leaseHeld = false;
   try {
     if (!(await ensureMoliEgressProxy(config))) return { kind: 'incomplete', reason: 'egress-proxy-unavailable' };
     const plan = moliBudgetPlan(config, options, Date.now() - tierStartedAt);
@@ -4790,6 +4821,8 @@ async function attemptMoliOnce(
     ]).finally(() => { if (connectTimer) clearTimeout(connectTimer); }) as {
       newContext: (options?: { serviceWorkers?: string }) => Promise<typeof context>;
     };
+    moliActiveLeases++;
+    leaseHeld = true;
     moliConnectBlockedUntil = 0;
     try {
       context = await bounded(browser.newContext({ serviceWorkers: 'block' }));
@@ -4941,9 +4974,14 @@ async function attemptMoliOnce(
       }
     } finally {
       // Stalled page/context cleanup leaves CDP objects alive after the
-      // semaphore is released. Retire the shared browser so a later attempt
-      // cannot exceed tier concurrency or accumulate orphaned pages.
-      if (pageCleanupIncomplete || contextCleanupIncomplete) resetMoliBrowserCache();
+      // semaphore is released. Retire the shared browser, but only once every
+      // sibling lease drains: closing it immediately would abort unrelated
+      // inspections that still share the CDP connection.
+      if (pageCleanupIncomplete || contextCleanupIncomplete) moliRetireRequested = true;
+      if (leaseHeld) {
+        moliActiveLeases = Math.max(0, moliActiveLeases - 1);
+        if (moliActiveLeases === 0 && moliRetireRequested) resetMoliBrowserCache();
+      }
       moliSemaphore.release();
     }
   }
