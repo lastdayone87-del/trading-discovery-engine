@@ -55,7 +55,7 @@ describe('moliBudgetPlan (shared inspection budgets)', () => {
   });
   it('config defaults supply egress proxy port and connect timeout', () => {
     assert.equal(cfg.egressProxyPort, 18080);
-    assert.equal(cfg.connectTimeoutMs, 10000);
+    assert.equal(cfg.connectTimeoutMs, 3000);
     assert.equal(moliTierConfigFromEnv({ MOLI_EGRESS_PROXY_PORT: '19090' } as NodeJS.ProcessEnv).egressProxyPort, 19090);
     assert.equal(moliTierConfigFromEnv({ MOLI_EGRESS_PROXY_PORT: '22' } as NodeJS.ProcessEnv).egressProxyPort, 18080);
   });

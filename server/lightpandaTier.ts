@@ -15,6 +15,7 @@
  * Env kill-switch: LIGHTPANDA_ENABLED=false/0/off/no/disabled.
  */
 import { assessPublicDestination, type DnsResolver } from './publicDestination';
+import { chromium } from 'playwright';
 import { extractDiscordCandidates, type DiscordCandidate } from './discordCandidates';
 
 export type LightpandaTierOutcome =
@@ -45,7 +46,7 @@ export function lightpandaTierConfigFromEnv(env: NodeJS.ProcessEnv = process.env
     cdpUrl: String(env.LIGHTPANDA_CDP_URL || 'http://127.0.0.1:9222').trim() || 'http://127.0.0.1:9222',
     concurrency,
     pageTimeoutMs,
-    connectTimeoutMs: 10000,
+    connectTimeoutMs: 3000,
   };
 }
 
@@ -74,6 +75,8 @@ class LightpandaSemaphore {
   }
 }
 
+let lightpandaConnectBlockedUntil = 0;
+const LIGHTPANDA_CONNECT_BLOCK_MS = 60000;
 let lightpandaSemaphore: LightpandaSemaphore | null = null;
 let lightpandaBrowserPromise: Promise<unknown> | null = null;
 let lightpandaContextPromise: Promise<unknown> | null = null;
@@ -113,6 +116,7 @@ export async function attemptLightpandaTier(
 ): Promise<LightpandaTierOutcome> {
   const config = lightpandaTierConfigFromEnv();
   if (!config.enabled) return { kind: 'incomplete', reason: 'disabled' };
+  if (Date.now() < lightpandaConnectBlockedUntil) return { kind: 'transient-failure', reason: 'cooldown' };
   const tierStartedAt = Date.now();
   const totalBudgetMs = options.totalTimeoutMs && options.totalTimeoutMs > 0
     ? options.totalTimeoutMs
@@ -139,10 +143,8 @@ export async function attemptLightpandaTier(
     }
   };
   try {
-    const playwright = await import('playwright');
     if (!lightpandaBrowserPromise) {
-      lightpandaBrowserPromise = (playwright as { chromium: { connectOverCDP: (url: string) => Promise<unknown> } })
-        .chromium.connectOverCDP(config.cdpUrl);
+      lightpandaBrowserPromise = chromium.connectOverCDP(config.cdpUrl) as Promise<unknown>;
     }
     let connectTimer: ReturnType<typeof setTimeout> | undefined;
     const browser = await Promise.race([
@@ -252,6 +254,7 @@ export async function attemptLightpandaTier(
     const message = String((error as { message?: unknown } | null)?.message ?? error ?? '');
     if (/Target page, context or browser has been closed|Connection closed|browser has been closed|Protocol error|ECONNREFUSED|ECONNRESET|socket hang up|LIGHTPANDA_CONNECT_TIMEOUT/i.test(message)) {
       resetLightpandaCache();
+      lightpandaConnectBlockedUntil = Date.now() + LIGHTPANDA_CONNECT_BLOCK_MS;
       return { kind: 'transient-failure', reason: 'connect-failed' };
     }
     if (/LIGHTPANDA_PAGE_TIMEOUT/.test(message)) return { kind: 'transient-failure', reason: 'page-timeout' };

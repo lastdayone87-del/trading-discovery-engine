@@ -10,6 +10,7 @@ import { assessPublicDestination, type DnsResolver } from './publicDestination';
 import { candidateFromNativeInvite, extractDiscordCandidates, mergeDiscordCandidates, type DiscordCandidate } from './discordCandidates';
 import { browserLaunchOptions, browserRuntimeConcurrency, classifyBrowserFailure, isBrowserRuntimeFailure, markBrowserCapabilityReady, markBrowserCapabilityUnavailable, withBrowserRuntimeLease, type BrowserFailureClass } from './browserCapability';
 import { startBrowserEgressProxy, type BrowserEgressProxy } from './browserEgressProxy';
+import { chromium } from 'playwright';
 import { attemptLightpandaTier, lightpandaTierConfigFromEnv } from './lightpandaTier';
 import type { TierTrailEntry } from './crawlerTelemetry';
 import { attemptRemoteBrowserTier, localChromiumFallbackEnabled, remoteBrowserTierConfigFromEnv } from './remoteBrowserTier';
@@ -4527,7 +4528,7 @@ export function moliTierConfigFromEnv(env: NodeJS.ProcessEnv = process.env): Mol
   const timeoutRaw = Number.parseInt(String(env.MOLI_PAGE_TIMEOUT_MS || ''), 10);
   const pageTimeoutMs = Number.isFinite(timeoutRaw) ? Math.min(120000, Math.max(5000, timeoutRaw)) : 30000;
   const connectRaw = Number.parseInt(String(env.MOLI_CONNECT_TIMEOUT_MS || ''), 10);
-  const connectTimeoutMs = Number.isFinite(connectRaw) ? Math.min(30000, Math.max(1000, connectRaw)) : 10000;
+  const connectTimeoutMs = Number.isFinite(connectRaw) ? Math.min(30000, Math.max(1000, connectRaw)) : 3000;
   const portRaw = Number.parseInt(String(env.MOLI_EGRESS_PROXY_PORT || ''), 10);
   const egressProxyPort = Number.isFinite(portRaw) && portRaw >= 1024 && portRaw <= 65535 ? portRaw : 18080;
   const moliPortRaw = Number.parseInt(String(env.MOLI_PORT || ''), 10);
@@ -4774,10 +4775,8 @@ async function attemptMoliOnce(
         if (timer) clearTimeout(timer);
       }
     };
-    const playwright = await import('playwright');
     if (!moliBrowserPromise) {
-      moliBrowserPromise = (playwright as { chromium: { connectOverCDP: (url: string) => Promise<unknown> } })
-        .chromium.connectOverCDP(config.cdpUrl);
+      moliBrowserPromise = chromium.connectOverCDP(config.cdpUrl) as Promise<unknown>;
     }
     let connectTimer: ReturnType<typeof setTimeout> | undefined;
     const browser = await Promise.race([
@@ -5180,8 +5179,11 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
       resolveHost: limits.resolveHost,
     });
     const creatorCanonical = budget.creatorCanonical === true;
+    // Deduct tier elapsed time from the shared budget beyond a 2s grace
+    // per tier (connection setup overhead is not inspection work; substantial
+    // tier navigation time still counts against the total).
     const deductTierTime = (startedAt: number) => {
-      limits.totalTimeoutMs = Math.max(0, limits.totalTimeoutMs - (Date.now() - startedAt));
+      limits.totalTimeoutMs = Math.max(0, limits.totalTimeoutMs - Math.max(0, Date.now() - startedAt - 2000));
     };
     const recordTier = (engine: string, oc: LightweightTierOutcome | null, startedAt: number) => {
       if (!oc) return;

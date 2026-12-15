@@ -17,6 +17,7 @@
  * BROWSERLESS_ENABLED=false/0/off/no/disabled.
  */
 import { assessPublicDestination, type DnsResolver } from './publicDestination';
+import { chromium } from 'playwright';
 import { extractDiscordCandidates, type DiscordCandidate } from './discordCandidates';
 import type { LightweightTierOutcome } from './browserCommunityFallback';
 
@@ -157,15 +158,14 @@ export async function attemptRemoteBrowserTier(
   };
   let browser: { contexts: () => Array<{ newPage: () => Promise<unknown>; route: (p: string, h: (r: { request: () => { url: () => string; resourceType: () => string }; abort: () => Promise<unknown>; continue: () => Promise<unknown> }) => Promise<void>) => Promise<void> }>; newContext: () => Promise<{ newPage: () => Promise<unknown>; route: (p: string, h: (r: { request: () => { url: () => string; resourceType: () => string }; abort: () => Promise<unknown>; continue: () => Promise<unknown> }) => Promise<void>) => Promise<void> }>; close: () => Promise<void> } | null = null;
   try {
-    const playwright = await import('playwright');
     let connectTimer: ReturnType<typeof setTimeout> | undefined;
     try {
       browser = await Promise.race([
-        (playwright as { chromium: { connectOverCDP: (url: string) => Promise<unknown> } }).chromium.connectOverCDP(config.endpoint),
+        chromium.connectOverCDP(config.endpoint),
         new Promise<never>((_resolve, reject) => {
           connectTimer = setTimeout(() => reject(new Error('REMOTE_CONNECT_TIMEOUT')), config.connectTimeoutMs);
         }),
-      ]).finally(() => { if (connectTimer) clearTimeout(connectTimer); }) as typeof browser;
+      ]).finally(() => { if (connectTimer) clearTimeout(connectTimer); }) as unknown as typeof browser;
     } catch (error) {
       const message = String((error as { message?: unknown } | null)?.message ?? error ?? '');
       const capacity = classifyRemoteCapacityError(message) || { reason: 'remote-connect-failed', retryAfterMs: 600000 };
