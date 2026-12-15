@@ -8,10 +8,18 @@
  * semantics mirror the Moli tier outcome taxonomy (structurally identical
  * `LightweightTierOutcome` from browserCommunityFallback).
  *
- * SSRF note: Lightpanda's CDP surface may not support Playwright route
- * interception; the tier therefore relies on seed + final/frame destination
- * validation (assessPublicDestination) and fails closed on any private
- * final or frame URL. Route guard is installed best-effort when available.
+ * SSRF note: a context route guard is installed fail-closed (the tier
+ * returns `route-guard-unavailable` without it) and re-resolves + validates
+ * every request at interception time via assessPublicDestination (mixed
+ * public/private answers rejected); the governed caller assesses the seed
+ * before escalation and final/frame URLs are revalidated after navigation.
+ * Residual window: unlike the Moli/Chromium paths there is no IP-pinning
+ * egress proxy for the Lightpanda daemon (no verified daemon proxy flag to
+ * wire), so a rebinding flip between the guard's resolution and the
+ * daemon's own resolution cannot be fully excluded the way pinning excludes
+ * it. Production images currently ship without the daemon binary, so this
+ * tier is inert there; enabling a daemon deployment should pair it with
+ * daemon-level egress pinning when available.
  * Env kill-switch: LIGHTPANDA_ENABLED=false/0/off/no/disabled.
  */
 import { assessPublicDestination, type DnsResolver } from './publicDestination';
@@ -161,6 +169,13 @@ export async function attemptLightpandaTier(
     if (!drained) {
       lightpandaSemaphore.release();
       return { kind: 'incomplete', reason: 'browser-retire-timeout' };
+    }
+    // The drain may have been woken by a sibling connection failure, which
+    // resets the cache and only then sets the cooldown: recheck it before
+    // reconnecting, or this attempt would immediately retry a down daemon.
+    if (Date.now() < lightpandaConnectBlockedUntil) {
+      lightpandaSemaphore.release();
+      return { kind: 'transient-failure', reason: 'cooldown' };
     }
     if (lightpandaRetireRequested) resetLightpandaCache();
   }

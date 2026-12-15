@@ -4760,6 +4760,13 @@ async function attemptMoliOnce(
       moliSemaphore.release();
       return { kind: 'incomplete', reason: 'browser-retire-timeout' };
     }
+    // The drain may have been woken by a sibling connection failure, which
+    // resets the cache and only then sets the cooldown: recheck it before
+    // reconnecting (unless this is the deliberate in-tier retry).
+    if (!ignoreCooldown && Date.now() < moliConnectBlockedUntil) {
+      moliSemaphore.release();
+      return { kind: 'transient-failure', reason: 'cooldown' };
+    }
     if (moliRetireRequested) resetMoliBrowserCache();
   }
   let context: {
