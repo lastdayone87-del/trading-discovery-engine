@@ -4488,6 +4488,303 @@ export function installRenderedRouteCloseCleanup<T extends { close(...args: any[
 /** Expensive Tier-2 acquisition. Finding one invite no longer terminates the
  * rendered crawl: every invite visible within the bounded page/click budget is
  * retained so ownership can be decided after acquisition. */
+/**
+ * Phase 2 lightweight rendered tier (Moli, CDP). Moli runs as a supervised
+ * sidecar daemon (scripts/moliSupervisor.sh); this tier connects over CDP,
+ * loads the seed, and extracts candidates from the FULL document HTML plus
+ * anchor hrefs — never anchors only. It is strictly opportunistic: any
+ * failure (disabled, unreachable, crashed, timeout, semaphore saturation,
+ * or a clean no-match) returns null and the caller falls through to the
+ * governed Chromium path unchanged. Concurrency starts capped at 2
+ * (sustained conc4 crashed the daemon in 2026-12-14 benchmarking; conc1/2
+ * were stable). Env kill-switch: MOLI_ENABLED=false/0/off/no/disabled.
+ */
+export interface MoliTierConfig {
+  enabled: boolean;
+  cdpUrl: string;
+  concurrency: number;
+  pageTimeoutMs: number;
+  queueWaitMs: number;
+  settleMs: number;
+  connectTimeoutMs: number;
+  egressProxyPort: number;
+}
+
+export function moliTierConfigFromEnv(env: NodeJS.ProcessEnv = process.env): MoliTierConfig {
+  const flag = String(env.MOLI_ENABLED ?? '').trim().toLowerCase();
+  const enabled = !(flag === 'false' || flag === '0' || flag === 'off' || flag === 'no' || flag === 'disabled');
+  const concRaw = Number.parseInt(String(env.MOLI_CONCURRENCY || ''), 10);
+  const concurrency = Number.isFinite(concRaw) ? Math.min(4, Math.max(1, concRaw)) : 2;
+  const timeoutRaw = Number.parseInt(String(env.MOLI_PAGE_TIMEOUT_MS || ''), 10);
+  const pageTimeoutMs = Number.isFinite(timeoutRaw) ? Math.min(120000, Math.max(5000, timeoutRaw)) : 30000;
+  const connectRaw = Number.parseInt(String(env.MOLI_CONNECT_TIMEOUT_MS || ''), 10);
+  const connectTimeoutMs = Number.isFinite(connectRaw) ? Math.min(30000, Math.max(1000, connectRaw)) : 10000;
+  const portRaw = Number.parseInt(String(env.MOLI_EGRESS_PROXY_PORT || ''), 10);
+  const egressProxyPort = Number.isFinite(portRaw) && portRaw >= 1024 && portRaw <= 65535 ? portRaw : 18080;
+  const moliPortRaw = Number.parseInt(String(env.MOLI_PORT || ''), 10);
+  const moliPort = Number.isFinite(moliPortRaw) && moliPortRaw >= 1 && moliPortRaw <= 65535 ? moliPortRaw : 9223;
+  return {
+    enabled,
+    cdpUrl: String(env.MOLI_CDP_URL || '').trim() || `http://127.0.0.1:${moliPort}`,
+    concurrency,
+    pageTimeoutMs,
+    queueWaitMs: 15000,
+    settleMs: 1200,
+    connectTimeoutMs,
+    egressProxyPort,
+  };
+}
+
+/** True only for failures of the shared CDP connection itself. Page-level
+ * failures (goto timeouts, site errors) must NOT reset the shared browser:
+ * concurrent slots share one connectOverCDP connection and would be killed. */
+export function isMoliConnectionFailure(error: unknown): boolean {
+  const message = String((error as { message?: unknown } | null)?.message ?? error ?? '');
+  return /target page, context or browser has been closed|connection closed|browser has been closed|protocol error|ECONNREFUSED|ECONNRESET|socket hang up|MOLI_CONNECT_TIMEOUT/i.test(message);
+}
+
+export interface MoliTierLimits {
+  navigationTimeoutMs?: number;
+  totalTimeoutMs?: number;
+}
+
+/** Pure budget arithmetic: semaphore waiting and navigation share the
+ * caller's total inspection budget; navigation also honors its own cap. */
+export function moliBudgetPlan(
+  config: MoliTierConfig,
+  limits: MoliTierLimits,
+  alreadySpentMs: number,
+): { queueWaitMs: number; gotoTimeoutMs: number; remainingMs: number } {
+  const total = limits.totalTimeoutMs && limits.totalTimeoutMs > 0
+    ? limits.totalTimeoutMs
+    : config.pageTimeoutMs + config.queueWaitMs + config.settleMs;
+  const remainingMs = Math.max(0, total - Math.max(0, alreadySpentMs));
+  const nav = limits.navigationTimeoutMs && limits.navigationTimeoutMs > 0
+    ? limits.navigationTimeoutMs
+    : config.pageTimeoutMs;
+  return {
+    queueWaitMs: Math.min(config.queueWaitMs, remainingMs),
+    gotoTimeoutMs: Math.max(0, Math.min(config.pageTimeoutMs, nav, remainingMs)),
+    remainingMs,
+  };
+}
+
+/** Minimal FIFO semaphore bounding concurrent lightweight-tier inspections. */
+export class BoundedSemaphore {
+  private active = 0;
+  private readonly waiters: Array<(granted: boolean) => void> = [];
+  max: number;
+  constructor(max: number) { this.max = Math.max(1, max); }
+  async acquire(waitMs: number): Promise<boolean> {
+    if (this.active < this.max) { this.active++; return true; }
+    return new Promise<boolean>((resolve) => {
+      const waiter = (granted: boolean) => {
+        if (granted) { clearTimeout(timer); this.active++; resolve(true); }
+      };
+      const timer = setTimeout(() => {
+        const index = this.waiters.indexOf(waiter);
+        if (index >= 0) { this.waiters.splice(index, 1); resolve(false); }
+      }, Math.max(0, waitMs));
+      this.waiters.push(waiter);
+    });
+  }
+  release(): void {
+    this.active = Math.max(0, this.active - 1);
+    const next = this.waiters.shift();
+    if (next) next(true);
+  }
+}
+
+let moliSemaphore: BoundedSemaphore | null = null;
+let moliBrowserPromise: Promise<unknown> | null = null;
+let moliEgressProxyPromise: Promise<BrowserEgressProxy | null> | null = null;
+/** After a CDP connection failure, skip tier connect attempts for 60s so a
+ * down daemon costs ~0ms per crawl (supervisor restarts it meanwhile;
+ * Chromium path is unaffected). */
+let moliConnectBlockedUntil = 0;
+const MOLI_CONNECT_BLOCK_MS = 60_000;
+
+function resetMoliBrowserCache(): void {
+  const pending = moliBrowserPromise;
+  moliBrowserPromise = null;
+  void pending?.then((browser) => {
+    try { void (browser as { close?: () => Promise<void> }).close?.(); } catch { /* cache reset only */ }
+  }).catch(() => { /* ignore */ });
+}
+
+/** The Moli daemon is launched by the supervisor with --http-proxy pointing
+ * at this fixed-port egress proxy, so every Moli connection (navigations,
+ * redirects, subresources) is DNS-pinned and private-destination-rejected
+ * exactly like Chromium. If the proxy cannot start, the tier fails closed
+ * (returns false -> caller falls through to Chromium) rather than letting
+ * the daemon browse unproxied. */
+async function ensureMoliEgressProxy(config: MoliTierConfig): Promise<boolean> {
+  if (!moliEgressProxyPromise) {
+    moliEgressProxyPromise = startBrowserEgressProxy({ port: config.egressProxyPort }).catch(() => null);
+  }
+  const proxy = await moliEgressProxyPromise;
+  if (!proxy) { moliEgressProxyPromise = null; return false; }
+  return true;
+}
+
+export interface MoliTierOptions extends MoliTierLimits {
+  robotsAllowed?: (url: string) => Promise<'allow' | 'disallow' | 'budget'>;
+  resolveHost?: DnsResolver;
+}
+
+/**
+ * Attempt the Moli tier for one seed. Returns invite candidates plus the
+ * actual final URL after redirects on a hit, or null for every miss mode
+ * (fall through to Chromium). Never throws. Page-level failures never
+ * reset the shared CDP browser; only connection failures do.
+ */
+export async function attemptMoliTier(
+  seedUrl: string,
+  options: MoliTierOptions = {},
+): Promise<{ candidates: DiscordCandidate[]; finalUrl: string; truncated: boolean } | null> {
+  const config = moliTierConfigFromEnv();
+  if (!config.enabled) return null;
+  if (Date.now() < moliConnectBlockedUntil) return null;
+  const tierStartedAt = Date.now();
+  const initialPlan = moliBudgetPlan(config, options, 0);
+  if (!moliSemaphore) moliSemaphore = new BoundedSemaphore(config.concurrency);
+  moliSemaphore.max = config.concurrency;
+  const acquired = await moliSemaphore.acquire(initialPlan.queueWaitMs).catch(() => false);
+  if (!acquired) return null;
+  // Re-check cooldown after queueing: another slot may have marked the
+  // daemon down while this call waited.
+  if (Date.now() < moliConnectBlockedUntil) {
+    moliSemaphore.release();
+    return null;
+  }
+  let context: {
+    newPage: () => Promise<{
+      goto: (url: string, opts: unknown) => Promise<unknown>;
+      waitForTimeout: (ms: number) => Promise<unknown>;
+      content: () => Promise<string>;
+      evaluate: (fn: () => string[]) => Promise<string[]>;
+      url: () => string;
+      frames?: () => Array<{ url: () => string }>;
+      close: () => Promise<void>;
+    }>;
+    route: (pattern: string, handler: (route: {
+      request: () => { url: () => string; resourceType: () => string };
+      abort: () => Promise<unknown>;
+      continue: () => Promise<unknown>;
+    }) => Promise<void>) => Promise<void>;
+    close: () => Promise<void>;
+  } | null = null;
+  try {
+    if (!(await ensureMoliEgressProxy(config))) return null;
+    const plan = moliBudgetPlan(config, options, Date.now() - tierStartedAt);
+    const planAt = Date.now();
+    if (plan.gotoTimeoutMs <= 0) return null;
+    // Overall tier deadline: a hung CDP call must fail fast (page-level
+    // timeout, shared browser preserved) instead of holding the slot.
+    const totalBudgetMs = options.totalTimeoutMs && options.totalTimeoutMs > 0
+      ? options.totalTimeoutMs
+      : config.pageTimeoutMs + config.queueWaitMs + config.settleMs;
+    const deadlineAt = tierStartedAt + totalBudgetMs + config.connectTimeoutMs;
+    const bounded = async <T>(pending: Promise<T>): Promise<T> => {
+      const remaining = deadlineAt - Date.now();
+      if (remaining <= 0) throw new Error('MOLI_PAGE_TIMEOUT');
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          pending,
+          new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(() => reject(new Error('MOLI_PAGE_TIMEOUT')), remaining);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
+    const playwright = await import('playwright');
+    if (!moliBrowserPromise) {
+      moliBrowserPromise = (playwright as { chromium: { connectOverCDP: (url: string) => Promise<unknown> } })
+        .chromium.connectOverCDP(config.cdpUrl);
+    }
+    let connectTimer: ReturnType<typeof setTimeout> | undefined;
+    const browser = await Promise.race([
+      moliBrowserPromise,
+      new Promise<never>((_resolve, reject) => {
+        connectTimer = setTimeout(() => reject(new Error('MOLI_CONNECT_TIMEOUT')), config.connectTimeoutMs);
+      }),
+    ]).finally(() => { if (connectTimer) clearTimeout(connectTimer); }) as {
+      newContext: (options?: { serviceWorkers?: string }) => Promise<typeof context>;
+    };
+    try {
+      context = await bounded(browser.newContext({ serviceWorkers: 'block' }));
+    } catch {
+      context = await bounded(browser.newContext());
+    }
+    if (!context) throw new Error('moli-context-unavailable');
+    // Per-request guard (defense in depth over the egress proxy): every
+    // navigation/redirect/subrequest is re-validated public + robots for
+    // documents. Fail-closed: any check error aborts the request. If route
+    // interception itself is unavailable, fail closed to Chromium.
+    await bounded(context.route('**/*', async (route) => {
+      try {
+        const request = route.request();
+        const dest = await assessPublicDestination(request.url(), options.resolveHost);
+        if (!dest.allowed) { await route.abort().catch(() => { /* settled */ }); return; }
+        const resourceType = typeof request.resourceType === 'function' ? request.resourceType() : '';
+        if (resourceType === 'document' && options.robotsAllowed) {
+          const verdict = await options.robotsAllowed(request.url());
+          if (verdict !== 'allow') { await route.abort().catch(() => { /* settled */ }); return; }
+        }
+        await route.continue().catch(() => { /* settled */ });
+      } catch {
+        await route.abort().catch(() => { /* settled */ });
+      }
+    }));
+    const page = await bounded(context.newPage());
+    try {
+      await bounded(page.goto(seedUrl, { waitUntil: 'domcontentloaded', timeout: plan.gotoTimeoutMs }));
+      const settleMs = Math.min(config.settleMs, Math.max(0, plan.remainingMs - (Date.now() - planAt)));
+      if (settleMs > 0) await page.waitForTimeout(settleMs);
+      const finalUrl = page.url();
+      const finalDest = await assessPublicDestination(finalUrl, options.resolveHost);
+      if (!finalDest.allowed) return null;
+      // Bounded frame revalidation inside the remaining tier budget.
+      const frames = (page.frames?.() || []).slice(0, 20);
+      for (const frame of frames) {
+        const frameUrl = frame.url();
+        if (!frameUrl || frameUrl === 'about:blank') continue;
+        const remaining = deadlineAt - Date.now();
+        if (remaining <= 0) return null;
+        const frameDest = await assessPublicDestination(frameUrl, options.resolveHost, Math.max(250, remaining));
+        if (!frameDest.allowed) return null;
+      }
+      const html = await bounded(page.content()).catch(() => '');
+      const hrefs = await bounded(page.evaluate(() => [...document.querySelectorAll('a[href]')].map(a => (a as HTMLAnchorElement).href))).catch(() => [] as string[]);
+      // Hrefs first so the bounded slice can never truncate them away.
+      const hrefText = hrefs.join('\n');
+      const htmlBudget = Math.max(0, 8 * 1024 * 1024 - hrefText.length);
+      const truncated = html.length > htmlBudget;
+      const text = `${hrefText}\n${html.slice(0, htmlBudget)}`;
+      const candidates = extractDiscordCandidates(text, 'CREATOR_WEBSITES', finalUrl)
+        .filter(candidate => candidate.nativeInviteCode);
+      return candidates.length > 0 ? { candidates, finalUrl, truncated } : null;
+    } finally {
+      await page.close().catch(() => { /* page close is best-effort */ });
+    }
+  } catch (error) {
+    if (isMoliConnectionFailure(error)) {
+      resetMoliBrowserCache();
+      moliConnectBlockedUntil = Date.now() + MOLI_CONNECT_BLOCK_MS;
+    }
+    return null;
+  } finally {
+    if (context) await context.close().catch(() => { /* context close is best-effort */ });
+    moliSemaphore.release();
+  }
+}
+
+/** Governed rendered acquisition: Moli lightweight tier first (Phase 2),
+ * then the Chromium gate/lease path with full route-guard, egress-proxy,
+ * robots, required-set, scroll/click coverage semantics. */
 export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Partial<BrowserFallbackBudget> = {}): Promise<BrowserFallbackResult> {
   const limits = { ...DEFAULT_BROWSER_FALLBACK_BUDGET, ...budget };
   // The rendered tier is a separate network client (Chromium), not covered by
@@ -4771,6 +5068,69 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
     discovered.push(...candidates);
   };
   retain(seedUrl,seedUrl);
+
+  // Phase 2: Moli lightweight tier runs BEFORE the governed Chromium gate.
+  // A hit returns immediately and never consumes Chromium governor budget;
+  // every miss mode (including a clean no-match) falls through to the
+  // existing Chromium path below unchanged.
+  try {
+    // No caller-side robots pre-check: the tier's route guard enforces
+    // document robots itself, so disabled/saturated tiers never charge
+    // shared robots pacing twice.
+    if (moliTierConfigFromEnv().enabled) {
+      const moliStartedAt = Date.now();
+      const moliHit = await attemptMoliTier(seedUrl, {
+        navigationTimeoutMs: limits.navigationTimeoutMs,
+        totalTimeoutMs: limits.totalTimeoutMs,
+        robotsAllowed: renderedRobotsAllowed,
+        resolveHost: limits.resolveHost,
+      }).catch(() => null);
+      // Moli time comes out of the same inspection budget: Chromium below
+      // must not receive a fresh full totalTimeoutMs after a Moli miss.
+      const moliElapsedMs = Date.now() - moliStartedAt;
+      if (moliElapsedMs > 0) {
+        limits.totalTimeoutMs = Math.max(0, limits.totalTimeoutMs - moliElapsedMs);
+      }
+      if (limits.totalTimeoutMs <= 0 && !moliHit) {
+        return {
+          foundInvite: null,
+          inspectedPages: 0,
+          scrolls: 0,
+          clicks: 0,
+          complete: false,
+          retryable: true,
+          timedOut: true,
+          detail: 'Rendered inspection budget exhausted by the lightweight tier; retryable timeout deferral.',
+          telemetry,
+        };
+      }
+      if (moliHit && moliHit.candidates.length > 0) {
+        const merged = mergeDiscordCandidates([...discovered, ...moliHit.candidates]);
+        telemetry.requestsStarted = 1;
+        telemetry.requestsFinished = 1;
+        telemetry.crawlStartedAt = new Date(moliStartedAt).toISOString();
+        telemetry.crawlFinishedAt = new Date().toISOString();
+        telemetry.lastLifecycleStage = 'PAGE_PROCESSED';
+        return {
+          foundInvite: merged[0]?.nativeInviteCode || null,
+          foundLocation: moliHit.finalUrl,
+          candidates: merged,
+          inspectedPages: 1,
+          scrolls: 0,
+          clicks: 0,
+          // Seed snapshot only: required links/controls were not followed, so
+          // coverage is honestly incomplete and retry-owned (bounded
+          // follow-up), never a clean complete negative/positive.
+          complete: false,
+          coverageGapRetryable: true,
+          retryable: true,
+          timedOut: false,
+          detail: `Moli lightweight tier recovered ${merged.length} invite candidate(s) from full document HTML${moliHit.truncated ? ' (snapshot truncated)' : ''}; required-set follow-up remains retry-owned.`,
+          telemetry,
+        };
+      }
+    }
+  } catch { /* Moli tier is opportunistic; Chromium path below is authoritative */ }
 
   try {
     const gateRequestedAtMs = Date.now();

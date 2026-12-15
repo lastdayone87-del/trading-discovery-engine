@@ -42,7 +42,8 @@ ENV NODE_ENV=production \
     RENDERED_FALLBACK_MAX_WAIT_MS=90000 \
     SEARCH_WORKER_CONCURRENCY=4 \
     CRAWLEE_MEMORY_MBYTES=3072 \
-    NODE_OPTIONS=--max-old-space-size=3072
+    NODE_OPTIONS=--max-old-space-size=3072 \
+    MOLI_EGRESS_PROXY_PORT=18080
 
 WORKDIR /app
 
@@ -55,10 +56,38 @@ RUN chown -R pwuser:pwuser /app
 
 USER root
 RUN apt-get update \
-    && apt-get install --no-install-recommends -y tini \
+    && apt-get install --no-install-recommends -y tini curl ca-certificates \
     && rm -rf /var/lib/apt/lists/*
+
+# Phase 2: pinned Moli lightweight renderer (native Linux aarch64 + x86_64, CDP).
+# Build-time install is fail-open by design: failures leave the binary
+# absent (markers: MOLI_DOWNLOAD_OR_CHECKSUM_FAILED, MOLI_INSTALL_DEGRADED,
+# MOLI_UNSUPPORTED_ARCH) so the container still starts and acquisition
+# falls back to Chromium. The entrypoint supervisor
+# (scripts/moliSupervisor.sh) owns process lifecycle at runtime.
+ARG MOLI_VERSION=1.1.31
+ARG MOLI_SHA256_AARCH64=a836509e9428ea9d77bb3b384ccb28b507e9abdac70e29272432fe3f7b25315c
+ARG MOLI_SHA256_X86_64=53fdb093864b67a645225cedf95f91ffd0243b000984ab80a48ddbdb43828f8b
+RUN arch="$(uname -m)"; \
+    case "$arch" in \
+      aarch64|arm64) asset="moli-aarch64-unknown-linux-gnu.tar.gz"; sha="$MOLI_SHA256_AARCH64" ;; \
+      x86_64|amd64) asset="moli-x86_64-unknown-linux-gnu.tar.gz"; sha="$MOLI_SHA256_X86_64" ;; \
+      *) asset=""; sha="" ;; \
+    esac; \
+    if [ -n "$asset" ]; then \
+      url="https://github.com/lexmount/moli/releases/download/v${MOLI_VERSION}/${asset}"; \
+      if curl -fsSL -m 900 -o /tmp/moli.tar.gz "$url" && echo "${sha}  /tmp/moli.tar.gz" | sha256sum -c -; then \
+        mkdir -p /tmp/moli-dist && tar xzf /tmp/moli.tar.gz -C /tmp/moli-dist; \
+        BIN="$(find /tmp/moli-dist -name moli -type f | head -1)"; \
+        if [ -n "$BIN" ] && [ "$(head -c 4 "$BIN" | od -An -tx1 | tr -d ' \n')" = "7f454c46" ] && chmod 0755 "$BIN" && "$BIN" --version >/dev/null 2>&1; then \
+          install -m 0755 "$BIN" /usr/local/bin/moli && /usr/local/bin/moli --version && echo MOLI_INSTALLED_OK "$arch"; \
+        else echo MOLI_INSTALL_DEGRADED: binary failed arch/exec check; Chromium fallback only; fi; \
+      else echo MOLI_DOWNLOAD_OR_CHECKSUM_FAILED: Chromium fallback only; fi; \
+      rm -rf /tmp/moli.tar.gz /tmp/moli-dist; \
+    else echo MOLI_UNSUPPORTED_ARCH "$arch": Chromium fallback only; fi; \
+    true
 
 USER pwuser
 
 ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["npm", "run", "start"]
+CMD ["bash", "scripts/containerStart.sh"]

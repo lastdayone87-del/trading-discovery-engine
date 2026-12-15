@@ -102,3 +102,39 @@ test('browser proxy blocks private CONNECT destinations and disallowed ports', a
     await proxy.close();
   }
 });
+
+test('fixed-port bind uses the requested port and a second bind rejects (Moli fail-closed contract)', async () => {
+  const { createServer } = await import('node:http');
+  const probe = createServer();
+  await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', () => resolve()));
+  const address = probe.address();
+  assert.ok(address && typeof address === 'object');
+  const port = (address as { port: number }).port;
+  await new Promise<void>((resolve) => probe.close(() => resolve()));
+  const proxy = await startBrowserEgressProxy({ port });
+  try {
+    assert.equal(proxy.url, `http://127.0.0.1:${port}`);
+    await assert.rejects(() => startBrowserEgressProxy({ port }));
+  } finally {
+    await proxy.close();
+  }
+});
+
+test('started proxy does not keep a child process alive (unref regression)', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { pathToFileURL } = await import('node:url');
+  const dir = mkdtempSync(join(tmpdir(), 'egress-unref-'));
+  try {
+    const scriptPath = join(dir, 'child.mts');
+    const proxyUrl = pathToFileURL(new URL('./browserEgressProxy.ts', import.meta.url).pathname).href;
+    writeFileSync(scriptPath, `import { startBrowserEgressProxy } from ${JSON.stringify(proxyUrl)};\nconst p = await startBrowserEgressProxy({ port: 0 });\nconsole.log('PROXY_URL=' + p.url);\n`);
+    const result = spawnSync(process.execPath, ['--import', 'tsx', scriptPath], { encoding: 'utf8', timeout: 30000, cwd: new URL('..', import.meta.url).pathname });
+    assert.equal(result.status, 0, `child must exit on its own (unref) — stdout=${result.stdout} stderr=${String(result.stderr).slice(0, 300)}`);
+    assert.match(result.stdout || '', /PROXY_URL=http:\/\/127\.0\.0\.1:\d+/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
