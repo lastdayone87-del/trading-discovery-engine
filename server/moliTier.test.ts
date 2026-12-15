@@ -91,7 +91,7 @@ describe('remote tier capacity classification', () => {
   it('409 cooldown parses retry hint and defers', () => {
     const c = classifyRemoteCapacityError('409 machine_cooldown retry after 900 seconds');
     assert.equal(c?.reason, 'machine-cooldown');
-    assert.ok((c?.retryAfterMs || 0) >= 60000);
+    assert.equal(c?.retryAfterMs, 900000);
   });
   it('503 waking and 429 queue-full defer shortly', () => {
     assert.equal(classifyRemoteCapacityError('503 Sandbox is waking up')?.reason, 'machine-waking');

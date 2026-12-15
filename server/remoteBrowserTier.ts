@@ -273,7 +273,7 @@ export async function attemptRemoteBrowserTier(
         options.navigationTimeoutMs && options.navigationTimeoutMs > 0 ? options.navigationTimeoutMs : 45000,
         deadlineAt - Date.now(),
       ));
-      if (navTimeout <= 0) return { kind: 'deferred', reason: 'budget-exhausted', retryAfterMs: 60000 };
+      if (navTimeout <= 0) return { kind: 'incomplete', reason: 'budget-exhausted' };
       let gotoResp: { status?: () => number } | null = null;
       try {
         gotoResp = await bounded(page.goto(seedUrl, { waitUntil: 'domcontentloaded', timeout: navTimeout }));
@@ -285,7 +285,7 @@ export async function attemptRemoteBrowserTier(
       const preFinalUrl = page.url();
       const preRemaining = deadlineAt - Date.now();
       if (preRemaining <= 0) return { kind: 'incomplete', reason: 'budget-exhausted', finalUrl: preFinalUrl };
-      const preDest = await assessPublicDestination(preFinalUrl, options.resolveHost, Math.max(250, preRemaining));
+      const preDest = await assessPublicDestination(preFinalUrl, options.resolveHost, Math.max(1, preRemaining));
       if (!preDest.allowed) return { kind: 'incomplete', reason: 'private-final-url', finalUrl: preFinalUrl };
       // Pre-click snapshot: retain original evidence before any interaction.
       let preHtml = '';
@@ -297,9 +297,17 @@ export async function attemptRemoteBrowserTier(
         return { kind: 'incomplete', reason: 'extract-failed', finalUrl: preFinalUrl };
       }
       // Interaction pass: scroll, then click up to 3 evidence controls.
+      let matchingCount = 0;
       try {
         await bounded(page.evaluate(() => window.scrollTo(0, document.body?.scrollHeight || 0))).catch(() => { /* scroll best-effort */ });
         await bounded(page.waitForTimeout(700)).catch(() => { /* settle best-effort */ });
+        matchingCount = await bounded(page.evaluate(() => [...document.querySelectorAll('a,button,[role="button"]')]
+          .filter(el => {
+            const btn = el as HTMLButtonElement;
+            if (btn.type === 'submit' || btn.type === 'reset') return false;
+            if (el.hasAttribute('download')) return false;
+            return /discord|community|join|sign up|register/i.test(((el as HTMLElement).textContent || '') + ' ' + (el.getAttribute('aria-label') || ''));
+          }).length)).catch(() => 0);
         const targets = await bounded(page.evaluate(() => [...document.querySelectorAll('a,button,[role="button"]')]
           .filter(el => {
             const btn = el as HTMLButtonElement;
@@ -317,6 +325,7 @@ export async function attemptRemoteBrowserTier(
       } catch { /* interaction is additive; extraction below is authoritative */ }
       // Popup documents opened by clicks: extract before closing.
       const popupTexts: string[] = [];
+      let popupOverflow = false;
       for (const popup of popups) {
         try {
           await bounded(popup.waitForLoadState('domcontentloaded', { timeout: 10000 })).catch(() => { /* best-effort */ });
@@ -326,14 +335,14 @@ export async function attemptRemoteBrowserTier(
           if (pHtml) popupTexts.push(pHtml);
           const pHrefs = await bounded(popup.evaluate(() => [...document.querySelectorAll('a[href]')].map(a => (a as HTMLAnchorElement).href))).catch(() => [] as string[]);
           popupTexts.push(...pHrefs);
-          if (popupTexts.join('\n').length > 1024 * 1024) popupTexts.splice(0, popupTexts.length);
+          if (popupTexts.join('\n').length > 1024 * 1024) { popupOverflow = true; popupTexts.splice(0, popupTexts.length); }
         } catch { /* popup extraction best-effort */ }
         await popup.close().catch(() => { /* popup close best-effort */ });
       }
       const finalUrl = page.url() || preFinalUrl;
       const finalRemaining = deadlineAt - Date.now();
       if (finalRemaining <= 0) return { kind: 'incomplete', reason: 'budget-exhausted', finalUrl };
-      const finalDest = await assessPublicDestination(finalUrl, options.resolveHost, Math.max(250, finalRemaining));
+      const finalDest = await assessPublicDestination(finalUrl, options.resolveHost, Math.max(1, finalRemaining));
       if (!finalDest.allowed) return { kind: 'incomplete', reason: 'private-final-url', finalUrl };
       const frames = (page.frames?.() || []).slice(0, 20);
       for (const frame of frames) {
@@ -341,7 +350,7 @@ export async function attemptRemoteBrowserTier(
         if (!frameUrl || frameUrl === 'about:blank') continue;
         const remaining = deadlineAt - Date.now();
         if (remaining <= 0) return { kind: 'incomplete', reason: 'budget-exhausted', finalUrl };
-        const frameDest = await assessPublicDestination(frameUrl, options.resolveHost, Math.max(250, remaining));
+        const frameDest = await assessPublicDestination(frameUrl, options.resolveHost, Math.max(1, remaining));
         if (!frameDest.allowed) return { kind: 'incomplete', reason: 'private-frame-url', finalUrl };
       }
       let html = '';
@@ -355,10 +364,10 @@ export async function attemptRemoteBrowserTier(
       const title = await bounded(page.title()).catch(() => '');
       if (looksLikeBotWall(title, html)) return { kind: 'bot-wall', finalUrl };
       const popupJoined = popupTexts.join('\n').slice(0, 1024 * 1024);
-      const popupTruncated = popupTexts.join('\n').length > 1024 * 1024;
+      const popupTruncated = popupOverflow;
       const hrefText = [...preHrefs, ...hrefs, popupJoined].join('\n');
       const htmlBudget = Math.max(0, 8 * 1024 * 1024 - hrefText.length - preHtml.length);
-      const truncated = html.length > htmlBudget || popupTruncated;
+      const truncated = html.length > htmlBudget || popupTruncated || preHtml.length > htmlBudget;
       const candidates = [
         ...extractDiscordCandidates(`${preHrefs.join('\n')}\n${preHtml.slice(0, htmlBudget)}`, 'CREATOR_WEBSITES', preFinalUrl),
         ...extractDiscordCandidates(`${popupTexts.join('\n')}\n${html.slice(0, htmlBudget)}`, 'CREATOR_WEBSITES', finalUrl),
@@ -368,6 +377,9 @@ export async function attemptRemoteBrowserTier(
         return { kind: 'incomplete', reason: `http-${gotoStatus}`, finalUrl };
       }
       if (truncated) return { kind: 'incomplete', reason: 'truncated', finalUrl };
+      if (typeof matchingCount === 'number' && matchingCount > 3) {
+        return { kind: 'incomplete', reason: 'controls-unexamined', finalUrl };
+      }
       return { kind: 'complete-no-match', finalUrl, interactiveEvidence: false };
     } finally {
       let pageCloseTimer: ReturnType<typeof setTimeout> | undefined;

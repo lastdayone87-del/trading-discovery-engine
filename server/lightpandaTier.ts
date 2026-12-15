@@ -248,7 +248,7 @@ export async function attemptLightpandaTier(
       const finalUrl = page.url();
       const finalRemaining = deadlineAt - Date.now();
       if (finalRemaining <= 0) return { kind: 'incomplete', reason: 'budget-exhausted', finalUrl };
-      const finalDest = await assessPublicDestination(finalUrl, options.resolveHost, Math.max(250, finalRemaining));
+      const finalDest = await assessPublicDestination(finalUrl, options.resolveHost, Math.max(1, finalRemaining));
       if (!finalDest.allowed) return { kind: 'incomplete', reason: 'private-final-url', finalUrl };
       const frames = (page.frames?.() || []).slice(0, 20);
       for (const frame of frames) {
@@ -256,7 +256,7 @@ export async function attemptLightpandaTier(
         if (!frameUrl || frameUrl === 'about:blank') continue;
         const remaining = deadlineAt - Date.now();
         if (remaining <= 0) return { kind: 'incomplete', reason: 'budget-exhausted', finalUrl };
-        const frameDest = await assessPublicDestination(frameUrl, options.resolveHost, Math.max(250, remaining));
+        const frameDest = await assessPublicDestination(frameUrl, options.resolveHost, Math.max(1, remaining));
         if (!frameDest.allowed) return { kind: 'incomplete', reason: 'private-frame-url', finalUrl };
       }
       let html = '';
@@ -284,7 +284,14 @@ export async function attemptLightpandaTier(
         const controls = [...document.querySelectorAll('button,[role="button"],a')];
         return controls.some(el => /discord|community|join|sign up|register/i.test(((el as HTMLElement).textContent || '') + ' ' + (el.getAttribute('aria-label') || '')));
       })).then(v => v === true).catch(() => false);
-      const snapshotCommunityLinks = hrefs.some(h => MULTILINGUAL_URL_COMMUNITY_EVIDENCE.test(h) || /discord\.(gg|com)/i.test(h));
+      const snapshotCommunityLinks = hrefs.some(h => {
+        try {
+          const u = new URL(h);
+          let decodedPath = u.pathname;
+          try { decodedPath = decodeURIComponent(u.pathname); } catch { /* keep raw path */ }
+          return MULTILINGUAL_URL_COMMUNITY_EVIDENCE.test(`${u.origin}${decodedPath}`) || /discord\.(gg|com)/i.test(u.hostname);
+        } catch { return false; }
+      });
       return { kind: 'complete-no-match', finalUrl, interactiveEvidence: interactiveEvidence || snapshotCommunityLinks };
     } finally {
       await page.close().catch(() => { /* page close is best-effort */ });

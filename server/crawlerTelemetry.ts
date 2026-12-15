@@ -837,7 +837,7 @@ function sanitizeTierTrail(input: unknown): TierTrailEntry[] | undefined {
   const iso = (v: unknown): string | undefined => {
     const text = str(v, 40);
     if (!text) return undefined;
-    return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:?\d{2})?$/.test(text)
+    return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:?\d{2})$/.test(text)
       && Number.isFinite(Date.parse(text)) ? text : undefined;
   };
   const safeUrl = (v: unknown): string | undefined => {

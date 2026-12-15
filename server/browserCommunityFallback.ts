@@ -4788,6 +4788,7 @@ async function attemptMoliOnce(
     ]).finally(() => { if (connectTimer) clearTimeout(connectTimer); }) as {
       newContext: (options?: { serviceWorkers?: string }) => Promise<typeof context>;
     };
+    moliConnectBlockedUntil = 0;
     try {
       context = await bounded(browser.newContext({ serviceWorkers: 'block' }));
     } catch {
@@ -4839,7 +4840,7 @@ async function attemptMoliOnce(
         if (!frameUrl || frameUrl === 'about:blank') continue;
         const remaining = deadlineAt - Date.now();
         if (remaining <= 0) return { kind: 'incomplete', reason: 'budget-exhausted', finalUrl };
-        const frameDest = await assessPublicDestination(frameUrl, options.resolveHost, Math.max(250, remaining));
+        const frameDest = await assessPublicDestination(frameUrl, options.resolveHost, Math.max(1, remaining));
         if (!frameDest.allowed) return { kind: 'incomplete', reason: 'private-frame-url', finalUrl };
       }
       let html = '';
@@ -4868,7 +4869,14 @@ async function attemptMoliOnce(
         const controls = [...document.querySelectorAll('button,[role="button"],a')];
         return controls.some(el => /discord|community|join|sign up|register/i.test(((el as HTMLElement).textContent || '') + ' ' + (el.getAttribute('aria-label') || '')));
       })).then(v => v === true).catch(() => false);
-      const snapshotCommunityLinks = hrefs.some(h => MULTILINGUAL_URL_COMMUNITY_EVIDENCE.test(h) || /discord\.(gg|com)/i.test(h));
+      const snapshotCommunityLinks = hrefs.some(h => {
+        try {
+          const u = new URL(h);
+          let decodedPath = u.pathname;
+          try { decodedPath = decodeURIComponent(u.pathname); } catch { /* keep raw path */ }
+          return MULTILINGUAL_URL_COMMUNITY_EVIDENCE.test(`${u.origin}${decodedPath}`) || /discord\.(gg|com)/i.test(u.hostname);
+        } catch { return false; }
+      });
       return { kind: 'complete-no-match', finalUrl, interactiveEvidence: interactiveEvidence || snapshotCommunityLinks };
     } finally {
       await page.close().catch(() => { /* page close is best-effort */ });
@@ -5360,7 +5368,7 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
       recordTier('browserless', oc, startedAt);
       deductTierTime(startedAt);
       if (oc?.kind === 'hit') return hitReturn('Browserless', oc, startedAt);
-      if (oc?.kind === 'bot-wall') return botWallReturn('Browserless', oc.finalUrl, startedAt);
+      if (oc?.kind === 'bot-wall' && !localChromiumFallbackEnabled()) return botWallReturn('Browserless', oc.finalUrl, startedAt);
       if (oc?.kind === 'complete-no-match') return completeNoMatchReturn('Browserless', oc.finalUrl, startedAt);
       if (oc?.kind === 'deferred') {
         return deferralReturn(`Remote browser tier deferred (${oc.reason}); attempt-free, job stays queued.`, oc.retryAfterMs ?? 600000);
