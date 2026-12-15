@@ -223,11 +223,9 @@ describe('Phase 1 attempt budget: saturation is attempt-free', () => {
         crawlerTelemetry: { mode: 'RENDERED', pagesInspected: 1, requestsStarted: 1, requestsFinished: 1, clicksSucceeded: 0, crawlStartedAt: '2026-12-14T03:00:05.000Z' },
       },
     });
-    assert.equal(
-      selectEffectiveInspectionObservation([staleStatic, staleDeferred, newerClaimFound])?.workLeaseToken,
-      'lease-newer',
-      'newer claim FOUND must not be hidden by a stale claim saturation group',
-    );
+    const effectiveAfterStale = selectEffectiveInspectionObservation([staleStatic, staleDeferred, newerClaimFound]);
+    assert.equal(effectiveAfterStale?.outcome, 'FOUND', 'newer claim FOUND must not be hidden as saturation by a stale claim group');
+    assert.notEqual(effectiveAfterStale?.failureClass, 'RENDERED_FALLBACK_SATURATED');
   });
 
   it('upstream RATE_LIMIT after executed work is genuine work, not a deferral', () => {
