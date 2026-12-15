@@ -198,6 +198,36 @@ describe('Phase 1 attempt budget: saturation is attempt-free', () => {
       },
     });
     assert.equal(selectEffectiveInspectionObservation([foundStatic, deferred, laterFound])?.outcome, 'FOUND');
+    // Stale claim finishing late must not hide the newer claim's FOUND.
+    const staleStatic = obs({
+      outcome: 'FOUND', failureClass: null, workLeaseToken: 'lease-stale',
+      observedAt: '2026-12-14T03:00:10.000Z',
+      provenance: {
+        surface: 'CREATOR_WEBSITES', required: true,
+        crawlerTelemetry: { mode: 'STATIC', pagesInspected: 1, requestsStarted: 1, requestsFinished: 1, clicksSucceeded: 0, crawlStartedAt: '2026-12-14T03:00:00.000Z' },
+      },
+    });
+    const staleDeferred = obs({
+      failureClass: 'RENDERED_FALLBACK_SATURATED', workLeaseToken: 'lease-stale',
+      observedAt: '2026-12-14T03:00:00.000Z',
+      provenance: {
+        surface: 'CREATOR_WEBSITES', required: true,
+        crawlerTelemetry: { mode: 'RENDERED', pagesInspected: 0, requestsStarted: 0, requestsFinished: 0, clicksSucceeded: 0, crawlStartedAt: '2026-12-14T03:00:00.000Z' },
+      },
+    });
+    const newerClaimFound = obs({
+      outcome: 'FOUND', failureClass: null, workLeaseToken: 'lease-newer',
+      observedAt: '2026-12-14T03:00:05.000Z',
+      provenance: {
+        surface: 'CREATOR_WEBSITES', required: true,
+        crawlerTelemetry: { mode: 'RENDERED', pagesInspected: 1, requestsStarted: 1, requestsFinished: 1, clicksSucceeded: 0, crawlStartedAt: '2026-12-14T03:00:05.000Z' },
+      },
+    });
+    assert.equal(
+      selectEffectiveInspectionObservation([staleStatic, staleDeferred, newerClaimFound])?.workLeaseToken,
+      'lease-newer',
+      'newer claim FOUND must not be hidden by a stale claim saturation group',
+    );
   });
 
   it('upstream RATE_LIMIT after executed work is genuine work, not a deferral', () => {
