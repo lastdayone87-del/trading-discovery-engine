@@ -368,6 +368,11 @@ export interface CrawlerTelemetry {
   mode: CrawlerAcquisitionMode;
   redirectsFollowed: number;
   pagesInspected: number;
+  /** ISO crawl-start stamp shared by sibling static/rendered observations of
+   * one inspection claim; the work ledger groups/bills by this anchor. */
+  crawlStartedAt?: string;
+  /** ISO crawl-finish stamp paired with crawlStartedAt. */
+  crawlFinishedAt?: string;
   /**
    * True only when a named ceiling actually cut coverage short (see
    * `ceiling`). Derived, never set directly by crawlers: terminal failures
@@ -863,6 +868,18 @@ export function safeCrawlerTelemetry(input: unknown): CrawlerTelemetry | undefin
   const gateWaitMs = candidate.mode === 'RENDERED' && number(candidate.gateWaitMs) > 0
     ? Math.min(86_400_000, number(candidate.gateWaitMs))
     : undefined;
+  // Claim anchor: must survive persistence or ledger claim grouping falls
+  // back to timestamp windows (both modes emit it; validate as a date).
+  const crawlStartedAt = typeof candidate.crawlStartedAt === 'string'
+    && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:?\d{2})?$/.test(candidate.crawlStartedAt)
+    && Number.isFinite(Date.parse(candidate.crawlStartedAt))
+    ? candidate.crawlStartedAt.slice(0, 40)
+    : undefined;
+  const crawlFinishedAt = typeof candidate.crawlFinishedAt === 'string'
+    && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:?\d{2})?$/.test(candidate.crawlFinishedAt)
+    && Number.isFinite(Date.parse(candidate.crawlFinishedAt))
+    ? candidate.crawlFinishedAt.slice(0, 40)
+    : undefined;
   const ceiling = candidate.ceiling && typeof candidate.ceiling === 'object' && isCeilingKind((candidate.ceiling as { kind?: unknown }).kind)
     ? { kind: (candidate.ceiling as { kind: CeilingKind }).kind }
     : undefined;
@@ -987,6 +1004,8 @@ export function safeCrawlerTelemetry(input: unknown): CrawlerTelemetry | undefin
     ...(acquisitionSlicePass !== undefined ? { acquisitionSlicePass } : {}),
     ...(acquisitionWorkRemaining !== undefined ? { acquisitionWorkRemaining } : {}),
     ...(gateWaitMs !== undefined ? { gateWaitMs } : {}),
+    ...(crawlStartedAt !== undefined ? { crawlStartedAt } : {}),
+    ...(crawlFinishedAt !== undefined ? { crawlFinishedAt } : {}),
     ...(ceiling ? { ceiling } : {}),
     ...(sanitizeClickFailureDetail(
       (candidate as { clickFailureDetail?: unknown }).clickFailureDetail,

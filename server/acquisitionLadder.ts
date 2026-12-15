@@ -16,6 +16,7 @@
  * always acceptable, larger requires a separately approved experiment.
  */
 import { shouldEscalateToRenderedFallback } from './browserCommunityFallback';
+import { classifyAdmissionRoute } from './admissionRouting';
 import { getAppSetting } from './dbCore';
 import { communityNavigationScore } from './inspector';
 import { assessCrawlAdmission } from './communitySurfacePolicy';
@@ -77,7 +78,31 @@ export function resolveRenderEscalation(input: {
   creatorLikelyTrading: boolean;
   surface: 'CREATOR_WEBSITES' | 'SOCIAL_PROFILES' | 'OTHER';
   hasCreatorOwnedEvidence: boolean;
+  /** Phase 1 admission routing inputs (optional; legacy behavior when absent). */
+  url?: string;
+  contextMatches?: boolean;
+  creatorCanonical?: boolean;
+  communityHint?: boolean;
+  wrapperPresent?: boolean;
+  priority?: number;
 }): { escalate: boolean; justification: string } {
+  // Phase 1 admission routing veto applies before the FOUND ownership
+  // branch too: a STATIC_ONLY/REJECT route must never launch a browser,
+  // even to establish ownership of a static FOUND. Legacy behavior is
+  // preserved when no URL/routing inputs are supplied.
+  if (input.url) {
+    const route = classifyAdmissionRoute({
+      url: input.url,
+      contextMatches: input.contextMatches,
+      creatorCanonical: input.creatorCanonical,
+      communityHint: input.communityHint,
+      wrapperPresent: input.wrapperPresent,
+      priority: input.priority,
+    });
+    if (route.route !== 'BROWSER_ELIGIBLE') {
+      return { escalate: false, justification: `admission route ${route.route} (${route.reason}); rendered rung vetoed` };
+    }
+  }
   // Exact legacy semantics (differentially tested): ownership only decides
   // on FOUND; every other outcome delegates to the established predicate,
   // which already encodes trading-likelihood gating.
@@ -91,6 +116,12 @@ export function resolveRenderEscalation(input: {
     staticOutcome: input.staticOutcome,
     creatorLikelyTrading: input.creatorLikelyTrading,
     surface: input.surface,
+    url: input.url,
+    contextMatches: input.contextMatches,
+    creatorCanonical: input.creatorCanonical,
+    communityHint: input.communityHint,
+    wrapperPresent: input.wrapperPresent,
+    priority: input.priority,
   });
   return {
     escalate,

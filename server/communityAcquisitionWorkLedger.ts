@@ -127,6 +127,48 @@ const INFRA_FAILURE_CLASSES: ReadonlySet<string> = new Set([
   'RATE_LIMITED',
 ]);
 
+/**
+ * Phase 1 (2026-12-14): capacity/saturation deferrals are NOT inspection
+ * attempts. A URL whose latest failure is saturation parks claimable
+ * (PARKED_INFRA, re-entering after capacity backoff) no matter how often
+ * the gate deferred it, and saturation observations never bill against
+ * the attempt budget — including mixed static-processed +
+ * rendered-deferred inspections, which previously exhausted 4,802
+ * production URLs without ever reaching a browser.
+ */
+export const SATURATION_FAILURE_CLASSES: ReadonlySet<string> = new Set([
+  'RENDERED_FALLBACK_SATURATED',
+  'BROWSER_GATE_SATURATION',
+  'CAPACITY',
+  'CAPACITY_ADMISSION_UNAVAILABLE',
+  'COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE',
+  'QUOTA_ALLOCATION_EXHAUSTED',
+  // RATE_LIMIT/RATE_LIMITED deliberately absent: upstream HTTP 429 after
+  // executed request work is genuine inspected work (billed when processed,
+  // parked via the infra path otherwise), not a local admission deferral.
+]);
+
+export function isSaturationFailureClass(value: unknown): boolean {
+  return SATURATION_FAILURE_CLASSES.has(String(value || '').trim().toUpperCase());
+}
+
+/** Conclusive external bot-walls (mirrors acquisitionLaneTaxonomy): terminal,
+ * distinct from attempt exhaustion, never retry-owned. A bare HTTP
+ * 403/404 is deliberately absent (uncertain blocks stay retryable). */
+const BOT_WALL_FAILURE_CLASSES: ReadonlySet<string> = new Set([
+  'LOGIN_WALL',
+  'PAYWALL_WALL',
+  'PERMANENT_ACCESS_BLOCK',
+]);
+
+export function isBotWallFailureClass(value: unknown): boolean {
+  return BOT_WALL_FAILURE_CLASSES.has(String(value || '').trim().toUpperCase());
+}
+
+/** Genuine inspection attempts per URL (Phase 1): saturation deferrals do
+ * not consume attempts; only executed inspections count. */
+export const MAX_GENUINE_INSPECTION_ATTEMPTS = 3;
+
 export interface CommunityWorkObservation {
   channelId: string;
   requestedUrl: string;
@@ -337,6 +379,10 @@ export function isInfrastructureFailure(observation: CommunityWorkObservation): 
  */
 export function countsTowardAttemptBudget(observation: CommunityWorkObservation): boolean {
   if (sharedEvidenceSource(observation)) return false;
+  // Phase 1: saturation deferrals are attempt-free even when the static
+  // rung processed pages before the rendered gate deferred (the rendered
+  // inspection the attempt was for never executed).
+  if (isSaturationFailureClass(observation.failureClass)) return false;
   if (hasDirectProcessedAcquisitionEvidence(observation)) return true;
   if (isInfrastructureFailure(observation)) return false;
   return observation.outcome === 'ACQUISITION_FAILED';
@@ -350,8 +396,65 @@ export function countsTowardAttemptBudget(observation: CommunityWorkObservation)
  * are at least the queue's 30-second backoff apart, so this can under-count a
  * dense legacy tail but can never exhaust a URL that was not actually retried.
  */
+export interface SaturationGroupKeys {
+  leases: Set<string>;
+  anchors: Set<number>;
+}
+
+/**
+ * Inspection-claim identity of saturation-deferred observations. A mixed
+ * claim (static rung processed, rendered rung deferred by the gate) emits
+ * sibling observations sharing the claim lease and/or crawl-start anchor;
+ * the whole claim is attempt-free, so billing must exclude the static
+ * sibling too, not just the saturated rendered row.
+ */
+export function saturationDeferredGroupKeys(
+  observations: readonly CommunityWorkObservation[],
+): SaturationGroupKeys {
+  const leases = new Set<string>();
+  const anchors = new Set<number>();
+  for (const observation of observations) {
+    if (!isSaturationFailureClass(observation.failureClass)) continue;
+    if (observation.workLeaseToken) leases.add(observation.workLeaseToken);
+    const provenance = asRecord(observation.provenance) || {};
+    const telemetry = asRecord(provenance.crawlerTelemetry) || {};
+    const startedAt = Date.parse(String(telemetry.crawlStartedAt || ''));
+    if (Number.isFinite(startedAt)) anchors.add(startedAt);
+    const observedAt = Date.parse(observation.observedAt);
+    if (Number.isFinite(observedAt)) anchors.add(observedAt);
+  }
+  return { leases, anchors };
+}
+
+export function inSaturationDeferredGroup(
+  observation: CommunityWorkObservation,
+  keys: SaturationGroupKeys,
+): boolean {
+  // Leased observations group ONLY by lease: a different lease is a distinct
+  // claim even inside the 5-minute window of a saturation anchor.
+  if (observation.workLeaseToken) return keys.leases.has(observation.workLeaseToken);
+  const provenance = asRecord(observation.provenance) || {};
+  const telemetry = asRecord(provenance.crawlerTelemetry) || {};
+  const startedAt = Date.parse(String(telemetry.crawlStartedAt || ''));
+  if (Number.isFinite(startedAt)) {
+    // Modern rows carry exact claim anchors: equality only, never the
+    // legacy window (a genuine retry minutes later must still bill).
+    return keys.anchors.has(startedAt);
+  }
+  // Legacy rows without crawl anchors: fall back to the inspection window.
+  const at = Date.parse(observation.observedAt);
+  if (Number.isFinite(at)) {
+    for (const anchor of keys.anchors) {
+      if (at >= anchor - 5_000 && at - anchor <= COMMUNITY_INSPECTION_WINDOW_MS) return true;
+    }
+  }
+  return false;
+}
+
 export function billableInspectionAttempts(observations: readonly CommunityWorkObservation[]): number {
-  const billable = observations.filter(countsTowardAttemptBudget);
+  const saturationKeys = saturationDeferredGroupKeys(observations);
+  const billable = observations.filter(observation =>
+    countsTowardAttemptBudget(observation) && !inSaturationDeferredGroup(observation, saturationKeys));
   const leaseClaims = new Set(
     billable
       .map(observation => observation.workLeaseToken)
@@ -399,7 +502,7 @@ export function billableInspectionAttempts(observations: readonly CommunityWorkO
       staticClusters.push(at);
     }
   }
-  return Math.min(5, leaseClaims.size + claimedAnchors.size + staticClusters.length);
+  return Math.min(MAX_GENUINE_INSPECTION_ATTEMPTS, leaseClaims.size + claimedAnchors.size + staticClusters.length);
 }
 
 export function observationOwnsRetry(observation: CommunityWorkObservation): boolean {
@@ -540,6 +643,32 @@ export function selectEffectiveInspectionObservation(
 ): CommunityWorkObservation | null {
   if (observations.length === 0) return null;
   const found = observations.filter(observation => observation.outcome === 'FOUND');
+  // Saturation-deferred claim: when the latest claim group contains a
+  // saturation deferral, the deferred rendered observation is effective —
+  // a static sibling's later timestamp (clean no-match OR found invite
+  // pending rendered ownership/multi-invite follow-up) must not resolve
+  // the URL as if the rendered inspection had completed. A FOUND from a
+  // later genuine claim is unaffected (latest overall not in group).
+  {
+    const saturation = observations.filter(observation => isSaturationFailureClass(observation.failureClass));
+    if (saturation.length > 0) {
+      const byTimeDesc = [...observations].sort((a, b) => observedAtMs(b) - observedAtMs(a));
+      const latestOverall = byTimeDesc[0];
+      const saturationKeys = saturationDeferredGroupKeys(observations);
+      if (latestOverall && inSaturationDeferredGroup(latestOverall, saturationKeys)) {
+        const latestSaturation = [...saturation].sort((a, b) => observedAtMs(b) - observedAtMs(a))[0];
+        // A stale claim finishing late must not hide a newer claim's FOUND:
+        // if a FOUND from a different lease is at least as recent as the
+        // saturation observation, normal FOUND precedence applies.
+        const newerForeignFound = found.some(candidate =>
+          Boolean(candidate.workLeaseToken)
+          && Boolean(latestSaturation.workLeaseToken)
+          && candidate.workLeaseToken !== latestSaturation.workLeaseToken
+          && observedAtMs(candidate) >= observedAtMs(latestSaturation));
+        if (!newerForeignFound) return latestSaturation;
+      }
+    }
+  }
   let pool: readonly CommunityWorkObservation[];
   if (found.length > 0) {
     pool = found;
@@ -572,6 +701,19 @@ export function resolveCommunityWorkState(
   if (latest.outcome === 'FOUND' && !observationOwnsRetry(latest)) {
     return { state: 'RESOLVED', terminalReason: 'FOUND' };
   }
+  // Phase 1: saturation latest -> parked claimable deferral (existing
+  // PARKED_INFRA semantics: re-enters after capacity backoff), never
+  // exhaustion, regardless of billed attempts. Conclusive bot-walls ->
+  // terminal with a distinct reason (not MAX_ATTEMPTS, not retry-owned).
+  if (latest.outcome === 'ACQUISITION_FAILED' && isSaturationFailureClass(failureClass)) {
+    return { state: 'PARKED_INFRA', terminalReason: failureClass };
+  }
+  // Conclusive barriers arrive as FAILED or PARTIALLY_INSPECTED; both are
+  // terminal bot-walls (distinct reason, never retry-owned).
+  if ((latest.outcome === 'ACQUISITION_FAILED' || latest.outcome === 'PARTIALLY_INSPECTED')
+    && isBotWallFailureClass(failureClass)) {
+    return { state: 'EXHAUSTED', terminalReason: 'BOT_WALL_TERMINAL' };
+  }
   if (latest.outcome === 'INSPECTED_NO_MATCH') {
     if (hasProcessedAcquisitionEvidence(latest)) {
       return { state: 'RESOLVED', terminalReason: 'INSPECTED_NO_MATCH' };
@@ -601,7 +743,7 @@ export function projectCommunityAcquisitionWork(
   observations: readonly CommunityWorkObservation[],
   options: ProjectCommunityWorkOptions = {},
 ): { rows: CommunityWorkProjectionRow[]; stats: CommunityWorkProjectionStats } {
-  const maxAttempts = Math.max(1, options.maxAttempts ?? 5);
+  const maxAttempts = Math.max(1, options.maxAttempts ?? MAX_GENUINE_INSPECTION_ATTEMPTS);
   // Callers may pass legacy aliases (LINKED_WEBSITES, SOCIAL_BIO, ...). Collapse
   // both the filter set and the observation surface so membership cannot fail
   // solely because one side still uses the old name.
@@ -697,12 +839,18 @@ export function projectCommunityAcquisitionWork(
     let directProcessedExecutions = 0;
     let browserExecutions = 0;
 
+    const saturationKeys = saturationDeferredGroupKeys(group.observations);
     for (const observation of group.observations) {
       if (Date.parse(observation.observedAt) < Date.parse(earliestAt)) {
         earliestAt = observation.observedAt;
       }
-      if (hasDirectProcessedAcquisitionEvidence(observation)) directProcessedExecutions++;
-      if (hasBrowserExecution(observation)) browserExecutions++;
+      // Processed evidence inside a saturation-deferred claim does not make
+      // the URL executed for ledger purposes: the rendered inspection the
+      // claim was for never ran, so the work re-enters as never-executed.
+      if (hasDirectProcessedAcquisitionEvidence(observation)
+        && !inSaturationDeferredGroup(observation, saturationKeys)) directProcessedExecutions++;
+      if (hasBrowserExecution(observation)
+        && !inSaturationDeferredGroup(observation, saturationKeys)) browserExecutions++;
     }
     // One inspection can emit static and rendered observations for the same
     // URL. Count inspection claims, never raw rows, or three partial scans fill

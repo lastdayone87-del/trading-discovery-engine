@@ -519,7 +519,8 @@ test('repeated telemetry-free transport failures exhaust the budget', () => {
     },
   }));
   const { rows } = projectCommunityAcquisitionWork(observations);
-  assert.equal(rows[0].attempts, 5);
+  // Phase 1: genuine attempt cap is 3 (was 5); five failures bill as 3.
+  assert.equal(rows[0].attempts, 3);
   assert.equal(rows[0].neverExecuted, true);
   assert.equal(rows[0].state, 'EXHAUSTED');
   assert.equal(rows[0].terminalReason, 'MAX_ATTEMPTS');

@@ -1918,7 +1918,7 @@ async function runCommunityLedgerRetrySlice(channel: ChannelRecord, job: Durable
   }
 
   const allowedUrls = new Set(slice.map(row => row.normalizedUrl));
-  const seedUrls = slice.map(row => ({ url: row.url, surface: row.surface, leaseToken: row.leaseToken }));
+  const seedUrls = slice.map(row => ({ url: row.url, surface: row.surface, leaseToken: row.leaseToken, priority: row.priority }));
   let inspectionResult: Awaited<ReturnType<typeof inspectAndValidateChannel>>;
   try {
     inspectionResult = await inspectAndValidateChannel(
@@ -4805,7 +4805,7 @@ export async function inspectAndValidateChannel(
   scheduleRetry: boolean = true,
   executionMarker?: { jobId: string; attemptNumber: number; generation?: number; isRetryOwnedReacquire?: boolean; clickOffsets?: Record<string, number> },
   attribution?: ChannelInspectionAttributionInput,
-  inspectionScope?: { allowedUrls?: ReadonlySet<string>; seedUrls?: Array<{url:string;surface:string;leaseToken?:string|null}>; slicePass?: number },
+  inspectionScope?: { allowedUrls?: ReadonlySet<string>; seedUrls?: Array<{url:string;surface:string;leaseToken?:string|null;priority?:number}>; slicePass?: number },
 ): Promise<{ debugLog?: any; inspection?: Awaited<ReturnType<typeof runChannelInspection>>; retryDirective?: CommunityRetryDirective } | void> {
   // Phase 0 lane attribution: explicit caller lane > execution marker > the
   // inspection shape. The attribution is observational only and never changes

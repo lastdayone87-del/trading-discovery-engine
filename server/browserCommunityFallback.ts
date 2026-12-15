@@ -1,6 +1,7 @@
 import * as cheerio from 'cheerio';
 import { resolveDocumentBaseUrlFromRoot } from './documentBase';
 import { assessCrawlAdmission } from './communitySurfacePolicy';
+import { classifyAdmissionRoute, type AdmissionRouteDecision } from './admissionRouting';
 import { decodeCommunityHost, decodeCommunityPath, MULTILINGUAL_CONTROL_HINTS, MULTILINGUAL_HOST_COMMUNITY_EVIDENCE, MULTILINGUAL_URL_COMMUNITY_EVIDENCE } from './multilingualCommunityLexicon';
 import { shouldFollowDestination, DISCORD_DESTINATION_HOSTS } from './destinationPolicy';
 import { RobotsCrawlPolicy, isRobotsCrawlEnforcementEnabled } from './robotsCrawlPolicy';
@@ -6601,9 +6602,29 @@ export function shouldEscalateToRenderedFallback(input: {
   staticOutcome: 'FOUND'|'INSPECTED_NO_MATCH'|'PARTIALLY_INSPECTED'|'ACQUISITION_FAILED';
   creatorLikelyTrading?: boolean;
   surface: 'CREATOR_WEBSITES'|'SOCIAL_PROFILES'|'OTHER';
+  /** Phase 1 admission routing: when a URL (and any stored positive signals)
+   * is supplied, routes other than BROWSER_ELIGIBLE never escalate. Callers
+   * that supply no URL keep the legacy predicate exactly. */
+  url?: string;
+  contextMatches?: boolean;
+  creatorCanonical?: boolean;
+  communityHint?: boolean;
+  wrapperPresent?: boolean;
+  priority?: number;
 }): boolean {
   if (input.staticOutcome === 'FOUND') return false;
   if (!input.creatorLikelyTrading) return false;
   if (input.surface === 'OTHER') return false;
+  if (input.url) {
+    const route: AdmissionRouteDecision = classifyAdmissionRoute({
+      url: input.url,
+      contextMatches: input.contextMatches,
+      creatorCanonical: input.creatorCanonical,
+      communityHint: input.communityHint,
+      wrapperPresent: input.wrapperPresent,
+      priority: input.priority,
+    });
+    if (route.route !== 'BROWSER_ELIGIBLE') return false;
+  }
   return input.staticOutcome === 'PARTIALLY_INSPECTED' || input.staticOutcome === 'ACQUISITION_FAILED' || input.staticOutcome === 'INSPECTED_NO_MATCH';
 }
