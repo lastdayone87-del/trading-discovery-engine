@@ -49,6 +49,7 @@ import { buildClassifierV12DirectClassification } from './classifierV12/directCl
 import { buildGlmDirectClassification, buildGlmParkedClassification } from './glmLane/directClassification';
 import { boundGlmCandidate, enqueueGlmClassification, findGlmDecisionForSnapshot, glmModelVersion, glmPendingJobExists, invalidatePendingGlmJobs } from './glmLane/worker';
 import { glmCascadeOperational, glmEnabled } from './glmLane/policy';
+import { POLLINATIONS_PROMPT_VERSION } from './pollinationsLane/policy';
 import { buildDirectLookupCandidates, directDecisionFromRow, getLatestQwenResultRow } from './qwenLane/worker';
 import { loadQwenValidationMatrix, qwenEvidenceChecksum, snapshotFromRawInput, QWEN_PROMPT_VERSION } from './qwenLane/policy';
 import { getAdmissionMode } from './channelAdmission/store';
@@ -1566,6 +1567,8 @@ async function processChannelThroughPipelineInContext(
         glmDirect = buildGlmDirectClassification(scoringInput, {
           evidenceChecksum: glmRow.evidence_checksum,
           modelVersion: glmRow.model_version,
+          promptVersion: glmRow.prompt_version,
+          overflow: glmRow.prompt_version === POLLINATIONS_PROMPT_VERSION,
         });
         console.log(`[GlmLane] GLM T verdict applied for '${candidate.channelName}'`);
       } else if (!glmRow) {

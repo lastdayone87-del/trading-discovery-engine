@@ -27,6 +27,7 @@ export type EvidenceSourceType =
   | 'qwen_semantic'
   | 'classifier_v12'
   | 'glm_cascade'
+  | 'pollinations_overflow'
   | 'glm_lane'
   | 'discord_metadata'
   /**

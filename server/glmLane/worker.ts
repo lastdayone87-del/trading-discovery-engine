@@ -22,6 +22,16 @@ import {
   type DirectLookupCandidate,
 } from '../qwenLane/worker';
 import { callGlmBatch, type GlmBatchCallResult } from './client';
+import { callPollinationsBatch, type PollinationsBatchCallResult } from '../pollinationsLane/client';
+import {
+  POLLINATIONS_PROMPT_VERSION,
+  POLLINATIONS_SYSTEM_PROMPT,
+  formatPollinationsChannelLine,
+  pollinationsBatchSize,
+  pollinationsEvidenceChecksum,
+  pollinationsFallbackEnabled,
+  pollinationsOverflowDeadlineMs,
+} from '../pollinationsLane/policy';
 import {
   GLM_BATCH_PENDING_REASON,
   GLM_CLASSIFY_JOB_TYPE,
@@ -108,14 +118,20 @@ export function glmModelVersion(env: NodeJS.ProcessEnv = process.env): string {
  */
 export function matchGlmResultRow(
   row: LatestGlmResultRow | null,
-  candidates: DirectLookupCandidate[],
+  candidates: Array<DirectLookupCandidate & { modelVersion?: string }>,
   env: NodeJS.ProcessEnv = process.env,
 ): LatestGlmResultRow | null {
   if (!row) return null;
   if (row.route_action !== 'DIRECT_TRADING' && row.route_action !== 'FALLTHROUGH') return null;
-  if (row.prompt_version !== GLM_PROMPT_VERSION) return null;
-  if (row.model_version !== glmModelVersion(env)) return null;
-  if (!candidates.some((candidate) => candidate.evidenceChecksum === row.evidence_checksum)) return null;
+  // A candidate binds checksum + prompt version (+ model when specified).
+  // Pollinations overflow rows omit model expectation: the served model
+  // name is recorded per-row and the alias is not authoritative.
+  const matched = candidates.some((candidate) =>
+    candidate.evidenceChecksum === row.evidence_checksum
+    && candidate.promptVersion === row.prompt_version
+    && (candidate.modelVersion == null || candidate.modelVersion === row.model_version));
+  if (!matched) return null;
+  void env;
   return row;
 }
 
@@ -127,11 +143,23 @@ export async function findGlmDecisionForSnapshot(
   // GLM rows are keyed by the checksum of the EXACT ordered/truncated fields
   // sent to GLM (see glmEvidenceChecksum) — not Qwen's sorted full-evidence
   // checksum, whose subsets/orderings do not match the GLM prompt.
-  return matchGlmResultRow(row, [{
-    evidenceChecksum: glmEvidenceChecksum(liveSnapshot),
-    promptVersion: GLM_PROMPT_VERSION,
-    matrix: {},
-  }]);
+  return matchGlmResultRow(row, [
+    {
+      evidenceChecksum: glmEvidenceChecksum(liveSnapshot),
+      promptVersion: GLM_PROMPT_VERSION,
+      matrix: {},
+      modelVersion: glmModelVersion(),
+    },
+    // Overflow rows are honoured only while the fallback lane is enabled:
+    // disabling it must stop cached overflow positives bypassing the engine.
+    ...(pollinationsFallbackEnabled()
+      ? [{
+          evidenceChecksum: pollinationsEvidenceChecksum(liveSnapshot),
+          promptVersion: POLLINATIONS_PROMPT_VERSION,
+          matrix: {},
+        }]
+      : []),
+  ]);
 }
 
 /** Any active (pending/processing) GLM job for the channel, across days. */
@@ -445,9 +473,11 @@ export interface GlmBatchDeps {
   claimJobs?: (workerId: string, limit: number) => Promise<DurableJob[]>;
   loadEvidence?: typeof loadQwenEvidence;
   callGlm?: typeof callGlmBatch;
+  callPollinations?: (snapshots: QwenEvidenceSnapshot[], deps?: any) => Promise<PollinationsBatchCallResult>;
   record?: (record: GlmResultRecord, client?: any) => Promise<unknown>;
   getLatestRow?: (channelId: string, client?: any) => Promise<LatestGlmResultRow | null>;
   freshInvalidatedIds?: (jobIds: string[], client?: any) => Promise<Set<string>>;
+  getResultRowForJob?: (jobId: string, client?: any) => Promise<LatestGlmResultRow | null>;
   /** Advisory-lock acquisition for the invalidation critical section; null = proceed unlocked (test injection). */
   acquireChannelLock?: (channelId: string) => Promise<null | { client: any; release: () => Promise<void> }>;
   handoff?: (channelId: string, glmJobId?: string, options?: GlmHandoffOptions, lockClient?: any) => Promise<string | null>;
@@ -492,6 +522,7 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
   const claimJobs = deps.claimJobs || defaultClaimGlmJobs;
   const loadEvidence = deps.loadEvidence || loadQwenEvidence;
   const callGlm = deps.callGlm || callGlmBatch;
+  const callPollinations = deps.callPollinations || callPollinationsBatch;
   const record = deps.record || recordGlmResult;
   const getLatestRow = deps.getLatestRow || getLatestGlmResultRow;
   const acquireChannelLock = deps.acquireChannelLock || (deps.record
@@ -529,6 +560,17 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
       .filter((row: any) => row.payload?.glmInvalidated === true)
       .map((row: any) => String(row.id)));
       });
+  const getResultRowForJob = deps.getResultRowForJob || (deps.record
+    ? async (): Promise<LatestGlmResultRow | null> => null
+    : async (jobId: string, client?: any): Promise<LatestGlmResultRow | null> => {
+    const db = client || (await getDb());
+    const res = await db.query(
+      `SELECT status, route_action, evidence_checksum, model_version, prompt_version, failure_reason, created_at
+       FROM glm_classification_results WHERE job_id=$1 ORDER BY created_at DESC LIMIT 1`,
+      [jobId],
+    );
+    return res.rows?.[0] || null;
+    });
   const handoff = deps.handoff || (async (channelId: string, glmJobId?: string, options?: GlmHandoffOptions, lockClient?: any) => {
     if (!lockClient) return enqueueGlmHandoff(channelId, glmJobId, {}, options);
     // Inside the invalidation critical section: every DB touch runs on the
@@ -612,6 +654,9 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
   let completionTokens: number | undefined;
   let callError: string | null = null;
   let callAttempts = 0;
+  const overflowModelByIndex = new Map<number, string>();
+  const overflowAttemptsByIndex = new Map<number, number>();
+  const overflowLatencyByIndex = new Map<number, number>();
   if (!missingKey && !cascadeDisabled && present.length) {
     const result = await callGlm(present.map((entry) => entry.snapshot as QwenEvidenceSnapshot), { env })
       .catch((error): GlmBatchCallResult => ({
@@ -634,6 +679,79 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
       }
     } else {
       callError = result.error || 'GLM_CALL_FAILED';
+      // Role A overflow: ONLY batches exhausted on HTTP 1305 (overload) are
+      // eligible for the free Pollinations backup. Normal GLM verdicts and
+      // all other failures never reach it. Pollinations is T-only; its
+      // non-T/missing outcomes stay verdict-less here and fail open below.
+      const exhausted1305 = result.failures.at(-1)?.code === '1305';
+      if (exhausted1305 && pollinationsFallbackEnabled(env) && present.length) {
+        const chunkSize = pollinationsBatchSize(env);
+        const overflowDeadlineAt = nowMs() + pollinationsOverflowDeadlineMs(env);
+        const queue: Array<{ offset: number; entries: typeof present }> = [];
+        for (let offset = 0; offset < present.length; offset += chunkSize) {
+          queue.push({ offset, entries: present.slice(offset, offset + chunkSize) });
+        }
+        let overflowChunks = 0;
+        let overflowOkChunks = 0;
+        let overflowAttemptsTotal = 0;
+        let overflowLatencyTotal = 0;
+        let overflowErrors = 0;
+        while (queue.length) {
+          if (nowMs() > overflowDeadlineAt) {
+            console.warn(`[GlmLane] pollinations overflow deadline exceeded; remaining ${queue.reduce((n, q) => n + q.entries.length, 0)} channels fail open to engine`);
+            break;
+          }
+          const { offset, entries } = queue.shift() as { offset: number; entries: typeof present };
+          // Proactive cap sizing: split before sending if the assembled
+          // prompt (system + few-shot + lines) would risk the 16k limit.
+          const estimatedChars = POLLINATIONS_SYSTEM_PROMPT.length
+            + entries.reduce((sum, entry, localIndex) => sum + formatPollinationsChannelLine(localIndex, entry.snapshot as QwenEvidenceSnapshot).length + 16, 0);
+          if (estimatedChars > 15_500 && entries.length > 1) {
+            const mid = Math.ceil(entries.length / 2);
+            queue.unshift({ offset: offset + mid, entries: entries.slice(mid) });
+            queue.unshift({ offset, entries: entries.slice(0, mid) });
+            continue;
+          }
+          overflowChunks += 1;
+          const pollResult = await callPollinations(entries.map((entry) => entry.snapshot as QwenEvidenceSnapshot), { env, deadlineAtMs: overflowDeadlineAt })
+            .catch((): PollinationsBatchCallResult => ({
+              ok: false, verdicts: new Map(), attempts: 0, failures: [], latencyMs: 0, error: 'POLLINATIONS_CALL_THROWN',
+            }));
+          const tooLarge = !pollResult.ok && pollResult.failures.some((failure) => failure.status === 413);
+          if (!pollResult.ok && tooLarge && entries.length > 1) {
+            const mid = Math.ceil(entries.length / 2);
+            queue.unshift({ offset: offset + mid, entries: entries.slice(mid) });
+            queue.unshift({ offset, entries: entries.slice(0, mid) });
+            continue;
+          }
+          // Deadline enforced AFTER the await too: a chunk that straddles the
+          // deadline (long provider call) must not record late verdicts.
+          if (nowMs() > overflowDeadlineAt) {
+            console.warn(`[GlmLane] pollinations overflow chunk discarded after deadline (late return); ${entries.length} channels fail open`);
+            break;
+          }
+          overflowAttemptsTotal += pollResult.attempts;
+          overflowLatencyTotal += pollResult.latencyMs;
+          if (pollResult.ok) {
+            overflowOkChunks += 1;
+            for (const [localIndex, verdict] of pollResult.verdicts) {
+              if (verdict !== 'T') continue;
+              const global = entries[localIndex];
+              if (!global) continue;
+              verdicts.set(global.index, 'T');
+              overflowModelByIndex.set(global.index, pollResult.modelResp || 'unknown');
+              overflowAttemptsByIndex.set(global.index, pollResult.attempts);
+              overflowLatencyByIndex.set(global.index, pollResult.latencyMs);
+            }
+          } else {
+            overflowErrors += 1;
+          }
+        }
+        console.log(
+          `[GlmLane] pollinations overflow (GLM 1305-exhausted) chunks=${overflowChunks} okChunks=${overflowOkChunks} ` +
+          `attempts=${overflowAttemptsTotal} latencyMs=${overflowLatencyTotal} errors=${overflowErrors} acceptedT=${overflowModelByIndex.size}`,
+        );
+      }
     }
   } else if (cascadeDisabled) {
     callError = 'GLM_CASCADE_DISABLED';
@@ -673,24 +791,40 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
     const snapshot = snapshots[i];
     const route = routeGlmVerdict(verdicts.get(i));
     const failureReason = snapshot ? callError : 'NO_EVIDENCE';
+    // Handoff-retry preservation: if THIS job already recorded a DIRECT row
+    // (either provider checksum), never let a later fallthrough derive from
+    // a provider switch hide it — skip the record and reuse the saved win.
+    // Fail CLOSED: a failed preservation lookup propagates to the outer
+    // catch (reschedule) — never silently treated as 'no saved verdict'.
+    const existingForJob = snapshot
+      ? await getResultRowForJob(job.id, lockClient || undefined)
+      : null;
+    const existingDirectForJob = existingForJob?.route_action === 'DIRECT_TRADING'
+      && (existingForJob.evidence_checksum === glmEvidenceChecksum(snapshot as QwenEvidenceSnapshot)
+        || existingForJob.evidence_checksum === pollinationsEvidenceChecksum(snapshot as QwenEvidenceSnapshot));
     try {
+      if (existingDirectForJob) {
+        // fall through to persisted-read/handoff below without recording
+      } else
       await record({
         channelId,
         jobId: job.id,
-        evidenceChecksum: snapshot ? glmEvidenceChecksum(snapshot) : 'none',
-        modelVersion: glmModelVersion(env),
-        promptVersion: GLM_PROMPT_VERSION,
+        evidenceChecksum: snapshot
+          ? (overflowModelByIndex.has(i) ? pollinationsEvidenceChecksum(snapshot) : glmEvidenceChecksum(snapshot))
+          : 'none',
+        modelVersion: overflowModelByIndex.get(i) || glmModelVersion(env),
+        promptVersion: overflowModelByIndex.has(i) ? POLLINATIONS_PROMPT_VERSION : GLM_PROMPT_VERSION,
         status: route.status,
         routeAction: route.routeAction,
         failureReason: route.routeAction === 'FALLTHROUGH' ? (failureReason || route.reasons[0]) : null,
         sufficiencyTier: snapshot ? assessQwenSufficiency(snapshot).tier : 'sparse',
         languageGroup: snapshot ? languageGroupOf(snapshot.languages) : 'unknown',
-        latencyMs: callLatencyMs || undefined,
+        latencyMs: overflowLatencyByIndex.get(i) || callLatencyMs || undefined,
         // Request-wide token totals are logged once per batch (flush line),
         // never copied onto every channel row (would multiply usage by 50).
         promptTokens: undefined,
         completionTokens: undefined,
-        attempts: callAttempts || undefined,
+        attempts: overflowAttemptsByIndex.get(i) || callAttempts || undefined,
       }, lockClient || undefined);
     } catch (error) {
       console.warn(`[GlmLane] record failed for ${channelId}:`, error instanceof Error ? error.message : String(error));
@@ -703,7 +837,9 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
     const persisted = await getLatestRow(channelId, lockClient || undefined).catch(() => null);
     const currentChecksum = snapshot ? glmEvidenceChecksum(snapshot) : 'none';
     const persistedDirect = persisted?.route_action === 'DIRECT_TRADING'
-      && persisted.evidence_checksum === currentChecksum;
+      && (persisted.evidence_checksum === currentChecksum
+        || (snapshot != null && persisted.evidence_checksum === pollinationsEvidenceChecksum(snapshot)
+          && persisted.prompt_version === POLLINATIONS_PROMPT_VERSION));
     const effectiveDirect = route.routeAction === 'DIRECT_TRADING' || persistedDirect;
     try {
       await handoff(channelId, job.id, {
@@ -731,7 +867,7 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       console.warn(`[GlmLane] invalidation recheck/lock failed for ${channelId}; failing closed:`, message);
-      await reschedule(job.id, new Date(nowMs() + 300_000).toISOString(), 'GLM_INVALIDATION_RECHECK_FAILED').catch(() => undefined);
+      await reschedule(job.id, new Date(nowMs() + 300_000).toISOString(), 'GLM_PRE_RECORD_CHECK_FAILED').catch(() => undefined);
       continue;
     } finally {
       if (releaseLock) await releaseLock().catch(() => undefined);
