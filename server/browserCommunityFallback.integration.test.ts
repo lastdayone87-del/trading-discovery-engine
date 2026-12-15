@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { runChannelInspection as runChannelInspectionImpl } from './inspector';
+import { attachStaticTierTrail, routingPriorityForAdmission, runChannelInspection as runChannelInspectionImpl, staticTierTrailEntry } from './inspector';
 import { runChannelInspectionForTest as runChannelInspection } from './testCrawlHelpers';
 import type { BrowserFallbackResult } from './browserCommunityFallback';
 
@@ -111,4 +111,153 @@ test('rendered acquisition failure becomes required retryable uncertainty', asyn
   assert.equal(renderedObservation?.retryable, true);
   assert.equal(renderedObservation?.outcome, 'PARTIALLY_INSPECTED');
   assert.equal(result.acquisitionStatus, 'PARTIALLY_INSPECTED');
+});
+
+test('routingPriorityForAdmission returns only finite numeric priority', () => {
+  assert.equal(routingPriorityForAdmission(undefined), undefined);
+  assert.equal(routingPriorityForAdmission(null), undefined);
+  assert.equal(routingPriorityForAdmission({}), undefined);
+  assert.equal(routingPriorityForAdmission({ priority: '100' }), undefined);
+  assert.equal(routingPriorityForAdmission({ priority: null }), undefined);
+  assert.equal(routingPriorityForAdmission({ priority: Number.NaN }), undefined);
+  assert.equal(routingPriorityForAdmission({ priority: Number.POSITIVE_INFINITY }), undefined);
+  assert.equal(routingPriorityForAdmission({ priority: Number.NEGATIVE_INFINITY }), undefined);
+  assert.equal(routingPriorityForAdmission({ priority: 100 }), 100);
+  assert.equal(routingPriorityForAdmission({ priority: 0 }), 0);
+  assert.equal(routingPriorityForAdmission({ priority: -5 }), -5);
+});
+
+test('attachStaticTierTrail preserves valid static and rendered telemetry', () => {
+  const staticObservation = {
+    requestedUrl: 'https://creator.example/community',
+    finalUrl: 'https://creator.example/community?ignored=1',
+    telemetry: {
+      mode: 'STATIC',
+      redirectsFollowed: 2,
+      pagesInspected: 1,
+      requestsStarted: 4,
+      dropReasons: { duplicate: 2 },
+      experimentAttribution: { policies: ['p1'], admittedSeeds: 3 },
+      workerInstanceId: 'worker-a',
+    },
+  };
+  attachStaticTierTrail([staticObservation], 'INSPECTED_NO_MATCH', 'https://creator.example/community');
+  const staticTelemetry = staticObservation.telemetry as Record<string, any>;
+  assert.equal(staticTelemetry.mode, 'STATIC');
+  assert.equal(staticTelemetry.redirectsFollowed, 2);
+  assert.equal(staticTelemetry.pagesInspected, 1);
+  assert.equal(staticTelemetry.requestsStarted, 4);
+  assert.deepEqual(staticTelemetry.dropReasons, { duplicate: 2 });
+  assert.equal(staticTelemetry.workerInstanceId, 'worker-a');
+  assert.equal(staticTelemetry.experimentAttribution.admittedSeeds, 3);
+  assert.deepEqual(staticTelemetry.tierTrail, [{
+    engine: 'static',
+    disposition: 'inspected',
+    outcome: 'INSPECTED_NO_MATCH',
+    finalUrl: 'https://creator.example/community?ignored=1',
+  }]);
+
+  const renderedObservation = {
+    requestedUrl: 'https://creator.example/community',
+    telemetry: {
+      mode: 'RENDERED',
+      requestsStarted: 3,
+      pagesInspected: 1,
+      tierTrail: [{ engine: 'moli', disposition: 'inspected', outcome: 'complete-no-match' }],
+    },
+  };
+  attachStaticTierTrail([renderedObservation], 'INSPECTED_NO_MATCH', 'https://creator.example/community');
+  const renderedTelemetry = renderedObservation.telemetry as Record<string, any>;
+  assert.equal(renderedTelemetry.mode, 'RENDERED');
+  assert.equal(renderedTelemetry.requestsStarted, 3);
+  assert.deepEqual(renderedTelemetry.tierTrail, [{ engine: 'moli', disposition: 'inspected', outcome: 'complete-no-match' }], 'existing non-empty trail is never overwritten');
+
+  const emptyTrailObservation = {
+    requestedUrl: 'https://creator.example/community',
+    telemetry: { mode: 'RENDERED', requestsStarted: 1, pagesInspected: 1, tierTrail: [] },
+  };
+  attachStaticTierTrail([emptyTrailObservation], 'FOUND', 'https://creator.example/community');
+  const emptyTrailTelemetry = emptyTrailObservation.telemetry as Record<string, any>;
+  assert.equal(emptyTrailTelemetry.mode, 'RENDERED');
+  assert.deepEqual(emptyTrailTelemetry.tierTrail, [{
+    engine: 'static',
+    disposition: 'inspected',
+    outcome: 'FOUND',
+    finalUrl: 'https://creator.example/community',
+  }]);
+});
+
+test('attachStaticTierTrail rebuilds malformed telemetry through the static sanitizer', () => {
+  const observation = {
+    requestedUrl: 'https://creator.example/community',
+    finalUrl: 'https://creator.example/home',
+    telemetry: {
+      mode: 'LEGACY',
+      redirectsFollowed: -4,
+      pagesInspected: 2.9,
+      requestsStarted: 'invalid',
+      requestsFinished: -1,
+      clicksStarted: -2,
+      dropReasons: { duplicate: 2, nonsense: 9 },
+      experimentAttribution: { policies: ['p1'], admittedSeeds: 2 },
+      workerInstanceId: 'worker-7',
+      acquisitionLane: 'DISCOVERY',
+      acquisitionJobType: 'COMMUNITY_ACQUISITION',
+      lastLifecycleStage: 'PAGE_PROCESSED',
+    },
+  };
+  attachStaticTierTrail([observation], 'INSPECTED_NO_MATCH', 'https://creator.example/community');
+  const telemetry = observation.telemetry as Record<string, any>;
+  assert.equal(telemetry.mode, 'STATIC');
+  assert.equal(telemetry.redirectsFollowed, 0);
+  assert.equal(telemetry.pagesInspected, 2);
+  assert.equal(telemetry.requestsStarted, 0);
+  assert.equal(telemetry.requestsFinished, 0);
+  assert.equal(telemetry.clicksStarted, 0);
+  assert.deepEqual(telemetry.dropReasons, { duplicate: 2 });
+  assert.equal(telemetry.experimentAttribution.policies[0], 'p1');
+  assert.equal(telemetry.experimentAttribution.admittedSeeds, 2);
+  assert.equal(telemetry.workerInstanceId, 'worker-7');
+  assert.equal(telemetry.acquisitionLane, 'DISCOVERY');
+  assert.equal(telemetry.acquisitionJobType, 'COMMUNITY_ACQUISITION');
+  assert.equal(telemetry.lastLifecycleStage, undefined, 'rendered-only diagnostics are dropped on static rows');
+  assert.deepEqual(telemetry.tierTrail, [{
+    engine: 'static',
+    disposition: 'inspected',
+    outcome: 'INSPECTED_NO_MATCH',
+    finalUrl: 'https://creator.example/home',
+  }]);
+
+  const missingTelemetry: Array<{ requestedUrl: string; finalUrl?: string; telemetry?: unknown }> = [{ requestedUrl: 'https://creator.example/missing' }];
+  attachStaticTierTrail(missingTelemetry, 'ACQUISITION_FAILED', 'https://creator.example/missing');
+  const rebuilt = missingTelemetry[0].telemetry as Record<string, any>;
+  assert.equal(rebuilt.mode, 'STATIC');
+  assert.equal(rebuilt.redirectsFollowed, 0);
+  assert.equal(rebuilt.pagesInspected, 0);
+  assert.deepEqual(rebuilt.tierTrail, [{
+    engine: 'static',
+    disposition: 'attempted-failed',
+    outcome: 'ACQUISITION_FAILED',
+    finalUrl: 'https://creator.example/missing',
+  }]);
+
+  const invalidTrail = [{
+    requestedUrl: 'https://creator.example/trail',
+    telemetry: { mode: 'BOGUS', tierTrail: [{ engine: '', disposition: 'inspected' }] },
+  }];
+  attachStaticTierTrail(invalidTrail, 'INSPECTED_NO_MATCH', 'https://creator.example/trail');
+  assert.deepEqual((invalidTrail[0].telemetry as Record<string, any>).tierTrail, [{
+    engine: 'static',
+    disposition: 'inspected',
+    outcome: 'INSPECTED_NO_MATCH',
+    finalUrl: 'https://creator.example/trail',
+  }]);
+
+  assert.deepEqual(
+    staticTierTrailEntry([{ requestedUrl: 'https://other.example', finalUrl: 'https://other.example/x' }], 'FOUND', 'https://creator.example'),
+    { engine: 'static', disposition: 'inspected', outcome: 'FOUND', finalUrl: 'https://other.example/x' },
+  );
+  const empty: Array<{ telemetry?: unknown }> = [];
+  attachStaticTierTrail(empty, 'FOUND', 'https://creator.example');
+  assert.deepEqual(empty, []);
 });

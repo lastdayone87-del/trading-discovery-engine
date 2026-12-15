@@ -165,3 +165,22 @@ test('capacity retry scheduling honors provider hints and stays bounded', () => 
 test('capacity lease horizon remains the five-hour production lease', () => {
   assert.equal(CAPACITY_LEASE_DURATION_MS, 5 * 60 * 60_000);
 });
+
+test('remote browser capacity code is lease-like only when marked retryable', () => {
+  const retryable = Object.assign(new Error('Remote browser tier deferred (machine-waking)'), {
+    code: 'REMOTE_BROWSER_UNAVAILABLE',
+    retryable: true,
+  });
+  assert.equal(isCapacityLeaseFailure(retryable), true);
+  assert.equal(shouldChargeFailureBudget(retryable), false);
+  const nested = Object.assign(new Error('wrapper'), {
+    cause: { code: 'remote_browser_unavailable', retryable: true },
+  });
+  assert.equal(isCapacityLeaseFailure(nested), true);
+  const nonRetryable = Object.assign(new Error('remote target failed'), {
+    code: 'REMOTE_BROWSER_UNAVAILABLE',
+    retryable: false,
+  });
+  assert.equal(isCapacityLeaseFailure(nonRetryable), false);
+  assert.equal(shouldChargeFailureBudget(nonRetryable), true);
+});

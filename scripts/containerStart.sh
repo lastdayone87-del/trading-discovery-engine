@@ -41,8 +41,11 @@ case "$(printf '%s' "${LIGHTPANDA_ENABLED:-true}" | tr -d '[:space:]' | tr '[:up
           \[*\]*) lp_host="$(printf '%s' "$lp_rest" | sed -n 's|^\(\[[^]]*\]\).*|\1|p')" ;;
           *) lp_host="${lp_rest%%[:/]*}" ;;
         esac
+        # The bundled daemon binds 127.0.0.1 only; reject IPv6 loopback and
+        # non-loopback hosts so an explicit [::1] URL skips the daemon instead
+        # of connecting to an empty IPv4 socket.
         case "$lp_host" in
-          127.0.0.1|localhost|'[::1]') ;;
+          127.0.0.1|localhost) ;;
           *) lp_port="" ;;
         esac
       fi

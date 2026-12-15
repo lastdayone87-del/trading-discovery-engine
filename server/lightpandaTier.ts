@@ -244,7 +244,12 @@ export async function attemptLightpandaTier(
         if (/Target page, context or browser has been closed|Connection closed|browser has been closed|Protocol error/i.test(message)) throw error;
         return { kind: 'transient-failure', reason: 'goto-timeout' };
       }
-      await bounded(page.waitForTimeout(1200)).catch(() => { /* settle best-effort */ });
+      try {
+        await bounded(page.waitForTimeout(1200));
+      } catch (error) {
+        const message = String((error as { message?: unknown } | null)?.message ?? error ?? '');
+        if (/LIGHTPANDA_PAGE_TIMEOUT/.test(message)) throw error;
+      }
       const finalUrl = page.url();
       const finalRemaining = deadlineAt - Date.now();
       if (finalRemaining <= 0) return { kind: 'incomplete', reason: 'budget-exhausted', finalUrl };
@@ -267,7 +272,14 @@ export async function attemptLightpandaTier(
       } catch {
         return { kind: 'incomplete', reason: 'extract-failed', finalUrl };
       }
-      const title = await page.title().catch(() => '');
+      let title = '';
+      try {
+        title = await bounded(page.title());
+      } catch (error) {
+        const message = String((error as { message?: unknown } | null)?.message ?? error ?? '');
+        if (/LIGHTPANDA_PAGE_TIMEOUT/.test(message)) throw error;
+        title = '';
+      }
       if (looksLikeBotWall(title, html)) return { kind: 'bot-wall', finalUrl };
       const hrefText = hrefs.join('\n');
       const htmlBudget = Math.max(0, 8 * 1024 * 1024 - hrefText.length);
@@ -280,10 +292,19 @@ export async function attemptLightpandaTier(
         return { kind: 'incomplete', reason: `http-${gotoStatus}`, finalUrl };
       }
       if (truncated) return { kind: 'incomplete', reason: 'truncated', finalUrl };
-      const interactiveEvidence = await bounded(page.evaluate(() => {
-        const controls = [...document.querySelectorAll('button,[role="button"],a')];
-        return controls.some(el => /discord|community|join|sign up|register/i.test(((el as HTMLElement).textContent || '') + ' ' + (el.getAttribute('aria-label') || '')));
-      })).then(v => v === true).catch(() => false);
+      let interactiveEvidence = false;
+      try {
+        interactiveEvidence = (await bounded(page.evaluate(() => {
+          const controls = [...document.querySelectorAll('button,[role="button"],a')];
+          return controls.some(el => /discord|community|join|sign up|register/i.test(((el as HTMLElement).textContent || '') + ' ' + (el.getAttribute('aria-label') || '')));
+        }))) === true;
+      } catch (error) {
+        const message = String((error as { message?: unknown } | null)?.message ?? error ?? '');
+        if (/LIGHTPANDA_PAGE_TIMEOUT/.test(message)) throw error;
+        // Controls could not be examined: fail closed instead of certifying
+        // a clean absence from an incomplete interaction probe.
+        return { kind: 'incomplete', reason: 'interaction-probe-failed', finalUrl };
+      }
       const snapshotCommunityLinks = hrefs.some(h => {
         try {
           const u = new URL(h);
@@ -294,7 +315,16 @@ export async function attemptLightpandaTier(
       });
       return { kind: 'complete-no-match', finalUrl, interactiveEvidence: interactiveEvidence || snapshotCommunityLinks };
     } finally {
-      await page.close().catch(() => { /* page close is best-effort */ });
+      // Bound cleanup so a stalled CDP close cannot hold the semaphore slot.
+      let closeTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          Promise.resolve().then(() => page.close()).catch(() => { /* page close is best-effort */ }),
+          new Promise<void>(resolve => { closeTimer = setTimeout(resolve, 3000); }),
+        ]);
+      } finally {
+        if (closeTimer) clearTimeout(closeTimer);
+      }
     }
   } catch (error) {
     const message = String((error as { message?: unknown } | null)?.message ?? error ?? '');

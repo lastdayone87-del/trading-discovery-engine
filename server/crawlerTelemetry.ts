@@ -852,7 +852,11 @@ function sanitizeTierTrail(input: unknown): TierTrailEntry[] | undefined {
     }
   };
   const out: TierTrailEntry[] = [];
-  for (const raw of input.slice(0, 8)) {
+  // Validate entries before applying the output cap so malformed leading rows
+  // cannot crowd out legitimate engine evidence later in the trail. Input is
+  // still bounded to keep adversarial arrays cheap.
+  for (const raw of input.slice(0, 64)) {
+    if (out.length >= 8) break;
     if (!raw || typeof raw !== 'object') continue;
     const e = raw as Partial<TierTrailEntry>;
     const engine = str(e.engine, 40);
@@ -945,6 +949,8 @@ export function safeCrawlerTelemetry(input: unknown): CrawlerTelemetry | undefin
   // their recorded boolean (only new rows are derived strictly). The
   // constructors above never emit budgetExhausted without a ceiling.
   const legacyExhausted = candidate.budgetExhausted === true;
+  // Sanitize once so validation and persistence see the identical trail.
+  const tierTrail = sanitizeTierTrail(candidate.tierTrail);
   return {
     ...emptyCrawlerTelemetry(candidate.mode),
     redirectsFollowed: number(candidate.redirectsFollowed),
@@ -1064,7 +1070,7 @@ export function safeCrawlerTelemetry(input: unknown): CrawlerTelemetry | undefin
     ...(gateWaitMs !== undefined ? { gateWaitMs } : {}),
     ...(crawlStartedAt !== undefined ? { crawlStartedAt } : {}),
     ...(crawlFinishedAt !== undefined ? { crawlFinishedAt } : {}),
-    ...(sanitizeTierTrail(candidate.tierTrail) ? { tierTrail: sanitizeTierTrail(candidate.tierTrail) } : {}),
+    ...(tierTrail ? { tierTrail } : {}),
     ...(ceiling ? { ceiling } : {}),
     ...(sanitizeClickFailureDetail(
       (candidate as { clickFailureDetail?: unknown }).clickFailureDetail,

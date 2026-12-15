@@ -102,3 +102,13 @@ describe('rendered escalation respects admission routing', () => {
     assert.equal(shouldEscalateToRenderedFallback({ ...base, url: 'https://x.example/news/story', contextMatches: true }), true);
   });
 });
+
+describe('admission routing priority scale', () => {
+  it('never reuses surface score; absent priority defaults to 100/BROWSER_ELIGIBLE', () => {
+    assert.equal(classifyAdmissionRoute({ url: 'https://creator.example/community' }).route, 'BROWSER_ELIGIBLE');
+    assert.equal(classifyAdmissionRoute({ url: 'https://creator.example/community', priority: 100 }).route, 'BROWSER_ELIGIBLE');
+    assert.equal(classifyAdmissionRoute({ url: 'https://creator.example/community', priority: 10 }).route, 'STATIC_ONLY');
+    // A positive creator-likely signal keeps low priority eligible via guard.
+    assert.equal(classifyAdmissionRoute({ url: 'https://creator.example/community', priority: 10, creatorCanonical: true }).route, 'BROWSER_ELIGIBLE');
+  });
+});

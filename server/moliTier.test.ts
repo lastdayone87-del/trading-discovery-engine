@@ -1,6 +1,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { BoundedSemaphore, isMoliConnectionFailure, moliBudgetPlan, moliTierConfigFromEnv } from './browserCommunityFallback';
+import { readFileSync } from 'node:fs';
+import { chromium } from 'playwright';
+import { attemptMoliTier, BoundedSemaphore, isMoliConnectionFailure, moliBudgetPlan, moliTierConfigFromEnv } from './browserCommunityFallback';
 
 describe('Moli tier config (Phase 2)', () => {
   it('defaults: enabled, conc2, loopback CDP, 30s page timeout', () => {
@@ -110,5 +112,139 @@ describe('remote tier capacity classification', () => {
   });
   it('remote unavailability is a saturation (attempt-free) class', () => {
     assert.equal(SATURATION_FAILURE_CLASSES.has('REMOTE_BROWSER_UNAVAILABLE'), true);
+  });
+});
+
+describe('containerStart.sh bundled Lightpanda daemon host allowlist', () => {
+  it('rejects IPv6 loopback and non-loopback hosts for the IPv4-only bundled daemon', () => {
+    const script = readFileSync(new URL('../scripts/containerStart.sh', import.meta.url), 'utf8');
+    assert.match(script, /127\.0\.0\.1\|localhost\)/);
+    assert.doesNotMatch(script, /127\.0\.0\.1\|localhost\|'\[::1\]'/);
+    assert.match(script, /reject IPv6 loopback/);
+  });
+});
+
+describe('Moli runtime fail-closed and bounded cleanup', () => {
+  const publicResolver = async () => ['93.184.216.1'];
+  const envKeys = ['MOLI_ENABLED', 'MOLI_CDP_URL', 'MOLI_EGRESS_PROXY_PORT', 'MOLI_CONNECT_TIMEOUT_MS', 'MOLI_PAGE_TIMEOUT_MS', 'MOLI_CONCURRENCY'];
+  const savedEnv = new Map(envKeys.map(key => [key, process.env[key]]));
+  const originalConnect = chromium.connectOverCDP;
+  let behavior: {
+    html?: string;
+    hrefs?: string[];
+    probe?: unknown | (() => unknown);
+    title?: () => Promise<string>;
+    waitForTimeout?: (ms: number) => Promise<unknown>;
+    pageClose?: () => Promise<void>;
+    closeCalls?: number;
+  } = {};
+
+  const fakeBrowser = {
+    newContext: async () => ({
+      route: async () => {},
+      newPage: async () => ({
+        goto: async () => ({ status: () => 200 }),
+        waitForTimeout: async (ms: number) => {
+          if (behavior.waitForTimeout) return behavior.waitForTimeout(ms);
+        },
+        content: async () => behavior.html ?? '<html><body>Creator page without invites</body></html>',
+        evaluate: async (fn: () => unknown) => {
+          const source = String(fn);
+          if (source.includes('a[href]')) return behavior.hrefs ?? [];
+          if (typeof behavior.probe === 'function') return (behavior.probe as () => unknown)();
+          return behavior.probe ?? false;
+        },
+        url: () => 'https://creator.example/community',
+        title: async () => behavior.title ? behavior.title() : 'Creator Community',
+        frames: () => [],
+        close: async () => {
+          behavior.closeCalls = (behavior.closeCalls ?? 0) + 1;
+          if (behavior.pageClose) await behavior.pageClose();
+        },
+      }),
+      close: async () => {},
+    }),
+  };
+
+  async function runMoli(
+    nextBehavior: typeof behavior,
+    options: { totalTimeoutMs?: number } = {},
+  ) {
+    behavior = { ...nextBehavior, closeCalls: 0 };
+    for (const [key, value] of Object.entries({
+      MOLI_ENABLED: 'true',
+      MOLI_CDP_URL: 'http://127.0.0.1:9',
+      MOLI_EGRESS_PROXY_PORT: String(20000 + (process.pid % 20000)),
+      MOLI_CONNECT_TIMEOUT_MS: '1000',
+      MOLI_PAGE_TIMEOUT_MS: '5000',
+      MOLI_CONCURRENCY: '1',
+    })) {
+      process.env[key] = value;
+    }
+    chromium.connectOverCDP = (async () => fakeBrowser) as unknown as typeof chromium.connectOverCDP;
+    try {
+      const outcome = await attemptMoliTier('https://creator.example/community', {
+        resolveHost: publicResolver,
+        totalTimeoutMs: options.totalTimeoutMs ?? 5000,
+      });
+      return { outcome, closeCalls: behavior.closeCalls ?? 0 };
+    } finally {
+      chromium.connectOverCDP = originalConnect;
+      for (const key of envKeys) {
+        const value = savedEnv.get(key);
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  }
+
+  it('fails closed when the interaction probe throws', async () => {
+    const { outcome, closeCalls } = await runMoli({
+      probe: () => { throw new Error('evaluate failed'); },
+    });
+    assert.deepEqual(outcome, {
+      kind: 'incomplete',
+      reason: 'interaction-probe-failed',
+      finalUrl: 'https://creator.example/community',
+    });
+    assert.equal(closeCalls, 1, 'page is closed after extraction failure');
+  });
+
+  it('tolerates a non-timeout title failure', async () => {
+    const { outcome, closeCalls } = await runMoli({
+      title: async () => { throw new Error('title failed'); },
+    });
+    assert.deepEqual(outcome, {
+      kind: 'complete-no-match',
+      finalUrl: 'https://creator.example/community',
+      interactiveEvidence: false,
+    });
+    assert.equal(closeCalls, 1);
+  });
+
+  it('bounds a stalled title fetch by the tier budget', async () => {
+    const startedAt = Date.now();
+    const { outcome, closeCalls } = await runMoli({
+      title: () => new Promise<string>(() => {}),
+    }, { totalTimeoutMs: 200 });
+    const elapsed = Date.now() - startedAt;
+    assert.deepEqual(outcome, { kind: 'transient-failure', reason: 'page-timeout' });
+    assert.ok(elapsed >= 900 && elapsed < 3000, `title wait must honor the bounded deadline (elapsed=${elapsed}ms)`);
+    assert.equal(closeCalls, 1);
+  });
+
+  it('bounds a stalled page close so the Moli semaphore is released', async () => {
+    const startedAt = Date.now();
+    const { outcome, closeCalls } = await runMoli({
+      pageClose: () => new Promise<void>(() => {}),
+    });
+    const elapsed = Date.now() - startedAt;
+    assert.deepEqual(outcome, {
+      kind: 'complete-no-match',
+      finalUrl: 'https://creator.example/community',
+      interactiveEvidence: false,
+    });
+    assert.equal(closeCalls, 1);
+    assert.ok(elapsed >= 2800 && elapsed < 5000, `page close must be bounded near 3s (elapsed=${elapsed}ms)`);
   });
 });

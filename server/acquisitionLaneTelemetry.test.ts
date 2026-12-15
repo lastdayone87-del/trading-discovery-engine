@@ -692,3 +692,17 @@ test('inspection classification covers the full outcome vocabulary', () => {
   outcomes.add(summarizeAcquisitionInspection({ inspection: { acquisitionStatus: 'INCONCLUSIVE' } }).outcome);
   assert.deepEqual([...outcomes].sort(), [...ACQUISITION_OUTCOMES].sort());
 });
+
+test('remote browser capacity directive classifies as runtime wait, or inconclusive after work', () => {
+  const wait = summarizeAcquisitionInspection({
+    retryDirective: { code: 'REMOTE_BROWSER_UNAVAILABLE', retryReason: 'BROWSER_RUNTIME_UNAVAILABLE' },
+  });
+  assert.equal(wait.outcome, 'RUNTIME_UNAVAILABLE');
+  assert.equal(wait.capacityEvent, 'REMOTE_BROWSER_UNAVAILABLE');
+  const started = summarizeAcquisitionInspection({
+    retryDirective: { code: 'REMOTE_BROWSER_UNAVAILABLE', retryReason: 'BROWSER_RUNTIME_UNAVAILABLE' },
+    inspection: { acquisitionOutcomes: [{ required: true, outcome: 'INSPECTED_NO_MATCH', telemetry: { requestsStarted: 1 } }] },
+  });
+  assert.equal(started.outcome, 'INCONCLUSIVE');
+  assert.equal(started.capacityEvent, 'REMOTE_BROWSER_UNAVAILABLE');
+});

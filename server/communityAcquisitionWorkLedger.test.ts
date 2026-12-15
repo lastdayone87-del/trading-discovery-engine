@@ -690,3 +690,35 @@ test('percent delta handles empty baselines safely', () => {
   assert.equal(percentDelta(1, 0), 100);
   assert.equal(percentDelta(95, 100), 5);
 });
+
+test('remote browser unavailability parks the URL attempt-free vs generic infra billing', () => {
+  const zero = {
+    mode: 'STATIC' as const,
+    pagesInspected: 0,
+    requestsStarted: 0,
+    requestsFinished: 0,
+  };
+  const { rows } = projectCommunityAcquisitionWork([
+    observation({
+      failureClass: 'REMOTE_BROWSER_UNAVAILABLE',
+      provenance: { surface: 'CREATOR_WEBSITES', required: true, crawlerTelemetry: zero },
+    }),
+  ]);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].state, 'PARKED_INFRA');
+  assert.equal(rows[0].terminalReason, 'REMOTE_BROWSER_UNAVAILABLE');
+  assert.equal(rows[0].attempts, 0, 'saturation deferrals never charge the URL attempt budget');
+
+  const mixedProcessed = projectCommunityAcquisitionWork([
+    observation({
+      failureClass: 'REMOTE_BROWSER_UNAVAILABLE',
+      provenance: {
+        surface: 'CREATOR_WEBSITES',
+        required: true,
+        crawlerTelemetry: { mode: 'STATIC', pagesInspected: 2, requestsStarted: 0, requestsFinished: 0 },
+      },
+    }),
+  ]).rows[0];
+  assert.equal(mixedProcessed.attempts, 0, 'saturation class stays unbilled even with static pages');
+  assert.equal(mixedProcessed.state, 'PARKED_INFRA');
+});

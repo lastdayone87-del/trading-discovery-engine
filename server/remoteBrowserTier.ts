@@ -25,6 +25,7 @@
 import { chromium } from 'playwright';
 import { assessPublicDestination, type DnsResolver } from './publicDestination';
 import { extractDiscordCandidates, type DiscordCandidate } from './discordCandidates';
+import { MULTILINGUAL_URL_COMMUNITY_EVIDENCE } from './multilingualCommunityLexicon';
 import type { LightweightTierOutcome } from './browserCommunityFallback';
 
 export type RemoteBrowserTierOutcome = LightweightTierOutcome;
@@ -106,11 +107,22 @@ function looksLikeBotWall(title: string, html: string): boolean {
     && /cloudflare|just a moment|attention required|verify you are|enable javascript and cookies|challenge-platform/i.test(html.slice(0, 8000));
 }
 
+function communityLinkEvidence(hrefs: string[]): boolean {
+  return hrefs.some(h => {
+    try {
+      const u = new URL(h);
+      let decodedPath = u.pathname;
+      try { decodedPath = decodeURIComponent(u.pathname); } catch { /* keep raw path */ }
+      return MULTILINGUAL_URL_COMMUNITY_EVIDENCE.test(`${u.origin}${decodedPath}`) || /discord\.(gg|com)/i.test(u.hostname);
+    } catch { return false; }
+  });
+}
+
 /**
  * Classify REMOTE-CAPACITY errors only. Callers must apply this solely to
- * connection-establishment failures against the Browserless endpoint —
- * never to target-site navigation errors (those are genuine inspection
- * failures owned by the target, not remote capacity).
+ * connection-establishment/session-setup failures against the Browserless
+ * endpoint — never to target-site navigation errors (those are genuine
+ * inspection failures owned by the target, not remote capacity).
  */
 export function classifyRemoteCapacityError(message: string): { reason: string; retryAfterMs: number } | null {
   if (/409|machine_cooldown|cooldown/i.test(message)) {
@@ -135,6 +147,8 @@ export interface RemoteBrowserTierOptions {
   totalTimeoutMs?: number;
   robotsAllowed?: (url: string) => Promise<'allow' | 'disallow' | 'budget'>;
   resolveHost?: DnsResolver;
+  /** Test seam only: production always uses Playwright's CDP connect. */
+  connectOverCDP?: (endpoint: string) => Promise<unknown>;
 }
 
 type RemoteRoute = {
@@ -177,6 +191,17 @@ type RemoteBrowser = {
  * full-document extraction. Never throws. Every Playwright operation is
  * bounded by the remaining tier budget; a connection that succeeds after
  * its race timeout is closed immediately so no session leaks.
+ *
+ * Soundness:
+ * - Only connect/session-setup errors can classify as remote capacity and
+ *   defer attempt-free; target navigation/extraction errors are genuine
+ *   inspected failures owned by the URL.
+ * - Scroll/probe/click/popup/extraction failures and skipped matched
+ *   controls fail closed (`incomplete`); they are never swallowed into a
+ *   clean `complete-no-match`.
+ * - `complete-no-match` reports truthful interaction evidence so the caller
+ *   can escalate instead of certifying a clean absence behind unexamined
+ *   community controls/links.
  */
 export async function attemptRemoteBrowserTier(
   seedUrl: string,
@@ -222,11 +247,20 @@ export async function attemptRemoteBrowserTier(
       if (closeTimer) clearTimeout(closeTimer);
     }
   };
+  const messageOf = (error: unknown): string => String((error as { message?: unknown } | null)?.message ?? error ?? '');
+  const isTierTimeout = (error: unknown): boolean => /REMOTE_PAGE_TIMEOUT/.test(messageOf(error));
+  const isPlaywrightNavigationTimeout = (error: unknown): boolean => /Timeout\s+\d+ms exceeded|TimeoutError/i.test(messageOf(error));
+  const capacityFromError = (error: unknown): { kind: 'deferred'; reason: string; retryAfterMs: number } | null => {
+    const capacity = classifyRemoteCapacityError(messageOf(error));
+    return capacity ? { kind: 'deferred', ...capacity } : null;
+  };
   try {
     // Connect phase (the ONLY phase whose errors classify as capacity).
     let connectTimer: ReturnType<typeof setTimeout> | undefined;
     const connectRaceMs = Math.min(config.connectTimeoutMs, Math.max(1000, deadlineAt - Date.now()));
-    const connectPromise = chromium.connectOverCDP(config.endpoint) as unknown as Promise<RemoteBrowser>;
+    const connectImpl = options.connectOverCDP
+      || ((endpoint: string) => chromium.connectOverCDP(endpoint) as unknown as Promise<RemoteBrowser>);
+    const connectPromise = Promise.resolve().then(() => connectImpl(config.endpoint)) as Promise<RemoteBrowser>;
     connectPromise.then((lateBrowser) => {
       if (sessionClosed) {
         void lateBrowser.close().catch(() => { /* late session cleanup */ });
@@ -241,32 +275,60 @@ export async function attemptRemoteBrowserTier(
       ]).finally(() => { if (connectTimer) clearTimeout(connectTimer); });
     } catch (error) {
       sessionClosed = true; // late success path closes itself via the .then above
-      const message = String((error as { message?: unknown } | null)?.message ?? error ?? '');
+      const message = messageOf(error);
       const capacity = classifyRemoteCapacityError(message) || { reason: 'remote-connect-failed', retryAfterMs: 600000 };
       return { kind: 'deferred', reason: capacity.reason, retryAfterMs: capacity.retryAfterMs };
     }
     if (!browser) return { kind: 'deferred', reason: 'remote-connect-failed', retryAfterMs: 600000 };
-    const context = (typeof browser.contexts === 'function' && browser.contexts()[0])
-      ? browser.contexts()[0]
-      : await bounded(browser.newContext());
-    await bounded(context.route('**/*', async (route) => {
-      try {
-        const request = route.request();
-        const dest = await assessPublicDestination(request.url(), options.resolveHost);
-        if (!dest.allowed) { await route.abort().catch(() => { /* settled */ }); return; }
-        const resourceType = typeof request.resourceType === 'function' ? request.resourceType() : '';
-        if (resourceType === 'document' && options.robotsAllowed) {
-          const verdict = await options.robotsAllowed(request.url());
-          if (verdict !== 'allow') { await route.abort().catch(() => { /* settled */ }); return; }
+    // Session setup phase: still remote-capacity territory, never target work.
+    let context: RemoteContext;
+    try {
+      const existing = typeof browser.contexts === 'function' ? browser.contexts()[0] : null;
+      context = existing || await bounded(browser.newContext());
+    } catch (error) {
+      if (isTierTimeout(error)) return { kind: 'incomplete', reason: 'budget-exhausted' };
+      const capacity = capacityFromError(error);
+      if (capacity) return capacity;
+      return { kind: 'incomplete', reason: 'setup-failed' };
+    }
+    try {
+      await bounded(context.route('**/*', async (route) => {
+        try {
+          const request = route.request();
+          const dest = await assessPublicDestination(request.url(), options.resolveHost);
+          if (!dest.allowed) { await route.abort().catch(() => { /* settled */ }); return; }
+          const resourceType = typeof request.resourceType === 'function' ? request.resourceType() : '';
+          if (resourceType === 'document' && options.robotsAllowed) {
+            const verdict = await options.robotsAllowed(request.url());
+            if (verdict !== 'allow') { await route.abort().catch(() => { /* settled */ }); return; }
+          }
+          await route.continue().catch(() => { /* settled */ });
+        } catch {
+          await route.abort().catch(() => { /* settled */ });
         }
-        await route.continue().catch(() => { /* settled */ });
-      } catch {
-        await route.abort().catch(() => { /* settled */ });
-      }
-    }));
-    const page: RemotePage = await bounded(context.newPage());
+      }));
+    } catch (error) {
+      if (isTierTimeout(error)) return { kind: 'incomplete', reason: 'budget-exhausted' };
+      const capacity = capacityFromError(error);
+      if (capacity) return capacity;
+      return { kind: 'incomplete', reason: 'route-guard-unavailable' };
+    }
+    let page: RemotePage;
+    try {
+      page = await bounded(context.newPage());
+    } catch (error) {
+      if (isTierTimeout(error)) return { kind: 'incomplete', reason: 'budget-exhausted' };
+      const capacity = capacityFromError(error);
+      if (capacity) return capacity;
+      return { kind: 'incomplete', reason: 'setup-failed' };
+    }
+    let interactionFailure: string | null = null;
+    const noteInteractionFailure = (reason: string): void => {
+      if (!interactionFailure) interactionFailure = reason;
+    };
     const popups: RemotePopupPage[] = [];
-    try { page.on('popup', (popup) => { popups.push(popup); }); } catch { /* popup capture best-effort */ }
+    try { page.on('popup', (popup) => { popups.push(popup); }); }
+    catch { noteInteractionFailure('interaction-probe-failed'); }
     try {
       const navTimeout = Math.max(0, Math.min(
         45000,
@@ -277,14 +339,26 @@ export async function attemptRemoteBrowserTier(
       let gotoResp: { status?: () => number } | null = null;
       try {
         gotoResp = await bounded(page.goto(seedUrl, { waitUntil: 'domcontentloaded', timeout: navTimeout }));
-      } catch {
+      } catch (error) {
+        if (isTierTimeout(error) || isPlaywrightNavigationTimeout(error)) {
+          return { kind: 'incomplete', reason: 'goto-timeout' };
+        }
         return { kind: 'incomplete', reason: 'goto-failed' };
       }
       const gotoStatus = typeof gotoResp?.status === 'function' ? gotoResp.status() : undefined;
-      await bounded(page.waitForTimeout(1200)).catch(() => { /* settle best-effort */ });
-      const preFinalUrl = page.url();
+      try {
+        await bounded(page.waitForTimeout(1200));
+      } catch (error) {
+        return {
+          kind: 'incomplete',
+          reason: isTierTimeout(error) ? 'page-timeout' : 'interaction-failed',
+          finalUrl: (() => { try { return page.url(); } catch { return seedUrl; } })(),
+        };
+      }
+      let preFinalUrl = seedUrl;
+      try { preFinalUrl = page.url() || seedUrl; } catch { return { kind: 'incomplete', reason: 'page-error' }; }
       const preRemaining = deadlineAt - Date.now();
-      if (preRemaining <= 0) return { kind: 'incomplete', reason: 'budget-exhausted', finalUrl: preFinalUrl };
+      if (preRemaining <= 0) return { kind: 'incomplete', reason: 'page-timeout', finalUrl: preFinalUrl };
       const preDest = await assessPublicDestination(preFinalUrl, options.resolveHost, Math.max(1, preRemaining));
       if (!preDest.allowed) return { kind: 'incomplete', reason: 'private-final-url', finalUrl: preFinalUrl };
       // Pre-click snapshot: retain original evidence before any interaction.
@@ -293,55 +367,174 @@ export async function attemptRemoteBrowserTier(
       try {
         preHtml = await bounded(page.content());
         preHrefs = await bounded(page.evaluate(() => [...document.querySelectorAll('a[href]')].map(a => (a as HTMLAnchorElement).href)));
-      } catch {
-        return { kind: 'incomplete', reason: 'extract-failed', finalUrl: preFinalUrl };
+      } catch (error) {
+        return { kind: 'incomplete', reason: isTierTimeout(error) ? 'page-timeout' : 'extract-failed', finalUrl: preFinalUrl };
       }
-      // Interaction pass: scroll, then click up to 3 evidence controls.
+      const preSnapshotHit = (): { kind: 'hit'; candidates: DiscordCandidate[]; finalUrl: string; truncated: boolean } | null => {
+        const hrefText = preHrefs.join('\n');
+        const hrefLimit = 8 * 1024 * 1024;
+        const hrefBudget = Math.max(0, hrefLimit - hrefText.length);
+        const html = preHtml.slice(0, hrefBudget);
+        const truncated = hrefText.length > hrefLimit || preHtml.length > html.length;
+        const text = `${hrefText.slice(0, hrefLimit)}\n${html}`;
+        const candidates = extractDiscordCandidates(text, 'CREATOR_WEBSITES', preFinalUrl)
+          .filter(candidate => candidate.nativeInviteCode);
+        return candidates.length ? { kind: 'hit', candidates, finalUrl: preFinalUrl, truncated } : null;
+      };
+      // Interaction pass: scroll, then probe and click up to 3 matched
+      // evidence controls. Every failure is recorded; none are swallowed
+      // into a clean completion.
+      let interactiveEvidence = false;
       let matchingCount = 0;
+      let interactionTimedOut = false;
       try {
-        await bounded(page.evaluate(() => window.scrollTo(0, document.body?.scrollHeight || 0))).catch(() => { /* scroll best-effort */ });
-        await bounded(page.waitForTimeout(700)).catch(() => { /* settle best-effort */ });
-        matchingCount = await bounded(page.evaluate(() => [...document.querySelectorAll('a,button,[role="button"]')]
-          .filter(el => {
-            const btn = el as HTMLButtonElement;
-            if (btn.type === 'submit' || btn.type === 'reset') return false;
-            if (el.hasAttribute('download')) return false;
-            return /discord|community|join|sign up|register/i.test(((el as HTMLElement).textContent || '') + ' ' + (el.getAttribute('aria-label') || ''));
-          }).length)).catch(() => 0);
-        const targets = await bounded(page.evaluate(() => [...document.querySelectorAll('a,button,[role="button"]')]
-          .filter(el => {
-            const btn = el as HTMLButtonElement;
-            if (btn.type === 'submit' || btn.type === 'reset') return false;
-            if (el.hasAttribute('download')) return false;
-            return /discord|community|join|sign up|register/i.test(((el as HTMLElement).textContent || '') + ' ' + (el.getAttribute('aria-label') || ''));
-          })
-          .slice(0, 3)
-          .map(el => { const r = (el as HTMLElement).getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })
-          .filter(t => t.x > 0 && t.y > 0))).catch(() => [] as Array<{ x: number; y: number }>);
-        for (const t of targets) {
-          await bounded(page.mouse.click(t.x, t.y)).catch(() => { /* click best-effort */ });
-          await bounded(page.waitForTimeout(1000)).catch(() => { /* settle best-effort */ });
+        await bounded(page.evaluate(() => window.scrollTo(0, document.body?.scrollHeight || 0)));
+        await bounded(page.waitForTimeout(700));
+      } catch (error) {
+        if (isTierTimeout(error)) {
+          interactionTimedOut = true;
+          noteInteractionFailure('page-timeout');
+        } else {
+          noteInteractionFailure('scroll-failed');
         }
-      } catch { /* interaction is additive; extraction below is authoritative */ }
-      // Popup documents opened by clicks: extract before closing.
+      }
+      let targets: Array<{ x: number; y: number }> = [];
+      if (!interactionTimedOut) {
+        try {
+          const probe = await bounded(page.evaluate(() => {
+            const controls = [...document.querySelectorAll('a,button,[role="button"]')]
+              .filter(el => {
+                const btn = el as HTMLButtonElement;
+                if (btn.type === 'submit' || btn.type === 'reset') return false;
+                if (el.hasAttribute('download')) return false;
+                return /discord|community|join|sign up|register/i.test(
+                  ((el as HTMLElement).textContent || '') + ' ' + (el.getAttribute('aria-label') || ''),
+                );
+              });
+            const clickable = controls
+              .map(el => {
+                const r = (el as HTMLElement).getBoundingClientRect();
+                const x = r.x + r.width / 2;
+                const y = r.y + r.height / 2;
+                const valid = Number.isFinite(x) && Number.isFinite(y)
+                  && r.width > 0 && r.height > 0 && x > 0 && y > 0;
+                return valid ? { x, y } : null;
+              })
+              .filter((t): t is { x: number; y: number } => t !== null);
+            return { matchingCount: controls.length, clickableCount: clickable.length, targets: clickable.slice(0, 3) };
+          }));
+          if (!probe || typeof probe !== 'object') throw new Error('probe-invalid');
+          const rawMatching = Number((probe as { matchingCount?: unknown }).matchingCount);
+          const rawClickable = Number((probe as { clickableCount?: unknown }).clickableCount);
+          if (!Number.isFinite(rawMatching) || rawMatching < 0 || !Number.isFinite(rawClickable) || rawClickable < 0) {
+            throw new Error('probe-invalid');
+          }
+          matchingCount = Math.floor(rawMatching);
+          const clickableCount = Math.floor(rawClickable);
+          const rawTargets = Array.isArray((probe as { targets?: unknown }).targets)
+            ? (probe as { targets: unknown[] }).targets
+            : [];
+          targets = rawTargets.slice(0, 3).map(t => {
+            const rec = (t || {}) as { x?: unknown; y?: unknown };
+            const x = Number(rec.x);
+            const y = Number(rec.y);
+            return Number.isFinite(x) && Number.isFinite(y) && x > 0 && y > 0 ? { x, y } : null;
+          }).filter((t): t is { x: number; y: number } => t !== null);
+          if (matchingCount > 0) interactiveEvidence = true;
+          // Matched-but-unclickable/offscreen controls, controls beyond the
+          // click cap, or missing target coordinates all leave community
+          // controls unexamined: fail closed unless an invite was found.
+          if (matchingCount !== clickableCount || matchingCount > 3 || targets.length < Math.min(clickableCount, 3)) {
+            noteInteractionFailure('controls-unexamined');
+          }
+        } catch (error) {
+          if (isTierTimeout(error)) {
+            interactionTimedOut = true;
+            noteInteractionFailure('page-timeout');
+          } else {
+            noteInteractionFailure('interaction-probe-failed');
+          }
+        }
+      }
+      for (const t of targets) {
+        if (interactionTimedOut) break;
+        try {
+          await bounded(page.mouse.click(t.x, t.y));
+        } catch (error) {
+          if (isTierTimeout(error)) {
+            interactionTimedOut = true;
+            noteInteractionFailure('page-timeout');
+            break;
+          }
+          noteInteractionFailure('interaction-failed');
+        }
+        try {
+          await bounded(page.waitForTimeout(1000));
+        } catch (error) {
+          if (isTierTimeout(error)) {
+            interactionTimedOut = true;
+            noteInteractionFailure('page-timeout');
+            break;
+          }
+          noteInteractionFailure('interaction-failed');
+        }
+      }
+      // Popup documents opened by clicks: extract before closing. Any
+      // popup extraction failure also fails closed (the popup may hold the
+      // invite) unless an invite is recovered elsewhere.
       const popupTexts: string[] = [];
       let popupOverflow = false;
-      for (const popup of popups) {
+      for (const popup of [...popups]) {
+        if (interactionTimedOut) {
+          noteInteractionFailure('page-timeout');
+          break;
+        }
         try {
-          await bounded(popup.waitForLoadState('domcontentloaded', { timeout: 10000 })).catch(() => { /* best-effort */ });
+          try {
+            await bounded(popup.waitForLoadState('domcontentloaded', { timeout: 10000 }));
+          } catch (error) {
+            if (isTierTimeout(error)) throw error;
+            noteInteractionFailure('popup-extraction-failed');
+          }
           const pUrl = popup.url();
           if (pUrl && pUrl !== 'about:blank') popupTexts.push(pUrl);
-          const pHtml = await bounded(popup.content()).catch(() => '');
+          const pHtml = await bounded(popup.content());
           if (pHtml) popupTexts.push(pHtml);
-          const pHrefs = await bounded(popup.evaluate(() => [...document.querySelectorAll('a[href]')].map(a => (a as HTMLAnchorElement).href))).catch(() => [] as string[]);
+          const pHrefs = await bounded(popup.evaluate(() => [...document.querySelectorAll('a[href]')].map(a => (a as HTMLAnchorElement).href)));
           popupTexts.push(...pHrefs);
-          if (popupTexts.join('\n').length > 1024 * 1024) { popupOverflow = true; popupTexts.splice(0, popupTexts.length); }
-        } catch { /* popup extraction best-effort */ }
-        await popup.close().catch(() => { /* popup close best-effort */ });
+          if (popupTexts.join('\n').length > 1024 * 1024) {
+            popupOverflow = true;
+            popupTexts.splice(0, popupTexts.length);
+          }
+        } catch (error) {
+          if (isTierTimeout(error)) {
+            interactionTimedOut = true;
+            noteInteractionFailure('page-timeout');
+          } else {
+            noteInteractionFailure('popup-extraction-failed');
+          }
+        } finally {
+          // Bound popup cleanup so a stalled close cannot hang the tier.
+          let popupCloseTimer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            await Promise.race([
+              Promise.resolve().then(() => popup.close()).catch(() => { /* popup close best-effort */ }),
+              new Promise<void>((resolve) => { popupCloseTimer = setTimeout(resolve, 3000); }),
+            ]);
+          } finally {
+            if (popupCloseTimer) clearTimeout(popupCloseTimer);
+          }
+        }
       }
-      const finalUrl = page.url() || preFinalUrl;
+      let finalUrl = preFinalUrl;
+      try { finalUrl = page.url() || preFinalUrl; } catch { /* keep pre-click URL */ }
+      if (interactionTimedOut) {
+        return preSnapshotHit() || { kind: 'incomplete', reason: 'page-timeout', finalUrl };
+      }
       const finalRemaining = deadlineAt - Date.now();
-      if (finalRemaining <= 0) return { kind: 'incomplete', reason: 'budget-exhausted', finalUrl };
+      if (finalRemaining <= 0) {
+        return preSnapshotHit() || { kind: 'incomplete', reason: 'page-timeout', finalUrl };
+      }
       const finalDest = await assessPublicDestination(finalUrl, options.resolveHost, Math.max(1, finalRemaining));
       if (!finalDest.allowed) return { kind: 'incomplete', reason: 'private-final-url', finalUrl };
       const frames = (page.frames?.() || []).slice(0, 20);
@@ -349,7 +542,9 @@ export async function attemptRemoteBrowserTier(
         const frameUrl = frame.url();
         if (!frameUrl || frameUrl === 'about:blank') continue;
         const remaining = deadlineAt - Date.now();
-        if (remaining <= 0) return { kind: 'incomplete', reason: 'budget-exhausted', finalUrl };
+        if (remaining <= 0) {
+          return preSnapshotHit() || { kind: 'incomplete', reason: 'page-timeout', finalUrl };
+        }
         const frameDest = await assessPublicDestination(frameUrl, options.resolveHost, Math.max(1, remaining));
         if (!frameDest.allowed) return { kind: 'incomplete', reason: 'private-frame-url', finalUrl };
       }
@@ -358,29 +553,49 @@ export async function attemptRemoteBrowserTier(
       try {
         html = await bounded(page.content());
         hrefs = await bounded(page.evaluate(() => [...document.querySelectorAll('a[href]')].map(a => (a as HTMLAnchorElement).href)));
-      } catch {
-        return { kind: 'incomplete', reason: 'extract-failed', finalUrl };
+      } catch (error) {
+        return preSnapshotHit()
+          || { kind: 'incomplete', reason: isTierTimeout(error) ? 'page-timeout' : 'extract-failed', finalUrl };
       }
-      const title = await bounded(page.title()).catch(() => '');
-      if (looksLikeBotWall(title, html)) return { kind: 'bot-wall', finalUrl };
+      let title = '';
+      try {
+        title = await bounded(page.title());
+      } catch (error) {
+        if (isTierTimeout(error)) {
+          return preSnapshotHit() || { kind: 'incomplete', reason: 'page-timeout', finalUrl };
+        }
+        noteInteractionFailure('extract-failed');
+      }
+      const preHit = preSnapshotHit();
+      if (looksLikeBotWall(title, html)) return preHit || { kind: 'bot-wall', finalUrl };
       const popupJoined = popupTexts.join('\n').slice(0, 1024 * 1024);
-      const popupTruncated = popupOverflow;
-      const hrefText = [...preHrefs, ...hrefs, popupJoined].join('\n');
-      const htmlBudget = Math.max(0, 8 * 1024 * 1024 - hrefText.length - preHtml.length);
-      const truncated = html.length > htmlBudget || popupTruncated || preHtml.length > htmlBudget;
+      const preHrefTextRaw = preHrefs.join('\n');
+      const finalHrefTextRaw = [...hrefs, popupJoined].join('\n');
+      const TOTAL_TEXT_BUDGET = 8 * 1024 * 1024;
+      const hrefTruncated = preHrefTextRaw.length + finalHrefTextRaw.length > TOTAL_TEXT_BUDGET;
+      const preHrefText = preHrefTextRaw.slice(0, Math.min(preHrefTextRaw.length, TOTAL_TEXT_BUDGET));
+      const finalHrefText = finalHrefTextRaw.slice(0, Math.max(0, TOTAL_TEXT_BUDGET - preHrefText.length));
+      const htmlBudget = Math.max(0, TOTAL_TEXT_BUDGET - preHrefText.length - finalHrefText.length);
+      const preHtmlSlice = preHtml.slice(0, htmlBudget);
+      const htmlSlice = html.slice(0, Math.max(0, htmlBudget - preHtmlSlice.length));
+      const truncated = hrefTruncated || popupOverflow
+        || preHtml.length > preHtmlSlice.length || html.length > htmlSlice.length;
       const candidates = [
-        ...extractDiscordCandidates(`${preHrefs.join('\n')}\n${preHtml.slice(0, htmlBudget)}`, 'CREATOR_WEBSITES', preFinalUrl),
-        ...extractDiscordCandidates(`${popupTexts.join('\n')}\n${html.slice(0, htmlBudget)}`, 'CREATOR_WEBSITES', finalUrl),
+        ...extractDiscordCandidates(`${preHrefText}\n${preHtmlSlice}`, 'CREATOR_WEBSITES', preFinalUrl),
+        ...extractDiscordCandidates(`${finalHrefText}\n${htmlSlice}`, 'CREATOR_WEBSITES', finalUrl),
       ].filter(candidate => candidate.nativeInviteCode);
       if (candidates.length > 0) return { kind: 'hit', candidates, finalUrl, truncated };
       if (gotoStatus !== undefined && gotoStatus >= 400 && gotoStatus !== 404 && gotoStatus !== 410) {
         return { kind: 'incomplete', reason: `http-${gotoStatus}`, finalUrl };
       }
       if (truncated) return { kind: 'incomplete', reason: 'truncated', finalUrl };
-      if (typeof matchingCount === 'number' && matchingCount > 3) {
-        return { kind: 'incomplete', reason: 'controls-unexamined', finalUrl };
-      }
-      return { kind: 'complete-no-match', finalUrl, interactiveEvidence: false };
+      if (interactionFailure) return { kind: 'incomplete', reason: interactionFailure, finalUrl };
+      const snapshotCommunityLinks = communityLinkEvidence([...preHrefs, ...hrefs]);
+      return {
+        kind: 'complete-no-match',
+        finalUrl,
+        interactiveEvidence: interactiveEvidence || snapshotCommunityLinks,
+      };
     } finally {
       let pageCloseTimer: ReturnType<typeof setTimeout> | undefined;
       try {
@@ -393,8 +608,7 @@ export async function attemptRemoteBrowserTier(
       }
     }
   } catch (error) {
-    const message = String((error as { message?: unknown } | null)?.message ?? error ?? '');
-    if (/REMOTE_PAGE_TIMEOUT/.test(message)) return { kind: 'incomplete', reason: 'page-timeout' };
+    if (isTierTimeout(error)) return { kind: 'incomplete', reason: 'page-timeout' };
     return { kind: 'incomplete', reason: 'page-error' };
   } finally {
     await closeSession();

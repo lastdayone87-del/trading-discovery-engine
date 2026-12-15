@@ -280,3 +280,17 @@ test('cache-hit observations never contribute execution counters', () => {
     'stale cache-hit counters must not make the current attempt look like work started',
   );
 });
+
+test('remote browser unavailability maps to the capacity deferral bucket', () => {
+  const classification = classifyAcquisitionFailure(
+    failure('Remote browser tier deferred (machine-cooldown)', {
+      code: 'REMOTE_BROWSER_UNAVAILABLE',
+      retryable: true,
+    }),
+    { pagesInspected: 0, requestsStarted: 0, redirectsFollowed: 0 },
+  );
+  assert.equal(classification.failureClass, 'CAPACITY');
+  assert.equal(classification.reason, 'COMMUNITY_CAPACITY_DEFERRAL');
+  assert.equal(classification.existingCapacityLease, true);
+  assert.equal(classification.workStartedEvidence, 'PROVEN_UNSTARTED');
+});
