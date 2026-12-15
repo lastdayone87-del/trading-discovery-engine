@@ -497,8 +497,7 @@ export async function claimCommunityWorkSlice(
     // consumed attempts) so one genuine failure cannot exhaust them.
     await databaseClient.query(
       `UPDATE community_acquisition_url_state
-          SET attempts=CASE WHEN browser_executed THEN 1 ELSE 0 END,
-              never_executed=CASE WHEN browser_executed THEN never_executed ELSE true END,
+          SET attempts=LEAST(attempts, ${MAX_GENUINE_INSPECTION_ATTEMPTS - 1}),
               updated_at=now()
         WHERE channel_id=$1
           AND state IN ('PENDING','PARKED_INFRA')
