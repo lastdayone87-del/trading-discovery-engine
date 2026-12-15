@@ -2506,6 +2506,11 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
               observedAt: new Date().toISOString(), policyVersion: route.policyVersion,
             });
           } catch { /* audit never breaks inspection */ }
+          // Claimed ledger seeds must finalize terminally, not loop as
+          // unobserved claims until UNREACHED_SLICE exhaustion.
+          if ((item as { source?: string }).source === 'LEDGER_SLICE') {
+            acquisitionOutcomes.push({ requestedUrl: item.url, wrapperUrl: item.wrapperUrl, surface: 'CREATOR_WEBSITES', required: true, outcome: 'ACQUISITION_FAILED', retryable: false, failureClass: 'RELEVANCE_REJECTED', detail: `Admission route rejected seed (${route.reason}); terminal, no retry ownership.`, observedAt: now });
+          }
           continue;
         }
       } catch { /* routing never breaks inspection (fail-open) */ }
@@ -2573,16 +2578,6 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
   if(seedCachedRow&&(seedCachedRow.failureClass==='LOGIN_WALL'||seedCachedRow.failureClass==='PAYWALL_WALL'||seedCachedRow.failureClass==='PERMANENT_ACCESS_BLOCK')&&strictBorrow){
     if(!isExactBarrierPageCover(seedCachedRow,coverageUrl)){seedCachedRow=undefined;}
   }
-  // Phase 1 cache correctness: a clean static negative cached under an
-  // admission veto (renderedCovered=false) must not short-circuit a later
-  // visit whose current route is browser-eligible.
-  if (seedRouteDecision?.route === 'BROWSER_ELIGIBLE' && seedCachedRow
-    && seedCachedRow.outcome === 'INSPECTED_NO_MATCH'
-    && (seedCachedRow as { renderedCovered?: boolean }).renderedCovered === false
-    && !seedCachedRow.retryable) {
-    step5Logs.push(`[Site cache] ${item.url} cached static-only negative bypassed: current admission route is browser-eligible; recrawling.`);
-    seedCachedRow = undefined;
-  }
   // Same-owner cache candidate recovery (E3): the row holds THIS channel's
   // own unclaimed candidates from a crashed/quota-aborted run (PENDING claim
   // handshake). Borrow the coverage observations and push the candidates back
@@ -2594,6 +2589,17 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
   // candidates alongside ours, so recovery is decided by this channel's own
   // pending map entry, not by the last writer's row-level source channel.
   const sameOwnerRecovery = hasSameOwnerPendingCandidates(seedCachedRow, channelData.channelId);
+  // Phase 1 cache correctness: static-only cached outcomes (clean negative
+  // or FOUND without rendered ownership) must not short-circuit a later
+  // browser-eligible visit — except same-owner pending-candidate recovery,
+  // which must keep its candidates.
+  if (seedRouteDecision?.route === 'BROWSER_ELIGIBLE' && seedCachedRow && !sameOwnerRecovery
+    && (seedCachedRow.outcome === 'INSPECTED_NO_MATCH' || seedCachedRow.outcome === 'FOUND')
+    && (seedCachedRow as { renderedCovered?: boolean }).renderedCovered === false
+    && !seedCachedRow.retryable) {
+    step5Logs.push(`[Site cache] ${item.url} cached static-only outcome bypassed: current admission route is browser-eligible; recrawling.`);
+    seedCachedRow = undefined;
+  }
   if (sameOwnerRecovery) {
     const borrowed = buildBorrowedSiteInspection(seedCachedRow!,{requestedUrl:item.url,surface:'CREATOR_WEBSITES',required:false,wrapperUrl:item.wrapperUrl,observedAt:now,channelId:channelData.channelId});
     retainCommunityIntent(borrowed.communityIntents as unknown as CommunityIntentEvidence[]);

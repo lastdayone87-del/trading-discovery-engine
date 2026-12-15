@@ -6,6 +6,7 @@ import {
   MAX_GENUINE_INSPECTION_ATTEMPTS,
   projectCommunityAcquisitionWork,
   resolveCommunityWorkState,
+  selectEffectiveInspectionObservation,
   type CommunityWorkObservation,
 } from './communityAcquisitionWorkLedger';
 
@@ -165,6 +166,38 @@ describe('Phase 1 attempt budget: saturation is attempt-free', () => {
       },
     });
     assert.equal(billableInspectionAttempts([saturated, genuine]), 1);
+  });
+
+  it('static FOUND in a saturation-deferred claim does not resolve the work', () => {
+    const foundStatic = obs({
+      outcome: 'FOUND', failureClass: null, workLeaseToken: 'lease-found-sat',
+      observedAt: '2026-12-14T00:00:10.000Z',
+      provenance: {
+        surface: 'CREATOR_WEBSITES', required: true,
+        crawlerTelemetry: { mode: 'STATIC', pagesInspected: 1, requestsStarted: 1, requestsFinished: 1, clicksSucceeded: 0, crawlStartedAt: '2026-12-14T00:00:00.000Z' },
+      },
+    });
+    const deferred = obs({
+      failureClass: 'RENDERED_FALLBACK_SATURATED', workLeaseToken: 'lease-found-sat',
+      observedAt: '2026-12-14T00:00:00.000Z',
+      provenance: {
+        surface: 'CREATOR_WEBSITES', required: true,
+        crawlerTelemetry: { mode: 'RENDERED', pagesInspected: 0, requestsStarted: 0, requestsFinished: 0, clicksSucceeded: 0, crawlStartedAt: '2026-12-14T00:00:00.000Z' },
+      },
+    });
+    const effective = selectEffectiveInspectionObservation([foundStatic, deferred]);
+    assert.equal(effective?.failureClass, 'RENDERED_FALLBACK_SATURATED');
+    assert.equal(resolveCommunityWorkState(effective!, 0, 3).state, 'PARKED_INFRA');
+    // A FOUND from a later genuine claim still wins outright.
+    const laterFound = obs({
+      outcome: 'FOUND', failureClass: null, workLeaseToken: 'lease-later',
+      observedAt: '2026-12-14T02:00:00.000Z',
+      provenance: {
+        surface: 'CREATOR_WEBSITES', required: true,
+        crawlerTelemetry: { mode: 'RENDERED', pagesInspected: 1, requestsStarted: 1, requestsFinished: 1, clicksSucceeded: 0, crawlStartedAt: '2026-12-14T02:00:00.000Z' },
+      },
+    });
+    assert.equal(selectEffectiveInspectionObservation([foundStatic, deferred, laterFound])?.outcome, 'FOUND');
   });
 
   it('upstream RATE_LIMIT after executed work is genuine work, not a deferral', () => {

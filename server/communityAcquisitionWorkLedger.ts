@@ -645,9 +645,11 @@ export function selectEffectiveInspectionObservation(
   const found = observations.filter(observation => observation.outcome === 'FOUND');
   // Saturation-deferred claim: when the latest claim group contains a
   // saturation deferral, the deferred rendered observation is effective —
-  // the static sibling's later timestamp must not resolve the URL as if
-  // the rendered inspection had completed cleanly.
-  if (found.length === 0) {
+  // a static sibling's later timestamp (clean no-match OR found invite
+  // pending rendered ownership/multi-invite follow-up) must not resolve
+  // the URL as if the rendered inspection had completed. A FOUND from a
+  // later genuine claim is unaffected (latest overall not in group).
+  {
     const saturation = observations.filter(observation => isSaturationFailureClass(observation.failureClass));
     if (saturation.length > 0) {
       const byTimeDesc = [...observations].sort((a, b) => observedAtMs(b) - observedAtMs(a));

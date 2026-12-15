@@ -4651,6 +4651,12 @@ export async function attemptMoliTier(
   moliSemaphore.max = config.concurrency;
   const acquired = await moliSemaphore.acquire(initialPlan.queueWaitMs).catch(() => false);
   if (!acquired) return null;
+  // Re-check cooldown after queueing: another slot may have marked the
+  // daemon down while this call waited.
+  if (Date.now() < moliConnectBlockedUntil) {
+    moliSemaphore.release();
+    return null;
+  }
   let context: {
     newPage: () => Promise<{
       goto: (url: string, opts: unknown) => Promise<unknown>;

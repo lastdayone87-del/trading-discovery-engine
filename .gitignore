@@ -11,3 +11,5 @@ config/production.env.generated
 
 __pycache__/
 *.pyc
+
+storage/
