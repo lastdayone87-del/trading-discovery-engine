@@ -19,13 +19,34 @@ case "$(printf '%s' "${MOLI_ENABLED:-true}" | tr -d '[:space:]' | tr '[:upper:]'
       # Supervisor logs go to container stdout (docker logs / Coolify logs).
       nohup bash scripts/moliSupervisor.sh &
       echo "[container-start] moli supervisor launched (pid $!)"
-      # Lightpanda local tier daemon (single-context CDP on 9222), if installed.
-      if [ -x /usr/local/bin/lightpanda ]; then
-        nohup /usr/local/bin/lightpanda serve --host 127.0.0.1 --port 9222 >/tmp/lightpanda.log 2>&1 &
-        echo "[container-start] lightpanda launched (pid $!)"
-      fi
+
     else
       echo "[container-start] moli binary absent; Chromium fallback only"
+    fi
+    ;;
+esac
+
+# Lightpanda local tier daemon: independent of Moli enablement/binary.
+case "$(printf '%s' "${LIGHTPANDA_ENABLED:-true}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')" in
+  false|0|off|no|disabled) ;;
+  *)
+    if [ -x /usr/local/bin/lightpanda ]; then
+      lp_port=9222
+      lp_host=127.0.0.1
+      if [ -n "${LIGHTPANDA_CDP_URL:-}" ]; then
+        lp_port="$(printf '%s' "$LIGHTPANDA_CDP_URL" | sed -n 's|.*:\([0-9][0-9]*\)\(/.*\)\?$|\1|p')"
+        [ -n "$lp_port" ] || lp_port=9222
+        case "$LIGHTPANDA_CDP_URL" in
+          *127.0.0.1*|*localhost*) ;;
+          *) lp_port="" ;;
+        esac
+      fi
+      if [ -n "$lp_port" ]; then
+        nohup /usr/local/bin/lightpanda serve --host 127.0.0.1 --port "$lp_port" >/tmp/lightpanda.log 2>&1 &
+        echo "[container-start] lightpanda launched (pid $!, port $lp_port)"
+      else
+        echo "[container-start] external LIGHTPANDA_CDP_URL configured; bundled daemon skipped"
+      fi
     fi
     ;;
 esac

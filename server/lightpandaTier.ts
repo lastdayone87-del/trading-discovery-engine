@@ -81,6 +81,7 @@ let lightpandaSemaphore: LightpandaSemaphore | null = null;
 let lightpandaBrowserPromise: Promise<unknown> | null = null;
 let lightpandaContextPromise: Promise<unknown> | null = null;
 let lightpandaRouteGuardReady = false;
+let lightpandaRouteOptions: LightpandaTierOptions = {};
 
 function resetLightpandaCache(): void {
   const pending = lightpandaBrowserPromise;
@@ -127,6 +128,11 @@ export async function attemptLightpandaTier(
   const queueWaitMs = Math.min(15000, Math.max(0, deadlineAt - Date.now()));
   const acquired = await lightpandaSemaphore.acquire(queueWaitMs).catch(() => false);
   if (!acquired) return { kind: 'incomplete', reason: 'semaphore-timeout' };
+  if (Date.now() < lightpandaConnectBlockedUntil) {
+    lightpandaSemaphore.release();
+    return { kind: 'transient-failure', reason: 'cooldown' };
+  }
+  lightpandaRouteOptions = options;
   const bounded = async <T>(pending: Promise<T>): Promise<T> => {
     const remaining = deadlineAt - Date.now();
     if (remaining <= 0) throw new Error('LIGHTPANDA_PAGE_TIMEOUT');
@@ -185,11 +191,12 @@ export async function attemptLightpandaTier(
         await bounded(context.route('**/*', async (route) => {
           try {
             const request = route.request();
-            const dest = await assessPublicDestination(request.url(), options.resolveHost);
+            const currentOptions = lightpandaRouteOptions;
+            const dest = await assessPublicDestination(request.url(), currentOptions.resolveHost);
             if (!dest.allowed) { await route.abort().catch(() => { /* settled */ }); return; }
             const resourceType = typeof request.resourceType === 'function' ? request.resourceType() : '';
-            if (resourceType === 'document' && options.robotsAllowed) {
-              const verdict = await options.robotsAllowed(request.url());
+            if (resourceType === 'document' && currentOptions.robotsAllowed) {
+              const verdict = await currentOptions.robotsAllowed(request.url());
               if (verdict !== 'allow') { await route.abort().catch(() => { /* settled */ }); return; }
             }
             await route.continue().catch(() => { /* settled */ });
@@ -199,9 +206,10 @@ export async function attemptLightpandaTier(
         }));
         lightpandaRouteGuardReady = true;
       } catch {
-        // Route interception unavailable on this daemon build: proceed with
-        // final/frame destination validation below (documented limitation).
-        lightpandaRouteGuardReady = true;
+        // Fail closed: without per-request interception there is no SSRF
+        // guard (final/frame checks run after navigation). Escalate to the
+        // next tier instead of browsing unguarded.
+        return { kind: 'incomplete', reason: 'route-guard-unavailable' };
       }
     }
     const page = await bounded(context.newPage());
@@ -212,8 +220,10 @@ export async function attemptLightpandaTier(
         deadlineAt - Date.now(),
       ));
       if (navTimeout <= 0) return { kind: 'incomplete', reason: 'budget-exhausted' };
+      let gotoStatus: number | undefined;
       try {
-        await bounded(page.goto(seedUrl, { waitUntil: 'domcontentloaded', timeout: navTimeout }));
+        const gotoResp = await bounded(page.goto(seedUrl, { waitUntil: 'domcontentloaded', timeout: navTimeout })) as { status?: () => number } | null;
+        gotoStatus = typeof gotoResp?.status === 'function' ? gotoResp.status() : undefined;
       } catch {
         return { kind: 'transient-failure', reason: 'goto-timeout' };
       }
@@ -230,8 +240,14 @@ export async function attemptLightpandaTier(
         const frameDest = await assessPublicDestination(frameUrl, options.resolveHost, Math.max(250, remaining));
         if (!frameDest.allowed) return { kind: 'incomplete', reason: 'private-frame-url', finalUrl };
       }
-      const html = await bounded(page.content()).catch(() => '');
-      const hrefs = await bounded(page.evaluate(() => [...document.querySelectorAll('a[href]')].map(a => (a as HTMLAnchorElement).href))).catch(() => [] as string[]);
+      let html = '';
+      let hrefs: string[] = [];
+      try {
+        html = await bounded(page.content());
+        hrefs = await bounded(page.evaluate(() => [...document.querySelectorAll('a[href]')].map(a => (a as HTMLAnchorElement).href)));
+      } catch {
+        return { kind: 'incomplete', reason: 'extract-failed', finalUrl };
+      }
       const title = await page.title().catch(() => '');
       if (looksLikeBotWall(title, html)) return { kind: 'bot-wall', finalUrl };
       const hrefText = hrefs.join('\n');
@@ -241,12 +257,16 @@ export async function attemptLightpandaTier(
       const candidates = extractDiscordCandidates(text, 'CREATOR_WEBSITES', finalUrl)
         .filter(candidate => candidate.nativeInviteCode);
       if (candidates.length > 0) return { kind: 'hit', candidates, finalUrl, truncated };
+      if (gotoStatus !== undefined && gotoStatus >= 400 && gotoStatus !== 404 && gotoStatus !== 410) {
+        return { kind: 'incomplete', reason: `http-${gotoStatus}`, finalUrl };
+      }
       if (truncated) return { kind: 'incomplete', reason: 'truncated', finalUrl };
       const interactiveEvidence = await bounded(page.evaluate(() => {
         const controls = [...document.querySelectorAll('button,[role="button"],a')];
         return controls.some(el => /discord|community|join|sign up|register/i.test(((el as HTMLElement).textContent || '') + ' ' + (el.getAttribute('aria-label') || '')));
       })).then(v => v === true).catch(() => false);
-      return { kind: 'complete-no-match', finalUrl, interactiveEvidence };
+      const snapshotCommunityLinks = hrefs.some(h => { try { return /\/(community|discord|join|members|chat)(\/|$)/i.test(new URL(h).pathname); } catch { return false; } });
+      return { kind: 'complete-no-match', finalUrl, interactiveEvidence: interactiveEvidence || snapshotCommunityLinks };
     } finally {
       await page.close().catch(() => { /* page close is best-effort */ });
     }

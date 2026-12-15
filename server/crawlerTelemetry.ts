@@ -834,22 +834,38 @@ function sanitizeTierTrail(input: unknown): TierTrailEntry[] | undefined {
   if (!Array.isArray(input) || input.length === 0) return undefined;
   const str = (v: unknown, max: number): string | undefined =>
     typeof v === 'string' && v.trim() ? v.replace(/\s+/g, ' ').trim().slice(0, max) || undefined : undefined;
+  const iso = (v: unknown): string | undefined => {
+    const text = str(v, 40);
+    if (!text) return undefined;
+    return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:?\d{2})?$/.test(text)
+      && Number.isFinite(Date.parse(text)) ? text : undefined;
+  };
+  const safeUrl = (v: unknown): string | undefined => {
+    const text = str(v, 300);
+    if (!text) return undefined;
+    try {
+      const u = new URL(text);
+      return `${u.origin}${u.pathname}`;
+    } catch {
+      return text.split(/[?#]/)[0];
+    }
+  };
   const out: TierTrailEntry[] = [];
   for (const raw of input.slice(0, 8)) {
     if (!raw || typeof raw !== 'object') continue;
     const e = raw as Partial<TierTrailEntry>;
     const engine = str(e.engine, 40);
+    // Drop malformed entries outright: never manufacture failure evidence.
     if (!engine) continue;
-    const disposition = e.disposition === 'inspected' || e.disposition === 'attempted-failed' || e.disposition === 'not-started'
-      ? e.disposition : 'attempted-failed';
+    if (e.disposition !== 'inspected' && e.disposition !== 'attempted-failed' && e.disposition !== 'not-started') continue;
     out.push({
       engine,
-      disposition,
+      disposition: e.disposition,
       ...(str(e.outcome, 60) ? { outcome: str(e.outcome, 60) } : {}),
       ...(str(e.reason, 120) ? { reason: str(e.reason, 120) } : {}),
-      ...(str(e.finalUrl, 300) ? { finalUrl: str(e.finalUrl, 300) } : {}),
-      ...(str(e.startedAt, 40) ? { startedAt: str(e.startedAt, 40) } : {}),
-      ...(str(e.finishedAt, 40) ? { finishedAt: str(e.finishedAt, 40) } : {}),
+      ...(safeUrl(e.finalUrl) ? { finalUrl: safeUrl(e.finalUrl) } : {}),
+      ...(iso(e.startedAt) ? { startedAt: iso(e.startedAt) } : {}),
+      ...(iso(e.finishedAt) ? { finishedAt: iso(e.finishedAt) } : {}),
     });
   }
   return out.length ? out : undefined;

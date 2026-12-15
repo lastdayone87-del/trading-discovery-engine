@@ -15,9 +15,15 @@
  * Env: BROWSERLESS_WS_URL (full wss URL incl. token) or
  * BROWSERLESS_BASE_URL + BROWSERLESS_TOKEN. Kill-switch:
  * BROWSERLESS_ENABLED=false/0/off/no/disabled.
+ *
+ * SSRF note: destination validation runs at this client (route guard +
+ * final/frame checks) AND at the remote host (Browserless's built-in
+ * private-address blocklist is on by default — never set
+ * DISABLE_BLOCKLIST). Residual DNS-rebinding window is therefore bounded
+ * by the remote host's own resolution-time blocklist.
  */
-import { assessPublicDestination, type DnsResolver } from './publicDestination';
 import { chromium } from 'playwright';
+import { assessPublicDestination, type DnsResolver } from './publicDestination';
 import { extractDiscordCandidates, type DiscordCandidate } from './discordCandidates';
 import type { LightweightTierOutcome } from './browserCommunityFallback';
 
@@ -47,6 +53,13 @@ export function remoteBrowserTierConfigFromEnv(env: NodeJS.ProcessEnv = process.
   };
 }
 
+/** True when a Browserless endpoint is configured in env (regardless of
+ * the runtime ENABLED flag), used to gate the local Chromium path. */
+export function remoteBrowserEndpointConfigured(env: NodeJS.ProcessEnv = process.env): boolean {
+  return String(env.BROWSERLESS_WS_URL || '').trim().length > 0
+    || String(env.BROWSERLESS_BASE_URL || '').trim().length > 0;
+}
+
 /** Local-Chromium emergency fallback: STRICTLY manual opt-in only.
  * Remote deferrals never auto-activate local Chromium (no budget-exceedance
  * trigger): jobs simply stay queued attempt-free until the remote tier is
@@ -57,9 +70,7 @@ export function localChromiumFallbackEnabled(env: NodeJS.ProcessEnv = process.en
   const flag = String(env.LOCAL_CHROMIUM_FALLBACK ?? '').trim().toLowerCase();
   if (flag === 'true' || flag === '1' || flag === 'yes' || flag === 'on') return true;
   if (flag === 'false' || flag === '0' || flag === 'off' || flag === 'no' || flag === 'disabled') return false;
-  const remoteConfigured = String(env.BROWSERLESS_WS_URL || '').trim().length > 0
-    || String(env.BROWSERLESS_BASE_URL || '').trim().length > 0;
-  return !remoteConfigured;
+  return !remoteBrowserEndpointConfigured(env);
 }
 
 class RemoteSemaphore {
@@ -95,8 +106,12 @@ function looksLikeBotWall(title: string, html: string): boolean {
     && /cloudflare|just a moment|attention required|verify you are|enable javascript and cookies|challenge-platform/i.test(html.slice(0, 8000));
 }
 
-/** Classify remote-capacity failures (cooldown/waking/queue/connect) as
- * attempt-free deferrals with a bounded retry hint. */
+/**
+ * Classify REMOTE-CAPACITY errors only. Callers must apply this solely to
+ * connection-establishment failures against the Browserless endpoint —
+ * never to target-site navigation errors (those are genuine inspection
+ * failures owned by the target, not remote capacity).
+ */
 export function classifyRemoteCapacityError(message: string): { reason: string; retryAfterMs: number } | null {
   if (/409|machine_cooldown|cooldown/i.test(message)) {
     const secs = /(\d+)\s*(?:seconds|second|sec|s)\b/i.exec(message)?.[1];
@@ -106,10 +121,10 @@ export function classifyRemoteCapacityError(message: string): { reason: string; 
   if (/503|waking|wake|temporarily unavailable/i.test(message)) {
     return { reason: 'machine-waking', retryAfterMs: 120000 };
   }
-  if (/429|too many requests|queue.*full|concurrency/i.test(message)) {
+  if (/429|too many requests/i.test(message)) {
     return { reason: 'remote-queue-full', retryAfterMs: 120000 };
   }
-  if (/ECONNREFUSED|ECONNRESET|ETIMEDOUT|socket hang up|connect/i.test(message)) {
+  if (/ECONNREFUSED|ECONNRESET|ETIMEDOUT|socket hang up/i.test(message)) {
     return { reason: 'remote-connect-failed', retryAfterMs: 600000 };
   }
   return null;
@@ -122,10 +137,46 @@ export interface RemoteBrowserTierOptions {
   resolveHost?: DnsResolver;
 }
 
+type RemoteRoute = {
+  request: () => { url: () => string; resourceType: () => string };
+  abort: () => Promise<unknown>;
+  continue: () => Promise<unknown>;
+};
+type RemotePage = {
+  goto: (url: string, opts: unknown) => Promise<{ status?: () => number } | null>;
+  waitForTimeout: (ms: number) => Promise<unknown>;
+  content: () => Promise<string>;
+  evaluate: <T>(fn: () => T) => Promise<T>;
+  mouse: { click: (x: number, y: number) => Promise<unknown> };
+  on: (event: string, handler: (page: RemotePopupPage) => void) => void;
+  url: () => string;
+  title: () => Promise<string>;
+  frames?: () => Array<{ url: () => string }>;
+  close: () => Promise<void>;
+};
+type RemotePopupPage = {
+  url: () => string;
+  content: () => Promise<string>;
+  evaluate: <T>(fn: () => T) => Promise<T>;
+  waitForLoadState: (state: string, opts?: { timeout?: number }) => Promise<void>;
+  close: () => Promise<void>;
+};
+type RemoteContext = {
+  newPage: () => Promise<RemotePage>;
+  route: (pattern: string, handler: (route: RemoteRoute) => Promise<void>) => Promise<void>;
+};
+type RemoteBrowser = {
+  contexts: () => RemoteContext[];
+  newContext: () => Promise<RemoteContext>;
+  close: () => Promise<void>;
+};
+
 /**
  * Attempt the remote Browserless/Chromium tier for one seed with full
  * interaction (scroll + evidence-control clicks + popup capture) and
- * full-document extraction. Never throws.
+ * full-document extraction. Never throws. Every Playwright operation is
+ * bounded by the remaining tier budget; a connection that succeeds after
+ * its race timeout is closed immediately so no session leaks.
  */
 export async function attemptRemoteBrowserTier(
   seedUrl: string,
@@ -156,39 +207,43 @@ export async function attemptRemoteBrowserTier(
       if (timer) clearTimeout(timer);
     }
   };
-  let browser: { contexts: () => Array<{ newPage: () => Promise<unknown>; route: (p: string, h: (r: { request: () => { url: () => string; resourceType: () => string }; abort: () => Promise<unknown>; continue: () => Promise<unknown> }) => Promise<void>) => Promise<void> }>; newContext: () => Promise<{ newPage: () => Promise<unknown>; route: (p: string, h: (r: { request: () => { url: () => string; resourceType: () => string }; abort: () => Promise<unknown>; continue: () => Promise<unknown> }) => Promise<void>) => Promise<void> }>; close: () => Promise<void> } | null = null;
+  let browser: RemoteBrowser | null = null;
+  let sessionClosed = false;
+  const closeSession = async (): Promise<void> => {
+    if (sessionClosed || !browser) return;
+    sessionClosed = true;
+    await Promise.race([
+      browser.close().catch(() => { /* session release best-effort */ }),
+      new Promise<void>((resolve) => setTimeout(resolve, 5000)),
+    ]);
+  };
   try {
+    // Connect phase (the ONLY phase whose errors classify as capacity).
     let connectTimer: ReturnType<typeof setTimeout> | undefined;
+    const connectRaceMs = Math.min(config.connectTimeoutMs, Math.max(1000, deadlineAt - Date.now()));
+    const connectPromise = chromium.connectOverCDP(config.endpoint) as unknown as Promise<RemoteBrowser>;
+    connectPromise.then((lateBrowser) => {
+      if (sessionClosed) {
+        void lateBrowser.close().catch(() => { /* late session cleanup */ });
+      }
+    }).catch(() => { /* rejection handled by race below */ });
     try {
       browser = await Promise.race([
-        chromium.connectOverCDP(config.endpoint),
+        connectPromise,
         new Promise<never>((_resolve, reject) => {
-          connectTimer = setTimeout(() => reject(new Error('REMOTE_CONNECT_TIMEOUT')), config.connectTimeoutMs);
+          connectTimer = setTimeout(() => reject(new Error('REMOTE_CONNECT_TIMEOUT')), connectRaceMs);
         }),
-      ]).finally(() => { if (connectTimer) clearTimeout(connectTimer); }) as unknown as typeof browser;
+      ]).finally(() => { if (connectTimer) clearTimeout(connectTimer); });
     } catch (error) {
+      sessionClosed = true; // late success path closes itself via the .then above
       const message = String((error as { message?: unknown } | null)?.message ?? error ?? '');
       const capacity = classifyRemoteCapacityError(message) || { reason: 'remote-connect-failed', retryAfterMs: 600000 };
       return { kind: 'deferred', reason: capacity.reason, retryAfterMs: capacity.retryAfterMs };
     }
     if (!browser) return { kind: 'deferred', reason: 'remote-connect-failed', retryAfterMs: 600000 };
     const context = (typeof browser.contexts === 'function' && browser.contexts()[0])
-      ? browser.contexts()[0] as {
-          newPage: () => Promise<{
-            goto: (url: string, opts: unknown) => Promise<unknown>;
-            waitForTimeout: (ms: number) => Promise<unknown>;
-            content: () => Promise<string>;
-            evaluate: <T>(fn: () => T) => Promise<T>;
-            mouse: { click: (x: number, y: number) => Promise<unknown> };
-            on: (event: string, handler: (page: { url: () => string }) => void) => void;
-            url: () => string;
-            title: () => Promise<string>;
-            frames?: () => Array<{ url: () => string }>;
-            close: () => Promise<void>;
-          }>;
-          route: (pattern: string, handler: (route: { request: () => { url: () => string; resourceType: () => string }; abort: () => Promise<unknown>; continue: () => Promise<unknown> }) => Promise<void>) => Promise<void>;
-        }
-      : await browser.newContext() as never;
+      ? browser.contexts()[0]
+      : await bounded(browser.newContext());
     await bounded(context.route('**/*', async (route) => {
       try {
         const request = route.request();
@@ -204,9 +259,9 @@ export async function attemptRemoteBrowserTier(
         await route.abort().catch(() => { /* settled */ });
       }
     }));
-    const page = await bounded(context.newPage());
-    const popupUrls: string[] = [];
-    try { page.on('popup', (popup) => { try { popupUrls.push(popup.url()); } catch { /* ignore */ } }); } catch { /* popup capture best-effort */ }
+    const page: RemotePage = await bounded(context.newPage());
+    const popups: RemotePopupPage[] = [];
+    try { page.on('popup', (popup) => { popups.push(popup); }); } catch { /* popup capture best-effort */ }
     try {
       const navTimeout = Math.max(0, Math.min(
         45000,
@@ -214,58 +269,98 @@ export async function attemptRemoteBrowserTier(
         deadlineAt - Date.now(),
       ));
       if (navTimeout <= 0) return { kind: 'deferred', reason: 'budget-exhausted', retryAfterMs: 60000 };
+      let gotoResp: { status?: () => number } | null = null;
       try {
-        await bounded(page.goto(seedUrl, { waitUntil: 'domcontentloaded', timeout: navTimeout }));
-      } catch (error) {
-        const message = String((error as { message?: unknown } | null)?.message ?? error ?? '');
-        const capacity = classifyRemoteCapacityError(message);
-        if (capacity) return { kind: 'deferred', reason: capacity.reason, retryAfterMs: capacity.retryAfterMs };
+        gotoResp = await bounded(page.goto(seedUrl, { waitUntil: 'domcontentloaded', timeout: navTimeout }));
+      } catch {
         return { kind: 'incomplete', reason: 'goto-failed' };
       }
+      const gotoStatus = typeof gotoResp?.status === 'function' ? gotoResp.status() : undefined;
       await bounded(page.waitForTimeout(1200)).catch(() => { /* settle best-effort */ });
-      const finalUrl = page.url();
-      const finalDest = await assessPublicDestination(finalUrl, options.resolveHost);
-      if (!finalDest.allowed) return { kind: 'incomplete', reason: 'private-final-url', finalUrl };
-      // Interaction pass: scroll, then click up to 3 evidence controls.
-      let clicked = 0;
+      const preFinalUrl = page.url();
+      const preDest = await assessPublicDestination(preFinalUrl, options.resolveHost);
+      if (!preDest.allowed) return { kind: 'incomplete', reason: 'private-final-url', finalUrl: preFinalUrl };
+      // Pre-click snapshot: retain original evidence before any interaction.
+      let preHtml = '';
+      let preHrefs: string[] = [];
       try {
-        await page.evaluate(() => window.scrollTo(0, document.body?.scrollHeight || 0)).catch(() => { /* scroll best-effort */ });
+        preHtml = await bounded(page.content());
+        preHrefs = await bounded(page.evaluate(() => [...document.querySelectorAll('a[href]')].map(a => (a as HTMLAnchorElement).href)));
+      } catch {
+        return { kind: 'incomplete', reason: 'extract-failed', finalUrl: preFinalUrl };
+      }
+      // Interaction pass: scroll, then click up to 3 evidence controls.
+      try {
+        await bounded(page.evaluate(() => window.scrollTo(0, document.body?.scrollHeight || 0))).catch(() => { /* scroll best-effort */ });
         await bounded(page.waitForTimeout(700)).catch(() => { /* settle best-effort */ });
         const targets = await bounded(page.evaluate(() => [...document.querySelectorAll('a,button,[role="button"]')]
           .filter(el => /discord|community|join|sign up|register/i.test(((el as HTMLElement).textContent || '') + ' ' + (el.getAttribute('aria-label') || '')))
           .slice(0, 3)
           .map(el => { const r = (el as HTMLElement).getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })
           .filter(t => t.x > 0 && t.y > 0))).catch(() => [] as Array<{ x: number; y: number }>);
-        for (const t of targets as Array<{ x: number; y: number }>) {
-          await page.mouse.click(t.x, t.y).catch(() => { /* click best-effort */ });
-          clicked++;
+        for (const t of targets) {
+          await bounded(page.mouse.click(t.x, t.y)).catch(() => { /* click best-effort */ });
           await bounded(page.waitForTimeout(1000)).catch(() => { /* settle best-effort */ });
         }
       } catch { /* interaction is additive; extraction below is authoritative */ }
-      const html = await bounded(page.content()).catch(() => '');
-      const hrefs = await bounded(page.evaluate(() => [...document.querySelectorAll('a[href]')].map(a => (a as HTMLAnchorElement).href))).catch(() => [] as string[]);
-      const title = await page.title().catch(() => '');
+      // Popup documents opened by clicks: extract before closing.
+      const popupTexts: string[] = [];
+      for (const popup of popups) {
+        try {
+          await bounded(popup.waitForLoadState('domcontentloaded', { timeout: 10000 })).catch(() => { /* best-effort */ });
+          const pUrl = popup.url();
+          if (pUrl && pUrl !== 'about:blank') popupTexts.push(pUrl);
+          const pHtml = await bounded(popup.content()).catch(() => '');
+          if (pHtml) popupTexts.push(pHtml);
+          const pHrefs = await bounded(popup.evaluate(() => [...document.querySelectorAll('a[href]')].map(a => (a as HTMLAnchorElement).href))).catch(() => [] as string[]);
+          popupTexts.push(...pHrefs);
+        } catch { /* popup extraction best-effort */ }
+        await popup.close().catch(() => { /* popup close best-effort */ });
+      }
+      const finalUrl = page.url() || preFinalUrl;
+      const finalDest = await assessPublicDestination(finalUrl, options.resolveHost);
+      if (!finalDest.allowed) return { kind: 'incomplete', reason: 'private-final-url', finalUrl };
+      const frames = (page.frames?.() || []).slice(0, 20);
+      for (const frame of frames) {
+        const frameUrl = frame.url();
+        if (!frameUrl || frameUrl === 'about:blank') continue;
+        const remaining = deadlineAt - Date.now();
+        if (remaining <= 0) return { kind: 'incomplete', reason: 'budget-exhausted', finalUrl };
+        const frameDest = await assessPublicDestination(frameUrl, options.resolveHost, Math.max(250, remaining));
+        if (!frameDest.allowed) return { kind: 'incomplete', reason: 'private-frame-url', finalUrl };
+      }
+      let html = '';
+      let hrefs: string[] = [];
+      try {
+        html = await bounded(page.content());
+        hrefs = await bounded(page.evaluate(() => [...document.querySelectorAll('a[href]')].map(a => (a as HTMLAnchorElement).href)));
+      } catch {
+        return { kind: 'incomplete', reason: 'extract-failed', finalUrl };
+      }
+      const title = await bounded(page.title()).catch(() => '');
       if (looksLikeBotWall(title, html)) return { kind: 'bot-wall', finalUrl };
-      const hrefText = [...hrefs, ...popupUrls].join('\n');
-      const htmlBudget = Math.max(0, 8 * 1024 * 1024 - hrefText.length);
+      const hrefText = [...preHrefs, ...hrefs, ...popupTexts].join('\n');
+      const htmlBudget = Math.max(0, 8 * 1024 * 1024 - hrefText.length - preHtml.length);
       const truncated = html.length > htmlBudget;
-      const text = `${hrefText}\n${html.slice(0, htmlBudget)}`;
-      const candidates = extractDiscordCandidates(text, 'CREATOR_WEBSITES', finalUrl)
-        .filter(candidate => candidate.nativeInviteCode);
+      const candidates = [
+        ...extractDiscordCandidates(`${preHrefs.join('\n')}\n${preHtml.slice(0, htmlBudget)}`, 'CREATOR_WEBSITES', preFinalUrl),
+        ...extractDiscordCandidates(`${popupTexts.join('\n')}\n${html.slice(0, htmlBudget)}`, 'CREATOR_WEBSITES', finalUrl),
+      ].filter(candidate => candidate.nativeInviteCode);
       if (candidates.length > 0) return { kind: 'hit', candidates, finalUrl, truncated };
+      if (gotoStatus !== undefined && gotoStatus >= 400 && gotoStatus !== 404 && gotoStatus !== 410) {
+        return { kind: 'incomplete', reason: `http-${gotoStatus}`, finalUrl };
+      }
       if (truncated) return { kind: 'incomplete', reason: 'truncated', finalUrl };
-      return { kind: 'complete-no-match', finalUrl, interactiveEvidence: clicked > 0 };
+      return { kind: 'complete-no-match', finalUrl, interactiveEvidence: false };
     } finally {
       await page.close().catch(() => { /* page close is best-effort */ });
     }
   } catch (error) {
     const message = String((error as { message?: unknown } | null)?.message ?? error ?? '');
-    const capacity = classifyRemoteCapacityError(message);
-    if (capacity) return { kind: 'deferred', reason: capacity.reason, retryAfterMs: capacity.retryAfterMs };
     if (/REMOTE_PAGE_TIMEOUT/.test(message)) return { kind: 'incomplete', reason: 'page-timeout' };
     return { kind: 'incomplete', reason: 'page-error' };
   } finally {
-    if (browser) await browser.close().catch(() => { /* session release best-effort */ });
+    await closeSession();
     remoteSemaphore.release();
   }
 }
