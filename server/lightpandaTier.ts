@@ -17,8 +17,10 @@
  * egress proxy for the Lightpanda daemon (no verified daemon proxy flag to
  * wire), so a rebinding flip between the guard's resolution and the
  * daemon's own resolution cannot be fully excluded the way pinning excludes
- * it. Production images currently ship without the daemon binary, so this
- * tier is inert there; enabling a daemon deployment should pair it with
+ * it. Production images attempt fail-open installation of the daemon
+ * (Dockerfile download, silently skipped on failure) and container startup
+ * launches it whenever the binary is present, so on deployments where the
+ * install succeeded this tier is live — pair such deployments with
  * daemon-level egress pinning when available.
  * Env kill-switch: LIGHTPANDA_ENABLED=false/0/off/no/disabled.
  */
