@@ -4598,6 +4598,11 @@ export class BoundedSemaphore {
 let moliSemaphore: BoundedSemaphore | null = null;
 let moliBrowserPromise: Promise<unknown> | null = null;
 let moliEgressProxyPromise: Promise<BrowserEgressProxy | null> | null = null;
+/** After a CDP connection failure, skip tier connect attempts for 60s so a
+ * down daemon costs ~0ms per crawl (supervisor restarts it meanwhile;
+ * Chromium path is unaffected). */
+let moliConnectBlockedUntil = 0;
+const MOLI_CONNECT_BLOCK_MS = 60_000;
 
 function resetMoliBrowserCache(): void {
   const pending = moliBrowserPromise;
@@ -4639,6 +4644,7 @@ export async function attemptMoliTier(
 ): Promise<{ candidates: DiscordCandidate[]; finalUrl: string; truncated: boolean } | null> {
   const config = moliTierConfigFromEnv();
   if (!config.enabled) return null;
+  if (Date.now() < moliConnectBlockedUntil) return null;
   const tierStartedAt = Date.now();
   const initialPlan = moliBudgetPlan(config, options, 0);
   if (!moliSemaphore) moliSemaphore = new BoundedSemaphore(config.concurrency);
@@ -4676,24 +4682,30 @@ export async function attemptMoliTier(
     const bounded = async <T>(pending: Promise<T>): Promise<T> => {
       const remaining = deadlineAt - Date.now();
       if (remaining <= 0) throw new Error('MOLI_PAGE_TIMEOUT');
-      return Promise.race([
-        pending,
-        new Promise<never>((_resolve, reject) => {
-          setTimeout(() => reject(new Error('MOLI_PAGE_TIMEOUT')), remaining);
-        }),
-      ]);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          pending,
+          new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(() => reject(new Error('MOLI_PAGE_TIMEOUT')), remaining);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
     };
     const playwright = await import('playwright');
     if (!moliBrowserPromise) {
       moliBrowserPromise = (playwright as { chromium: { connectOverCDP: (url: string) => Promise<unknown> } })
         .chromium.connectOverCDP(config.cdpUrl);
     }
+    let connectTimer: ReturnType<typeof setTimeout> | undefined;
     const browser = await Promise.race([
       moliBrowserPromise,
       new Promise<never>((_resolve, reject) => {
-        setTimeout(() => reject(new Error('MOLI_CONNECT_TIMEOUT')), config.connectTimeoutMs);
+        connectTimer = setTimeout(() => reject(new Error('MOLI_CONNECT_TIMEOUT')), config.connectTimeoutMs);
       }),
-    ]) as {
+    ]).finally(() => { if (connectTimer) clearTimeout(connectTimer); }) as {
       newContext: (options?: { serviceWorkers?: string }) => Promise<typeof context>;
     };
     try {
@@ -4753,7 +4765,10 @@ export async function attemptMoliTier(
       await page.close().catch(() => { /* page close is best-effort */ });
     }
   } catch (error) {
-    if (isMoliConnectionFailure(error)) resetMoliBrowserCache();
+    if (isMoliConnectionFailure(error)) {
+      resetMoliBrowserCache();
+      moliConnectBlockedUntil = Date.now() + MOLI_CONNECT_BLOCK_MS;
+    }
     return null;
   } finally {
     if (context) await context.close().catch(() => { /* context close is best-effort */ });

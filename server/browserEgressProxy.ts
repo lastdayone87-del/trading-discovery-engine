@@ -294,6 +294,11 @@ export async function startBrowserEgressProxy(
     server.once('error', reject);
     server.listen(options.port ?? 0, '127.0.0.1', () => resolve());
   });
+  // The proxy alone must never keep the host process alive: long-lived
+  // singletons (e.g. the Moli daemon egress proxy) would otherwise block
+  // test/worker process exit indefinitely. Active crawls hold their own
+  // handles (browser/server), and close() still shuts the listener down.
+  server.unref();
   const address = server.address();
   if (!address || typeof address === 'string') {
     await new Promise<void>(resolve => server.close(() => resolve()));
