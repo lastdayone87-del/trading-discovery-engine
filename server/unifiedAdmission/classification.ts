@@ -38,6 +38,9 @@ export interface UnifiedClassificationAudit {
   originalAdmissionCategory?: string;
   originalAdmissionProbability?: number;
   originalAdmissionEvaluatedAt?: string;
+  /** Quotes from the ORIGINAL admission evaluation. Classification-time
+   * citations belong to the classification audit, never admission history. */
+  originalAdmissionCitations?: string[];
 }
 
 /**
@@ -91,7 +94,7 @@ export function buildUnifiedEvaluationClassification(
       source: 'admission_decision',
       polarity,
       category: trading ? 'METHODOLOGY_CONCEPT' : 'IRRELEVANT_DOMAIN',
-      fact: `${sourceLabel} re-evaluated changed creator evidence and classified the channel ${evaluation.decision.toLowerCase()}: ${citation.quote}`,
+      fact: `${sourceLabel} ${evaluation.reused ? 'reused a persisted evaluation for the current creator evidence' : 're-evaluated changed creator evidence'} and classified the channel ${evaluation.decision.toLowerCase()}: ${citation.quote}`,
       rawMatches: [citation.quote],
       confidence,
       reliability: 'HIGH',
@@ -164,7 +167,10 @@ export function buildUnifiedEvaluationClassification(
         outcome: evidence.length > 0 ? 'EXECUTED_WITH_EVIDENCE' : 'EXECUTED_NO_MATCH',
         reasonCodes: [reasonCode],
       }],
-      terminalNegativeSufficiency: rejected
+      // Terminal-negative sufficiency is claimed only with creator-level
+      // negative coverage across independent fields; a single excerpt is
+      // recorded honestly as insufficient coverage.
+      terminalNegativeSufficiency: rejected && new Set(supporting.map(citation => citation.field)).size >= 2
         ? {
           status: 'SUFFICIENT',
           creatorLevelCoverage: true,
@@ -230,7 +236,7 @@ export function buildUnifiedEvaluationClassification(
       admission_probability: audit.originalAdmissionProbability,
       admission_evidence_checksum: audit.originalAdmissionChecksum,
       admission_evaluated_at: audit.originalAdmissionEvaluatedAt,
-      admission_supporting_evidence: supporting.map(citation => citation.quote),
+      admission_supporting_evidence: audit.originalAdmissionCitations,
       classification_decision: evaluation.decision,
       classification_source: decisionSource,
       classification_model: evaluation.model,

@@ -1528,8 +1528,22 @@ async function processChannelThroughPipelineInContext(
   const liveUnifiedChecksum = unifiedAdmissionSource ? unifiedEvidenceChecksum(classifierInput) : null;
   const unifiedChecksumMismatch = unifiedAdmissionSource
     && (!candidate.admissionEvidenceHash || liveUnifiedChecksum !== candidate.admissionEvidenceHash);
+  const admissionShortcutEligibleRaw = await admissionShortcutEligible(candidate, await getAdmissionMode());
+  // Validated direct Qwen decisions (flag-gated) keep precedence over the
+  // unified semantic re-evaluation, mirroring admission precedence
+  // (validated row -> v12 -> semantic judge): a stratum-validated local
+  // classification stands through the decision policy with no cloud call.
+  // Lookup is per-tier against the LIVE candidate snapshot: canonical
+  // checksums must match the content the stored verdict actually classified.
+  const qwenDirect = !admissionShortcutEligibleRaw && String(process.env.QWEN_DIRECT_APPLY_ENABLED || '').trim().toLowerCase() === 'true'
+    ? await (async () => {
+      const liveSnapshot = snapshotFromRawInput(classifierInput);
+      const latestRow = await getLatestQwenResultRow(candidate.channelId);
+      return directDecisionFromRow(latestRow, buildDirectLookupCandidates(liveSnapshot));
+    })().catch(error => { console.warn(`[QwenLane] direct decision lookup failed for ${candidate.channelId}:`, error instanceof Error ? error.message : String(error)); return null; })
+    : null;
   let unifiedReevaluation: UnifiedEvaluation | null = null;
-  if (unifiedChecksumMismatch && unifiedLaneActive) {
+  if (unifiedChecksumMismatch && unifiedLaneActive && !qwenDirect) {
     unifiedReevaluation = await findUnifiedEvaluation(candidate.channelId, liveUnifiedChecksum as string)
       .catch(error => {
         console.warn(`[UnifiedAdmission] classification lookup failed for ${candidate.channelId}:`, error instanceof Error ? error.message : String(error));
@@ -1550,7 +1564,7 @@ async function processChannelThroughPipelineInContext(
       // must never confirm from the superseded admission evidence, and must
       // not fall through to a second semantic judge on this handoff.
       unifiedReevaluation = {
-        evaluationKey: `${candidate.channelId}:${liveUnifiedChecksum}:${UNIFIED_ADMISSION_POLICY_VERSION}`,
+        evaluationKey: `${candidate.channelId}:${liveUnifiedChecksum}:${UNIFIED_ADMISSION_POLICY_VERSION}:${UNIFIED_ADMISSION_PROMPT_VERSION}`,
         channelId: candidate.channelId,
         evidenceChecksum: liveUnifiedChecksum as string,
         policyVersion: UNIFIED_ADMISSION_POLICY_VERSION,
@@ -1584,6 +1598,7 @@ async function processChannelThroughPipelineInContext(
         ? undefined
         : normalizeAdmissionTradingConfidence(candidate.admissionTradingConfidence) / 100,
       originalAdmissionEvaluatedAt: existing?.admitted_at || existing?.last_checked || undefined,
+      originalAdmissionCitations: candidate.admissionCitations?.map(citation => citation.quote),
     })
     : null;
   // Only a deterministic, human or unified admission with a real confidence
@@ -1596,21 +1611,8 @@ async function processChannelThroughPipelineInContext(
   // stale-admission shortcut is suppressed in that case: with the lane active
   // the re-evaluation above owns the verdict (hold included); with the lane
   // disabled the legacy cascade decides (rollback semantics).
-  const admissionShortcut = !unifiedChecksumMismatch
-    && admissionShortcutEligible(candidate, await getAdmissionMode());
-  const classificationDecisionReady = admissionShortcut || Boolean(unifiedEvaluationClassification);
-  // Validated direct Qwen decisions (flag-gated): a stratum-validated local
-  // classification stands through the decision policy with no cloud call.
-  // Default off until per-stratum precision gates pass (§6 of the target plan).
-  // Lookup is per-tier against the LIVE candidate snapshot: canonical
-  // checksums must match the content the stored verdict actually classified.
-  const qwenDirect = !classificationDecisionReady && String(process.env.QWEN_DIRECT_APPLY_ENABLED || '').trim().toLowerCase() === 'true'
-    ? await (async () => {
-      const liveSnapshot = snapshotFromRawInput(classifierInput);
-      const latestRow = await getLatestQwenResultRow(candidate.channelId);
-      return directDecisionFromRow(latestRow, buildDirectLookupCandidates(liveSnapshot));
-    })().catch(error => { console.warn(`[QwenLane] direct decision lookup failed for ${candidate.channelId}:`, error instanceof Error ? error.message : String(error)); return null; })
-    : null;
+  const admissionShortcut = !unifiedChecksumMismatch && admissionShortcutEligibleRaw;
+  const classificationDecisionReady = admissionShortcut || Boolean(qwenDirect) || Boolean(unifiedEvaluationClassification);
   // Tier 2 (v12 local classifier, flag-gated): score the candidate evidence
   // as hydrated for this admission pass, BEFORE any cascade RSS enrichment
   // (RSS titles are merged only in the Tier-4 engine branch below, so they

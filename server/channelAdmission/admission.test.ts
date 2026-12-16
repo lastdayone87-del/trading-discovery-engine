@@ -1322,6 +1322,10 @@ test('resume infers human provenance only from the explicit review key', () => {
   assert.equal(resumeAdmissionDecisionSource({ decisionKey: 'candidate:ADMIT:ABC', semanticOutput: { model: 'deterministic-first-v1' } }), 'DETERMINISTIC');
   assert.equal(resumeAdmissionDecisionSource({ decisionKey: 'candidate:ADMIT:ABC', semanticOutput: { model: 'gemini-3.6-flash' } }), 'SEMANTIC');
   assert.equal(resumeAdmissionDecisionSource({ decisionKey: 'candidate:ADMIT:ABC', semanticOutput: { provider: 'gemini_semantic' } }), 'SEMANTIC');
+  // Recorded unified provenance wins over env-overridable model names.
+  assert.equal(resumeAdmissionDecisionSource({ decisionKey: 'candidate:ADMIT:ABC', semanticOutput: { provider: 'gemini_decision2', model: 'custom-decision-model' } }), 'GEMINI_DECISION_2');
+  assert.equal(resumeAdmissionDecisionSource({ decisionKey: 'candidate:ADMIT:ABC', semanticOutput: { provider: 'glyph_cluster', model: 'custom-glyph-model' } }), 'GLYPH_CLUSTER');
+  assert.equal(resumeAdmissionDecisionSource({ decisionKey: 'candidate:ADMIT:ABC', semanticOutput: { model: 'custom-decision-model', raw: { source: 'GEMINI_DECISION_2' } } }), 'GEMINI_DECISION_2');
   assert.equal(resumeAdmissionDecisionSource({ decisionKey: null, semanticOutput: null }), 'SEMANTIC');
   assert.equal(resumeAdmissionDecisionSource({}), 'SEMANTIC');
 });

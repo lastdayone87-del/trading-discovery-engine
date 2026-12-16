@@ -218,7 +218,9 @@ async function enqueueClassificationAfterAdmission(input: {
   const candidate: DiscoveredChannelRaw = {
     ...input.candidate,
     admissionClassified: true,
-    ...(admissionAlreadyEnriched ? { enrichmentStage: 1 } : {}),
+    // Never downgrade a previously acquired richer stage (2/3) to 1: that
+    // would make a later stage-2 job repeat evidence already fetched.
+    ...(admissionAlreadyEnriched ? { enrichmentStage: Math.max(1, input.candidate.enrichmentStage || 0) } : {}),
   };
   const payload = buildClassificationJobPayload({
     candidate,
@@ -310,6 +312,13 @@ export function resumeAdmissionDecisionSource(input: {
   if (String(input.decisionKey || '').includes(':DETERMINISTIC_AMBIGUOUS:')) return 'DETERMINISTIC';
   if (input.semanticOutput?.model === 'deterministic-first-v1') return 'DETERMINISTIC';
   if (input.semanticOutput?.model === 'classifier-v12') return 'CLASSIFIER_V12';
+  // Persisted evaluator provenance wins over model-name substrings: model
+  // names are env-overridable (DECISION_2_MODEL / GLYPH_MODEL), the recorded
+  // provider/source are not. Model checks remain as legacy fallback.
+  const recordedProvider = String(input.semanticOutput?.provider || '').toLowerCase();
+  const recordedSource = String(input.semanticOutput?.raw?.source || '').toUpperCase();
+  if (recordedProvider === 'gemini_decision2' || recordedSource === 'GEMINI_DECISION_2') return 'GEMINI_DECISION_2';
+  if (recordedProvider === 'glyph_cluster' || recordedSource === 'GLYPH_CLUSTER') return 'GLYPH_CLUSTER';
   const model = String(input.semanticOutput?.model || '').toLowerCase();
   if (model.includes('gemini-decision-2')) return 'GEMINI_DECISION_2';
   if (model.includes('glyph-cluster')) return 'GLYPH_CLUSTER';
@@ -1183,6 +1192,10 @@ export async function verifyAdmissionCandidate(
         return null;
       });
     }
+    // Legacy-judge block. Guarded by unifiedHandled: when the Unified Lane
+    // owned the verdict above, judgment/policy/decisionSource are already
+    // set and this entire block is skipped. The body below is intentionally
+    // left structurally intact for rollback parity with origin/main.
     if (!unifiedHandled) {
     if (!classified) {
       const reasonCodes = ['EVIDENCE_PROVIDER_DEFERRED', 'PRE_CATALOG_CLASSIFIER_FAILED', preCatalogError || 'UNKNOWN'];

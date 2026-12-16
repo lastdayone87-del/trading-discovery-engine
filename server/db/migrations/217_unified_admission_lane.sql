@@ -80,4 +80,7 @@ UPDATE jobs
        completed_at = COALESCE(completed_at, now()),
        updated_at = now()
  WHERE type = 'QWEN_CLASSIFY_CHANNEL'
-   AND status = 'PENDING';
+   AND status = 'PENDING'
+   -- Only the frozen pre-outage backlog (worker dead since 2026-12-13):
+   -- anything legitimately queued after the cutoff is left untouched.
+   AND COALESCE(first_enqueued_at, created_at) < TIMESTAMPTZ '2026-12-14 00:00:00+00';

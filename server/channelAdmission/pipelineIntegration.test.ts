@@ -120,15 +120,19 @@ test('semantic judgment focus is normalized before policy thresholds', () => {
 });
 
 test('confirmed admission branch precedes the legacy classifier in the pipeline slice', () => {
-  const start = pipeline.indexOf('const admissionShortcut =');
+  const start = pipeline.indexOf('const admissionShortcutEligibleRaw =');
   const end = pipeline.indexOf('const classificationRouting = productionClassification.decision.deterministicRouting;', start);
   assert.ok(start > -1 && end > start, 'classification branch must exist');
   const slice = pipeline.slice(start, end);
-  const confirmed = slice.indexOf('admissionShortcutEligible(candidate');
+  const confirmed = slice.indexOf('admissionShortcutEligible(candidate, await getAdmissionMode())');
   // Cascade seam: the legacy engine is invoked via classifyWithCascadeRss()
   // (RSS-before-engine for sparse channels), selected last in the ternary.
   const classifier = slice.indexOf('await classifyWithCascadeRss()');
   assert.ok(confirmed > -1 && classifier > confirmed, 'confirmed admission must be selected before the full classifier');
+  // Validated Qwen direct keeps precedence over unified semantic re-evaluation.
+  const qwen = slice.indexOf('const qwenDirect =');
+  const unified = slice.indexOf('findUnifiedEvaluation(candidate.channelId');
+  assert.ok(qwen > -1 && unified > qwen, 'validated Qwen direct must precede unified re-evaluation');
   assert.match(slice, /buildAdmissionConfirmedClassification/);
   assert.match(slice, /classifyTradingRelevanceDetailed\(enrichedInput\)/, 'legacy engine still invoked after RSS enrichment');
   assert.match(slice, /admissionShortcutEligible\(candidate, await getAdmissionMode\(\)\)/);

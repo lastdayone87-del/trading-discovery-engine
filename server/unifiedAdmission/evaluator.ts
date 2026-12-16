@@ -24,7 +24,9 @@ let evaluationRequests = 0;
 let evaluationCacheHits = 0;
 
 function evaluationKey(channelId: string, checksum: string): string {
-  return `${channelId}:${checksum}:${UNIFIED_ADMISSION_POLICY_VERSION}`;
+  // The prompt version is part of the identity: a prompt revision must never
+  // reuse a verdict produced by the previous prompt for the same evidence.
+  return `${channelId}:${checksum}:${UNIFIED_ADMISSION_POLICY_VERSION}:${UNIFIED_ADMISSION_PROMPT_VERSION}`;
 }
 
 function num(value: unknown): number {
@@ -218,7 +220,41 @@ function ephemeralEvaluation(input: {
  * row instead of spending another model call. Changed evidence has a different
  * checksum and therefore earns a new evaluation.
  */
+const inFlightEvaluations = new Map<string, Promise<UnifiedEvaluation | null>>();
+
+/**
+ * Public entry point with per-checksum in-flight deduplication: concurrent
+ * Admission/Classification passes for the same evidence share one provider
+ * evaluation instead of double-spending and racing the persisted row.
+ */
 export async function evaluateUnifiedAdmission(input: {
+  channelId: string;
+  evidence: UnifiedEvidenceInput;
+  deps?: UnifiedEvaluationDeps;
+  env?: NodeJS.ProcessEnv;
+  now?: () => number;
+}): Promise<UnifiedEvaluation | null> {
+  const env = input.env || process.env;
+  if (!unifiedLaneEnabled(env)) return null;
+  const dedupKey = evaluationKey(
+    input.channelId,
+    unifiedEvidenceChecksum(canonicalEvidenceSnapshot(input.evidence)),
+  );
+  const pending = inFlightEvaluations.get(dedupKey);
+  if (pending) {
+    const shared = await pending;
+    return shared ? { ...shared, reused: true } : shared;
+  }
+  const promise = evaluateUnifiedAdmissionInner(input);
+  inFlightEvaluations.set(dedupKey, promise);
+  try {
+    return await promise;
+  } finally {
+    inFlightEvaluations.delete(dedupKey);
+  }
+}
+
+async function evaluateUnifiedAdmissionInner(input: {
   channelId: string;
   evidence: UnifiedEvidenceInput;
   deps?: UnifiedEvaluationDeps;
@@ -354,25 +390,33 @@ export async function evaluateUnifiedAdmission(input: {
   // so a later Glyph recovery (or key provisioning) could never resolve it.
   // Decisive verdicts and glyph-answered uncertainties persist normally.
   const persistEvaluation = decision !== 'UNCERTAIN' || Boolean(secondOpinion && !secondOpinion.errorCode);
+  let result = evaluation;
   if (persistEvaluation) {
     await write(evaluation).catch(error => {
       console.warn(`[UnifiedAdmission] evaluation persist failed for ${input.channelId}:`, error instanceof Error ? error.message : String(error));
     });
+    // A concurrent caller in another process may have persisted first (the
+    // insert is ON CONFLICT DO NOTHING). Return the persisted row so
+    // Admission and Classification can never act on divergent verdicts for
+    // the same evidence checksum.
+    const persisted = await read(key).catch(() => null);
+    if (persisted) result = { ...persisted, reused: true };
   }
   console.log(JSON.stringify({
     event: 'unified_admission_evaluation',
-    channelId: evaluation.channelId,
-    evidenceChecksum: evaluation.evidenceChecksum,
-    decision: evaluation.decision,
-    source: evaluation.source,
-    model: evaluation.model,
-    probability: evaluation.probability,
-    activityProbability: evaluation.activityProbability,
-    secondaryDecision: evaluation.secondOpinion?.decision || null,
-    reasonCodes: evaluation.reasonCodes,
-    latencyMs: evaluation.latencyMs,
+    channelId: result.channelId,
+    evidenceChecksum: result.evidenceChecksum,
+    decision: result.decision,
+    source: result.source,
+    model: result.model,
+    probability: result.probability,
+    activityProbability: result.activityProbability,
+    secondaryDecision: result.secondOpinion?.decision || null,
+    reasonCodes: result.reasonCodes,
+    latencyMs: result.latencyMs,
+    reused: result.reused,
   }));
-  return evaluation;
+  return result;
 }
 
 /** Classification-side lookup: no provider call, no cache write. */

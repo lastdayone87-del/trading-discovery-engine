@@ -1,4 +1,7 @@
 import type { UnifiedProviderFailure, UnifiedProviderOutcome, UnifiedProviderResult } from './types';
+import { extractGoogleQuotaFailure, nextPacificMidnightMs } from '../providerResilience';
+
+export { nextPacificMidnightMs };
 
 const DEFAULT_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/decisions';
 const DEFAULT_MODEL = 'gemini-decision-2';
@@ -15,23 +18,6 @@ interface GeminiKeySlot {
 }
 
 const cooldowns = new Map<string, number>();
-
-/** Free-tier quotas reset at midnight Pacific (08:00 UTC in PST, 07:00 in PDT). */
-export function nextPacificMidnightMs(nowMs: number = Date.now()): number {
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'America/Los_Angeles',
-    year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', second: '2-digit',
-    hour12: false,
-  }).formatToParts(new Date(nowMs));
-  const value = (type: string) => Number(parts.find(part => part.type === type)?.value || 0);
-  const year = value('year');
-  const month = value('month');
-  const day = value('day');
-  // 08:00 UTC is midnight PST. During PDT the reset arrives at 07:00 UTC;
-  // waking one hour late is safe and never retries after the reset.
-  return Date.UTC(year, month - 1, day + 1, 8, 0, 0, 0);
-}
 
 export function geminiKeySlots(env: NodeJS.ProcessEnv = process.env): GeminiKeySlot[] {
   const names = Object.keys(env)
@@ -83,8 +69,24 @@ function failure(input: {
   };
 }
 
-function quotaExhaustedBody(text: string): boolean {
-  return /per\s+day|daily|RPD|quota|resource_exhausted|rate\s+limit/i.test(text);
+/**
+ * Cooldown expiry for a rate-limited Decision 2 response. Only an explicit
+ * daily quota scope (Google quotaId PerDay, or per-day/RPD phrasing) parks
+ * the key until the next Pacific midnight; per-minute limits honor the
+ * provider's retryDelay/Retry-After and otherwise use a short 60s cooldown,
+ * so a transient RPM burst can never bench a key for the rest of the day.
+ */
+function rateLimitCooldownUntilMs(response: Response, bodyText: string, nowMs: number): number {
+  const quota = extractGoogleQuotaFailure({ message: bodyText });
+  if (quota.quotaScope === 'DAILY' || /per[\s_-]*day|\bRPD\b/i.test(bodyText)) {
+    return nextPacificMidnightMs(nowMs);
+  }
+  if (quota.retryAfterMs != null) return nowMs + quota.retryAfterMs;
+  const retryAfterSeconds = Number(response.headers?.get?.('retry-after'));
+  if (Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0) {
+    return nowMs + Math.round(retryAfterSeconds * 1000);
+  }
+  return nowMs + 60_000;
 }
 
 export const DECISION_2_QUESTIONS = {
@@ -141,8 +143,7 @@ export const DECISION_2_QUESTIONS = {
 type Noul = { noul?: unknown; confidence?: unknown };
 
 function probability(value: unknown): number | null {
-  const parsed = Number(value);
-  return Number.isFinite(parsed) && parsed >= 0 && parsed <= 1 ? parsed : null;
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1 ? value : null;
 }
 
 export function parseDecision2Response(body: any): Omit<UnifiedProviderResult, 'ok' | 'source' | 'model' | 'provider' | 'latencyMs' | 'inputTokens' | 'outputTokens' | 'raw'> | null {
@@ -226,8 +227,7 @@ export async function callDecision2(input: {
         const errorText = `${response.status} ${JSON.stringify(body).slice(0, 500)}`;
         const rateLimited = response.status === 429 || response.status === 403 || response.status === 503;
         if (rateLimited) {
-          const until = quotaExhaustedBody(errorText) ? nextPacificMidnightMs(now()) : now() + 15 * 60_000;
-          setCooldown(slot.routeId, until);
+          setCooldown(slot.routeId, rateLimitCooldownUntilMs(response, errorText, now()));
         }
         const errorCode = `DECISION2_HTTP_${response.status}`;
         await input.logger.complete({

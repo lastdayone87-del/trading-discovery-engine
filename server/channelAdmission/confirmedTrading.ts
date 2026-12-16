@@ -162,15 +162,19 @@ export function buildAdmissionConfirmedClassification(
         ...(mappedField ? { fields: [{ field: mappedField, index: citation.index }] } : {}),
         ...(nonSemantic && !qwen ? {} : {
           semantic: {
-            modelVersion: candidate.admissionModel || (qwen ? 'qwen' : 'semantic-admission-v1'),
-            promptVersion: 'semantic-admission-v1',
-            featureVersion: 'semantic-admission-v1',
-            calibrationVersion: 'semantic-admission-v1',
+            // Unified citations carry the Unified evaluator's own versions so
+            // audit consumers can identify the actual prompt/feature set.
+            modelVersion: candidate.admissionModel || (qwen ? 'qwen' : unified ? (unifiedGlyph ? 'cheaperinference/glyph-cluster' : 'gemini-decision-2') : 'semantic-admission-v1'),
+            promptVersion: unified ? 'unified-admission-v1' : 'semantic-admission-v1',
+            featureVersion: unified ? (unifiedGlyph ? 'unified-glyph-cluster-v1' : 'unified-decision-2-v1') : 'semantic-admission-v1',
+            calibrationVersion: unified ? (unifiedGlyph ? 'unified-glyph-cluster-v1' : 'unified-decision-2-v1') : 'semantic-admission-v1',
             taxonomyLabel: citation.supports === 'TRADING' ? 'ACTIVE_TRADING' : 'FINANCE_ADJACENT',
             rawConfidence: confidence,
             calibratedConfidence: confidence,
             detectedLanguages: [],
-            reasonCodes: ['SEMANTIC_ADMISSION'],
+            reasonCodes: unified
+              ? [unifiedGlyph ? 'UNIFIED_GLYPH_CLUSTER_ADMISSION' : 'UNIFIED_DECISION_2_ADMISSION']
+              : ['SEMANTIC_ADMISSION'],
           },
         }),
       },
@@ -354,7 +358,6 @@ export function buildAdmissionConfirmedClassification(
       admission_model: candidate.admissionModel,
       admission_probability: confidence / 100,
       admission_evidence_checksum: candidate.admissionEvidenceHash,
-      admission_evaluated_at: timestamp,
       admission_supporting_evidence: usableCitations.slice(0, 5).map(citation => citation.quote),
       evidence_checksum: candidate.admissionEvidenceHash,
       confidence_basis: degraded ? 'HEURISTIC' : 'CALIBRATED',

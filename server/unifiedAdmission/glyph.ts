@@ -29,9 +29,17 @@ export function parseGlyphResponse(content: string): { probability: number; labe
   if (!match) return null;
   try {
     const parsed = JSON.parse(match[0]);
-    const probability = Number(parsed?.p_trading);
-    if (!Number.isFinite(probability) || probability < 0 || probability > 1) return null;
-    return { probability, label: String(parsed?.label || '') };
+    const raw = parsed?.p_trading;
+    // Require a genuine JSON number: Number(...) coercion would turn
+    // malformed values (null -> 0, true -> 1) into decisive verdicts.
+    if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0 || raw > 1) return null;
+    const label = String(parsed?.label || '').trim().toLowerCase();
+    // An explicit uncertain label always holds, whatever the numeric score;
+    // a label contradicting the numeric band is malformed, never decisive.
+    if (label === 'uncertain') return { probability: 0.5, label };
+    if (label === 'trading' && raw < 0.5) return null;
+    if (label === 'non_trading' && raw > 0.5) return null;
+    return { probability: raw, label };
   } catch {
     return null;
   }
