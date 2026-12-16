@@ -194,20 +194,33 @@ export async function callDecision2(input: {
     return failure({ errorCode: `DECISION2_ALL_KEYS_COOLING:${Math.max(0, nextReady - now())}`, retryable: true, latencyMs: 0 });
   }
   let last: UnifiedProviderFailure | null = null;
-  // Aggregate failure semantics across keys: a single retryable failure
-  // (503/429/transport) means the lane may recover, so it must outrank a
-  // later key's permanent 401/403 during failover. Otherwise a transient
-  // outage followed by one rejected key would be misread by callers as a
-  // permanently unprovisioned lane (legacy fallthrough) — only a UNANIMOUS
-  // auth/permission failure across every attempted key proves that.
+  // Aggregate failure semantics across keys, tracked by attempted status:
+  // - any retryable failure (503/429/transport) outranks permanent errors:
+  //   the lane may recover, so hold-and-retry, never legacy fallthrough;
+  // - 401/403 (auth/permission) aggregates ONLY when every attempted key
+  //   failed with auth/permission — a mixed permanent set (e.g. 401 + 400)
+  //   surfaces the non-auth permanent failure as a plain hold instead of
+  //   misproving an unprovisioned lane;
+  // - otherwise the first permanent failure stands.
   let retryableFailure: UnifiedProviderFailure | null = null;
   let permanentFailure: UnifiedProviderFailure | null = null;
+  let authFailure: UnifiedProviderFailure | null = null;
+  let nonAuthPermanentFailure: UnifiedProviderFailure | null = null;
+  let attemptedCount = 0;
+  let authCount = 0;
   const recordFailure = (candidate: UnifiedProviderFailure) => {
     last = candidate;
+    attemptedCount += 1;
     if (candidate.retryable) {
       retryableFailure = retryableFailure || candidate;
+      return;
+    }
+    permanentFailure = permanentFailure || candidate;
+    if (candidate.errorCode === 'DECISION2_HTTP_401' || candidate.errorCode === 'DECISION2_HTTP_403') {
+      authFailure = authFailure || candidate;
+      authCount += 1;
     } else {
-      permanentFailure = permanentFailure || candidate;
+      nonAuthPermanentFailure = nonAuthPermanentFailure || candidate;
     }
   };
   let attemptIndex = 0;
@@ -320,9 +333,11 @@ export async function callDecision2(input: {
       recordFailure(failure({ errorCode, retryable: true, latencyMs }));
     }
   }
-  // Retryable wins: any transient failure means hold-and-retry, not the
-  // legacy fallthrough reserved for unanimously unprovisioned lanes.
-  return retryableFailure
+  // Retryable wins. Among permanents, auth aggregates only when unanimous;
+  // a mixed permanent set surfaces its non-auth failure (plain hold).
+  if (retryableFailure) return retryableFailure;
+  if (authFailure && attemptedCount > 0 && authCount === attemptedCount) return authFailure;
+  return nonAuthPermanentFailure
     || permanentFailure
     || last
     || failure({ errorCode: 'DECISION2_UNAVAILABLE', retryable: true, latencyMs: 0 });

@@ -1424,6 +1424,24 @@ test('multi-key failover aggregates failures: any retryable outranks permanent a
     assert.equal(unanimous.errorCode, 'DECISION2_HTTP_401');
   }
   resetDecision2Cooldowns();
+  // Mixed permanent (auth + non-auth): must NOT aggregate as an
+  // unprovisioned lane. The non-auth failure surfaces as a plain hold
+  // regardless of order (400 breaks failover immediately, so [400,401]
+  // attempts only the first key).
+  const mixedAuthFirst = await callDecision2({ ...base, fetchImpl: sequence([401, 400]) });
+  assert.equal(mixedAuthFirst.ok, false);
+  if (!mixedAuthFirst.ok) {
+    assert.equal(mixedAuthFirst.retryable, false);
+    assert.equal(mixedAuthFirst.errorCode, 'DECISION2_HTTP_400');
+  }
+  resetDecision2Cooldowns();
+  const mixed400First = await callDecision2({ ...base, fetchImpl: sequence([400, 401]) });
+  assert.equal(mixed400First.ok, false);
+  if (!mixed400First.ok) {
+    assert.equal(mixed400First.retryable, false);
+    assert.equal(mixed400First.errorCode, 'DECISION2_HTTP_400');
+  }
+  resetDecision2Cooldowns();
 });
 
 test('classification routes transient provider failures to the bounded adjudicator deferral path', () => {
