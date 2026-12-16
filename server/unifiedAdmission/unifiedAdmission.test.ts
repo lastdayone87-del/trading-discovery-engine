@@ -18,7 +18,10 @@ import {
   decideUnifiedPolicy,
   glyphSecondOpinionEnabled,
   unifiedLaneEnabled,
+  unifiedLaneUnavailable,
+  unifiedProviderUnavailable,
 } from './policy';
+import { ADJUDICATOR_DEFERRAL_REASON } from '../evidenceEngine/adjudicatorRetryPolicy';
 import { callDecision2, parseDecision2Response, resetDecision2Cooldowns } from './decision2';
 import { evaluateUnifiedAdmission } from './evaluator';
 import { buildUnifiedEvaluationClassification, unifiedClassificationStatus } from './classification';
@@ -623,18 +626,47 @@ test('classification keeps a reject terminal only with substantive evidence', ()
     decision: 'REJECT',
     probability: 0.03,
     citations: [
+      { field: 'bio', quote: 'Regional news, weather and community bulletins every evening', supports: 'UNRELATED' },
       { field: 'video_title', index: 0, quote: 'Regional election results and weather report', supports: 'UNRELATED' },
-      { field: 'video_description', index: 0, quote: 'Evening news bulletin for the region', supports: 'UNRELATED' },
     ],
   });
   const newsInput = rawInput({
-    description: '',
+    description: 'Regional news, weather and community bulletins every evening',
     videos: [{ title: 'Regional election results and weather report', description: 'Evening news bulletin for the region' }],
     playlists: [],
   });
   const rejected = buildUnifiedEvaluationClassification(newsInput, withEvidence, {});
   assert.equal(rejected.result.status, 'NON_TRADING');
   assert.equal(rejected.decision.status, 'NON_TRADING');
+  assert.equal(rejected.decision.evidenceCollection.terminalNegativeSufficiency?.status, 'SUFFICIENT');
+  assert.equal(unifiedClassificationStatus(withEvidence), 'NON_TRADING');
+
+  // Title + description of the SAME video are one independent observation:
+  // thin rejection coverage must hold, not terminate as NON_TRADING.
+  const sameVideoOnly = storedEvaluation({
+    decision: 'REJECT',
+    probability: 0.03,
+    citations: [
+      { field: 'video_title', index: 0, quote: 'Regional election results and weather report', supports: 'UNRELATED' },
+      { field: 'video_description', index: 0, quote: 'Evening news bulletin for the region', supports: 'UNRELATED' },
+    ],
+  });
+  const thin = buildUnifiedEvaluationClassification(newsInput, sameVideoOnly, {});
+  assert.equal(thin.result.status, 'UNCERTAIN');
+  assert.equal(thin.decision.status, 'UNCERTAIN');
+  assert.equal(thin.decision.evidenceCollection.terminalNegativeSufficiency?.status, 'INSUFFICIENT');
+  assert.ok(thin.decision.decisionPolicy?.reasonCodes.includes('UNIFIED_REJECT_WITHOUT_TERMINAL_COVERAGE'));
+  assert.equal(unifiedClassificationStatus(sameVideoOnly), 'UNCERTAIN');
+
+  const singleQuote = storedEvaluation({
+    decision: 'REJECT',
+    probability: 0.03,
+    citations: [
+      { field: 'bio', quote: 'Regional news, weather and community bulletins every evening', supports: 'UNRELATED' },
+    ],
+  });
+  assert.equal(buildUnifiedEvaluationClassification(newsInput, singleQuote, {}).result.status, 'UNCERTAIN');
+  assert.equal(unifiedClassificationStatus(singleQuote), 'UNCERTAIN');
 
   const withoutEvidence = storedEvaluation({ decision: 'REJECT', probability: 0.03, citations: [] });
   const uncertain = buildUnifiedEvaluationClassification(rawInput(), withoutEvidence, {});
@@ -728,6 +760,12 @@ test('mixed-script single tokens are relevance-bearing but bare Latin words are 
   assert.equal(isRelevanceBearingQuote('BTCテクニカル分析'), true);
   assert.equal(isRelevanceBearingQuote('XAUUSD'), false);
   assert.equal(isRelevanceBearingQuote('Bybit'), false);
+  // Accented Latin and decorated spellings are still one Latin keyword: a
+  // diacritic or symbol must not launder a bare token into a phrase.
+  assert.equal(isRelevanceBearingQuote('café'), false);
+  assert.equal(isRelevanceBearingQuote('tradingé'), false);
+  assert.equal(isRelevanceBearingQuote('crypto★'), false);
+  assert.equal(isRelevanceBearingQuote('naïve'), false);
 });
 
 test('unrelated fallback excerpts prefer segments without trading activity', () => {
@@ -739,6 +777,65 @@ test('unrelated fallback excerpts prefer segments without trading activity', () 
   const citations = extractUnifiedCitations(snapshot, 'UNRELATED');
   assert.ok(citations.length > 0);
   assert.ok(!citations[0].quote.includes('Bitcoin trading'), `activity segment quoted as unrelated: ${citations[0].quote}`);
+});
+
+test('citation extraction never fabricates support from unrelated or trading-only text', () => {
+  // ADMIT side: multi-word news excerpts are relevance-shaped but carry no
+  // trading activity, so they must not become TRADING citations.
+  const newsOnly = canonicalEvidenceSnapshot(admissionEvidence({
+    description: 'Regional election results, weather reports and community bulletins every evening.',
+    videos: [{ title: 'Evening regional news bulletin and weather outlook', description: 'Local politics and traffic reports for tonight.' }],
+    playlists: [],
+  }));
+  assert.deepEqual(extractUnifiedCitations(newsOnly, 'TRADING'), []);
+
+  // REJECT side: trading-only evidence has no genuinely unrelated segment,
+  // so no UNRELATED citation may be minted from an activity sentence.
+  const tradingOnly = canonicalEvidenceSnapshot(admissionEvidence({
+    description: 'Daily stock market analysis, technical analysis and risk management education for active traders.',
+    videos: [{ title: 'Bitcoin breakout trade setup and risk management', description: 'Live trading review with entry and stop levels.' }],
+    playlists: [],
+  }));
+  assert.deepEqual(extractUnifiedCitations(tradingOnly, 'UNRELATED'), []);
+
+  // Multilingual activity terms are real support, not fallback excerpts.
+  const japanese = canonicalEvidenceSnapshot(admissionEvidence({
+    description: '毎日のテクニカル分析とトレード戦略、リスク管理',
+    videos: [],
+    playlists: [],
+  }));
+  const japaneseCitations = extractUnifiedCitations(japanese, 'TRADING');
+  assert.ok(japaneseCitations.some(citation => citation.quote.includes('テクニカル分析')));
+  const arabic = canonicalEvidenceSnapshot(admissionEvidence({
+    description: 'تحليل فني يومي للسوق والذهب والفوركس، إدارة المخاطر واستراتيجيات التداول',
+    videos: [],
+    playlists: [],
+  }));
+  assert.ok(extractUnifiedCitations(arabic, 'TRADING').length > 0);
+  assert.deepEqual(extractUnifiedCitations(arabic, 'UNRELATED'), []);
+});
+
+test('evidence gate and citations stop at the rendered video/playlist bounds', () => {
+  const buried = canonicalEvidenceSnapshot(admissionEvidence({
+    description: '',
+    videos: [
+      ...Array.from({ length: 8 }, () => ({ title: 'x', description: '' })),
+      { title: 'Detailed technical analysis and risk management lessons', description: 'Forex market structure masterclass' },
+    ],
+    playlists: [],
+  }));
+  assert.equal(hasUnifiedCreatorEvidence(buried), false);
+  assert.deepEqual(extractUnifiedCitations(buried, 'TRADING'), []);
+
+  const buriedPlaylist = canonicalEvidenceSnapshot(admissionEvidence({
+    description: '',
+    videos: [],
+    playlists: [
+      ...Array.from({ length: 5 }, () => ({ name: 'p', description: '' })),
+      { name: 'Forex market structure masterclass episodes', description: 'Technical analysis lessons' },
+    ],
+  }));
+  assert.equal(hasUnifiedCreatorEvidence(buriedPlaylist), false);
 });
 
 test('creator-evidence gate includes video and playlist descriptions', () => {
@@ -842,4 +939,252 @@ test('per-minute Decision 2 rate limits cool down briefly, daily quotas until Pa
   assert.equal(daily.fetches, 1);
   assert.equal(daily.second.ok, false);
   if (!daily.second.ok) assert.match(daily.second.errorCode, /ALL_KEYS_COOLING/);
+});
+
+test('discovery fingerprint matches a hydrated long bio against a truncated search snippet', () => {
+  const longBio = 'Regional news, weather updates and community reports for the evening bulletin. '.repeat(4).trim();
+  const full = discoveryEvidenceChecksum({ channelName: 'Earth News', description: longBio });
+  const snippet = discoveryEvidenceChecksum({
+    channelName: 'Earth News',
+    description: `${longBio.slice(0, 150).trimEnd()}...`,
+  });
+  assert.ok(full);
+  assert.equal(snippet, full);
+  // A short bio whose snippet merely appends the truncation ellipsis is the
+  // same evidence, not a change.
+  const shortBio = 'Regional news and weather updates tonight';
+  assert.equal(
+    discoveryEvidenceChecksum({ channelName: 'Earth News', description: `${shortBio}...` }),
+    discoveryEvidenceChecksum({ channelName: 'Earth News', description: shortBio }),
+  );
+  const changedPrefix = discoveryEvidenceChecksum({
+    channelName: 'Earth News',
+    description: `Daily stock market analysis and technical trading education. ${longBio.slice(0, 150)}`,
+  });
+  assert.notEqual(changedPrefix, full);
+});
+
+test('glyph parsing canonicalizes shorthand labels and fails closed on unknown labels', () => {
+  assert.deepEqual(parseGlyphResponse('{"label":"u","p_trading":0.97}'), { probability: 0.5, label: 'uncertain' });
+  assert.deepEqual(parseGlyphResponse('{"label":"T","p_trading":0.93}'), { probability: 0.93, label: 'trading' });
+  assert.deepEqual(parseGlyphResponse('{"label":"N","p_trading":0.02}'), { probability: 0.02, label: 'non_trading' });
+  assert.deepEqual(parseGlyphResponse('{"label":"non-trading","p_trading":0.03}'), { probability: 0.03, label: 'non_trading' });
+  assert.equal(parseGlyphResponse('{"label":"T","p_trading":0.2}'), null);
+  assert.equal(parseGlyphResponse('{"label":"N","p_trading":0.8}'), null);
+  assert.equal(parseGlyphResponse('{"label":"maybe","p_trading":0.95}'), null);
+});
+
+test('lane unavailability degrades while transient provider failures defer', () => {
+  assert.equal(unifiedLaneUnavailable({ reasonCodes: ['DECISION2_NO_KEY_CONFIGURED'] }), true);
+  assert.equal(unifiedLaneUnavailable({ reasonCodes: ['DECISION2_HTTP_401'] }), true);
+  assert.equal(unifiedLaneUnavailable({ reasonCodes: ['DECISION2_HTTP_403'] }), true);
+  assert.equal(unifiedLaneUnavailable({ reasonCodes: ['DECISION2_UNAVAILABLE', 'DECISION2_HTTP_429'] }), false);
+  assert.equal(unifiedProviderUnavailable({ reasonCodes: ['DECISION2_UNAVAILABLE', 'DECISION2_HTTP_429'] }), true);
+  assert.equal(unifiedProviderUnavailable({ reasonCodes: ['DECISION2_ALL_KEYS_COOLING:500'] }), true);
+  assert.equal(unifiedProviderUnavailable({ reasonCodes: ['ADMISSION_SEMANTIC_BUDGET_EXHAUSTED'] }), true);
+  assert.equal(unifiedProviderUnavailable({ reasonCodes: ['UNIFIED_REEVALUATION_UNAVAILABLE'] }), true);
+  assert.equal(unifiedProviderUnavailable({ reasonCodes: ['DECISION2_HTTP_403'] }), false);
+});
+
+test('Decision 2 HTTP 403 fails over without cooldown and marks only the first attempt budget-charged', async () => {
+  resetDecision2Cooldowns();
+  const reservations: Array<Record<string, any>> = [];
+  const completions: Array<Record<string, any>> = [];
+  const now = () => Date.parse('2026-12-16T05:00:00.000Z');
+  let fetches = 0;
+  const outcome = await callDecision2({
+    text: 'evidence',
+    channelId: CONTENT.channelId,
+    checksum: 'abc123',
+    env: { GEMINI_API_KEY: 'key-a', GEMINI_API_KEY_2: 'key-b' },
+    now,
+    logger: {
+      reserve: async input => { reservations.push(input); return `call-${reservations.length}`; },
+      complete: async input => { completions.push(input); },
+    },
+    fetchImpl: (async () => {
+      fetches += 1;
+      if (fetches === 1) {
+        return new Response(JSON.stringify({ error: { status: 'PERMISSION_DENIED' } }), {
+          status: 403, headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({
+        answers: {
+          is_trading_activity: { noul: 0.92 },
+          has_substantive_trading_evidence: { noul: 0.81 },
+        },
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof fetch,
+  });
+  assert.equal(outcome.ok, true);
+  assert.equal(fetches, 2);
+  assert.equal(reservations.length, 2, 'every actual provider attempt must be logged');
+  assert.equal(reservations[0].requestMetadata.budgetCharged, true);
+  assert.equal(reservations[1].requestMetadata.budgetCharged, false);
+  assert.equal(completions.length, 2);
+  assert.equal(completions[0].outcome, 'ERROR');
+  assert.equal(completions[0].errorCode, 'DECISION2_HTTP_403');
+
+  resetDecision2Cooldowns();
+  let blockedFetches = 0;
+  const blockedLogger = { reserve: async () => 'call-403', complete: async () => undefined };
+  const blockedFetch = (async () => {
+    blockedFetches += 1;
+    return new Response(JSON.stringify({ error: { status: 'PERMISSION_DENIED' } }), {
+      status: 403, headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+  const first = await callDecision2({
+    text: 'evidence', channelId: CONTENT.channelId, checksum: 'abc123',
+    env: { GEMINI_API_KEY: 'key-only' }, logger: blockedLogger, now, fetchImpl: blockedFetch,
+  });
+  const second = await callDecision2({
+    text: 'evidence', channelId: CONTENT.channelId, checksum: 'abc123',
+    env: { GEMINI_API_KEY: 'key-only' }, logger: blockedLogger, now, fetchImpl: blockedFetch,
+  });
+  assert.equal(first.ok, false);
+  assert.equal(second.ok, false);
+  if (!first.ok && !second.ok) {
+    assert.equal(first.errorCode, 'DECISION2_HTTP_403');
+    assert.equal(second.errorCode, 'DECISION2_HTTP_403', '403 must not poison the key with a cooldown');
+  }
+  assert.equal(blockedFetches, 2);
+  resetDecision2Cooldowns();
+});
+
+test('Decision 2 honors an HTTP-date Retry-After instead of the 60s fallback', async () => {
+  resetDecision2Cooldowns();
+  const nowMs = Date.parse('2026-12-16T05:00:00.000Z');
+  let fetches = 0;
+  const logger = { reserve: async () => 'call-date', complete: async () => undefined };
+  const fetchImpl = (async () => {
+    fetches += 1;
+    return new Response(JSON.stringify({ error: { message: 'quota exceeded' } }), {
+      status: 429,
+      headers: {
+        'Content-Type': 'application/json',
+        'retry-after': new Date(nowMs + 120_000).toUTCString(),
+      },
+    });
+  }) as typeof fetch;
+  const input = {
+    text: 'evidence', channelId: CONTENT.channelId, checksum: 'abc123',
+    env: { GEMINI_API_KEY: 'key-date' }, logger, now: () => nowMs, fetchImpl,
+  };
+  const first = await callDecision2(input);
+  const second = await callDecision2({ ...input, now: () => nowMs + 30_000 });
+  assert.equal(first.ok, false);
+  assert.equal(second.ok, false);
+  if (!first.ok && !second.ok) {
+    assert.equal(first.errorCode, 'DECISION2_HTTP_429');
+    // Still cooling down 30s later: an HTTP-date 2 minutes out must be
+    // honored, not degraded to a 60s... nor an instant retry. (The 60s
+    // fallback would also still be cooling at +30s, so probe past it too.)
+    assert.match(second.errorCode, /ALL_KEYS_COOLING/);
+  }
+  const third = await callDecision2({ ...input, now: () => nowMs + 90_000 });
+  assert.equal(third.ok, false);
+  if (!third.ok) assert.match(third.errorCode, /ALL_KEYS_COOLING/);
+  assert.equal(fetches, 1, 'no retry may fire before the HTTP-date Retry-After');
+  resetDecision2Cooldowns();
+});
+
+test('daily budget queries ignore budgetCharged=false failover rows', () => {
+  const evaluatorSource = readFileSync(new URL('./evaluator.ts', import.meta.url), 'utf8');
+  const semanticJudgeSource = readFileSync(new URL('../channelAdmission/semanticJudge.ts', import.meta.url), 'utf8');
+  assert.match(evaluatorSource, /request_metadata->>'budgetCharged'\) IS DISTINCT FROM 'false'/);
+  assert.equal(
+    (semanticJudgeSource.match(/request_metadata->>'budgetCharged'\) IS DISTINCT FROM 'false'/g) || []).length,
+    2,
+  );
+});
+
+test('a decisive evaluation without supporting creator citations is never persisted as reusable', async () => {
+  const writes: UnifiedEvaluation[] = [];
+  const evaluation = await evaluateUnifiedAdmission({
+    channelId: CONTENT.channelId,
+    evidence: admissionEvidence({
+      description: 'a b',
+      links: [],
+      playlists: [],
+      videos: [],
+    }),
+    env: {},
+    deps: {
+      readEvaluation: async () => null,
+      writeEvaluation: async stored => { writes.push(stored); },
+      callDecision2: async () => providerResult({ probability: 0.97, activityProbability: 0.9 }),
+    },
+  });
+  assert.equal(evaluation?.decision, 'ADMIT');
+  assert.equal(evaluation?.citations.length, 0);
+  assert.equal(writes.length, 0);
+});
+
+test('a thin-coverage reject is never persisted as a reusable terminal evaluation', async () => {
+  const writes: UnifiedEvaluation[] = [];
+  const thin = await evaluateUnifiedAdmission({
+    channelId: CONTENT.channelId,
+    evidence: admissionEvidence({
+      description: 'Regional news, weather and community bulletins every evening for the whole region.',
+      videos: [],
+      playlists: [],
+      links: [],
+    }),
+    env: {},
+    deps: {
+      readEvaluation: async () => null,
+      writeEvaluation: async stored => { writes.push(stored); },
+      callDecision2: async () => providerResult({ probability: 0.03, activityProbability: 0.05 }),
+    },
+  });
+  assert.equal(thin?.decision, 'REJECT');
+  assert.equal(writes.length, 0, 'single-source rejection evidence must not pin a terminal verdict');
+
+  const covered = await evaluateUnifiedAdmission({
+    channelId: CONTENT.channelId,
+    evidence: admissionEvidence({
+      description: 'Regional news, weather and community bulletins every evening for the whole region.',
+      videos: [{ title: 'Regional election results and weather report tonight', description: 'Evening news bulletin for the region.' }],
+      playlists: [],
+      links: [],
+    }),
+    env: {},
+    deps: {
+      readEvaluation: async () => null,
+      writeEvaluation: async stored => { writes.push(stored); },
+      callDecision2: async () => providerResult({ probability: 0.03, activityProbability: 0.05 }),
+    },
+  });
+  assert.equal(covered?.decision, 'REJECT');
+  assert.equal(writes.length, 1, 'bio+video rejection coverage persists as a reusable terminal verdict');
+});
+
+test('classification routes transient provider failures to the bounded adjudicator deferral path', () => {
+  const unavailable = storedEvaluation({
+    decision: 'UNCERTAIN',
+    probability: 0,
+    activityProbability: 0,
+    citations: [],
+    reasonCodes: ['DECISION2_UNAVAILABLE', 'DECISION2_HTTP_503', 'SEMANTIC_HOLD'],
+  });
+  const classification = buildUnifiedEvaluationClassification(rawInput(), unavailable, {});
+  assert.equal(classification.decision.status, 'UNCERTAIN');
+  assert.ok(classification.decision.decisionPolicy?.reasonCodes.includes(ADJUDICATOR_DEFERRAL_REASON));
+  assert.ok(classification.decision.evidenceCollection.reasonCodes.includes(ADJUDICATOR_DEFERRAL_REASON));
+  assert.equal(classification.decision.deterministicRouting?.fallbackReason, ADJUDICATOR_DEFERRAL_REASON);
+  assert.equal(classification.decision.deterministicRouting?.route, 'ENRICH');
+  assert.equal(classification.decision.deterministicRouting?.enrich, true);
+  assert.equal(classification.decision.deterministicRouting?.humanReview, false);
+
+  const synthesized = storedEvaluation({
+    decision: 'UNCERTAIN',
+    probability: 0,
+    activityProbability: 0,
+    citations: [],
+    reasonCodes: ['UNIFIED_REEVALUATION_UNAVAILABLE', 'DECISION2_UNAVAILABLE', 'SEMANTIC_HOLD'],
+  });
+  const synthesizedClassification = buildUnifiedEvaluationClassification(rawInput(), synthesized, {});
+  assert.ok(synthesizedClassification.decision.decisionPolicy?.reasonCodes.includes(ADJUDICATOR_DEFERRAL_REASON));
 });

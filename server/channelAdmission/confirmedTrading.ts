@@ -89,6 +89,15 @@ export function buildAdmissionConfirmedClassification(
   // v12 is local/no-cloud like deterministic; Qwen is a model verdict but
   // not a Gemini/Groq semantic call — neither is reported as semantic usage.
   const nonSemantic = deterministic || human || classifierV12 || qwen;
+  // One effective model identity used consistently for citation provenance
+  // and the breakdown ai_model/admission_model fields. The recorded source
+  // implies the evaluator default when a legacy payload lost its model, so
+  // audit fields can never contradict each other (a guessed citation model
+  // beside empty breakdown models).
+  const effectiveAdmissionModel = String(candidate.admissionModel || '').trim()
+    || (unifiedGlyph ? 'cheaperinference/glyph-cluster'
+      : unifiedDecision2 ? 'gemini-decision-2'
+        : undefined);
   const sourceLabel = human ? 'Human review admission'
     : deterministic ? 'Deterministic admission'
       : classifierV12 ? 'Classifier v12 admission'
@@ -164,7 +173,7 @@ export function buildAdmissionConfirmedClassification(
           semantic: {
             // Unified citations carry the Unified evaluator's own versions so
             // audit consumers can identify the actual prompt/feature set.
-            modelVersion: candidate.admissionModel || (qwen ? 'qwen' : unified ? (unifiedGlyph ? 'cheaperinference/glyph-cluster' : 'gemini-decision-2') : 'semantic-admission-v1'),
+            modelVersion: effectiveAdmissionModel || (qwen ? 'qwen' : 'semantic-admission-v1'),
             promptVersion: unified ? 'unified-admission-v1' : 'semantic-admission-v1',
             featureVersion: unified ? (unifiedGlyph ? 'unified-glyph-cluster-v1' : 'unified-decision-2-v1') : 'semantic-admission-v1',
             calibrationVersion: unified ? (unifiedGlyph ? 'unified-glyph-cluster-v1' : 'unified-decision-2-v1') : 'semantic-admission-v1',
@@ -351,11 +360,11 @@ export function buildAdmissionConfirmedClassification(
                   : 'SEMANTIC_ADMISSION',
       ai_model: classifierV12 ? 'classifier-v12-artifact-1'
         : qwen ? (candidate.admissionModel || 'qwen')
-          : unified ? candidate.admissionModel
+          : unified ? effectiveAdmissionModel
             : undefined,
       admission_decision: 'ADMIT',
       admission_source: candidate.admissionDecisionSource,
-      admission_model: candidate.admissionModel,
+      admission_model: unified ? effectiveAdmissionModel : candidate.admissionModel,
       admission_probability: confidence / 100,
       admission_evidence_checksum: candidate.admissionEvidenceHash,
       admission_supporting_evidence: usableCitations.slice(0, 5).map(citation => citation.quote),
@@ -369,7 +378,7 @@ export function buildAdmissionConfirmedClassification(
           : deterministic
             ? 'Deterministic #618 admission result owns this classification; country and Discord gates remain authoritative.'
             : 'Deterministic trading-relevance re-decision skipped; country and Discord gates remain authoritative.',
-        ...(unified ? [`Unified Lane decision source: ${candidate.admissionDecisionSource}${candidate.admissionModel ? ` (${candidate.admissionModel})` : ''}.`, `Evidence checksum: ${candidate.admissionEvidenceHash || 'not recorded'}.`] : []),
+        ...(unified ? [`Unified Lane decision source: ${candidate.admissionDecisionSource}${effectiveAdmissionModel ? ` (${effectiveAdmissionModel})` : ''}.`, `Evidence checksum: ${candidate.admissionEvidenceHash || 'not recorded'}.`] : []),
       ],
     },
   };

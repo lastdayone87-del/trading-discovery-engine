@@ -1,6 +1,9 @@
 import type { EvidenceFieldRef, EvidenceFieldType, EvidenceItem, RawChannelInput, VerificationDecision } from '../evidenceEngine/types';
 import type { TradingClassificationResult } from '../../src/types';
 import type { SemanticCitation } from '../channelAdmission/types';
+import { ADJUDICATOR_DEFERRAL_REASON } from '../evidenceEngine/adjudicatorRetryPolicy';
+import { unifiedProviderUnavailable } from './policy';
+import { isRelevanceBearingQuote } from './evidence';
 import type { UnifiedEvaluation } from './types';
 
 function citationField(field: string): EvidenceFieldType | null {
@@ -43,6 +46,38 @@ export interface UnifiedClassificationAudit {
   originalAdmissionCitations?: string[];
 }
 
+function independentCitationSource(citation: SemanticCitation): string {
+  const field = String(citation.field || 'bio').trim().toLowerCase();
+  if (field === 'bio' || field === 'channel_bio') return 'bio';
+  if (field === 'video_title' || field === 'video_description') {
+    // Title and description of one video are a single observation, mirroring
+    // the legacy admission citation keying.
+    return `video:${citation.index ?? field}`;
+  }
+  if (field === 'playlist_name' || field === 'playlist_description') {
+    return `playlist:${citation.index ?? field}`;
+  }
+  return `${field}:${citation.index ?? ''}`;
+}
+
+/**
+ * Terminal-negative coverage gate: a REJECT verdict may only become a
+ * terminal NON_TRADING when at least two independent creator evidence
+ * sources carry relevance-bearing quotes. A single excerpt (however
+ * decisive the model probability) is thin evidence and stays a reviewable
+ * hold, mirroring the legacy admission rule of two independent citations.
+ */
+export function unifiedTerminalNegativeCoverage(citations: SemanticCitation[]): boolean {
+  const sources = new Set<string>();
+  let valid = 0;
+  for (const citation of citations) {
+    if (!isRelevanceBearingQuote(citation.quote)) continue;
+    valid += 1;
+    sources.add(independentCitationSource(citation));
+  }
+  return valid >= 2 && sources.size >= 2;
+}
+
 /**
  * Build a first-class classification result from a persisted/just-computed
  * Unified Lane evaluation. This is the classification-side consumer of the
@@ -65,13 +100,18 @@ export function buildUnifiedEvaluationClassification(
   const timestamp = new Date().toISOString();
   const tradingProbability = Math.max(0, Math.min(1, Number(evaluation.probability) || 0));
   const supporting = evaluation.citations.slice(0, 5);
-  const hasSupport = supporting.length > 0;
+  const hasSupport = supporting.some(citation => isRelevanceBearingQuote(citation.quote));
+  const terminalNegativeCoverage = evaluation.decision === 'REJECT'
+    && unifiedTerminalNegativeCoverage(supporting);
   // An admit without a single relevance-bearing creator quote is not a
   // confirmation: mirror the Admission-side hold so classification never
-  // manufactures TRADING_CONFIRMED from an unauditable verdict.
+  // manufactures TRADING_CONFIRMED from an unauditable verdict. A reject
+  // symmetrically requires terminal-negative coverage (>=2 independent
+  // sources); thin rejection evidence stays UNCERTAIN/reviewable instead of
+  // becoming a terminal NON_TRADING row.
   const effectiveStatus: 'TRADING_CONFIRMED' | 'NON_TRADING' | 'UNCERTAIN' = evaluation.decision === 'ADMIT' && hasSupport
     ? 'TRADING_CONFIRMED'
-    : evaluation.decision === 'REJECT' && hasSupport
+    : evaluation.decision === 'REJECT' && terminalNegativeCoverage
       ? 'NON_TRADING'
       : 'UNCERTAIN';
   const trading = effectiveStatus === 'TRADING_CONFIRMED';
@@ -84,7 +124,9 @@ export function buildUnifiedEvaluationClassification(
   const category = trading ? (audit.originalAdmissionCategory || 'General Trading') : rejected ? 'Non-Trading' : 'Uncategorized';
   const sourceLabel = method === 'UNIFIED_GLYPH_CLUSTER' ? 'Glyph Cluster' : 'Gemini Decision 2';
   const polarity = trading ? 'POSITIVE' : rejected ? 'NEGATIVE' : 'POSITIVE';
-  const evidence: EvidenceItem[] = (trading || rejected ? supporting : []).map((citation: SemanticCitation, index) => {
+  const evidence: EvidenceItem[] = (trading || rejected
+    ? supporting.filter(citation => isRelevanceBearingQuote(citation.quote))
+    : []).map((citation: SemanticCitation, index) => {
     const mappedField = citationField(citation.field);
     const fields: EvidenceFieldRef[] | undefined = mappedField
       ? [{ field: mappedField, ...(citation.index == null ? {} : { index: citation.index }) }]
@@ -122,6 +164,10 @@ export function buildUnifiedEvaluationClassification(
       timestamp,
     };
   });
+  // A transient provider/budget failure is not evidence ambiguity: route it
+  // through the existing bounded provider-deferral lifecycle instead of
+  // letting the pipeline park it in INTAKE_DEFERRED as exhausted evidence.
+  const providerUnavailable = effectiveStatus === 'UNCERTAIN' && unifiedProviderUnavailable(evaluation);
   const evidenceSufficiency = hasSupport && effectiveStatus !== 'UNCERTAIN' ? 'SUFFICIENT' as const : 'INSUFFICIENT' as const;
   const degraded = effectiveStatus === 'UNCERTAIN' || evidenceSufficiency !== 'SUFFICIENT';
   const reasonCode = trading
@@ -130,7 +176,9 @@ export function buildUnifiedEvaluationClassification(
       ? 'UNIFIED_EVALUATION_NON_TRADING'
       : evaluation.decision === 'ADMIT'
         ? 'UNIFIED_ADMIT_WITHOUT_SUPPORTING_EVIDENCE'
-        : 'UNIFIED_EVALUATION_UNCERTAIN_HOLD';
+        : evaluation.decision === 'REJECT'
+          ? 'UNIFIED_REJECT_WITHOUT_TERMINAL_COVERAGE'
+          : 'UNIFIED_EVALUATION_UNCERTAIN_HOLD';
   const decision: VerificationDecision = {
     status: effectiveStatus,
     confidenceScore: confidence,
@@ -159,7 +207,7 @@ export function buildUnifiedEvaluationClassification(
       sparseMetadata: evidence.length === 0,
       degraded,
       fieldsPresent: evidence.length > 0 ? ['admission_evidence'] : [],
-      reasonCodes: [reasonCode, ...evaluation.reasonCodes].slice(0, 12),
+      reasonCodes: [reasonCode, ...(providerUnavailable ? [ADJUDICATOR_DEFERRAL_REASON] : []), ...evaluation.reasonCodes].slice(0, 12),
       providers: [{
         provider: 'admission_decision',
         availability: 'AVAILABLE',
@@ -170,7 +218,7 @@ export function buildUnifiedEvaluationClassification(
       // Terminal-negative sufficiency is claimed only with creator-level
       // negative coverage across independent fields; a single excerpt is
       // recorded honestly as insufficient coverage.
-      terminalNegativeSufficiency: rejected && new Set(supporting.map(citation => citation.field)).size >= 2
+      terminalNegativeSufficiency: rejected && terminalNegativeCoverage
         ? {
           status: 'SUFFICIENT',
           creatorLevelCoverage: true,
@@ -192,7 +240,7 @@ export function buildUnifiedEvaluationClassification(
       tradingProbability: effectiveStatus === 'TRADING_CONFIRMED' ? confidence : Math.round(tradingProbability * 100),
       nonTradingProbability: effectiveStatus === 'NON_TRADING' ? confidence : Math.round((1 - tradingProbability) * 100),
       coverageConfidence: evidenceSufficiency === 'SUFFICIENT' ? 100 : 0,
-      reasonCodes: [reasonCode, ...evaluation.reasonCodes].slice(0, 12),
+      reasonCodes: [reasonCode, ...(providerUnavailable ? [ADJUDICATOR_DEFERRAL_REASON] : []), ...evaluation.reasonCodes].slice(0, 12),
     },
     classificationMethod: method,
     recognitionState: trading ? 'DECISIVE_TRADING' : rejected ? 'DECISIVE_NON_TRADING' : 'AMBIGUOUS_THIN',
@@ -201,18 +249,18 @@ export function buildUnifiedEvaluationClassification(
     evidenceCount: evidence.length,
     deterministicRouting: {
       version: versionTag,
-      route: trading ? 'SEMANTIC_TRADING' : rejected ? 'SEMANTIC_NON_TRADING' : 'UNCERTAIN',
+      route: trading ? 'SEMANTIC_TRADING' : rejected ? 'SEMANTIC_NON_TRADING' : providerUnavailable ? 'ENRICH' : 'UNCERTAIN',
       fastTrack: false,
       semanticUsed: true,
       semanticAttempted: true,
-      humanReview: degraded,
-      enrich: false,
+      humanReview: providerUnavailable ? false : degraded,
+      enrich: providerUnavailable,
       confidence,
       evidenceSufficiency,
       recognitionState: trading ? 'DECISIVE_TRADING' : rejected ? 'DECISIVE_NON_TRADING' : 'AMBIGUOUS_THIN',
       semanticPolicy: 'SKIP',
-      fallbackReason: null,
-      reasonCodes: [reasonCode, ...evaluation.reasonCodes].slice(0, 12),
+      fallbackReason: providerUnavailable ? ADJUDICATOR_DEFERRAL_REASON : null,
+      reasonCodes: [reasonCode, ...(providerUnavailable ? [ADJUDICATOR_DEFERRAL_REASON] : []), ...evaluation.reasonCodes].slice(0, 12),
     },
   };
   const result: TradingClassificationResult = {
@@ -254,7 +302,9 @@ export function buildUnifiedEvaluationClassification(
 }
 
 export function unifiedClassificationStatus(evaluation: UnifiedEvaluation): 'TRADING_CONFIRMED' | 'NON_TRADING' | 'UNCERTAIN' {
-  if (evaluation.decision === 'ADMIT' && evaluation.citations.length > 0) return 'TRADING_CONFIRMED';
-  if (evaluation.decision === 'REJECT' && evaluation.citations.length > 0) return 'NON_TRADING';
+  if (evaluation.decision === 'ADMIT'
+    && evaluation.citations.some(citation => isRelevanceBearingQuote(citation.quote))) return 'TRADING_CONFIRMED';
+  if (evaluation.decision === 'REJECT'
+    && unifiedTerminalNegativeCoverage(evaluation.citations)) return 'NON_TRADING';
   return 'UNCERTAIN';
 }

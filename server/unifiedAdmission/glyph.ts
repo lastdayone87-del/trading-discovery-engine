@@ -24,7 +24,18 @@ function failure(errorCode: string, retryable: boolean, latencyMs: number): Unif
   return { ok: false, source: 'GLYPH_CLUSTER', errorCode, retryable, latencyMs };
 }
 
-export function parseGlyphResponse(content: string): { probability: number; label: string } | null {
+function canonicalGlyphLabel(value: unknown): 'trading' | 'non_trading' | 'uncertain' | null {
+  // The system prompt defines T/N/U shorthands alongside the full JSON
+  // labels; accept casing and separator variants so the uncertainty and
+  // contradiction guards cannot be skipped by a differently spelled label.
+  const normalized = String(value ?? '').trim().toLowerCase().replace(/[\s_-]+/g, '_');
+  if (normalized === 'trading' || normalized === 't' || normalized === 'trade') return 'trading';
+  if (normalized === 'non_trading' || normalized === 'n' || normalized === 'not_trading' || normalized === 'nontrading') return 'non_trading';
+  if (normalized === 'uncertain' || normalized === 'u' || normalized === 'unsure' || normalized === 'ambiguous') return 'uncertain';
+  return null;
+}
+
+export function parseGlyphResponse(content: string): { probability: number; label: 'trading' | 'non_trading' | 'uncertain' } | null {
   const match = String(content || '').match(/\{[\s\S]*\}/);
   if (!match) return null;
   try {
@@ -33,7 +44,8 @@ export function parseGlyphResponse(content: string): { probability: number; labe
     // Require a genuine JSON number: Number(...) coercion would turn
     // malformed values (null -> 0, true -> 1) into decisive verdicts.
     if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0 || raw > 1) return null;
-    const label = String(parsed?.label || '').trim().toLowerCase();
+    const label = canonicalGlyphLabel(parsed?.label);
+    if (!label) return null;
     // An explicit uncertain label always holds, whatever the numeric score;
     // a label contradicting the numeric band is malformed, never decisive.
     if (label === 'uncertain') return { probability: 0.5, label };

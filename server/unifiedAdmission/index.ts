@@ -7,11 +7,15 @@ export {
   extractUnifiedCitations,
   isRelevanceBearingQuote,
   hasUnifiedCreatorEvidence,
+  UNIFIED_RENDER_VIDEO_LIMIT,
+  UNIFIED_RENDER_PLAYLIST_LIMIT,
 } from './evidence';
 export {
   decideUnifiedPolicy,
   applyGlyphSecondOpinion,
   unifiedLaneEnabled,
+  unifiedLaneUnavailable,
+  unifiedProviderUnavailable,
   glyphSecondOpinionEnabled,
   UNIFIED_ADMIT_THRESHOLD,
   UNIFIED_REJECT_THRESHOLD,
@@ -21,6 +25,6 @@ export {
   GLYPH_DECISION2_FLOOR,
 } from './policy';
 export { evaluateUnifiedAdmission, findUnifiedEvaluation, getUnifiedAdmissionMetrics } from './evaluator';
-export { buildUnifiedEvaluationClassification, unifiedClassificationStatus } from './classification';
+export { buildUnifiedEvaluationClassification, unifiedClassificationStatus, unifiedTerminalNegativeCoverage } from './classification';
 export { callDecision2, parseDecision2Response, DECISION_2_QUESTIONS, nextPacificMidnightMs } from './decision2';
 export { callGlyph, parseGlyphResponse, glyphConfigured } from './glyph';

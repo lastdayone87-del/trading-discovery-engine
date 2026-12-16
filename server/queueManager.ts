@@ -173,8 +173,8 @@ import {
   type ClassificationBackpressureState,
   type ClassificationJobPayload,
 } from './classificationDecoupling';
-import { enqueueAdmissionVerification, getAdmissionMode, hasActiveAdmissionJob, upsertAdmissionCandidate } from './channelAdmission/store';
-import { admissionRediscoveryDisposition, isWaitingAdmissionStatus } from './channelAdmission/types';
+import { enqueueAdmissionRediscoveryVerification, enqueueAdmissionVerification, getAdmissionMode, hasActiveAdmissionJob, upsertAdmissionCandidate } from './channelAdmission/store';
+import { admissionRediscoveryDisposition } from './channelAdmission/types';
 import { ADMISSION_VERIFICATION_JOB_TYPE, processAdmissionVerificationJob } from './channelAdmission/worker';
 import { startQwenLane, stopQwenLane } from './qwenLane/worker';
 import { startGlmLane, stopGlmLane } from './glmLane/worker';
@@ -1628,14 +1628,9 @@ export async function admitDiscoveredChannel(input: {
         });
         return { outcome: admissionPendingOutcome(raw), pending: true };
       }
-      const waiting = isWaitingAdmissionStatus(row.status) && row.next_check_at && Date.parse(row.next_check_at) > Date.now();
-      await enqueueAdmissionVerification({
+      await enqueueAdmissionRediscoveryVerification({
         candidate: candidateInput,
-        ...(waiting ? {
-          runAfter: row.next_check_at as string,
-          attempt: Math.max(2, Number(row.attempts || 0) + 1),
-          retryKind: row.status === 'PROVIDER_DEFERRED' ? 'provider' as const : 'evidence' as const,
-        } : {}),
+        row,
       });
       return { outcome: admissionPendingOutcome(raw), pending: true };
     } catch (error) {
@@ -4475,14 +4470,9 @@ export async function processDiscoveredChannel(
             attempt: Math.max(2, Number(row.attempts || 0) + 1),
           });
         } else if (disposition === 'ENQUEUE') {
-          const waiting = isWaitingAdmissionStatus(row.status) && row.next_check_at && Date.parse(row.next_check_at) > Date.now();
-          await enqueueAdmissionVerification({
+          await enqueueAdmissionRediscoveryVerification({
             candidate: { candidate: raw, targetCountry, source },
-            ...(waiting ? {
-              runAfter: row.next_check_at as string,
-              attempt: Math.max(2, Number(row.attempts || 0) + 1),
-              retryKind: row.status === 'PROVIDER_DEFERRED' ? 'provider' as const : 'evidence' as const,
-            } : {}),
+            row,
           });
         }
         return admissionPendingOutcome(raw);

@@ -3,7 +3,12 @@ import type { AdmissionEvidence, SemanticCitation } from '../channelAdmission/ty
 import type { RawChannelInput } from '../evidenceEngine/types';
 import type { CanonicalEvidenceSnapshot, UnifiedEvidenceInput } from './types';
 
-const ACTIVITY_TERMS = /\b(?:trad(?:e|es|ed|er|ers|ing)|forex|futures?|options?|stocks?|equit(?:y|ies)|crypto(?:currenc(?:y|ies))?|bitcoin|btc|eth(?:ereum)?|scalp(?:ing)?|swing\s+trad(?:e|ing)|day\s+trad(?:e|ing)|market\s+(?:analysis|structure|depth)|technical\s+analysis|fundamental\s+analysis|price\s+action|order\s+flow|liquidity|risk\s+management|portfolio|invest(?:ing|ment|or)?|broker|prop\s+firm|xauusd|eurusd|gbpusd|nasdaq|sp500|indices|commodit(?:y|ies))\b/iu;
+// Citation-support lexicon only: it decides whether a creator-owned segment
+// may be quoted as TRADING (or excluded from UNRELATED) support. The verdict
+// itself always comes from the model probabilities. Latin terms keep word
+// boundaries; non-Latin alternatives deliberately omit them because scripts
+// without spaces (and mixed-script tokens) have no ASCII word boundary.
+const ACTIVITY_TERMS = /\b(?:trad(?:e|es|ed|er|ers|ing)|forex|futures?|options?|stocks?|equit(?:y|ies)|crypto(?:currenc(?:y|ies))?|bitcoin|btc|eth(?:ereum)?|scalp(?:ing)?|swing\s+trad(?:e|ing)|day\s+trad(?:e|ing)|market\s+(?:analysis|structure|depth)|technical\s+analysis|fundamental\s+analysis|price\s+action|order\s+flow|liquidity|risk\s+management|portfolio|invest(?:ing|ment|or)?|broker|prop\s+firm|xauusd|eurusd|gbpusd|nasdaq|sp500|indices|commodit(?:y|ies))\b|(?:تداول|تحليل\s*فني|أسهم|الأسهم|بورصة|البورصة|فوركس|عملات\s*رقمية|トレード|デイトレード|先物取引|テクニカル分析|板読み|オーダーフロー|株式|為替|ट्रेडिंग|शेयर\s*बाजार|शेयर\s*मार्केट|निफ्टी|सेंसेक्स|स्टॉक\s*मार्केट|तकनीकी\s*विश्लेषण|प्राइस\s*एक्शन|ટ્રેડિંગ|શેર\s*બજાર|નિફ્ટી|ટેકનિકલ\s*વિશ્લેષણ|தங்கம்|பங்கு|வர்த்தகம்|பகுப்பாய்வு|சந்தை|股票|期货|外汇|加密货币|技术分析|주식|트레이딩|선물|외환|трейдинг|акции|форекс|биржа|криптовалюта|technische\s*analyse|analyse\s*(?:technique|boursi[eè]re)|analisi\s*tecnica|an[aá]lisis\s*t[eé]cnico|teknik\s*analiz|b[oö]rsenanalyse|beursanalyse)/iu;
 
 function normalizeText(value: unknown): string {
   return String(value ?? '')
@@ -83,16 +88,31 @@ export function unifiedEvidenceChecksum(input: UnifiedEvidenceInput | CanonicalE
  * supplies; comparing that richer fingerprint would treat every sighting as
  * changed evidence. Returns null when no substantive bio is available, so a
  * machine NON_TRADING row fails closed instead of churning.
+ *
+ * YouTube channel-search snippets truncate descriptions around 160 characters
+ * and may cut at a word boundary, while the rejection-time checksum is built
+ * from the hydrated channels.list bio. Hashing a conservative prefix makes the
+ * hydrated bio and a truncated rediscovery snippet compare equal whenever the
+ * search surface hasn't actually changed, instead of treating every
+ * rediscovery as new evidence. Changes beyond the prefix aren't observable
+ * through search anyway; explicit operator rechecks remain available.
  */
+export const DISCOVERY_BIO_PREFIX_CHARS = 100;
+
 export function discoveryEvidenceChecksum(input: {
   channelName?: string;
   description?: string;
 }): string | null {
   const channelName = normalizeText(input.channelName);
-  const description = normalizeText(input.description);
+  // Search snippets append an ellipsis when truncating; it is transport
+  // decoration, not creator evidence, on either surface.
+  const description = normalizeText(input.description).replace(/(?:\.\.\.|…)+$/u, '').trim();
   if (description.split(/\s+/).filter(Boolean).length < 2) return null;
   return createHash('sha256')
-    .update(JSON.stringify({ channelName, description }))
+    .update(JSON.stringify({
+      channelName,
+      description: description.slice(0, DISCOVERY_BIO_PREFIX_CHARS),
+    }))
     .digest('hex');
 }
 
@@ -105,15 +125,21 @@ function truncate(value: string, max: number): string {
  * description and representative videos; platform topics and search snippets
  * never masquerade as creator evidence.
  */
+/** Bounds of the evidence window the model actually sees. The creator-
+ * evidence gate and citation extraction use the same bounds so nothing can
+ * satisfy support from text the evaluator never received. */
+export const UNIFIED_RENDER_VIDEO_LIMIT = 8;
+export const UNIFIED_RENDER_PLAYLIST_LIMIT = 5;
+
 export function renderUnifiedEvidenceText(snapshot: CanonicalEvidenceSnapshot): string {
-  const videos = snapshot.videos.slice(0, 8);
+  const videos = snapshot.videos.slice(0, UNIFIED_RENDER_VIDEO_LIMIT);
   const titles = videos.map(video => `- ${truncate(video.title || '(untitled)', 220)}`).join('\n');
   const descriptions = videos
     .filter(video => video.description)
     .map(video => `- ${truncate(video.title || '(untitled)', 120)}: ${truncate(video.description, 280)}`)
     .join('\n');
   const playlists = snapshot.playlists
-    .slice(0, 5)
+    .slice(0, UNIFIED_RENDER_PLAYLIST_LIMIT)
     .map(playlist => `- ${truncate(playlist.name || '(untitled)', 160)}${playlist.description ? `: ${truncate(playlist.description, 200)}` : ''}`)
     .join('\n');
   const linkDomains = snapshot.links
@@ -141,32 +167,31 @@ export function renderUnifiedEvidenceText(snapshot: CanonicalEvidenceSnapshot): 
 export function hasUnifiedCreatorEvidence(snapshot: CanonicalEvidenceSnapshot): boolean {
   return Boolean(snapshot.channelName)
     && (snapshot.description.split(/\s+/).filter(Boolean).length >= 2
-      || snapshot.videos.some(video => video.title.split(/\s+/).filter(Boolean).length >= 2
+      || snapshot.videos.slice(0, UNIFIED_RENDER_VIDEO_LIMIT).some(video => video.title.split(/\s+/).filter(Boolean).length >= 2
         || video.description.split(/\s+/).filter(Boolean).length >= 2)
-      || snapshot.playlists.some(playlist => playlist.name.split(/\s+/).filter(Boolean).length >= 2
+      || snapshot.playlists.slice(0, UNIFIED_RENDER_PLAYLIST_LIMIT).some(playlist => playlist.name.split(/\s+/).filter(Boolean).length >= 2
         || playlist.description.split(/\s+/).filter(Boolean).length >= 2));
 }
 
-const LATIN_LETTER = /[A-Za-zÀ-ÖØ-öø-ÿĀ-ſƀ-ɏ]/u;
-
 /**
  * A citation quote must carry more than a single token such as "crypto",
- * "Trading" or "Bybit". Latin-script lone words are rejected; scripts
- * without inter-word spaces (CJK) and other non-Latin text treat a
- * multi-character token as a phrase, so `テクニカル分析` or `ટ્રેડિંગ`
- * remain substantive quotes.
+ * "Trading" or "Bybit". Single whitespace tokens are relevance-bearing only
+ * when they carry an actual non-Latin letter: a CJK phrase
+ * (`テクニカル分析`), an Indic/Arabic/Cyrillic word (`ટ્રેડિંગ`), or a ticker
+ * fused with such a phrase. Bare Latin words — including accented Latin
+ * words (`café`, `tradingé`) and decorated spellings (`crypto★`) — are
+ * never relevance-bearing, because a diacritic or symbol does not turn one
+ * keyword into a phrase.
  */
 export function isRelevanceBearingQuote(quote: string): boolean {
   const trimmed = String(quote || '').trim();
   if (!trimmed) return false;
   const words = trimmed.split(/\s+/).filter(Boolean);
   if (words.length >= 2) return trimmed.length >= 5;
-  if (!LATIN_LETTER.test(trimmed)) return [...trimmed].length >= 2;
-  // Single whitespace token containing Latin letters: a bare Latin word
-  // ("crypto", "Trading", "Bybit") is never relevance-bearing, but a
-  // mixed-script token (ticker fused with a CJK/Indic phrase) is a phrase,
-  // not a lone keyword.
-  return /[^\x00-\x7F]/u.test(trimmed) && [...trimmed].length >= 4;
+  const chars = [...trimmed];
+  if (chars.length < 2) return false;
+  return chars.some(character =>
+    /\p{L}/u.test(character) && !/\p{Script=Latin}/u.test(character));
 }
 
 interface CitationCandidate {
@@ -180,11 +205,11 @@ function citationCandidates(snapshot: CanonicalEvidenceSnapshot): CitationCandid
   if (snapshot.description) {
     candidates.push({ field: 'bio', text: snapshot.description });
   }
-  snapshot.videos.forEach((video, index) => {
+  snapshot.videos.slice(0, UNIFIED_RENDER_VIDEO_LIMIT).forEach((video, index) => {
     if (video.title) candidates.push({ field: 'video_title', index, text: video.title });
     if (video.description) candidates.push({ field: 'video_description', index, text: video.description });
   });
-  snapshot.playlists.forEach((playlist, index) => {
+  snapshot.playlists.slice(0, UNIFIED_RENDER_PLAYLIST_LIMIT).forEach((playlist, index) => {
     if (playlist.name) candidates.push({ field: 'playlist_name', index, text: playlist.name });
     if (playlist.description) candidates.push({ field: 'playlist_description', index, text: playlist.description });
   });
@@ -207,8 +232,13 @@ function exactQuote(text: string, quote: string): string | null {
 /**
  * Deterministic supporting-evidence extraction. Decision 2 does not return
  * citations, so the audit record quotes the creator-owned text the evaluator
- * actually received. These quotes never change the verdict; they make it
- * reviewable.
+ * actually received. A quote is only emitted when the segment itself carries
+ * the claimed support: TRADING quotes must contain a trading-activity term,
+ * UNRELATED quotes must not. There is deliberately no arbitrary-excerpt
+ * fallback — a fabricated citation would let an unauditable ADMIT/REJECT
+ * pass the non-empty-support gates downstream. When no segment qualifies,
+ * the result is empty and callers HOLD instead of persisting a verdict
+ * whose cited text says something else.
  */
 export function extractUnifiedCitations(
   snapshot: CanonicalEvidenceSnapshot,
@@ -226,29 +256,14 @@ export function extractUnifiedCitations(
     citations.push({ field, ...(index === undefined ? {} : { index }), quote: exact, supports });
   };
 
-  if (supports === 'TRADING') {
-    for (const candidate of candidates) {
-      for (const segment of segments(candidate.text)) {
-        if (!ACTIVITY_TERMS.test(segment)) continue;
-        push(candidate.field, candidate.text, segment, candidate.index);
-        if (citations.length >= 5) return citations;
-      }
-    }
-  }
-  // Representative excerpts keep the audit record non-empty even for a
-  // non-English channel where the English activity lexicon finds nothing.
   for (const candidate of candidates) {
-    const candidateSegments = segments(candidate.text);
-    // Prefer a segment with no trading-activity signal so rejection audit
-    // quotes do not present trading content as unrelated support. (For
-    // TRADING fallback this loop is only reached when no segment matched
-    // the activity lexicon, so the first segment is used unchanged.)
-    const quote = candidateSegments.find(segment => !ACTIVITY_TERMS.test(segment))
-      || candidateSegments[0]
-      || candidate.text;
-    if (!quote) continue;
-    push(candidate.field, candidate.text, quote, candidate.index);
-    if (citations.length >= 3) break;
+    for (const segment of segments(candidate.text)) {
+      const hasActivity = ACTIVITY_TERMS.test(segment);
+      if (supports === 'TRADING' && !hasActivity) continue;
+      if (supports === 'UNRELATED' && hasActivity) continue;
+      push(candidate.field, candidate.text, segment, candidate.index);
+      if (citations.length >= 5) return citations;
+    }
   }
   return citations;
 }

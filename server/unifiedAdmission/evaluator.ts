@@ -18,6 +18,7 @@ import {
 } from './evidence';
 import { callDecision2, type UnifiedCallLogger } from './decision2';
 import { callGlyph, glyphConfigured } from './glyph';
+import { unifiedTerminalNegativeCoverage } from './classification';
 import { applyGlyphSecondOpinion, decideUnifiedPolicy, glyphSecondOpinionEnabled, unifiedLaneEnabled } from './policy';
 
 let evaluationRequests = 0;
@@ -117,13 +118,21 @@ async function reserveModelCall(input: {
   const client = await db.connect();
   try {
     await client.query('BEGIN');
-    await client.query(`SELECT pg_advisory_xact_lock(hashtext('semantic_admission_model_budget'))`);
-    const count = await client.query(
-      `SELECT COUNT(*)::int AS used FROM semantic_admission_model_calls WHERE created_at >= date_trunc('day', now())`,
-    );
-    if (Number(count.rows[0]?.used || 0) >= dailyCap(process.env)) {
-      await client.query('ROLLBACK');
-      return null;
+    // A multi-key retry for one evaluation is logged as its own actual model
+    // call but must not consume another daily budget slot: only the first
+    // attempt of a channel evaluation is charged against the cap.
+    const budgetCharged = input.requestMetadata?.budgetCharged !== false;
+    if (budgetCharged) {
+      await client.query(`SELECT pg_advisory_xact_lock(hashtext('semantic_admission_model_budget'))`);
+      const count = await client.query(
+        `SELECT COUNT(*)::int AS used FROM semantic_admission_model_calls
+          WHERE created_at >= date_trunc('day', now())
+            AND (request_metadata->>'budgetCharged') IS DISTINCT FROM 'false'`,
+      );
+      if (Number(count.rows[0]?.used || 0) >= dailyCap(process.env)) {
+        await client.query('ROLLBACK');
+        return null;
+      }
     }
     const inserted = await client.query(
       `INSERT INTO semantic_admission_model_calls(
@@ -388,8 +397,16 @@ async function evaluateUnifiedAdmissionInner(input: {
   // An UNCERTAIN verdict that leaned on an absent or failed second opinion
   // stays ephemeral: persisting it would pin this checksum to HOLD forever,
   // so a later Glyph recovery (or key provisioning) could never resolve it.
-  // Decisive verdicts and glyph-answered uncertainties persist normally.
-  const persistEvaluation = decision !== 'UNCERTAIN' || Boolean(secondOpinion && !secondOpinion.errorCode);
+  // A decisive verdict with no relevance-bearing creator citation is likewise
+  // an unauditable hold (Admission and Classification both treat it as
+  // UNCERTAIN), so it must not be cached as a reusable decisive evaluation.
+  // A REJECT additionally needs terminal-negative coverage (>=2 independent
+  // sources): thinner rejection evidence is a hold on both consumers, so it
+  // must not be persisted as a reusable terminal verdict either.
+  // Decisive cited verdicts and glyph-answered uncertainties persist normally.
+  const persistEvaluation = (decision === 'ADMIT' && citations.length > 0)
+    || (decision === 'REJECT' && unifiedTerminalNegativeCoverage(citations))
+    || (decision === 'UNCERTAIN' && Boolean(secondOpinion && !secondOpinion.errorCode));
   let result = evaluation;
   if (persistEvaluation) {
     await write(evaluation).catch(error => {

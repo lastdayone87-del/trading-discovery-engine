@@ -70,6 +70,24 @@ test('terminal admission rejection updates the sighting without claiming persist
   assert.equal(trading, 'UNCERTAIN');
 });
 
+test('waiting-evidence holds project the sighting as unresolved instead of leaving it pending', async () => {
+  const { calls, client } = capture();
+  const count = await reconcileAdmissionSightings({
+    candidateId: '77777777-7777-7777-7777-777777777777',
+    channelId: 'UCabcdefghijklmnopqrstuv',
+    status: 'WAITING_EVIDENCE',
+    client,
+  });
+  assert.equal(count, 1);
+  const [, , persisted, funnel, country, trading, metadataJson] = calls[0].params as any[];
+  assert.equal(persisted, false);
+  assert.equal(funnel, 'UNCERTAIN');
+  assert.equal(country, null);
+  assert.equal(trading, 'UNCERTAIN');
+  assert.equal(JSON.parse(metadataJson).admissionStatus, 'WAITING_EVIDENCE');
+  assert.match(calls[0].sql, /cs\.funnel_outcome IS NULL/);
+});
+
 test('non-terminal provider waits leave the sighting untouched', async () => {
   const { calls, client } = capture();
   const count = await reconcileAdmissionSightings({
@@ -97,6 +115,7 @@ test('page-scoped replay repairs verdicts that landed before sighting insertion'
   assert.match(sql, /FROM semantic_admission_candidates c[\s\S]*FOR SHARE/);
   assert.match(sql, /lc\.status IN \(/);
   assert.match(sql, /'ADMITTED','ADMITTED_AMBIGUOUS','REJECTED_COUNTRY','REJECTED_UNRELATED'/);
+  assert.match(sql, /'WAITING_EVIDENCE'/);
   assert.match(sql, /cs\.metadata->>'admissionStatus' IS DISTINCT FROM lc\.status/);
   assert.match(sql, /cs\.funnel_outcome='NEEDS_REVIEW' AND cs\.metadata->>'sightingOutcomeSource'='ADMISSION'/);
   assert.match(sql, /s\.result_rank IS NULL OR s\.result_rank=cs\.result_rank/);

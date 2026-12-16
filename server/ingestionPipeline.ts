@@ -51,6 +51,7 @@ import {
   findUnifiedEvaluation,
   unifiedEvidenceChecksum,
   unifiedLaneEnabled,
+  unifiedLaneUnavailable,
   UNIFIED_ADMISSION_POLICY_VERSION,
   UNIFIED_ADMISSION_PROMPT_VERSION,
   type UnifiedEvaluation,
@@ -1529,21 +1530,59 @@ async function processChannelThroughPipelineInContext(
   const unifiedChecksumMismatch = unifiedAdmissionSource
     && (!candidate.admissionEvidenceHash || liveUnifiedChecksum !== candidate.admissionEvidenceHash);
   const admissionShortcutEligibleRaw = await admissionShortcutEligible(candidate, await getAdmissionMode());
+  // The admission shortcut only actually fires on a checksum match. On a
+  // mismatch it is suppressed (below), so the validated local tiers must
+  // still run here with their admission precedence (Qwen -> v12 -> unified
+  // semantic re-evaluation) instead of being skipped behind the raw
+  // eligibility flag.
+  const admissionShortcutWillUse = admissionShortcutEligibleRaw && !unifiedChecksumMismatch;
+  // Retrieval-only stage-0 candidates: search-match snippets are retrieval
+  // provenance, not creator evidence. Mirror normalizeFieldAwareInput's
+  // exclusion so v12/GLM never score (or enqueue) snippet videos; the engine
+  // applies the same rule downstream.
+  const retrievalOnlyScoring = !!classifierInput.search_match_context
+    && (classifierInput.enrichment_stage || 0) === 0
+    && classifierInput.videoDescriptionsAuthoritative !== true;
+  const scoringInput: RawChannelInput = retrievalOnlyScoring
+    ? { ...classifierInput, videos: [], video_titles: [], video_descriptions: [] }
+    : classifierInput;
+  const cascadeV12Enabled = classifierV12Enabled();
+  // New GLM work only when flag AND key are configured; queued jobs still
+  // drain fail-open via the sweeper when the flag/key is removed.
+  const cascadeGlmEnabled = glmCascadeOperational();
   // Validated direct Qwen decisions (flag-gated) keep precedence over the
   // unified semantic re-evaluation, mirroring admission precedence
   // (validated row -> v12 -> semantic judge): a stratum-validated local
   // classification stands through the decision policy with no cloud call.
   // Lookup is per-tier against the LIVE candidate snapshot: canonical
   // checksums must match the content the stored verdict actually classified.
-  const qwenDirect = !admissionShortcutEligibleRaw && String(process.env.QWEN_DIRECT_APPLY_ENABLED || '').trim().toLowerCase() === 'true'
+  const qwenDirect = !admissionShortcutWillUse && String(process.env.QWEN_DIRECT_APPLY_ENABLED || '').trim().toLowerCase() === 'true'
     ? await (async () => {
       const liveSnapshot = snapshotFromRawInput(classifierInput);
       const latestRow = await getLatestQwenResultRow(candidate.channelId);
       return directDecisionFromRow(latestRow, buildDirectLookupCandidates(liveSnapshot));
     })().catch(error => { console.warn(`[QwenLane] direct decision lookup failed for ${candidate.channelId}:`, error instanceof Error ? error.message : String(error)); return null; })
     : null;
+  // Tier 2 (v12 local classifier, flag-gated) also keeps its admission
+  // precedence over the unified semantic re-evaluation: score the candidate
+  // evidence as hydrated for this admission pass, BEFORE any cascade RSS
+  // enrichment (RSS titles are merged only in the Tier-4 engine branch below,
+  // so they can never change a v12 result). pT >= tau is TRADING_CONFIRMED
+  // only; auto-N stays disabled. Any scorer failure falls through.
+  let classifierV12Direct: ReturnType<typeof buildClassifierV12DirectClassification> | null = null;
+  if (!admissionShortcutWillUse && !qwenDirect && cascadeV12Enabled) {
+    try {
+      const scores = scoreClassifierV12Snapshot(buildClassifierV12Snapshot(scoringInput));
+      if (scores.pT >= CLASSIFIER_V12_TAU_T) {
+        classifierV12Direct = buildClassifierV12DirectClassification(scoringInput, scores);
+        console.log(`[ClassifierV12] auto-T for '${candidate.channelName}' pT=${scores.pT.toFixed(4)} pN=${scores.pN.toFixed(4)}`);
+      }
+    } catch (error) {
+      console.warn(`[ClassifierV12] scoring failed for ${candidate.channelId}; falling through:`, error instanceof Error ? error.message : String(error));
+    }
+  }
   let unifiedReevaluation: UnifiedEvaluation | null = null;
-  if (unifiedChecksumMismatch && unifiedLaneActive && !qwenDirect) {
+  if (unifiedChecksumMismatch && unifiedLaneActive && !qwenDirect && !classifierV12Direct) {
     unifiedReevaluation = await findUnifiedEvaluation(candidate.channelId, liveUnifiedChecksum as string)
       .catch(error => {
         console.warn(`[UnifiedAdmission] classification lookup failed for ${candidate.channelId}:`, error instanceof Error ? error.message : String(error));
@@ -1558,7 +1597,13 @@ async function processChannelThroughPipelineInContext(
         return null;
       });
     }
-    if (!unifiedReevaluation) {
+    // Mirror Admission's unprovisioned-lane degradation: when the lane has no
+    // usable key (missing configuration or all keys rejected with 401/403),
+    // classification falls through to the legacy cascade instead of holding
+    // the channel indefinitely on UNCERTAIN.
+    if (unifiedLaneUnavailable(unifiedReevaluation)) {
+      unifiedReevaluation = null;
+    } else if (!unifiedReevaluation) {
       // Changed evidence, but no evaluation could be obtained (provider or
       // store failure). Synthesize an explicit UNCERTAIN hold: classification
       // must never confirm from the superseded admission evidence, and must
@@ -1576,7 +1621,7 @@ async function processChannelThroughPipelineInContext(
         probability: 0,
         activityProbability: 0,
         citations: [],
-        reasonCodes: ['UNIFIED_REEVALUATION_UNAVAILABLE', 'SEMANTIC_HOLD'],
+        reasonCodes: ['UNIFIED_REEVALUATION_UNAVAILABLE', 'DECISION2_UNAVAILABLE', 'SEMANTIC_HOLD'],
         secondOpinion: null,
         evidenceSnapshot: canonicalEvidenceSnapshot(classifierInput),
         latencyMs: 0,
@@ -1611,39 +1656,10 @@ async function processChannelThroughPipelineInContext(
   // stale-admission shortcut is suppressed in that case: with the lane active
   // the re-evaluation above owns the verdict (hold included); with the lane
   // disabled the legacy cascade decides (rollback semantics).
-  const admissionShortcut = !unifiedChecksumMismatch && admissionShortcutEligibleRaw;
-  const classificationDecisionReady = admissionShortcut || Boolean(qwenDirect) || Boolean(unifiedEvaluationClassification);
-  // Tier 2 (v12 local classifier, flag-gated): score the candidate evidence
-  // as hydrated for this admission pass, BEFORE any cascade RSS enrichment
-  // (RSS titles are merged only in the Tier-4 engine branch below, so they
-  // can never change a v12 result). pT >= 0.70 is TRADING_CONFIRMED only.
-  // Auto-N stays disabled. Any scorer failure falls through to next stage.
-  // Retrieval-only stage-0 candidates: search-match snippets are retrieval
-  // provenance, not creator evidence. Mirror normalizeFieldAwareInput's
-  // exclusion so v12/GLM never score (or enqueue) snippet videos; the engine
-  // applies the same rule downstream.
-  const retrievalOnlyScoring = !!classifierInput.search_match_context
-    && (classifierInput.enrichment_stage || 0) === 0
-    && classifierInput.videoDescriptionsAuthoritative !== true;
-  const scoringInput: RawChannelInput = retrievalOnlyScoring
-    ? { ...classifierInput, videos: [], video_titles: [], video_descriptions: [] }
-    : classifierInput;
-  const cascadeV12Enabled = classifierV12Enabled();
-  // New GLM work only when flag AND key are configured; queued jobs still
-  // drain fail-open via the sweeper when the flag/key is removed.
-  const cascadeGlmEnabled = glmCascadeOperational();
-  let classifierV12Direct: ReturnType<typeof buildClassifierV12DirectClassification> | null = null;
-  if (!classificationDecisionReady && !qwenDirect && cascadeV12Enabled) {
-    try {
-      const scores = scoreClassifierV12Snapshot(buildClassifierV12Snapshot(scoringInput));
-      if (scores.pT >= CLASSIFIER_V12_TAU_T) {
-        classifierV12Direct = buildClassifierV12DirectClassification(scoringInput, scores);
-        console.log(`[ClassifierV12] auto-T for '${candidate.channelName}' pT=${scores.pT.toFixed(4)} pN=${scores.pN.toFixed(4)}`);
-      }
-    } catch (error) {
-      console.warn(`[ClassifierV12] scoring failed for ${candidate.channelId}; falling through:`, error instanceof Error ? error.message : String(error));
-    }
-  }
+  const admissionShortcut = admissionShortcutWillUse;
+  // Tier 2 (v12) was already scored above, ahead of the unified
+  // re-evaluation, to preserve admission precedence on changed evidence.
+  const classificationDecisionReady = admissionShortcut || Boolean(qwenDirect) || Boolean(classifierV12Direct) || Boolean(unifiedEvaluationClassification);
   // Tier 3 (GLM cascade, flag-gated, durable async lane): a checksum-valid
   // GLM row applies DIRECT_TRADING here; a FALLTHROUGH row proceeds to the
   // engine without re-enqueueing. With no row, enqueue (or observe the

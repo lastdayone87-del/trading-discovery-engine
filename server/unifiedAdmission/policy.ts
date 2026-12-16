@@ -188,6 +188,30 @@ export function applyGlyphSecondOpinion(
   };
 }
 
+/**
+ * A permanently unprovisioned lane (no Decision 2 key configured or every key
+ * rejected with an auth/permission error) must degrade to the legacy judge
+ * instead of stalling channels in a PROVIDER_DEFERRED retry loop. Shared by
+ * Admission and Classification so both sides make the same decision.
+ */
+export function unifiedLaneUnavailable(evaluation: { reasonCodes?: string[] } | null | undefined): boolean {
+  return Boolean(evaluation?.reasonCodes?.some(code =>
+    code === 'DECISION2_NO_KEY_CONFIGURED' || code === 'DECISION2_HTTP_401' || code === 'DECISION2_HTTP_403'));
+}
+
+/**
+ * Transient provider exhaustion (outage, cooling keys, daily budget) is an
+ * infrastructure wait, not evidence ambiguity: callers route it to a bounded
+ * provider retry instead of treating the channel as insufficient evidence.
+ */
+export function unifiedProviderUnavailable(evaluation: { reasonCodes?: string[] } | null | undefined): boolean {
+  return Boolean(evaluation?.reasonCodes?.some(code =>
+    code === 'DECISION2_UNAVAILABLE'
+    || code === 'ADMISSION_SEMANTIC_BUDGET_EXHAUSTED'
+    || code === 'UNIFIED_REEVALUATION_UNAVAILABLE'
+    || code.startsWith('DECISION2_ALL_KEYS_COOLING')));
+}
+
 export function unifiedLaneEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   const raw = String(env.UNIFIED_ADMISSION_LANE_ENABLED ?? '').trim().toLowerCase();
   return raw !== 'off' && raw !== 'false' && raw !== '0';

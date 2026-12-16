@@ -82,9 +82,16 @@ function rateLimitCooldownUntilMs(response: Response, bodyText: string, nowMs: n
     return nextPacificMidnightMs(nowMs);
   }
   if (quota.retryAfterMs != null) return nowMs + quota.retryAfterMs;
-  const retryAfterSeconds = Number(response.headers?.get?.('retry-after'));
+  const retryAfter = String(response.headers?.get?.('retry-after') || '').trim();
+  const retryAfterSeconds = Number(retryAfter);
   if (Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0) {
     return nowMs + Math.round(retryAfterSeconds * 1000);
+  }
+  // Retry-After also permits an HTTP-date; Number(...) is NaN for that form
+  // and must not silently degrade the cooldown to the 60s fallback.
+  const retryAfterDateMs = Date.parse(retryAfter);
+  if (Number.isFinite(retryAfterDateMs) && retryAfterDateMs > nowMs) {
+    return retryAfterDateMs;
   }
   return nowMs + 60_000;
 }
@@ -187,7 +194,9 @@ export async function callDecision2(input: {
     return failure({ errorCode: `DECISION2_ALL_KEYS_COOLING:${Math.max(0, nextReady - now())}`, retryable: true, latencyMs: 0 });
   }
   let last: UnifiedProviderFailure | null = null;
+  let attemptIndex = 0;
   for (const slot of ready) {
+    attemptIndex += 1;
     let callId: string | null = null;
     const startedAt = now();
     try {
@@ -197,9 +206,13 @@ export async function callDecision2(input: {
         model,
         channelId: input.channelId,
         evidenceChecksum: input.checksum,
+        // Every actual HTTP attempt is logged, but only the first attempt of
+        // one channel evaluation consumes a daily budget slot; failover across
+        // keys must not charge the budget once per key.
         requestMetadata: {
           route: slot.routeId,
           promptVersion: 'unified-admission-v1',
+          budgetCharged: attemptIndex === 1,
         },
       });
     } catch (error) {
@@ -225,7 +238,10 @@ export async function callDecision2(input: {
       const outputTokens = Number(body?.usage?.total_output_tokens);
       if (!response.ok) {
         const errorText = `${response.status} ${JSON.stringify(body).slice(0, 500)}`;
-        const rateLimited = response.status === 429 || response.status === 403 || response.status === 503;
+        // 403 PERMISSION_DENIED is not a transient quota window (Google uses
+        // 429 for quota): coercing it into a long cooldown would poison the
+        // key while Admission still classified it as retryable.
+        const rateLimited = response.status === 429 || response.status === 503;
         if (rateLimited) {
           setCooldown(slot.routeId, rateLimitCooldownUntilMs(response, errorText, now()));
         }

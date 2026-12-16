@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { assessExtractedQueryAdmission, decideAdmission, hasStrongTradingSupport, validCitations } from './policy';
 import { categoryFallbackCitations, decisionTradingVideoIndexes, evaluateDeterministicAdmission, evaluateStrictRejection, hasDecisiveTradingShare, isFinanceAdjacentWithoutActiveTrading, unrelatedCitations } from './deterministic';
 import { isProviderEvidenceFailure } from './evidence';
 import { isSemanticDecisionFailure } from './semanticJudge';
 import { nextAdmissionVerificationAttempt } from './worker';
-import { ADMISSION_VERIFICATION_PRIORITY, admissionModeFromOverrides, admissionVerificationPriority } from './store';
+import { ADMISSION_VERIFICATION_PRIORITY, admissionModeFromOverrides, admissionVerificationPriority, enqueueAdmissionRediscoveryVerification } from './store';
 import { CLASSIFICATION_JOB_PRIORITY_DEFAULT } from '../classificationDecoupling';
 import { OPERATIONAL_ENRICHMENT_RECOVERY_PRIORITY } from '../operationalEnrichmentRecovery';
 import { judgeRoutePoolHealthy } from './routeHealth';
@@ -1070,6 +1071,56 @@ test('strict rejection needs exactly three matches, not merely two', () => {
   const rejection = evaluateStrictRejection(threeMatches);
   assert.ok(rejection);
   assert.equal(rejection.domain, 'COOKING');
+});
+
+test('rediscovery of a held candidate enqueues a fresh job when the completed initial key blocks reopen', async () => {
+  const storeSource = readFileSync(new URL('./store.ts', import.meta.url), 'utf8');
+  const upsertStart = storeSource.indexOf('export async function upsertAdmissionCandidate');
+  const upsertEnd = storeSource.indexOf('export async function hasActiveAdmissionJob');
+  const upsert = storeSource.slice(upsertStart, upsertEnd);
+  assert.ok(upsertStart >= 0 && upsertEnd > upsertStart);
+  assert.match(upsert, /WHEN semantic_admission_candidates\.status IN \('WAITING_EVIDENCE','PROVIDER_DEFERRED'\)\s+THEN semantic_admission_candidates\.status/);
+
+  const candidate = {
+    candidate: {
+      channelId: 'UCheld', channelName: 'Held', youtubeUrl: 'https://youtube.com/channel/UCheld',
+      description: '', videoTitles: [],
+    },
+    targetCountry: 'US',
+    source: 'automated_query',
+  } as any;
+  const calls: Array<Record<string, any>> = [];
+  const enqueue = (async (input: any) => {
+    calls.push(input);
+    return calls.length === 1
+      ? { id: 'completed-v1', status: 'COMPLETED', reopen_blocked: true }
+      : { id: 'fresh', status: 'PENDING' };
+  }) as any;
+  await enqueueAdmissionRediscoveryVerification({
+    candidate,
+    row: { channel_id: 'UCheld', status: 'WAITING_EVIDENCE', attempts: 1, next_check_at: null },
+    enqueue,
+  });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].attempt, undefined);
+  assert.equal(calls[1].attempt, 2);
+  assert.match(String(calls[1].idempotencyKey), /^admission:UCheld:rediscovery:/);
+
+  const retryCalls: Array<Record<string, any>> = [];
+  const future = new Date(Date.now() + 60_000).toISOString();
+  const retryEnqueue = (async (input: any) => {
+    retryCalls.push(input);
+    return { id: 'provider-retry', status: 'PENDING' };
+  }) as any;
+  await enqueueAdmissionRediscoveryVerification({
+    candidate,
+    row: { channel_id: 'UCheld', status: 'PROVIDER_DEFERRED', attempts: 2, next_check_at: future },
+    enqueue: retryEnqueue,
+  });
+  assert.equal(retryCalls.length, 1);
+  assert.equal(retryCalls[0].attempt, 3);
+  assert.equal(retryCalls[0].retryKind, 'provider');
+  assert.equal(retryCalls[0].runAfter, future);
 });
 
 test('admission statuses keep provider waits, review, and terminal rediscovery distinct', () => {
