@@ -11,6 +11,7 @@ export {
   extractUnifiedCitations,
   isRelevanceBearingQuote,
   hasUnifiedCreatorEvidence,
+  hasSubstantiveCreatorText,
   UNIFIED_RENDER_VIDEO_LIMIT,
   UNIFIED_RENDER_PLAYLIST_LIMIT,
   UNIFIED_RENDER_LIMITS,

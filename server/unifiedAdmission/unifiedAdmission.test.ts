@@ -6,6 +6,7 @@ import type { RawChannelInput } from '../evidenceEngine/types';
 import {
   canonicalEvidenceSnapshot,
   discoveryEvidenceChecksum,
+  hasSubstantiveCreatorText,
   discoveryEvidenceFingerprint,
   discoveryFingerprintsEqual,
   parseDiscoveryFingerprint,
@@ -1307,6 +1308,72 @@ test('citations never claim support from text past the rendered window or quote 
     playlists: [],
   }));
   assert.ok(extractUnifiedCitations(inside, 'TRADING').length > 0);
+});
+
+test('no-space-script one-token bios and titles are substantive creator evidence', () => {
+  // CJK text has no inter-word spaces: a single whitespace token carries
+  // many words. It must count as evidence (gate + fingerprint), while bare
+  // Latin keywords and tiny tokens still fail closed.
+  assert.equal(hasSubstantiveCreatorText('毎日のテクニカル分析とトレード戦略、リスク管理'), true);
+  assert.equal(hasSubstantiveCreatorText('每日技术分析与风险管理课程'), true);
+  assert.equal(hasSubstantiveCreatorText('crypto'), false);
+  assert.equal(hasSubstantiveCreatorText('Trading'), false);
+  assert.equal(hasSubstantiveCreatorText('市場'), false, 'sub-threshold token stays absent');
+  assert.equal(hasSubstantiveCreatorText('Regional news updates'), true);
+
+  const japanese = canonicalEvidenceSnapshot(admissionEvidence({
+    description: '毎日のテクニカル分析とトレード戦略、リスク管理',
+    videos: [],
+    playlists: [],
+  }));
+  assert.equal(hasUnifiedCreatorEvidence(japanese), true);
+  assert.ok(discoveryEvidenceFingerprint({ channelName: 'Earth News', description: japanese.description }));
+
+  // Latin one-token gate behavior is unchanged.
+  const latinKeyword = canonicalEvidenceSnapshot(admissionEvidence({
+    description: 'crypto',
+    videos: [{ title: 'Trading', description: '' }],
+    playlists: [],
+  }));
+  assert.equal(hasUnifiedCreatorEvidence(latinKeyword), false);
+  assert.equal(discoveryEvidenceFingerprint({ channelName: 'Earth News', description: 'crypto' }), null);
+});
+
+test('a non-retryable Decision 2 failure is not marked provider-unavailable', async () => {
+  const permanent = await evaluateUnifiedAdmission({
+    channelId: CONTENT.channelId,
+    evidence: admissionEvidence(),
+    env: {},
+    deps: {
+      readEvaluation: async () => null,
+      writeEvaluation: async () => { throw new Error('provider failure must stay ephemeral'); },
+      callDecision2: async () => ({ ok: false, source: 'GEMINI_DECISION_2', errorCode: 'DECISION2_HTTP_400', retryable: false, latencyMs: 42 }),
+    },
+  });
+  assert.equal(permanent?.decision, 'UNCERTAIN');
+  assert.ok(permanent?.reasonCodes.includes('DECISION2_HTTP_400'));
+  assert.equal(permanent?.reasonCodes.includes('DECISION2_UNAVAILABLE'), false);
+  assert.equal(unifiedProviderUnavailable(permanent), false);
+  // Classification therefore holds as plain uncertainty (no ENRICH deferral).
+  const classification = buildUnifiedEvaluationClassification(rawInput(), permanent!, {});
+  assert.equal(classification.decision.status, 'UNCERTAIN');
+  assert.equal(classification.decision.deterministicRouting?.route, 'UNCERTAIN');
+  assert.equal(classification.decision.evidenceCollection.providers[0].outcome, 'EXECUTED_NO_MATCH');
+
+  // Retryable failures keep the unavailable marker (bounded retry path).
+  const transient = await evaluateUnifiedAdmission({
+    channelId: CONTENT.channelId,
+    evidence: admissionEvidence(),
+    env: {},
+    deps: {
+      readEvaluation: async () => null,
+      writeEvaluation: async () => undefined,
+      callDecision2: async () => ({ ok: false, source: 'GEMINI_DECISION_2', errorCode: 'DECISION2_HTTP_503', retryable: true, latencyMs: 42 }),
+    },
+  });
+  assert.equal(transient?.decision, 'UNCERTAIN');
+  assert.ok(transient?.reasonCodes.includes('DECISION2_UNAVAILABLE'));
+  assert.equal(unifiedProviderUnavailable(transient), true);
 });
 
 test('classification routes transient provider failures to the bounded adjudicator deferral path', () => {

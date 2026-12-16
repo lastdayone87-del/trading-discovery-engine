@@ -17,6 +17,25 @@ function normalizeText(value: unknown): string {
     .trim();
 }
 
+/**
+ * Is this text substantive creator evidence (vs a bare keyword/brand token)?
+ * Space-delimited text needs >=2 words. Scripts without inter-word spaces
+ * (Han, kana, Hangul-style runs, Thai/Lao/Khmer, Indic vowel-joined text)
+ * carry many words in one whitespace token, so a single token qualifies
+ * when it bears a non-Latin letter and enough content — mirroring
+ * `isRelevanceBearingQuote`. Bare Latin tokens ("crypto", "Trading") and
+ * single greeting-length tokens never qualify.
+ */
+export function hasSubstantiveCreatorText(text: string): boolean {
+  const trimmed = String(text || '').trim();
+  if (!trimmed) return false;
+  if (trimmed.split(/\s+/).filter(Boolean).length >= 2) return true;
+  const chars = [...trimmed];
+  if (chars.length < 4) return false;
+  return chars.some(character =>
+    /\p{L}/u.test(character) && !/\p{Script=Latin}/u.test(character));
+}
+
 function normalizeUrl(value: unknown): string {
   const raw = String(value ?? '').trim();
   if (!raw) return '';
@@ -111,7 +130,7 @@ function discoveryBioParts(description: string, channelName: string): {
   // Search snippets append an ellipsis when truncating; it is transport
   // decoration, not creator evidence, on either surface.
   const normalized = description.replace(/(?:\.\.\.|…)+$/u, '').trim();
-  if (normalized.split(/\s+/).filter(Boolean).length < 2) return null;
+  if (!hasSubstantiveCreatorText(normalized)) return null;
   return {
     channelName,
     prefix: normalized.slice(0, DISCOVERY_BIO_PREFIX_CHARS),
@@ -279,11 +298,11 @@ export function renderUnifiedEvidenceText(snapshot: CanonicalEvidenceSnapshot): 
 
 export function hasUnifiedCreatorEvidence(snapshot: CanonicalEvidenceSnapshot): boolean {
   return Boolean(snapshot.channelName)
-    && (snapshot.description.split(/\s+/).filter(Boolean).length >= 2
-      || snapshot.videos.slice(0, UNIFIED_RENDER_VIDEO_LIMIT).some(video => video.title.split(/\s+/).filter(Boolean).length >= 2
-        || video.description.split(/\s+/).filter(Boolean).length >= 2)
-      || snapshot.playlists.slice(0, UNIFIED_RENDER_PLAYLIST_LIMIT).some(playlist => playlist.name.split(/\s+/).filter(Boolean).length >= 2
-        || playlist.description.split(/\s+/).filter(Boolean).length >= 2));
+    && (hasSubstantiveCreatorText(snapshot.description)
+      || snapshot.videos.slice(0, UNIFIED_RENDER_VIDEO_LIMIT).some(video => hasSubstantiveCreatorText(video.title)
+        || hasSubstantiveCreatorText(video.description))
+      || snapshot.playlists.slice(0, UNIFIED_RENDER_PLAYLIST_LIMIT).some(playlist => hasSubstantiveCreatorText(playlist.name)
+        || hasSubstantiveCreatorText(playlist.description)));
 }
 
 /**

@@ -323,6 +323,12 @@ async function evaluateUnifiedAdmissionInner(input: {
       errorCode: primary.errorCode,
       timestamp: new Date().toISOString(),
     }));
+    // Only RETRYABLE failures are provider unavailability (bounded retry /
+    // deferral downstream). A permanent request failure (e.g. HTTP 400,
+    // retryable=false) emits its own code WITHOUT DECISION2_UNAVAILABLE, so
+    // consumers hold it as plain uncertainty instead of scheduling repeated
+    // retries for a request that will never succeed unchanged.
+    const retryableUnavailable = primary.retryable === true;
     return ephemeralEvaluation({
       channelId: input.channelId,
       checksum,
@@ -331,7 +337,12 @@ async function evaluateUnifiedAdmissionInner(input: {
       source: 'GEMINI_DECISION_2',
       probability: 0,
       activityProbability: 0,
-      reasonCodes: ['DECISION2_UNAVAILABLE', primary.errorCode, 'SEMANTIC_HOLD', 'NO_AUTO_ADMIT_ON_PROVIDER_EXHAUSTION'],
+      reasonCodes: [
+        ...(retryableUnavailable ? ['DECISION2_UNAVAILABLE'] : []),
+        primary.errorCode,
+        'SEMANTIC_HOLD',
+        'NO_AUTO_ADMIT_ON_PROVIDER_EXHAUSTION',
+      ],
       latencyMs: primary.latencyMs,
     });
   }

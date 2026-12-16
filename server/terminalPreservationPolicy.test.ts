@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import type { ChannelRecord, DiscoverySource } from '../src/types';
 import { countryPolicySnapshotFromRow, countryPolicySnapshotMatches, isConfirmedTradingDowngrade, isConfirmedTradingProtectionError, machineNonTradingRediscoveryEligible, shouldPreserveResolvedCountry, shouldBypassPreservationForDiscordEvidence, shouldPreserveExistingChannel, shouldRevalidateConfirmedCountry, shouldShortCircuitConfirmedRediscovery, terminalScanStatusForConfirmedRediscovery } from './terminalPreservationPolicy';
-import { discoveryEvidenceFingerprint, serializeDiscoveryFingerprint } from './unifiedAdmission/evidence';
+import { discoveryEvidenceFingerprint, discoveryFingerprintsEqual, serializeDiscoveryFingerprint } from './unifiedAdmission/evidence';
 
 const NOW = Date.parse('2026-08-16T04:00:00.000Z');
 
@@ -160,6 +160,29 @@ test('structured fingerprint: truncated snippet of unchanged bio preserves, suff
     channelName: 'Earth News',
     description: `${endBio.slice(0, 150).trimEnd()}...`,
   }), false);
+});
+
+test('one-token no-space-script bio is fingerprinted and change-detectable', () => {
+  const bioA = '毎日のテクニカル分析とトレード戦略、リスク管理';
+  // Genuine edit (not a verbatim append, which truncation tolerance treats
+  // as unchanged): risk-management wording replaced mid-bio.
+  const bioB = '毎日のテクニカル分析とトレード入門、株価チャートの読み方';
+  const stored = serializeDiscoveryFingerprint(discoveryEvidenceFingerprint({ channelName: '日本株トレード', description: bioA })!);
+  const channel = base({
+    trading_status: 'NON_TRADING',
+    scan_status: 'SKIPPED_NON_TRADING',
+    trading_relevance_breakdown: {
+      stage_a_score: 0, consistency_ratio: 1, ai_reviewed: true, reasoning: [],
+      rediscovery_evidence_checksum: stored,
+    },
+  });
+  assert.equal(machineNonTradingRediscoveryEligible(channel, null, { channelName: '日本株トレード', description: bioA }), false);
+  assert.equal(machineNonTradingRediscoveryEligible(channel, null, { channelName: '日本株トレード', description: bioB }), true);
+  // Bare Latin keyword bios still fail closed (no fingerprint).
+  assert.equal(discoveryFingerprintsEqual(
+    discoveryEvidenceFingerprint({ channelName: 'X', description: 'crypto' }),
+    discoveryEvidenceFingerprint({ channelName: 'X', description: 'crypto' }),
+  ), false);
 });
 
 test('legacy autonomous source alias receives the same checksum-change behavior', () => {
