@@ -1,4 +1,5 @@
 import type { ChannelRecord, DiscoverySource } from '../src/types';
+import { discoveryEvidenceFingerprint, discoveryFingerprintsEqual, parseDiscoveryFingerprint } from './unifiedAdmission/evidence';
 
 /** Confirmed trading classification is a permanent terminal state. */
 export function isPermanentTradingConfirmation(status: string | null | undefined): boolean {
@@ -149,6 +150,7 @@ export function countryPolicySnapshotMatches(
 export function machineNonTradingRediscoveryEligible(
   existing: ChannelRecord,
   currentEvidenceChecksum?: string | null,
+  currentFingerprint?: { channelName?: string; description?: string } | null,
 ): boolean {
   const machineNonTrading = existing.trading_status === 'NON_TRADING' || existing.scan_status === 'SKIPPED_NON_TRADING';
   if (!machineNonTrading) return false;
@@ -164,10 +166,26 @@ export function machineNonTradingRediscoveryEligible(
   // canonical checksums also cover the fetched video sample, which an
   // ordinary sighting cannot reproduce; comparing across hash families would
   // manufacture spurious eligibility. No fingerprint => fail closed.
-  const stored = existing.trading_relevance_breakdown?.rediscovery_evidence_checksum || null;
+  //
+  // Preferred path: structured two-surface fingerprints. Equality is
+  // truncation-tolerant (search snippet vs hydrated bio) but sensitive to
+  // changes anywhere in the observable window, so a bio edit after the
+  // hashed prefix still earns a recheck while an unchanged channel does
+  // not churn. Legacy single-hash rows (pre-structured-fingerprint deploys)
+  // keep exact-hash comparison against the caller-supplied checksum.
+  const storedRaw = existing.trading_relevance_breakdown?.rediscovery_evidence_checksum || null;
+  if (!storedRaw) return false;
+  const storedFingerprint = parseDiscoveryFingerprint(storedRaw);
+  if (storedFingerprint) {
+    const incoming = currentFingerprint
+      ? discoveryEvidenceFingerprint(currentFingerprint)
+      : null;
+    if (!incoming) return false;
+    return !discoveryFingerprintsEqual(storedFingerprint, incoming);
+  }
   const current = String(currentEvidenceChecksum || '').trim();
-  if (!stored || !current) return false;
-  return stored !== current;
+  if (!current) return false;
+  return storedRaw !== current;
 }
 
 export interface ChannelPreservationOptions {
@@ -180,6 +198,10 @@ export interface ChannelPreservationOptions {
   allowActiveEnrichmentClassification?: boolean;
   /** Fresh creator-evidence checksum, when this pass acquired authoritative evidence. */
   currentEvidenceChecksum?: string | null;
+  /** Fresh discovery-surface fingerprint input (channel name + bio as observed
+   * on this pass). Preferred over the checksum when the stored fingerprint is
+   * structured: comparison is truncation-tolerant but change-sensitive. */
+  currentDiscoveryFingerprint?: { channelName?: string; description?: string } | null;
 }
 
 /**
@@ -248,7 +270,7 @@ export function shouldPreserveExistingChannel(
     if (machineNonTrading) {
       const autonomousRediscovery = source === 'automated_query' || String(source) === 'autonomous';
       if (autonomousRediscovery && !isManualScan
-        && machineNonTradingRediscoveryEligible(existing, options.currentEvidenceChecksum)) {
+        && machineNonTradingRediscoveryEligible(existing, options.currentEvidenceChecksum, options.currentDiscoveryFingerprint)) {
         return false;
       }
       return true;

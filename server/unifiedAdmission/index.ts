@@ -3,6 +3,10 @@ export {
   canonicalEvidenceSnapshot,
   unifiedEvidenceChecksum,
   discoveryEvidenceChecksum,
+  discoveryEvidenceFingerprint,
+  discoveryFingerprintsEqual,
+  parseDiscoveryFingerprint,
+  serializeDiscoveryFingerprint,
   renderUnifiedEvidenceText,
   extractUnifiedCitations,
   isRelevanceBearingQuote,
@@ -25,6 +29,6 @@ export {
   GLYPH_DECISION2_FLOOR,
 } from './policy';
 export { evaluateUnifiedAdmission, findUnifiedEvaluation, getUnifiedAdmissionMetrics } from './evaluator';
-export { buildUnifiedEvaluationClassification, unifiedClassificationStatus, unifiedTerminalNegativeCoverage } from './classification';
+export { buildUnifiedEvaluationClassification, unifiedClassificationStatus, unifiedTerminalNegativeCoverage, unifiedIndependentCitationSources } from './classification';
 export { callDecision2, parseDecision2Response, DECISION_2_QUESTIONS, nextPacificMidnightMs } from './decision2';
 export { callGlyph, parseGlyphResponse, glyphConfigured } from './glyph';

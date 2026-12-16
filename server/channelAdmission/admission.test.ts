@@ -1104,7 +1104,43 @@ test('rediscovery of a held candidate enqueues a fresh job when the completed in
   assert.equal(calls.length, 2);
   assert.equal(calls[0].attempt, undefined);
   assert.equal(calls[1].attempt, 2);
-  assert.match(String(calls[1].idempotencyKey), /^admission:UCheld:rediscovery:/);
+  assert.match(String(calls[1].idempotencyKey), /^admission:UCheld:rediscovery:2:[0-9a-f]{16}$/);
+
+  // Deterministic fallback identity: a simultaneous rediscovery of the same
+  // held candidate with the same observed evidence converges on the same
+  // idempotency key (no duplicate verification jobs), while changed
+  // observed evidence earns a distinct verification.
+  const twinCalls: Array<Record<string, any>> = [];
+  const twinEnqueue = (async (input: any) => {
+    twinCalls.push(input);
+    return twinCalls.length === 1
+      ? { id: 'completed-v1', status: 'COMPLETED', reopen_blocked: true }
+      : { id: 'fresh', status: 'PENDING' };
+  }) as any;
+  await enqueueAdmissionRediscoveryVerification({
+    candidate,
+    row: { channel_id: 'UCheld', status: 'WAITING_EVIDENCE', attempts: 1, next_check_at: null },
+    enqueue: twinEnqueue,
+  });
+  assert.equal(String(twinCalls[1].idempotencyKey), String(calls[1].idempotencyKey));
+
+  const changedCalls: Array<Record<string, any>> = [];
+  const changedEnqueue = (async (input: any) => {
+    changedCalls.push(input);
+    return changedCalls.length === 1
+      ? { id: 'completed-v1', status: 'COMPLETED', reopen_blocked: true }
+      : { id: 'fresh', status: 'PENDING' };
+  }) as any;
+  await enqueueAdmissionRediscoveryVerification({
+    candidate: {
+      candidate: { ...candidate.candidate, description: 'Daily technical trading education and market analysis lessons', videoTitles: ['Trading strategies explained'] },
+      targetCountry: 'US',
+      source: 'automated_query',
+    } as any,
+    row: { channel_id: 'UCheld', status: 'WAITING_EVIDENCE', attempts: 1, next_check_at: null },
+    enqueue: changedEnqueue,
+  });
+  assert.notEqual(String(changedCalls[1].idempotencyKey), String(calls[1].idempotencyKey));
 
   const retryCalls: Array<Record<string, any>> = [];
   const future = new Date(Date.now() + 60_000).toISOString();

@@ -47,6 +47,8 @@ import {
   buildUnifiedEvaluationClassification,
   canonicalEvidenceSnapshot,
   discoveryEvidenceChecksum,
+  discoveryEvidenceFingerprint,
+  serializeDiscoveryFingerprint,
   evaluateUnifiedAdmission,
   findUnifiedEvaluation,
   unifiedEvidenceChecksum,
@@ -876,6 +878,10 @@ async function processChannelThroughPipelineInContext(
     if (shouldPreserveExistingChannel(existing, source, isManualScan, Date.now(), {
       allowActiveEnrichmentClassification: isEnrichmentPass === true && existing.trading_status === 'UNCERTAIN',
       currentEvidenceChecksum: rediscoveryEvidenceChecksum,
+      currentDiscoveryFingerprint: {
+        channelName: candidate.channelName,
+        description: candidate.description,
+      },
     }) && !shouldBypassPreservationForDiscordEvidence(existing, options?.forceClassification === true)) {
       let confirmedCountryChecked = false;
       const countryRevalidation = shouldRevalidateConfirmedCountry(existing, isManualScan);
@@ -1789,12 +1795,22 @@ async function processChannelThroughPipelineInContext(
     channelName: classifierInput.channel_name,
     description: classifierInput.description,
   });
+  const classificationRediscoveryFingerprint = discoveryEvidenceFingerprint({
+    channelName: classifierInput.channel_name,
+    description: classifierInput.description,
+  });
   if (classificationRediscoveryChecksum) {
     tradingVal = {
       ...tradingVal,
       breakdown: {
         ...tradingVal.breakdown,
-        rediscovery_evidence_checksum: tradingVal.breakdown.rediscovery_evidence_checksum || classificationRediscoveryChecksum,
+        // Prefer the structured two-surface fingerprint JSON; the legacy
+        // single-hash checksum remains the fallback readers compare against
+        // for rows written before structured fingerprints existed.
+        rediscovery_evidence_checksum: tradingVal.breakdown.rediscovery_evidence_checksum
+          || (classificationRediscoveryFingerprint
+            ? serializeDiscoveryFingerprint(classificationRediscoveryFingerprint)
+            : classificationRediscoveryChecksum),
       },
     };
   }

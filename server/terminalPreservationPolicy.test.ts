@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import type { ChannelRecord, DiscoverySource } from '../src/types';
 import { countryPolicySnapshotFromRow, countryPolicySnapshotMatches, isConfirmedTradingDowngrade, isConfirmedTradingProtectionError, machineNonTradingRediscoveryEligible, shouldPreserveResolvedCountry, shouldBypassPreservationForDiscordEvidence, shouldPreserveExistingChannel, shouldRevalidateConfirmedCountry, shouldShortCircuitConfirmedRediscovery, terminalScanStatusForConfirmedRediscovery } from './terminalPreservationPolicy';
+import { discoveryEvidenceFingerprint, serializeDiscoveryFingerprint } from './unifiedAdmission/evidence';
 
 const NOW = Date.parse('2026-08-16T04:00:00.000Z');
 
@@ -92,6 +93,35 @@ test('changed evidence checksum allows fresh autonomous rediscovery', () => {
   assert.equal(shouldPreserveExistingChannel(channel, source('automated_query'), false, NOW, {
     currentEvidenceChecksum: 'fingerprint-new',
   }), false);
+});
+
+test('structured fingerprint: truncated snippet of unchanged bio preserves, suffix change rechecks', () => {
+  const longBio = 'Regional news, weather updates and community reports for the evening bulletin. '.repeat(4).trim();
+  const stored = serializeDiscoveryFingerprint(discoveryEvidenceFingerprint({ channelName: 'Earth News', description: longBio })!);
+  const channel = base({
+    trading_status: 'NON_TRADING',
+    scan_status: 'SKIPPED_NON_TRADING',
+    last_checked: '2026-08-14T03:00:00.000Z',
+    trading_relevance_breakdown: {
+      stage_a_score: 0,
+      consistency_ratio: 1,
+      ai_reviewed: true,
+      reasoning: [],
+      rediscovery_evidence_checksum: stored,
+    },
+  });
+  // Unchanged: search snippet is a truncation of the stored bio.
+  assert.equal(machineNonTradingRediscoveryEligible(channel, null, {
+    channelName: 'Earth News',
+    description: `${longBio.slice(0, 150).trimEnd()}...`,
+  }), false);
+  // Changed after the legacy 100-char prefix, inside the snippet window.
+  assert.equal(machineNonTradingRediscoveryEligible(channel, null, {
+    channelName: 'Earth News',
+    description: `${longBio.slice(0, 130).trimEnd()} Daily stock market analysis and technical trading education.`,
+  }), true);
+  // No fingerprint input on a structured row fails closed.
+  assert.equal(machineNonTradingRediscoveryEligible(channel, 'anything'), false);
 });
 
 test('legacy autonomous source alias receives the same checksum-change behavior', () => {

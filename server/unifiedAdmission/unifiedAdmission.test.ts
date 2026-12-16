@@ -6,6 +6,10 @@ import type { RawChannelInput } from '../evidenceEngine/types';
 import {
   canonicalEvidenceSnapshot,
   discoveryEvidenceChecksum,
+  discoveryEvidenceFingerprint,
+  discoveryFingerprintsEqual,
+  parseDiscoveryFingerprint,
+  serializeDiscoveryFingerprint,
   extractUnifiedCitations,
   hasUnifiedCreatorEvidence,
   isRelevanceBearingQuote,
@@ -639,6 +643,9 @@ test('classification keeps a reject terminal only with substantive evidence', ()
   assert.equal(rejected.result.status, 'NON_TRADING');
   assert.equal(rejected.decision.status, 'NON_TRADING');
   assert.equal(rejected.decision.evidenceCollection.terminalNegativeSufficiency?.status, 'SUFFICIENT');
+  // Bio + one video = 2 independent sources; the audit must report the
+  // actual count that satisfied the gate, not a hard-coded 1.
+  assert.equal(rejected.decision.evidenceCollection.terminalNegativeSufficiency?.independentSourceFamilies, 2);
   assert.equal(unifiedClassificationStatus(withEvidence), 'NON_TRADING');
 
   // Title + description of the SAME video are one independent observation:
@@ -1161,6 +1168,36 @@ test('a thin-coverage reject is never persisted as a reusable terminal evaluatio
   assert.equal(writes.length, 1, 'bio+video rejection coverage persists as a reusable terminal verdict');
 });
 
+test('structured discovery fingerprint is truncation-tolerant but suffix-change-sensitive', () => {
+  const longBio = 'Regional news, weather updates and community reports for the evening bulletin. '.repeat(4).trim();
+  const stored = discoveryEvidenceFingerprint({ channelName: 'Earth News', description: longBio });
+  const snippet = discoveryEvidenceFingerprint({
+    channelName: 'Earth News',
+    description: `${longBio.slice(0, 150).trimEnd()}...`,
+  });
+  assert.ok(stored && snippet);
+  assert.equal(discoveryFingerprintsEqual(stored, snippet), true, 'unchanged bio: snippet is a prefix of the hydrated bio');
+
+  // A change AFTER the 100-char hashed prefix but inside the observable
+  // snippet window must be detected (the legacy prefix-hash hid this).
+  const changedSuffix = discoveryEvidenceFingerprint({
+    channelName: 'Earth News',
+    description: `${longBio.slice(0, 130).trimEnd()} Daily stock market analysis and technical trading education.`,
+  });
+  assert.ok(changedSuffix);
+  assert.equal(discoveryFingerprintsEqual(stored, changedSuffix), false);
+
+  const changedName = discoveryEvidenceFingerprint({ channelName: 'Other News', description: longBio });
+  assert.equal(discoveryFingerprintsEqual(stored, changedName), false);
+
+  // Serialize/parse round-trip preserves equality semantics; legacy hashes
+  // and garbage fail closed (null).
+  const roundTripped = parseDiscoveryFingerprint(serializeDiscoveryFingerprint(stored));
+  assert.equal(discoveryFingerprintsEqual(roundTripped, snippet), true);
+  assert.equal(parseDiscoveryFingerprint('9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08'), null);
+  assert.equal(parseDiscoveryFingerprint('legacy-hex-not-json'), null);
+});
+
 test('classification routes transient provider failures to the bounded adjudicator deferral path', () => {
   const unavailable = storedEvaluation({
     decision: 'UNCERTAIN',
@@ -1177,6 +1214,12 @@ test('classification routes transient provider failures to the bounded adjudicat
   assert.equal(classification.decision.deterministicRouting?.route, 'ENRICH');
   assert.equal(classification.decision.deterministicRouting?.enrich, true);
   assert.equal(classification.decision.deterministicRouting?.humanReview, false);
+  // The provider report must record the outage as a failure, not a
+  // successful no-match.
+  const providerReport = classification.decision.evidenceCollection.providers[0];
+  assert.equal(providerReport.availability, 'FAILED');
+  assert.equal(providerReport.outcome, 'FAILED_PROVIDER');
+  assert.ok(providerReport.reasonCodes.includes(ADJUDICATOR_DEFERRAL_REASON));
 
   const synthesized = storedEvaluation({
     decision: 'UNCERTAIN',

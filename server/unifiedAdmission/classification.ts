@@ -67,15 +67,23 @@ function independentCitationSource(citation: SemanticCitation): string {
  * decisive the model probability) is thin evidence and stays a reviewable
  * hold, mirroring the legacy admission rule of two independent citations.
  */
-export function unifiedTerminalNegativeCoverage(citations: SemanticCitation[]): boolean {
+/** Distinct independent creator sources carrying relevance-bearing quotes. */
+export function unifiedIndependentCitationSources(citations: SemanticCitation[]): number {
   const sources = new Set<string>();
+  for (const citation of citations) {
+    if (!isRelevanceBearingQuote(citation.quote)) continue;
+    sources.add(independentCitationSource(citation));
+  }
+  return sources.size;
+}
+
+export function unifiedTerminalNegativeCoverage(citations: SemanticCitation[]): boolean {
   let valid = 0;
   for (const citation of citations) {
     if (!isRelevanceBearingQuote(citation.quote)) continue;
     valid += 1;
-    sources.add(independentCitationSource(citation));
   }
-  return valid >= 2 && sources.size >= 2;
+  return valid >= 2 && unifiedIndependentCitationSources(citations) >= 2;
 }
 
 /**
@@ -210,10 +218,15 @@ export function buildUnifiedEvaluationClassification(
       reasonCodes: [reasonCode, ...(providerUnavailable ? [ADJUDICATOR_DEFERRAL_REASON] : []), ...evaluation.reasonCodes].slice(0, 12),
       providers: [{
         provider: 'admission_decision',
-        availability: 'AVAILABLE',
+        // A transient provider/budget outage must be recorded as a provider
+        // failure, not a successful no-match: otherwise outage diagnostics
+        // and failure detection read EXECUTED_NO_MATCH/AVAILABLE.
+        availability: providerUnavailable ? 'FAILED' : 'AVAILABLE',
         evidenceCount: evidence.length,
-        outcome: evidence.length > 0 ? 'EXECUTED_WITH_EVIDENCE' : 'EXECUTED_NO_MATCH',
-        reasonCodes: [reasonCode],
+        outcome: providerUnavailable
+          ? 'FAILED_PROVIDER'
+          : evidence.length > 0 ? 'EXECUTED_WITH_EVIDENCE' : 'EXECUTED_NO_MATCH',
+        reasonCodes: providerUnavailable ? [ADJUDICATOR_DEFERRAL_REASON, ...evaluation.reasonCodes].slice(0, 12) : [reasonCode],
       }],
       // Terminal-negative sufficiency is claimed only with creator-level
       // negative coverage across independent fields; a single excerpt is
@@ -222,7 +235,9 @@ export function buildUnifiedEvaluationClassification(
         ? {
           status: 'SUFFICIENT',
           creatorLevelCoverage: true,
-          independentSourceFamilies: 1,
+          // Actual distinct independent-source count that satisfied the
+          // gate (>=2 by construction), so the audit matches the decision.
+          independentSourceFamilies: unifiedIndependentCitationSources(supporting),
           independentObservations: evidence.length,
           reasonCodes: ['UNIFIED_EVALUATION_NEGATIVE_COVERAGE'],
         }

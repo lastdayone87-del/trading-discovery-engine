@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { enqueueJob, getAppSetting, getDb } from '../db';
 import type {
   AdmissionCandidateInput,
@@ -207,9 +208,14 @@ export function admissionVerificationPriority(priority?: number | null): number 
  * (semantic uncertainty or provider wait with no scheduled retry) has a
  * COMPLETED initial `admission:<channel>:v1` job; the normal enqueue refuses
  * to reopen it and would strand the candidate in PENDING forever. When the
- * ordinary attempt is blocked, enqueue one fresh rediscovery job. Callers
- * check hasActiveAdmissionJob first, so simultaneous rediscoveries stay
- * deduplicated while new evidence can always earn a verification.
+ * ordinary attempt is blocked, enqueue one fresh rediscovery job.
+ *
+ * The fallback key is deterministic per (channel, candidate attempt count,
+ * observed evidence fingerprint) rather than timestamped: simultaneous
+ * rediscoveries of the same held candidate converge on one job row instead
+ * of racing into duplicates, while genuinely new evidence (or a later held
+ * round with a higher attempt count) earns a fresh verification. Callers
+ * still check hasActiveAdmissionJob first.
  */
 export async function enqueueAdmissionRediscoveryVerification(input: {
   candidate: AdmissionCandidateInput;
@@ -232,11 +238,22 @@ export async function enqueueAdmissionRediscoveryVerification(input: {
     : {};
   const queued = await enqueue({ candidate, ...scheduled });
   if (!queued?.reopen_blocked) return queued;
+  const attempt = Math.max(2, Number(row.attempts || 0) + 1);
+  const observed = candidate.candidate;
+  const evidenceDigest = createHash('sha256')
+    .update(JSON.stringify({
+      channelName: observed.channelName || '',
+      description: String(observed.description || '').slice(0, 2000),
+      videoTitles: (observed.videoTitles || []).slice(0, 20),
+      videoDescriptions: (observed.videoDescriptions || []).map(value => String(value || '').slice(0, 500)).slice(0, 20),
+    }))
+    .digest('hex')
+    .slice(0, 16);
   return enqueue({
     candidate,
     ...scheduled,
-    attempt: Math.max(2, Number(row.attempts || 0) + 1),
-    idempotencyKey: `admission:${row.channel_id}:rediscovery:${Date.now()}`,
+    attempt,
+    idempotencyKey: `admission:${row.channel_id}:rediscovery:${attempt}:${evidenceDigest}`,
   });
 }
 

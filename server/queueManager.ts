@@ -1677,6 +1677,10 @@ export async function admitDiscoveredChannel(input: {
         channelName: raw.channelName,
         description: raw.description,
       }),
+      currentDiscoveryFingerprint: {
+        channelName: raw.channelName,
+        description: raw.description,
+      },
     })
     && !shouldReclassifyPreservedCompletedChannel(existing.scan_status, evaluateLowAudienceGate(raw.subscriberCount), existing.trading_status)
   ) {

@@ -89,31 +89,127 @@ export function unifiedEvidenceChecksum(input: UnifiedEvidenceInput | CanonicalE
  * changed evidence. Returns null when no substantive bio is available, so a
  * machine NON_TRADING row fails closed instead of churning.
  *
- * YouTube channel-search snippets truncate descriptions around 160 characters
- * and may cut at a word boundary, while the rejection-time checksum is built
- * from the hydrated channels.list bio. Hashing a conservative prefix makes the
- * hydrated bio and a truncated rediscovery snippet compare equal whenever the
- * search surface hasn't actually changed, instead of treating every
- * rediscovery as new evidence. Changes beyond the prefix aren't observable
- * through search anyway; explicit operator rechecks remain available.
+ * Two surfaces describe the same bio: the hydrated channels.list text at
+ * rejection time (complete) and the channel-search snippet at rediscovery
+ * time, which YouTube truncates around 160 characters. A single naive hash
+ * of the complete bio would mismatch every truncated snippet (spurious
+ * rechecks); hashing only a prefix would hide every change after it. So the
+ * fingerprint is the pair {prefix, fullHash}: two fingerprints are equal
+ * when their prefixes match AND the shorter side is a prefix of the longer
+ * (truncation of unchanged text), or when the full hashes match. A change
+ * anywhere in the observable window — including the snippet suffix —
+ * changes the fingerprint; changes beyond the snippet window are not
+ * observable through search and remain operator-recheck territory.
  */
 export const DISCOVERY_BIO_PREFIX_CHARS = 100;
 
+function discoveryBioParts(description: string, channelName: string): {
+  channelName: string;
+  prefix: string;
+  fullHash: string;
+} | null {
+  // Search snippets append an ellipsis when truncating; it is transport
+  // decoration, not creator evidence, on either surface.
+  const normalized = description.replace(/(?:\.\.\.|…)+$/u, '').trim();
+  if (normalized.split(/\s+/).filter(Boolean).length < 2) return null;
+  return {
+    channelName,
+    prefix: normalized.slice(0, DISCOVERY_BIO_PREFIX_CHARS),
+    fullHash: createHash('sha256').update(normalized).digest('hex'),
+  };
+}
+
+/**
+ * Legacy single-value fingerprint: hash of the 100-char bio prefix. Kept
+ * byte-identical to the pre-structured-fingerprint formula so rows written
+ * before structured fingerprints existed still compare equal on unchanged
+ * evidence. Prefer `discoveryEvidenceFingerprint` for new writes: it is
+ * sensitive to changes beyond the prefix within the observable snippet
+ * window. Pair cross-surface comparisons with `discoveryFingerprintsEqual`,
+ * never raw string equality, whenever either side may be truncated.
+ */
 export function discoveryEvidenceChecksum(input: {
   channelName?: string;
   description?: string;
 }): string | null {
-  const channelName = normalizeText(input.channelName);
-  // Search snippets append an ellipsis when truncating; it is transport
-  // decoration, not creator evidence, on either surface.
-  const description = normalizeText(input.description).replace(/(?:\.\.\.|…)+$/u, '').trim();
-  if (description.split(/\s+/).filter(Boolean).length < 2) return null;
+  const parts = discoveryBioParts(
+    normalizeText(input.description),
+    normalizeText(input.channelName),
+  );
+  if (!parts) return null;
   return createHash('sha256')
-    .update(JSON.stringify({
-      channelName,
-      description: description.slice(0, DISCOVERY_BIO_PREFIX_CHARS),
-    }))
+    .update(JSON.stringify({ channelName: parts.channelName, description: parts.prefix }))
     .digest('hex');
+}
+
+/**
+ * Structured two-surface fingerprint. Equality is truncation-tolerant but
+ * change-sensitive across the whole observable window:
+ * - different channel names never match;
+ * - identical full text matches;
+ * - a truncated snippet matches the complete bio iff the snippet text is a
+ *   prefix of it (checked via the shared prefix window plus full-hash
+ *   containment — see `discoveryBioOf`).
+ */
+export interface DiscoveryEvidenceFingerprint {
+  channelName: string;
+  prefix: string;
+  fullHash: string;
+  /** Complete normalized bio when this fingerprint was built from it; the
+   * decoded snippet text when built from a search surface. */
+  bio: string;
+}
+
+export function discoveryEvidenceFingerprint(input: {
+  channelName?: string;
+  description?: string;
+}): DiscoveryEvidenceFingerprint | null {
+  const channelName = normalizeText(input.channelName);
+  const bio = normalizeText(input.description).replace(/(?:\.\.\.|…)+$/u, '').trim();
+  const parts = discoveryBioParts(bio, channelName);
+  if (!parts) return null;
+  return { channelName, prefix: parts.prefix, fullHash: parts.fullHash, bio };
+}
+
+export function discoveryFingerprintsEqual(
+  a: DiscoveryEvidenceFingerprint | null | undefined,
+  b: DiscoveryEvidenceFingerprint | null | undefined,
+): boolean {
+  if (!a || !b) return false;
+  if (a.channelName !== b.channelName) return false;
+  if (a.fullHash === b.fullHash) return true;
+  // Truncation tolerance: the shorter text must be a verbatim prefix of the
+  // longer one. This covers the full observable snippet window, not just
+  // the hashed prefix.
+  const [shorter, longer] = a.bio.length <= b.bio.length ? [a.bio, b.bio] : [b.bio, a.bio];
+  return longer.startsWith(shorter);
+}
+
+/** Parse a persisted structured fingerprint (JSON). Null on any other shape,
+ * including legacy single-hash strings — those fail closed at comparison. */
+export function parseDiscoveryFingerprint(value: unknown): DiscoveryEvidenceFingerprint | null {
+  if (!value) return null;
+  let parsed: unknown = value;
+  if (typeof value === 'string') {
+    try { parsed = JSON.parse(value); } catch { return null; }
+  }
+  if (!parsed || typeof parsed !== 'object') return null;
+  const record = parsed as Record<string, unknown>;
+  const channelName = String(record.channelName || '');
+  const bio = String(record.bio || '');
+  const prefix = String(record.prefix || '');
+  const fullHash = String(record.fullHash || '');
+  if (!bio || !prefix || !fullHash) return null;
+  return { channelName, prefix, fullHash, bio };
+}
+
+export function serializeDiscoveryFingerprint(fingerprint: DiscoveryEvidenceFingerprint): string {
+  return JSON.stringify({
+    channelName: fingerprint.channelName,
+    prefix: fingerprint.prefix,
+    fullHash: fingerprint.fullHash,
+    bio: fingerprint.bio,
+  });
 }
 
 function truncate(value: string, max: number): string {

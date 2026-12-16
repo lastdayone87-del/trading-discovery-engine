@@ -35,7 +35,7 @@ import type {
   SemanticCitation,
   SemanticJudgment,
 } from './types';
-import { discoveryEvidenceChecksum, evaluateUnifiedAdmission, unifiedLaneEnabled, unifiedLaneUnavailable, unifiedProviderUnavailable, type UnifiedEvaluation } from '../unifiedAdmission';
+import { discoveryEvidenceChecksum, discoveryEvidenceFingerprint, serializeDiscoveryFingerprint, evaluateUnifiedAdmission, unifiedLaneEnabled, unifiedLaneUnavailable, unifiedProviderUnavailable, type UnifiedEvaluation } from '../unifiedAdmission';
 import { providerDeferredCandidateFields } from './types';
 import type { DiscoveredChannelRaw } from '../youtube';
 
@@ -1452,10 +1452,17 @@ export async function verifyAdmissionCandidate(
           reasoning: [],
         }),
         evidence_checksum: hash,
-        rediscovery_evidence_checksum: discoveryEvidenceChecksum({
-          channelName: evidence.channelName,
-          description: evidence.description,
-        }) || undefined,
+        rediscovery_evidence_checksum: (() => {
+          const fingerprint = discoveryEvidenceFingerprint({
+            channelName: evidence.channelName,
+            description: evidence.description,
+          });
+          return (fingerprint ? serializeDiscoveryFingerprint(fingerprint) : undefined)
+            || discoveryEvidenceChecksum({
+              channelName: evidence.channelName,
+              description: evidence.description,
+            }) || undefined;
+        })(),
         admission_decision: 'REJECT',
         admission_source: decisionSource,
         admission_model: effectiveJudgment.model,
