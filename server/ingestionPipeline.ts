@@ -45,10 +45,14 @@ import { CANDIDATE_TRIAGE_POLICY_VERSION, hasIndependentTradingHypothesis, triag
 import { buildAdmissionConfirmedClassification, normalizeAdmissionTradingConfidence } from './channelAdmission/confirmedTrading';
 import {
   buildUnifiedEvaluationClassification,
+  canonicalEvidenceSnapshot,
   discoveryEvidenceChecksum,
   evaluateUnifiedAdmission,
   findUnifiedEvaluation,
   unifiedEvidenceChecksum,
+  unifiedLaneEnabled,
+  UNIFIED_ADMISSION_POLICY_VERSION,
+  UNIFIED_ADMISSION_PROMPT_VERSION,
   type UnifiedEvaluation,
 } from './unifiedAdmission';
 import { buildQwenDirectClassification } from './qwenLane/directClassification';
@@ -1520,10 +1524,12 @@ async function processChannelThroughPipelineInContext(
   // and never falls through to the old ambiguity-admits path.
   const unifiedAdmissionSource = candidate.admissionDecisionSource === 'GEMINI_DECISION_2'
     || candidate.admissionDecisionSource === 'GLYPH_CLUSTER';
+  const unifiedLaneActive = unifiedLaneEnabled();
   const liveUnifiedChecksum = unifiedAdmissionSource ? unifiedEvidenceChecksum(classifierInput) : null;
+  const unifiedChecksumMismatch = unifiedAdmissionSource
+    && (!candidate.admissionEvidenceHash || liveUnifiedChecksum !== candidate.admissionEvidenceHash);
   let unifiedReevaluation: UnifiedEvaluation | null = null;
-  if (unifiedAdmissionSource
-    && (!candidate.admissionEvidenceHash || liveUnifiedChecksum !== candidate.admissionEvidenceHash)) {
+  if (unifiedChecksumMismatch && unifiedLaneActive) {
     unifiedReevaluation = await findUnifiedEvaluation(candidate.channelId, liveUnifiedChecksum as string)
       .catch(error => {
         console.warn(`[UnifiedAdmission] classification lookup failed for ${candidate.channelId}:`, error instanceof Error ? error.message : String(error));
@@ -1537,6 +1543,34 @@ async function processChannelThroughPipelineInContext(
         console.warn(`[UnifiedAdmission] classification re-evaluation failed for ${candidate.channelId}:`, error instanceof Error ? error.message : String(error));
         return null;
       });
+    }
+    if (!unifiedReevaluation) {
+      // Changed evidence, but no evaluation could be obtained (provider or
+      // store failure). Synthesize an explicit UNCERTAIN hold: classification
+      // must never confirm from the superseded admission evidence, and must
+      // not fall through to a second semantic judge on this handoff.
+      unifiedReevaluation = {
+        evaluationKey: `${candidate.channelId}:${liveUnifiedChecksum}:${UNIFIED_ADMISSION_POLICY_VERSION}`,
+        channelId: candidate.channelId,
+        evidenceChecksum: liveUnifiedChecksum as string,
+        policyVersion: UNIFIED_ADMISSION_POLICY_VERSION,
+        promptVersion: UNIFIED_ADMISSION_PROMPT_VERSION,
+        decision: 'UNCERTAIN',
+        source: 'GEMINI_DECISION_2',
+        model: 'gemini-decision-2',
+        provider: 'gemini',
+        probability: 0,
+        activityProbability: 0,
+        citations: [],
+        reasonCodes: ['UNIFIED_REEVALUATION_UNAVAILABLE', 'SEMANTIC_HOLD'],
+        secondOpinion: null,
+        evidenceSnapshot: canonicalEvidenceSnapshot(classifierInput),
+        latencyMs: 0,
+        inputTokens: null,
+        outputTokens: null,
+        createdAt: new Date().toISOString(),
+        reused: false,
+      };
     }
   }
   const unifiedEvaluationClassification = unifiedReevaluation
@@ -1558,7 +1592,12 @@ async function processChannelThroughPipelineInContext(
   // original evidence, content category and composition safeguards. An
   // undefined source or low confidence also falls through to the full
   // classifier.
-  const admissionShortcut = admissionShortcutEligible(candidate, await getAdmissionMode());
+  // A checksum mismatch means the evidence changed after admission. The
+  // stale-admission shortcut is suppressed in that case: with the lane active
+  // the re-evaluation above owns the verdict (hold included); with the lane
+  // disabled the legacy cascade decides (rollback semantics).
+  const admissionShortcut = !unifiedChecksumMismatch
+    && admissionShortcutEligible(candidate, await getAdmissionMode());
   const classificationDecisionReady = admissionShortcut || Boolean(unifiedEvaluationClassification);
   // Validated direct Qwen decisions (flag-gated): a stratum-validated local
   // classification stands through the decision policy with no cloud call.

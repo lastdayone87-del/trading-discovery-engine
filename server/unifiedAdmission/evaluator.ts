@@ -349,9 +349,16 @@ export async function evaluateUnifiedAdmission(input: {
     createdAt: new Date(now()).toISOString(),
     reused: false,
   };
-  await write(evaluation).catch(error => {
-    console.warn(`[UnifiedAdmission] evaluation persist failed for ${input.channelId}:`, error instanceof Error ? error.message : String(error));
-  });
+  // An UNCERTAIN verdict that leaned on an absent or failed second opinion
+  // stays ephemeral: persisting it would pin this checksum to HOLD forever,
+  // so a later Glyph recovery (or key provisioning) could never resolve it.
+  // Decisive verdicts and glyph-answered uncertainties persist normally.
+  const persistEvaluation = decision !== 'UNCERTAIN' || Boolean(secondOpinion && !secondOpinion.errorCode);
+  if (persistEvaluation) {
+    await write(evaluation).catch(error => {
+      console.warn(`[UnifiedAdmission] evaluation persist failed for ${input.channelId}:`, error instanceof Error ? error.message : String(error));
+    });
+  }
   console.log(JSON.stringify({
     event: 'unified_admission_evaluation',
     channelId: evaluation.channelId,

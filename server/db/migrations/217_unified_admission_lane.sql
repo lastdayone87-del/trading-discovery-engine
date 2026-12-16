@@ -6,6 +6,19 @@
 -- latest row for the current checksum so Admission and Classification share
 -- the same semantic evaluation.
 
+-- Self-contained: create the ledger with its 182 schema first so this
+-- migration also applies cleanly on an upgrade path where 182 has not run
+-- yet (production-clone validation holds 182/183 back for a first pass).
+CREATE TABLE IF NOT EXISTS semantic_admission_model_calls (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  role text NOT NULL,
+  provider text NOT NULL,
+  model text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS semantic_admission_model_calls_day_idx
+  ON semantic_admission_model_calls (created_at);
+
 ALTER TABLE semantic_admission_model_calls
   ADD COLUMN IF NOT EXISTS channel_id text,
   ADD COLUMN IF NOT EXISTS evidence_hash text,
@@ -54,13 +67,14 @@ CREATE INDEX IF NOT EXISTS unified_admission_evaluations_decision_idx
 -- Retire the Qwen-on-Lightning projection lane. The worker has been dead since
 -- 2026-12-13, leaving inert PENDING jobs behind. Mark only those frozen jobs
 -- terminal; historical qwen_classification_results rows and every read-only
--- lookup remain intact. Consuming the attempt budget prevents a blanket
--- retry/requeue from silently restarting the lane.
+-- lookup remain intact. The default-off QWEN_PROJECTOR_ENABLED gate is what
+-- actually prevents the lane from restarting; consuming the attempt budget
+-- additionally keeps these rows out of generic retry sweeps.
 UPDATE jobs
    SET status = 'FAILED',
        attempts = GREATEST(attempts, max_attempts),
        last_error = 'QWEN_LANE_RETIRED',
-       terminal_failure_class = COALESCE(terminal_failure_class, 'QWEN_LANE_RETIRED'),
+       terminal_failure_class = COALESCE(terminal_failure_class, 'POLICY_TERMINAL'),
        locked_by = NULL,
        locked_at = NULL,
        completed_at = COALESCE(completed_at, now()),

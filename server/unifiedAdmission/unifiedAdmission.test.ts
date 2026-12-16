@@ -13,6 +13,7 @@ import {
 import {
   applyGlyphSecondOpinion,
   decideUnifiedPolicy,
+  glyphSecondOpinionEnabled,
   unifiedLaneEnabled,
 } from './policy';
 import { callDecision2, parseDecision2Response, resetDecision2Cooldowns } from './decision2';
@@ -250,6 +251,107 @@ test('glyph is bounded by both its own band and the Decision 2 floor', () => {
   const unavailable = applyGlyphSecondOpinion(providerResult({ probability: 0.5 }), null, 'GLYPH_NOT_CONFIGURED');
   assert.equal(unavailable?.decision, 'UNCERTAIN');
   assert.ok(unavailable?.reasonCodes.includes('GLYPH_SECOND_OPINION_UNAVAILABLE'));
+});
+
+test('admit band holds when category guard probabilities are unavailable', () => {
+  const missing = decideUnifiedPolicy(providerResult({
+    categoryProbabilities: {
+      generalNewsOrEntertainment: null,
+      cryptoProjectOrTokenPromotion: 0.02,
+      makeMoneyOrGenericBusinessPromotion: 0.01,
+      personalFinanceWithoutInvestingEducation: 0.03,
+    },
+  }));
+  assert.equal(missing.decision, 'UNCERTAIN');
+  assert.ok(missing.reasonCodes.includes('CATEGORY_PROBABILITIES_UNAVAILABLE'));
+});
+
+test('glyph admit cannot bypass the primary negative-category ceilings', () => {
+  const newsPrimary = providerResult({
+    probability: 0.92,
+    activityProbability: 0.9,
+    categoryProbabilities: {
+      generalNewsOrEntertainment: 0.97,
+      cryptoProjectOrTokenPromotion: 0.01,
+      makeMoneyOrGenericBusinessPromotion: 0.01,
+      personalFinanceWithoutInvestingEducation: 0.01,
+    },
+  });
+  assert.equal(decideUnifiedPolicy(newsPrimary).decision, 'UNCERTAIN');
+  const blocked = applyGlyphSecondOpinion(newsPrimary, {
+    probability: 0.95,
+    model: 'cheaperinference/glyph-cluster',
+    latencyMs: 120,
+  });
+  assert.equal(blocked?.decision, 'UNCERTAIN');
+  assert.ok(blocked?.reasonCodes.includes('GLYPH_ADMIT_BLOCKED_BY_CATEGORY_GUARD'));
+  assert.ok(blocked?.reasonCodes.includes('CATEGORY_GENERAL_NEWS_OR_ENTERTAINMENT'));
+
+  const missingGuards = applyGlyphSecondOpinion(providerResult({
+    probability: 0.5,
+    categoryProbabilities: {
+      generalNewsOrEntertainment: null,
+      cryptoProjectOrTokenPromotion: null,
+      makeMoneyOrGenericBusinessPromotion: null,
+      personalFinanceWithoutInvestingEducation: null,
+    },
+  }), {
+    probability: 0.97,
+    model: 'cheaperinference/glyph-cluster',
+    latencyMs: 120,
+  });
+  assert.equal(missingGuards?.decision, 'UNCERTAIN');
+  assert.ok(missingGuards?.reasonCodes.includes('CATEGORY_PROBABILITIES_UNAVAILABLE'));
+});
+
+test('glyph second opinion flag parses off/false/0 consistently', () => {
+  assert.equal(glyphSecondOpinionEnabled({ FREEAI_API_KEY: 'k' }), true);
+  assert.equal(glyphSecondOpinionEnabled({ FREEAI_API_KEY: 'k', GLYPH_SECOND_OPINION_ENABLED: 'false' }), false);
+  assert.equal(glyphSecondOpinionEnabled({ FREEAI_API_KEY: 'k', GLYPH_SECOND_OPINION_ENABLED: 'off' }), false);
+  assert.equal(glyphSecondOpinionEnabled({ FREEAI_API_KEY: 'k', GLYPH_SECOND_OPINION_ENABLED: '0' }), false);
+  assert.equal(glyphSecondOpinionEnabled({}), false);
+});
+
+test('an uncertain verdict leaning on a failed glyph opinion is not persisted', async () => {
+  let writes = 0;
+  const failed = await evaluateUnifiedAdmission({
+    channelId: CONTENT.channelId,
+    evidence: admissionEvidence(),
+    env: { FREEAI_API_KEY: 'test-freeai-key' },
+    deps: {
+      readEvaluation: async () => null,
+      writeEvaluation: async () => { writes += 1; },
+      callDecision2: async () => providerResult({ probability: 0.5, activityProbability: 0.8 }),
+      callGlyph: async () => ({
+        ok: false,
+        source: 'GLYPH_CLUSTER',
+        errorCode: 'GLYPH_HTTP_503',
+        retryable: true,
+        latencyMs: 30,
+      }),
+    },
+  });
+  assert.equal(failed?.decision, 'UNCERTAIN');
+  assert.equal(writes, 0);
+
+  const answered = await evaluateUnifiedAdmission({
+    channelId: CONTENT.channelId,
+    evidence: admissionEvidence(),
+    env: { FREEAI_API_KEY: 'test-freeai-key' },
+    deps: {
+      readEvaluation: async () => null,
+      writeEvaluation: async () => { writes += 1; },
+      callDecision2: async () => providerResult({ probability: 0.5, activityProbability: 0.8 }),
+      callGlyph: async () => providerResult({
+        source: 'GLYPH_CLUSTER',
+        model: 'cheaperinference/glyph-cluster',
+        provider: 'freeai',
+        probability: 0.5,
+      }),
+    },
+  });
+  assert.equal(answered?.decision, 'UNCERTAIN');
+  assert.equal(writes, 1);
 });
 
 test('feature flag disables the unified lane only for explicit off values', () => {

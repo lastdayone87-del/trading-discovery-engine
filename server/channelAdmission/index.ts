@@ -1104,16 +1104,24 @@ export async function verifyAdmissionCandidate(
         channelId: evidence.channelId,
         evidence,
       });
-      if (evaluation) {
+      // A permanently unprovisioned lane (no Decision 2 key configured, or
+      // every key rejected with 401) must degrade to the legacy judge rather
+      // than stall admission in a PROVIDER_DEFERRED retry loop. Transient
+      // exhaustion (429/cooling/budget) still holds with bounded retry.
+      const laneUnavailable = evaluation?.reasonCodes.some(code =>
+        code === 'DECISION2_NO_KEY_CONFIGURED' || code === 'DECISION2_HTTP_401') || false;
+      if (evaluation && !laneUnavailable) {
         if (evaluation.decision === 'UNCERTAIN'
-          || (evaluation.decision === 'ADMIT' && evaluation.citations.length === 0)) {
+          || (evaluation.citations.length === 0
+            && (evaluation.decision === 'ADMIT' || evaluation.decision === 'REJECT'))) {
           const providerUnavailable = evaluation.reasonCodes.some(code =>
             code === 'DECISION2_UNAVAILABLE'
             || code === 'ADMISSION_SEMANTIC_BUDGET_EXHAUSTED'
             || code.startsWith('DECISION2_ALL_KEYS_COOLING'));
           const reasonCodes = [
             'UNIFIED_SEMANTIC_HOLD',
-            ...(evaluation.decision === 'ADMIT' ? ['UNIFIED_ADMIT_WITHOUT_SUPPORTING_EVIDENCE'] : []),
+            ...(evaluation.decision === 'ADMIT' && evaluation.citations.length === 0 ? ['UNIFIED_ADMIT_WITHOUT_SUPPORTING_EVIDENCE'] : []),
+            ...(evaluation.decision === 'REJECT' && evaluation.citations.length === 0 ? ['UNIFIED_REJECT_WITHOUT_SUPPORTING_EVIDENCE'] : []),
             ...evaluation.reasonCodes,
           ];
           const status = providerUnavailable ? 'PROVIDER_DEFERRED' : 'WAITING_EVIDENCE';

@@ -203,7 +203,7 @@ export async function callDecision2(input: {
       });
     } catch (error) {
       return failure({
-        errorCode: `DECISION2_BUDGET_UNAVAILABLE:${error instanceof Error ? error.message : String(error)}`,
+        errorCode: `DECISION2_BUDGET_UNAVAILABLE:${error instanceof Error ? error.name : 'UNKNOWN'}`,
         retryable: true,
         latencyMs: 0,
       });
@@ -237,7 +237,7 @@ export async function callDecision2(input: {
           inputTokens: Number.isFinite(inputTokens) ? inputTokens : null,
           outputTokens: Number.isFinite(outputTokens) ? outputTokens : null,
           errorCode,
-        }).catch(() => undefined);
+        }).catch(error => console.warn('[UnifiedAdmission] Decision 2 ledger complete failed:', error instanceof Error ? error.message : String(error)));
         last = failure({
           errorCode,
           retryable: rateLimited || response.status >= 500,
@@ -245,7 +245,7 @@ export async function callDecision2(input: {
           inputTokens: Number.isFinite(inputTokens) ? inputTokens : null,
           outputTokens: Number.isFinite(outputTokens) ? outputTokens : null,
         });
-        if (response.status === 400 || response.status === 401) break;
+        if (response.status === 400) break;
         continue;
       }
       const parsed = parseDecision2Response(body);
@@ -257,7 +257,7 @@ export async function callDecision2(input: {
           inputTokens: Number.isFinite(inputTokens) ? inputTokens : null,
           outputTokens: Number.isFinite(outputTokens) ? outputTokens : null,
           errorCode: 'DECISION2_INVALID_RESPONSE',
-        }).catch(() => undefined);
+        }).catch(error => console.warn('[UnifiedAdmission] Decision 2 ledger complete failed:', error instanceof Error ? error.message : String(error)));
         last = failure({ errorCode: 'DECISION2_INVALID_RESPONSE', retryable: true, latencyMs });
         continue;
       }
@@ -267,7 +267,7 @@ export async function callDecision2(input: {
         latencyMs,
         inputTokens: Number.isFinite(inputTokens) ? inputTokens : null,
         outputTokens: Number.isFinite(outputTokens) ? outputTokens : null,
-      }).catch(() => undefined);
+      }).catch(error => console.warn('[UnifiedAdmission] Decision 2 ledger complete failed:', error instanceof Error ? error.message : String(error)));
       return {
         ok: true,
         source: 'GEMINI_DECISION_2',
@@ -283,8 +283,8 @@ export async function callDecision2(input: {
       const latencyMs = Math.max(0, now() - startedAt);
       const errorCode = error instanceof Error && error.name === 'TimeoutError'
         ? 'DECISION2_TIMEOUT'
-        : `DECISION2_TRANSPORT:${error instanceof Error ? error.message.slice(0, 120) : String(error).slice(0, 120)}`;
-      await input.logger.complete({ id: callId, outcome: 'ERROR', latencyMs, errorCode }).catch(() => undefined);
+        : `DECISION2_TRANSPORT:${error instanceof Error ? error.name : 'UNKNOWN'}`;
+      await input.logger.complete({ id: callId, outcome: 'ERROR', latencyMs, errorCode }).catch(error => console.warn('[UnifiedAdmission] Decision 2 ledger complete failed:', error instanceof Error ? error.message : String(error)));
       last = failure({ errorCode, retryable: true, latencyMs });
     }
   }

@@ -72,7 +72,7 @@ export async function callGlyph(input: {
       requestMetadata: { promptVersion: 'unified-admission-v1' },
     });
   } catch (error) {
-    return failure(`GLYPH_BUDGET_UNAVAILABLE:${error instanceof Error ? error.message : String(error)}`, true, 0);
+    return failure(`GLYPH_BUDGET_UNAVAILABLE:${error instanceof Error ? error.name : 'UNKNOWN'}`, true, 0);
   }
   if (!callId) return failure('ADMISSION_SEMANTIC_BUDGET_EXHAUSTED', true, 0);
   try {
@@ -104,7 +104,7 @@ export async function callGlyph(input: {
         inputTokens: Number.isFinite(inputTokens) ? inputTokens : null,
         outputTokens: Number.isFinite(outputTokens) ? outputTokens : null,
         errorCode,
-      }).catch(() => undefined);
+      }).catch(error => console.warn('[UnifiedAdmission] Glyph ledger complete failed:', error instanceof Error ? error.message : String(error)));
       return failure(errorCode, response.status === 429 || response.status >= 500, latencyMs);
     }
     const content = body?.choices?.[0]?.message?.content || '';
@@ -117,7 +117,7 @@ export async function callGlyph(input: {
         inputTokens: Number.isFinite(inputTokens) ? inputTokens : null,
         outputTokens: Number.isFinite(outputTokens) ? outputTokens : null,
         errorCode: 'GLYPH_INVALID_RESPONSE',
-      }).catch(() => undefined);
+      }).catch(error => console.warn('[UnifiedAdmission] Glyph ledger complete failed:', error instanceof Error ? error.message : String(error)));
       return failure('GLYPH_INVALID_RESPONSE', true, latencyMs);
     }
     await input.logger.complete({
@@ -126,7 +126,7 @@ export async function callGlyph(input: {
       latencyMs,
       inputTokens: Number.isFinite(inputTokens) ? inputTokens : null,
       outputTokens: Number.isFinite(outputTokens) ? outputTokens : null,
-    }).catch(() => undefined);
+    }).catch(error => console.warn('[UnifiedAdmission] Glyph ledger complete failed:', error instanceof Error ? error.message : String(error)));
     return {
       ok: true,
       source: 'GLYPH_CLUSTER',
@@ -149,8 +149,8 @@ export async function callGlyph(input: {
     const latencyMs = Math.max(0, now() - startedAt);
     const errorCode = error instanceof Error && error.name === 'TimeoutError'
       ? 'GLYPH_TIMEOUT'
-      : `GLYPH_TRANSPORT:${error instanceof Error ? error.message.slice(0, 120) : String(error).slice(0, 120)}`;
-    await input.logger.complete({ id: callId, outcome: 'ERROR', latencyMs, errorCode }).catch(() => undefined);
+      : `GLYPH_TRANSPORT:${error instanceof Error ? error.name : 'UNKNOWN'}`;
+    await input.logger.complete({ id: callId, outcome: 'ERROR', latencyMs, errorCode }).catch(error => console.warn('[UnifiedAdmission] Glyph ledger complete failed:', error instanceof Error ? error.message : String(error)));
     return failure(errorCode, true, latencyMs);
   }
 }

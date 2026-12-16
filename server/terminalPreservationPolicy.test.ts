@@ -27,6 +27,29 @@ const base = (overrides: Partial<ChannelRecord> = {}): ChannelRecord => ({
 
 const source = (value: string) => value as DiscoverySource;
 
+test('a full canonical checksum is never compared against a discovery fingerprint', () => {
+  // Cross-family comparison would manufacture spurious eligibility: legacy
+  // rows carrying only the full evidence checksum (which also covers the
+  // fetched video sample) fail closed until a fingerprint is recorded.
+  const channel = base({
+    trading_status: 'NON_TRADING',
+    scan_status: 'SKIPPED_NON_TRADING',
+    last_checked: '2024-01-01T03:00:00.000Z',
+    trading_relevance_breakdown: {
+      stage_a_score: 0,
+      consistency_ratio: 1,
+      ai_reviewed: true,
+      reasoning: [],
+      evidence_checksum: 'full-canonical-checksum',
+      admission_evidence_checksum: 'full-canonical-checksum',
+    },
+  });
+  assert.equal(machineNonTradingRediscoveryEligible(channel, 'fingerprint-new'), false);
+  assert.equal(shouldPreserveExistingChannel(channel, source('automated_query'), false, NOW, {
+    currentEvidenceChecksum: 'fingerprint-new',
+  }), true);
+});
+
 test('machine non-trading decisions without a persisted checksum stay preserved', () => {
   const channel = base({ trading_status: 'NON_TRADING', scan_status: 'SKIPPED_NON_TRADING', last_checked: '2026-08-16T03:00:00.000Z' });
   assert.equal(shouldPreserveExistingChannel(channel, source('automated_query'), false, NOW), true);

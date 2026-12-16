@@ -15,6 +15,19 @@ export interface UnifiedPolicyOutcome {
   reasonCodes: string[];
 }
 
+/**
+ * The category guards are part of the admit safety case. When the provider
+ * did not return a guard probability, admission cannot verify the guard, so
+ * the admit band degrades to UNCERTAIN instead of treating missing as zero.
+ */
+function categoryProbabilitiesMissing(result: UnifiedProviderResult): boolean {
+  const c = result.categoryProbabilities;
+  return c.generalNewsOrEntertainment == null
+    || c.cryptoProjectOrTokenPromotion == null
+    || c.makeMoneyOrGenericBusinessPromotion == null
+    || c.personalFinanceWithoutInvestingEducation == null;
+}
+
 function categoryBlocked(result: UnifiedProviderResult): string[] {
   const blocked: string[] = [];
   const c = result.categoryProbabilities;
@@ -61,6 +74,16 @@ export function decideUnifiedPolicy(primary: UnifiedProviderResult): UnifiedPoli
           'ADMIT_BAND_WITHOUT_SUBSTANTIVE_ACTIVITY',
           `P_ACTIVITY_${activity.toFixed(4)}`,
           ...blocked.map(code => `CATEGORY_${code}`),
+        ],
+      };
+    }
+    if (categoryProbabilitiesMissing(primary)) {
+      return {
+        decision: 'UNCERTAIN',
+        reasonCodes: [
+          'CATEGORY_PROBABILITIES_UNAVAILABLE',
+          `P_TRADING_${trading.toFixed(4)}`,
+          `P_ACTIVITY_${activity.toFixed(4)}`,
         ],
       };
     }
@@ -124,14 +147,34 @@ export function applyGlyphSecondOpinion(
       latencyMs: glyph.latencyMs,
     };
   }
+  // The negative-category ceilings bind Glyph admits exactly as they bind
+  // Decision 2 admits: a second opinion can never launder a channel the
+  // primary's category guards already flagged as news/token/make-money/
+  // personal-finance content, and missing guard data holds instead of admits.
+  const categoryGuardBlocks = categoryProbabilitiesMissing(primary) || categoryBlocked(primary).length > 0;
   if (p >= GLYPH_ADMIT_THRESHOLD && primaryTrading >= GLYPH_DECISION2_FLOOR
-    && primary.activityProbability >= UNIFIED_MIN_ACTIVITY_PROBABILITY) {
+    && primary.activityProbability >= UNIFIED_MIN_ACTIVITY_PROBABILITY
+    && !categoryGuardBlocks) {
     return {
       source: 'GLYPH_CLUSTER',
       model: glyph.model,
       probability: p,
       decision: 'ADMIT',
       reasonCodes: ['GLYPH_ADMIT_BAND', 'DECISION2_ABOVE_FLOOR', 'SUBSTANTIVE_ACTIVITY_CONFIRMED'],
+      latencyMs: glyph.latencyMs,
+    };
+  }
+  if (p >= GLYPH_ADMIT_THRESHOLD && categoryGuardBlocks) {
+    return {
+      source: 'GLYPH_CLUSTER',
+      model: glyph.model,
+      probability: p,
+      decision: 'UNCERTAIN',
+      reasonCodes: [
+        'GLYPH_ADMIT_BLOCKED_BY_CATEGORY_GUARD',
+        ...categoryBlocked(primary).map(code => `CATEGORY_${code}`),
+        ...(categoryProbabilitiesMissing(primary) ? ['CATEGORY_PROBABILITIES_UNAVAILABLE'] : []),
+      ],
       latencyMs: glyph.latencyMs,
     };
   }
@@ -151,6 +194,7 @@ export function unifiedLaneEnabled(env: NodeJS.ProcessEnv = process.env): boolea
 }
 
 export function glyphSecondOpinionEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const flag = String(env.GLYPH_SECOND_OPINION_ENABLED ?? 'true').trim().toLowerCase();
   return Boolean(String(env.FREEAI_API_KEY || env.GLYPH_API_KEY || '').trim())
-    && String(env.GLYPH_SECOND_OPINION_ENABLED ?? 'true').trim().toLowerCase() !== 'false';
+    && flag !== 'false' && flag !== 'off' && flag !== '0';
 }

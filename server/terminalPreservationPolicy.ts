@@ -159,13 +159,12 @@ export function machineNonTradingRediscoveryEligible(
     return false;
   }
 
-  // Prefer the discovery-visible fingerprint (channel name + bio) captured at
-  // rejection time. The full admission checksum also covers the fetched video
-  // sample, which an ordinary rediscovery sighting cannot reproduce.
-  const stored = existing.trading_relevance_breakdown?.rediscovery_evidence_checksum
-    || existing.trading_relevance_breakdown?.evidence_checksum
-    || existing.trading_relevance_breakdown?.admission_evidence_checksum
-    || null;
+  // Only the discovery-visible fingerprint (channel name + bio) captured at
+  // rejection time is comparable against a rediscovery sighting. The full
+  // canonical checksums also cover the fetched video sample, which an
+  // ordinary sighting cannot reproduce; comparing across hash families would
+  // manufacture spurious eligibility. No fingerprint => fail closed.
+  const stored = existing.trading_relevance_breakdown?.rediscovery_evidence_checksum || null;
   const current = String(currentEvidenceChecksum || '').trim();
   if (!stored || !current) return false;
   return stored !== current;
