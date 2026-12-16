@@ -206,6 +206,10 @@ export async function markChannelAdmitted(input: {
 
 async function enqueueClassificationAfterAdmission(input: {
   candidate: DiscoveredChannelRaw;
+  /** Stage that produced the admission evidence snapshot (1 on first
+   * acquisition, 2 on a bounded retry). A retry may have collected stage-2
+   * playlists/videos while the candidate still reports stage 0. */
+  evidenceStage?: number;
   targetCountry: string;
   source: DiscoverySource;
   query?: string;
@@ -224,9 +228,13 @@ async function enqueueClassificationAfterAdmission(input: {
   const candidate: DiscoveredChannelRaw = {
     ...input.candidate,
     admissionClassified: true,
-    // Never downgrade a previously acquired richer stage (2/3) to 1: that
-    // would make a later stage-2 job repeat evidence already fetched.
-    ...(admissionAlreadyEnriched ? { enrichmentStage: Math.max(1, input.candidate.enrichmentStage || 0) } : {}),
+    // Record the MAXIMUM acquired stage: the evidence snapshot's own stage
+    // (a retry's stage-2 fetch), the candidate's prior stage, and 1. Never
+    // downgrade to 1 — that would make a later stage-2 job repeat evidence
+    // this admission already fetched.
+    ...(admissionAlreadyEnriched ? {
+      enrichmentStage: Math.max(1, input.candidate.enrichmentStage || 0, Number(input.evidenceStage || 0)),
+    } : {}),
   };
   const payload = buildClassificationJobPayload({
     candidate,
@@ -1596,6 +1604,7 @@ export async function verifyAdmissionCandidate(
         // row. On a first attempt the stored snapshot may still be null; the
         // classifier must receive the same bio/video sample as the judge.
         candidate: classificationCandidateForAdmission(input.candidate, { ...row, evidence_snapshot: evidence }),
+        evidenceStage: evidence.evidenceStage,
         targetCountry: input.targetCountry,
         source: input.source,
         query: input.query,

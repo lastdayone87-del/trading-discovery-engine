@@ -997,6 +997,51 @@ test('lane unavailability degrades while transient provider failures defer', () 
   assert.equal(unifiedProviderUnavailable({ reasonCodes: ['ADMISSION_SEMANTIC_BUDGET_EXHAUSTED'] }), true);
   assert.equal(unifiedProviderUnavailable({ reasonCodes: ['UNIFIED_REEVALUATION_UNAVAILABLE'] }), true);
   assert.equal(unifiedProviderUnavailable({ reasonCodes: ['DECISION2_HTTP_403'] }), false);
+  // Failed configured Glyph second opinion (retryable) defers; the bare
+  // legacy unavailable marker without the synthesized code does not.
+  assert.equal(unifiedProviderUnavailable({ reasonCodes: ['GLYPH_SECOND_OPINION_UNAVAILABLE', 'GLYPH_HTTP_503', 'GLYPH_UNAVAILABLE:GLYPH_HTTP_503'] }), true);
+  assert.equal(unifiedProviderUnavailable({ reasonCodes: ['GLYPH_SECOND_OPINION_UNAVAILABLE', 'GLYPH_NOT_CONFIGURED'] }), false);
+});
+
+test('a failed configured glyph second opinion earns a bounded provider retry hold', async () => {
+  const evaluation = await evaluateUnifiedAdmission({
+    channelId: CONTENT.channelId,
+    evidence: admissionEvidence(),
+    env: { FREEAI_API_KEY: 'test-freeai-key' },
+    deps: {
+      readEvaluation: async () => null,
+      writeEvaluation: async () => { throw new Error('failed-glyph uncertainty must stay ephemeral'); },
+      callDecision2: async () => providerResult({ probability: 0.5, activityProbability: 0.5 }),
+      callGlyph: async () => ({ ok: false, source: 'GLYPH_CLUSTER', errorCode: 'GLYPH_HTTP_503', retryable: true, latencyMs: 120 }),
+    },
+  });
+  assert.equal(evaluation?.decision, 'UNCERTAIN');
+  assert.ok(evaluation?.reasonCodes.includes('GLYPH_UNAVAILABLE:GLYPH_HTTP_503'));
+  assert.equal(unifiedProviderUnavailable(evaluation), true);
+
+  // Classification maps the same failure to the bounded deferral lifecycle.
+  const classification = buildUnifiedEvaluationClassification(rawInput(), evaluation!, {});
+  assert.equal(classification.decision.status, 'UNCERTAIN');
+  assert.equal(classification.decision.deterministicRouting?.route, 'ENRICH');
+  assert.equal(classification.decision.deterministicRouting?.fallbackReason, ADJUDICATOR_DEFERRAL_REASON);
+  const report = classification.decision.evidenceCollection.providers[0];
+  assert.equal(report.availability, 'FAILED');
+  assert.equal(report.outcome, 'FAILED_PROVIDER');
+
+  // A non-retryable glyph failure (auth/not-configured) stays a plain hold.
+  const permanent = await evaluateUnifiedAdmission({
+    channelId: CONTENT.channelId,
+    evidence: admissionEvidence(),
+    env: { FREEAI_API_KEY: 'test-freeai-key' },
+    deps: {
+      readEvaluation: async () => null,
+      writeEvaluation: async () => undefined,
+      callDecision2: async () => providerResult({ probability: 0.5, activityProbability: 0.5 }),
+      callGlyph: async () => ({ ok: false, source: 'GLYPH_CLUSTER', errorCode: 'GLYPH_NOT_CONFIGURED', retryable: false, latencyMs: 5 }),
+    },
+  });
+  assert.equal(permanent?.decision, 'UNCERTAIN');
+  assert.equal(unifiedProviderUnavailable(permanent), false);
 });
 
 test('Decision 2 HTTP 403 fails over without cooldown and marks only the first attempt budget-charged', async () => {

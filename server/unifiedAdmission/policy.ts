@@ -200,16 +200,21 @@ export function unifiedLaneUnavailable(evaluation: { reasonCodes?: string[] } | 
 }
 
 /**
- * Transient provider exhaustion (outage, cooling keys, daily budget) is an
- * infrastructure wait, not evidence ambiguity: callers route it to a bounded
- * provider retry instead of treating the channel as insufficient evidence.
+ * Transient provider exhaustion (outage, cooling keys, daily budget, or a
+ * failed configured Glyph second opinion) is an infrastructure wait, not
+ * evidence ambiguity: callers route it to a bounded provider retry instead
+ * of treating the channel as insufficient evidence. A persisted Glyph
+ * failure is recognized via its synthesized `GLYPH_UNAVAILABLE:<code>`
+ * reason code (see evaluator) — only retryable failures defer; permanent
+ * configuration errors (no key, auth) hold for manual/operator recheck.
  */
 export function unifiedProviderUnavailable(evaluation: { reasonCodes?: string[] } | null | undefined): boolean {
   return Boolean(evaluation?.reasonCodes?.some(code =>
     code === 'DECISION2_UNAVAILABLE'
     || code === 'ADMISSION_SEMANTIC_BUDGET_EXHAUSTED'
     || code === 'UNIFIED_REEVALUATION_UNAVAILABLE'
-    || code.startsWith('DECISION2_ALL_KEYS_COOLING')));
+    || code.startsWith('DECISION2_ALL_KEYS_COOLING')
+    || code.startsWith('GLYPH_UNAVAILABLE:')));
 }
 
 export function unifiedLaneEnabled(env: NodeJS.ProcessEnv = process.env): boolean {

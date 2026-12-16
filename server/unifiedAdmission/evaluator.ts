@@ -347,6 +347,15 @@ async function evaluateUnifiedAdmissionInner(input: {
       : await callGlyph({ text, channelId: input.channelId, checksum, logger, env, now });
     if ('errorCode' in glyph) {
       secondOpinion = applyGlyphSecondOpinion(primary, null, glyph.errorCode);
+      // Persist the failure as its own reason code so Admission/Classification
+      // can recognize a failed CONFIGURED second opinion as a bounded
+      // provider retry (retryable failures only) instead of parking the
+      // candidate as permanent evidence ambiguity. Without this the hold
+      // has no scheduled retry and stays parked until a rediscovery.
+      if (secondOpinion && glyph.retryable) {
+        secondOpinion = { ...secondOpinion, reasonCodes: [...secondOpinion.reasonCodes, `GLYPH_UNAVAILABLE:${glyph.errorCode}`] };
+        reasonCodes.push(`GLYPH_UNAVAILABLE:${glyph.errorCode}`);
+      }
     } else {
       secondOpinion = applyGlyphSecondOpinion(primary, {
         probability: glyph.probability,

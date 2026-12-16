@@ -611,6 +611,15 @@ test('unified confirmed admission carries one consistent effective model identit
   assert.equal(built.decision.positiveEvidence[0]?.provenance?.semantic?.modelVersion, 'gemini-decision-2');
 });
 
+test('admission handoff records the acquired evidence stage, not just 1', () => {
+  const admission = readFileSync(new URL('./index.ts', import.meta.url), 'utf8');
+  // The handoff takes the evidence snapshot stage and records the maximum of
+  // (1, candidate stage, evidence stage): a stage-2 retry fetch must not be
+  // recorded as stage 1 or downstream enrichment repeats stage 2.
+  assert.match(admission, /enrichmentStage: Math\.max\(1, input\.candidate\.enrichmentStage \|\| 0, Number\(input\.evidenceStage \|\| 0\)\)/);
+  assert.match(admission, /evidenceStage: evidence\.evidenceStage,/);
+});
+
 test('admission dedupe and admitted preservation prevent duplicate classification/enrichment', () => {
   const admit = functionSource(queue, 'admitDiscoveredChannel');
   const shared = functionSource(queue, 'processDiscoveredChannel');
