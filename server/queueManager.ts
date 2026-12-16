@@ -103,6 +103,7 @@ import { processChannelThroughPipeline, isTerminalState, applyGate1CountryReject
 import { evaluateLowAudienceGate, shouldReclassifyPreservedCompletedChannel } from './lowAudienceGate';
 import { applyPublicAboutToCandidate, fetchLiveYouTubeChannelData } from './youtubePublicAbout';
 import { shouldBypassPreservationForDiscordEvidence, shouldPreserveExistingChannel, shouldRevalidateConfirmedCountry, terminalScanStatusForConfirmedRediscovery } from './terminalPreservationPolicy';
+import { discoveryEvidenceChecksum } from './unifiedAdmission';
 import { shouldEnqueueDiscordEvidenceReclassification, validatedDiscordEvidenceInvite } from './discordEvidence';
 import { resolveTerminalEnrichmentFailure } from './enrichmentLifecycle';
 import { recordEvidenceActionOutcome } from './voiEvidenceController';
@@ -1676,7 +1677,12 @@ export async function admitDiscoveredChannel(input: {
   }
   if (
     existing
-    && shouldPreserveExistingChannel(existing, source, false)
+    && shouldPreserveExistingChannel(existing, source, false, Date.now(), {
+      currentEvidenceChecksum: discoveryEvidenceChecksum({
+        channelName: raw.channelName,
+        description: raw.description,
+      }),
+    })
     && !shouldReclassifyPreservedCompletedChannel(existing.scan_status, evaluateLowAudienceGate(raw.subscriberCount), existing.trading_status)
   ) {
     // Preserved rows still need the legacy repair pass: a retried search job

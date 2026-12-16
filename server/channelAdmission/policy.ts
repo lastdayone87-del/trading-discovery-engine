@@ -5,6 +5,7 @@ import type {
   SemanticJudgment,
 } from './types';
 import { ADMISSION_CONFIRMATION_MIN_CONFIDENCE, normalizeTradingFocus } from './confidence';
+import { isRelevanceBearingQuote } from '../unifiedAdmission/evidence';
 
 export const ADMISSION_POLICY_VERSION = 'pre-catalog-evidence-v2';
 
@@ -186,6 +187,12 @@ export function independentCitationCount(
   const keys = new Set<string>();
   for (const citation of judgment.citations) {
     if (citation.supports !== supports) continue;
+    // Single tokens ("crypto", "Trading", "Bybit") are valid audit quotes but
+    // can never establish trading relevance on their own. Relevance-bearing
+    // support requires a phrase, so a bare brand/topic word cannot carry a
+    // verdict. The check is script-aware: CJK and other non-Latin phrases
+    // without spaces remain substantive quotes.
+    if (!isRelevanceBearingQuote(citation.quote)) continue;
     const key = citationKey(evidence, citation);
     if (key) keys.add(key);
   }

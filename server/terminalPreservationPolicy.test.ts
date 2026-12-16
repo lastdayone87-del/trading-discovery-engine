@@ -27,31 +27,89 @@ const base = (overrides: Partial<ChannelRecord> = {}): ChannelRecord => ({
 
 const source = (value: string) => value as DiscoverySource;
 
-test('recent machine non-trading decision remains preserved from autonomous churn', () => {
+test('machine non-trading decisions without a persisted checksum stay preserved', () => {
   const channel = base({ trading_status: 'NON_TRADING', scan_status: 'SKIPPED_NON_TRADING', last_checked: '2026-08-16T03:00:00.000Z' });
   assert.equal(shouldPreserveExistingChannel(channel, source('automated_query'), false, NOW), true);
-  assert.equal(machineNonTradingRediscoveryEligible(channel, NOW), false);
+  assert.equal(machineNonTradingRediscoveryEligible(channel, 'fingerprint-any'), false);
 });
 
-test('aged machine non-trading decision may be reconsidered by fresh autonomous rediscovery', () => {
-  const channel = base({ trading_status: 'NON_TRADING', scan_status: 'SKIPPED_NON_TRADING', last_checked: '2026-08-14T03:00:00.000Z' });
-  assert.equal(machineNonTradingRediscoveryEligible(channel, NOW), true);
-  assert.equal(shouldPreserveExistingChannel(channel, source('automated_query'), false, NOW), false);
+test('unchanged evidence checksum preserves a machine non-trading row regardless of age', () => {
+  const channel = base({
+    trading_status: 'NON_TRADING',
+    scan_status: 'SKIPPED_NON_TRADING',
+    last_checked: '2024-01-01T03:00:00.000Z',
+    trading_relevance_breakdown: {
+      stage_a_score: 0,
+      consistency_ratio: 1,
+      ai_reviewed: true,
+      reasoning: [],
+      rediscovery_evidence_checksum: 'fingerprint-old',
+    },
+  });
+  assert.equal(machineNonTradingRediscoveryEligible(channel, 'fingerprint-old'), false);
+  assert.equal(shouldPreserveExistingChannel(channel, source('automated_query'), false, NOW, {
+    currentEvidenceChecksum: 'fingerprint-old',
+  }), true);
 });
 
-test('legacy autonomous source alias receives the same bounded reconsideration behavior', () => {
-  const channel = base({ trading_status: 'NON_TRADING', scan_status: 'SKIPPED_NON_TRADING', last_checked: '2026-08-14T03:00:00.000Z' });
-  assert.equal(shouldPreserveExistingChannel(channel, source('autonomous'), false, NOW), false);
+test('changed evidence checksum allows fresh autonomous rediscovery', () => {
+  const channel = base({
+    trading_status: 'NON_TRADING',
+    scan_status: 'SKIPPED_NON_TRADING',
+    last_checked: '2026-08-14T03:00:00.000Z',
+    trading_relevance_breakdown: {
+      stage_a_score: 0,
+      consistency_ratio: 1,
+      ai_reviewed: true,
+      reasoning: [],
+      rediscovery_evidence_checksum: 'fingerprint-old',
+    },
+  });
+  assert.equal(machineNonTradingRediscoveryEligible(channel, 'fingerprint-new'), true);
+  assert.equal(shouldPreserveExistingChannel(channel, source('automated_query'), false, NOW, {
+    currentEvidenceChecksum: 'fingerprint-new',
+  }), false);
+});
+
+test('legacy autonomous source alias receives the same checksum-change behavior', () => {
+  const channel = base({
+    trading_status: 'NON_TRADING',
+    scan_status: 'SKIPPED_NON_TRADING',
+    last_checked: '2026-08-14T03:00:00.000Z',
+    trading_relevance_breakdown: {
+      stage_a_score: 0,
+      consistency_ratio: 1,
+      ai_reviewed: true,
+      reasoning: [],
+      rediscovery_evidence_checksum: 'fingerprint-old',
+    },
+  });
+  assert.equal(shouldPreserveExistingChannel(channel, source('autonomous'), false, NOW, {
+    currentEvidenceChecksum: 'fingerprint-new',
+  }), false);
 });
 
 test('ordinary manual search still preserves machine non-trading channels', () => {
-  const channel = base({ trading_status: 'NON_TRADING', scan_status: 'SKIPPED_NON_TRADING', last_checked: '2026-08-14T03:00:00.000Z' });
-  assert.equal(shouldPreserveExistingChannel(channel, source('manual_search'), true, NOW), true);
+  const channel = base({
+    trading_status: 'NON_TRADING',
+    scan_status: 'SKIPPED_NON_TRADING',
+    last_checked: '2026-08-14T03:00:00.000Z',
+    trading_relevance_breakdown: {
+      stage_a_score: 0,
+      consistency_ratio: 1,
+      ai_reviewed: true,
+      reasoning: [],
+      rediscovery_evidence_checksum: 'fingerprint-old',
+    },
+  });
+  assert.equal(shouldPreserveExistingChannel(channel, source('manual_search'), true, NOW, {
+    currentEvidenceChecksum: 'fingerprint-new',
+  }), true);
 });
 
 test('human rejected rows remain terminal even when old', () => {
   const channel = base({ trading_status: 'HUMAN_REJECTED', last_checked: '2026-01-01T00:00:00.000Z' });
-  assert.equal(machineNonTradingRediscoveryEligible(channel, NOW), false);
+  assert.equal(machineNonTradingRediscoveryEligible(channel, 'fingerprint-any'), false);
   assert.equal(shouldPreserveExistingChannel(channel, source('automated_query'), false, NOW), true);
 });
 
@@ -74,7 +132,7 @@ test('machine-deferred evidence states wait for the bounded recovery sweep', () 
 
 test('country rejected rows remain terminal even when old', () => {
   const channel = base({ country_status: 'REJECTED', trading_status: 'NON_TRADING', scan_status: 'SKIPPED_EXCLUDED', last_checked: '2026-01-01T00:00:00.000Z' });
-  assert.equal(machineNonTradingRediscoveryEligible(channel, NOW), false);
+  assert.equal(machineNonTradingRediscoveryEligible(channel, 'fingerprint-any'), false);
   assert.equal(shouldPreserveExistingChannel(channel, source('automated_query'), false, NOW), true);
 });
 

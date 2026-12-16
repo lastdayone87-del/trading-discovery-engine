@@ -1,0 +1,156 @@
+import type { UnifiedProviderFailure, UnifiedProviderOutcome } from './types';
+import type { UnifiedCallLogger } from './decision2';
+
+const DEFAULT_BASE_URL = 'https://www.freeai.com/api/v1';
+const DEFAULT_MODEL = 'cheaperinference/glyph-cluster';
+const REQUEST_TIMEOUT_MS = 45_000;
+
+const GLYPH_SYSTEM_PROMPT = [
+  'You classify YouTube channels under Policy v1.0.',
+  'T = primary content is active trading of financial instruments (forex, futures, options, stocks, crypto trading, binary options), trading education/analysis/signals/live trading, or primary financial-market investing as core content.',
+  'N = primary content is clearly unrelated (general news, politics, world events, entertainment, music, gaming, unrelated education, tax/payroll, sports betting, memecoin/token launches, pure vendor promotion without trading instruction, generic make-money online, personal finance without investing education).',
+  'U = mixed/sparse/conflicting evidence.',
+  'Video titles and descriptions are the strongest evidence; channel name alone is weakest.',
+  'Respond with JSON only: {"label":"trading"|"non_trading"|"uncertain","p_trading":<0 to 1>}',
+].join(' ');
+
+let glypthCooldownUntilMs = 0;
+
+export function resetGlyphCooldown(): void {
+  glypthCooldownUntilMs = 0;
+}
+
+function failure(errorCode: string, retryable: boolean, latencyMs: number): UnifiedProviderFailure {
+  return { ok: false, source: 'GLYPH_CLUSTER', errorCode, retryable, latencyMs };
+}
+
+export function parseGlyphResponse(content: string): { probability: number; label: string } | null {
+  const match = String(content || '').match(/\{[\s\S]*\}/);
+  if (!match) return null;
+  try {
+    const parsed = JSON.parse(match[0]);
+    const probability = Number(parsed?.p_trading);
+    if (!Number.isFinite(probability) || probability < 0 || probability > 1) return null;
+    return { probability, label: String(parsed?.label || '') };
+  } catch {
+    return null;
+  }
+}
+
+export function glyphConfigured(env: NodeJS.ProcessEnv = process.env): boolean {
+  return Boolean(String(env.FREEAI_API_KEY || env.GLYPH_API_KEY || '').trim());
+}
+
+export async function callGlyph(input: {
+  text: string;
+  channelId: string;
+  checksum: string;
+  logger: UnifiedCallLogger;
+  env?: NodeJS.ProcessEnv;
+  now?: () => number;
+  fetchImpl?: typeof fetch;
+}): Promise<UnifiedProviderOutcome> {
+  const env = input.env || process.env;
+  const now = input.now || Date.now;
+  const fetchImpl = input.fetchImpl || fetch;
+  const key = String(env.FREEAI_API_KEY || env.GLYPH_API_KEY || '').trim();
+  if (!key) return failure('GLYPH_NOT_CONFIGURED', false, 0);
+  if (glypthCooldownUntilMs > now()) {
+    return failure(`GLYPH_COOLING:${glypthCooldownUntilMs - now()}`, true, 0);
+  }
+  const baseUrl = String(env.FREEAI_BASE_URL || DEFAULT_BASE_URL).replace(/\/+$/, '');
+  const model = String(env.GLYPH_MODEL || DEFAULT_MODEL).trim() || DEFAULT_MODEL;
+  const startedAt = now();
+  let callId: string | null = null;
+  try {
+    callId = await input.logger.reserve({
+      role: 'SECOND',
+      provider: 'freeai',
+      model,
+      channelId: input.channelId,
+      evidenceChecksum: input.checksum,
+      requestMetadata: { promptVersion: 'unified-admission-v1' },
+    });
+  } catch (error) {
+    return failure(`GLYPH_BUDGET_UNAVAILABLE:${error instanceof Error ? error.message : String(error)}`, true, 0);
+  }
+  if (!callId) return failure('ADMISSION_SEMANTIC_BUDGET_EXHAUSTED', true, 0);
+  try {
+    const response = await fetchImpl(`${baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model,
+        temperature: 0,
+        max_tokens: 3000,
+        messages: [
+          { role: 'system', content: GLYPH_SYSTEM_PROMPT },
+          { role: 'user', content: input.text },
+        ],
+      }),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    const latencyMs = Math.max(0, now() - startedAt);
+    const body = await response.json().catch(() => ({}));
+    const inputTokens = Number(body?.usage?.prompt_tokens);
+    const outputTokens = Number(body?.usage?.completion_tokens);
+    if (!response.ok) {
+      if (response.status === 429) glypthCooldownUntilMs = now() + 15 * 60_000;
+      const errorCode = `GLYPH_HTTP_${response.status}`;
+      await input.logger.complete({
+        id: callId,
+        outcome: response.status === 429 ? 'RATE_LIMITED' : 'ERROR',
+        latencyMs,
+        inputTokens: Number.isFinite(inputTokens) ? inputTokens : null,
+        outputTokens: Number.isFinite(outputTokens) ? outputTokens : null,
+        errorCode,
+      }).catch(() => undefined);
+      return failure(errorCode, response.status === 429 || response.status >= 500, latencyMs);
+    }
+    const content = body?.choices?.[0]?.message?.content || '';
+    const parsed = parseGlyphResponse(content);
+    if (!parsed) {
+      await input.logger.complete({
+        id: callId,
+        outcome: 'ERROR',
+        latencyMs,
+        inputTokens: Number.isFinite(inputTokens) ? inputTokens : null,
+        outputTokens: Number.isFinite(outputTokens) ? outputTokens : null,
+        errorCode: 'GLYPH_INVALID_RESPONSE',
+      }).catch(() => undefined);
+      return failure('GLYPH_INVALID_RESPONSE', true, latencyMs);
+    }
+    await input.logger.complete({
+      id: callId,
+      outcome: 'SUCCESS',
+      latencyMs,
+      inputTokens: Number.isFinite(inputTokens) ? inputTokens : null,
+      outputTokens: Number.isFinite(outputTokens) ? outputTokens : null,
+    }).catch(() => undefined);
+    return {
+      ok: true,
+      source: 'GLYPH_CLUSTER',
+      model,
+      provider: 'freeai',
+      probability: parsed.probability,
+      activityProbability: parsed.probability,
+      categoryProbabilities: {
+        generalNewsOrEntertainment: null,
+        cryptoProjectOrTokenPromotion: null,
+        makeMoneyOrGenericBusinessPromotion: null,
+        personalFinanceWithoutInvestingEducation: null,
+      },
+      latencyMs,
+      inputTokens: Number.isFinite(inputTokens) ? inputTokens : null,
+      outputTokens: Number.isFinite(outputTokens) ? outputTokens : null,
+      raw: { label: parsed.label, usage: body?.usage },
+    };
+  } catch (error) {
+    const latencyMs = Math.max(0, now() - startedAt);
+    const errorCode = error instanceof Error && error.name === 'TimeoutError'
+      ? 'GLYPH_TIMEOUT'
+      : `GLYPH_TRANSPORT:${error instanceof Error ? error.message.slice(0, 120) : String(error).slice(0, 120)}`;
+    await input.logger.complete({ id: callId, outcome: 'ERROR', latencyMs, errorCode }).catch(() => undefined);
+    return failure(errorCode, true, latencyMs);
+  }
+}

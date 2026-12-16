@@ -1,0 +1,417 @@
+import { getDb } from '../db';
+import type { SemanticCitation } from '../channelAdmission/types';
+import type {
+  CanonicalEvidenceSnapshot,
+  UnifiedAdmissionMetrics,
+  UnifiedDecision,
+  UnifiedEvaluation,
+  UnifiedEvaluationDeps,
+  UnifiedEvidenceInput,
+} from './types';
+import { UNIFIED_ADMISSION_POLICY_VERSION, UNIFIED_ADMISSION_PROMPT_VERSION } from './types';
+import {
+  canonicalEvidenceSnapshot,
+  extractUnifiedCitations,
+  hasUnifiedCreatorEvidence,
+  renderUnifiedEvidenceText,
+  unifiedEvidenceChecksum,
+} from './evidence';
+import { callDecision2, type UnifiedCallLogger } from './decision2';
+import { callGlyph, glyphConfigured } from './glyph';
+import { applyGlyphSecondOpinion, decideUnifiedPolicy, glyphSecondOpinionEnabled, unifiedLaneEnabled } from './policy';
+
+let evaluationRequests = 0;
+let evaluationCacheHits = 0;
+
+function evaluationKey(channelId: string, checksum: string): string {
+  return `${channelId}:${checksum}:${UNIFIED_ADMISSION_POLICY_VERSION}`;
+}
+
+function num(value: unknown): number {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function mapEvaluationRow(row: any, reused: boolean): UnifiedEvaluation {
+  return {
+    evaluationKey: String(row.evaluation_key),
+    channelId: String(row.channel_id),
+    evidenceChecksum: String(row.evidence_checksum),
+    policyVersion: String(row.policy_version),
+    promptVersion: String(row.prompt_version || UNIFIED_ADMISSION_PROMPT_VERSION),
+    decision: String(row.decision) as UnifiedDecision,
+    source: row.decision_source,
+    model: String(row.model || ''),
+    provider: String(row.provider || ''),
+    probability: num(row.probability),
+    activityProbability: num(row.activity_probability),
+    citations: Array.isArray(row.citations) ? row.citations as SemanticCitation[] : [],
+    reasonCodes: Array.isArray(row.reason_codes) ? row.reason_codes.map(String) : [],
+    secondOpinion: row.second_opinion || null,
+    evidenceSnapshot: (row.evidence_snapshot || {}) as CanonicalEvidenceSnapshot,
+    latencyMs: num(row.latency_ms),
+    inputTokens: row.input_tokens == null ? null : num(row.input_tokens),
+    outputTokens: row.output_tokens == null ? null : num(row.output_tokens),
+    createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
+    reused,
+  };
+}
+
+async function readEvaluationRow(key: string): Promise<UnifiedEvaluation | null> {
+  const db = await getDb();
+  const result = await db.query(
+    `SELECT * FROM unified_admission_evaluations WHERE evaluation_key=$1 LIMIT 1`,
+    [key],
+  );
+  return result.rows[0] ? mapEvaluationRow(result.rows[0], true) : null;
+}
+
+async function writeEvaluationRow(evaluation: UnifiedEvaluation): Promise<void> {
+  const db = await getDb();
+  await db.query(
+    `INSERT INTO unified_admission_evaluations(
+       evaluation_key,channel_id,evidence_checksum,policy_version,decision,decision_source,model,provider,
+       probability,activity_probability,citations,reason_codes,second_opinion,evidence_snapshot,prompt_version,
+       latency_ms,input_tokens,output_tokens
+     ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12::jsonb,$13::jsonb,$14::jsonb,$15,$16,$17,$18)
+     ON CONFLICT (evaluation_key) DO NOTHING`,
+    [
+      evaluation.evaluationKey,
+      evaluation.channelId,
+      evaluation.evidenceChecksum,
+      evaluation.policyVersion,
+      evaluation.decision,
+      evaluation.source,
+      evaluation.model,
+      evaluation.provider,
+      evaluation.probability,
+      evaluation.activityProbability,
+      JSON.stringify(evaluation.citations),
+      JSON.stringify(evaluation.reasonCodes),
+      evaluation.secondOpinion ? JSON.stringify(evaluation.secondOpinion) : null,
+      JSON.stringify(evaluation.evidenceSnapshot),
+      evaluation.promptVersion,
+      Math.round(evaluation.latencyMs),
+      evaluation.inputTokens == null ? null : Math.round(evaluation.inputTokens),
+      evaluation.outputTokens == null ? null : Math.round(evaluation.outputTokens),
+    ],
+  );
+}
+
+function dailyCap(env: NodeJS.ProcessEnv): number {
+  const configured = Number(env.UNIFIED_ADMISSION_DAILY_CALL_CAP || env.ADMISSION_SEMANTIC_DAILY_CALL_CAP || 5000);
+  return Number.isFinite(configured) && configured > 0 ? Math.floor(configured) : 5000;
+}
+
+async function reserveModelCall(input: {
+  role: 'PRIMARY' | 'SECOND';
+  provider: string;
+  model: string;
+  channelId: string;
+  evidenceChecksum: string;
+  requestMetadata: Record<string, unknown>;
+}): Promise<string | null> {
+  const db = await getDb();
+  const client = await db.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext('semantic_admission_model_budget'))`);
+    const count = await client.query(
+      `SELECT COUNT(*)::int AS used FROM semantic_admission_model_calls WHERE created_at >= date_trunc('day', now())`,
+    );
+    if (Number(count.rows[0]?.used || 0) >= dailyCap(process.env)) {
+      await client.query('ROLLBACK');
+      return null;
+    }
+    const inserted = await client.query(
+      `INSERT INTO semantic_admission_model_calls(
+         role,provider,model,channel_id,evidence_hash,outcome,request_metadata
+       ) VALUES($1,$2,$3,$4,$5,'IN_PROGRESS',$6::jsonb)
+       RETURNING id`,
+      [
+        input.role,
+        input.provider,
+        input.model,
+        input.channelId,
+        input.evidenceChecksum,
+        JSON.stringify(input.requestMetadata || {}),
+      ],
+    );
+    await client.query('COMMIT');
+    return inserted.rows[0]?.id ? String(inserted.rows[0].id) : null;
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+async function completeModelCall(input: {
+  id: string;
+  outcome: 'SUCCESS' | 'ERROR' | 'RATE_LIMITED' | 'SKIPPED';
+  latencyMs: number;
+  inputTokens?: number | null;
+  outputTokens?: number | null;
+  errorCode?: string | null;
+}): Promise<void> {
+  const db = await getDb();
+  await db.query(
+    `UPDATE semantic_admission_model_calls
+        SET outcome=$2, latency_ms=$3, input_tokens=$4, output_tokens=$5, error_code=$6
+      WHERE id=$1`,
+    [
+      input.id,
+      input.outcome,
+      Math.max(0, Math.round(input.latencyMs)),
+      input.inputTokens == null ? null : Math.round(input.inputTokens),
+      input.outputTokens == null ? null : Math.round(input.outputTokens),
+      input.errorCode || null,
+    ],
+  );
+}
+
+const defaultLogger: UnifiedCallLogger = {
+  reserve: reserveModelCall,
+  complete: completeModelCall,
+};
+
+function ephemeralEvaluation(input: {
+  channelId: string;
+  checksum: string;
+  snapshot: CanonicalEvidenceSnapshot;
+  decision: UnifiedDecision;
+  source: 'GEMINI_DECISION_2' | 'GLYPH_CLUSTER';
+  probability: number;
+  activityProbability: number;
+  reasonCodes: string[];
+  secondOpinion?: UnifiedEvaluation['secondOpinion'];
+  latencyMs?: number;
+}): UnifiedEvaluation {
+  return {
+    evaluationKey: evaluationKey(input.channelId, input.checksum),
+    channelId: input.channelId,
+    evidenceChecksum: input.checksum,
+    policyVersion: UNIFIED_ADMISSION_POLICY_VERSION,
+    promptVersion: UNIFIED_ADMISSION_PROMPT_VERSION,
+    decision: input.decision,
+    source: input.source,
+    model: input.source === 'GEMINI_DECISION_2' ? 'gemini-decision-2' : 'cheaperinference/glyph-cluster',
+    provider: input.source === 'GEMINI_DECISION_2' ? 'gemini' : 'freeai',
+    probability: input.probability,
+    activityProbability: input.activityProbability,
+    citations: [],
+    reasonCodes: input.reasonCodes,
+    secondOpinion: input.secondOpinion ?? null,
+    evidenceSnapshot: input.snapshot,
+    latencyMs: input.latencyMs ?? 0,
+    inputTokens: null,
+    outputTokens: null,
+    createdAt: new Date().toISOString(),
+    reused: false,
+  };
+}
+
+/**
+ * The single semantic evaluator. Admission calls it before deciding; a later
+ * Classification pass with the same evidence checksum reuses the persisted
+ * row instead of spending another model call. Changed evidence has a different
+ * checksum and therefore earns a new evaluation.
+ */
+export async function evaluateUnifiedAdmission(input: {
+  channelId: string;
+  evidence: UnifiedEvidenceInput;
+  deps?: UnifiedEvaluationDeps;
+  env?: NodeJS.ProcessEnv;
+  now?: () => number;
+}): Promise<UnifiedEvaluation | null> {
+  const env = input.env || process.env;
+  if (!unifiedLaneEnabled(env)) return null;
+  evaluationRequests += 1;
+  const now = input.now || Date.now;
+  const snapshot = canonicalEvidenceSnapshot(input.evidence);
+  const checksum = unifiedEvidenceChecksum(snapshot);
+  const key = evaluationKey(input.channelId, checksum);
+  const deps = input.deps || {};
+  const read = deps.readEvaluation || readEvaluationRow;
+  const write = deps.writeEvaluation || writeEvaluationRow;
+  const logger: UnifiedCallLogger = {
+    reserve: deps.reserveModelCall || reserveModelCall,
+    complete: deps.completeModelCall || completeModelCall,
+  };
+
+  const cached = await read(key).catch(error => {
+    console.warn(`[UnifiedAdmission] evaluation cache read failed for ${input.channelId}:`, error instanceof Error ? error.message : String(error));
+    return null;
+  });
+  if (cached) {
+    evaluationCacheHits += 1;
+    return { ...cached, reused: true };
+  }
+
+  if (!hasUnifiedCreatorEvidence(snapshot)) {
+    return ephemeralEvaluation({
+      channelId: input.channelId,
+      checksum,
+      snapshot,
+      decision: 'UNCERTAIN',
+      source: 'GEMINI_DECISION_2',
+      probability: 0,
+      activityProbability: 0,
+      reasonCodes: ['NO_CREATOR_EVIDENCE', 'SEMANTIC_HOLD'],
+    });
+  }
+
+  const text = renderUnifiedEvidenceText(snapshot);
+  const primary = deps.callDecision2
+    ? await deps.callDecision2({ text, channelId: input.channelId, checksum })
+    : await callDecision2({ text, channelId: input.channelId, checksum, logger, env, now });
+
+  if ('errorCode' in primary) {
+    // Provider exhaustion/unavailability is an explicit HOLD. It is not
+    // persisted as an evaluation, so a later attempt can still succeed when
+    // the provider recovers.
+    console.warn(JSON.stringify({
+      event: 'unified_admission_primary_unavailable',
+      channelId: input.channelId,
+      evidenceChecksum: checksum,
+      errorCode: primary.errorCode,
+      timestamp: new Date().toISOString(),
+    }));
+    return ephemeralEvaluation({
+      channelId: input.channelId,
+      checksum,
+      snapshot,
+      decision: 'UNCERTAIN',
+      source: 'GEMINI_DECISION_2',
+      probability: 0,
+      activityProbability: 0,
+      reasonCodes: ['DECISION2_UNAVAILABLE', primary.errorCode, 'SEMANTIC_HOLD', 'NO_AUTO_ADMIT_ON_PROVIDER_EXHAUSTION'],
+      latencyMs: primary.latencyMs,
+    });
+  }
+
+  const policy = decideUnifiedPolicy(primary);
+  let decision = policy.decision;
+  const reasonCodes = [...policy.reasonCodes];
+  let secondOpinion: UnifiedEvaluation['secondOpinion'] = null;
+
+  if (decision === 'UNCERTAIN' && glyphSecondOpinionEnabled(env)) {
+    const glyph = deps.callGlyph
+      ? await deps.callGlyph({ text, channelId: input.channelId, checksum })
+      : await callGlyph({ text, channelId: input.channelId, checksum, logger, env, now });
+    if ('errorCode' in glyph) {
+      secondOpinion = applyGlyphSecondOpinion(primary, null, glyph.errorCode);
+    } else {
+      secondOpinion = applyGlyphSecondOpinion(primary, {
+        probability: glyph.probability,
+        model: glyph.model,
+        latencyMs: glyph.latencyMs,
+      });
+    }
+    if (secondOpinion) {
+      reasonCodes.push(...secondOpinion.reasonCodes);
+      if (secondOpinion.decision !== 'UNCERTAIN') decision = secondOpinion.decision;
+    }
+  } else if (decision === 'UNCERTAIN') {
+    const configured = glyphConfigured(env);
+    reasonCodes.push(configured ? 'GLYPH_SECOND_OPINION_DISABLED' : 'GLYPH_SECOND_OPINION_SKIPPED_NOT_CONFIGURED');
+  }
+
+  const citations = decision === 'REJECT'
+    ? extractUnifiedCitations(snapshot, 'UNRELATED')
+    : decision === 'ADMIT'
+      ? extractUnifiedCitations(snapshot, 'TRADING')
+      : extractUnifiedCitations(snapshot, 'TRADING').slice(0, 3);
+
+  const evaluationSource = secondOpinion?.decision === decision && decision !== 'UNCERTAIN' && secondOpinion?.source === 'GLYPH_CLUSTER'
+    ? 'GLYPH_CLUSTER'
+    : primary.source;
+  const evaluation: UnifiedEvaluation = {
+    evaluationKey: key,
+    channelId: input.channelId,
+    evidenceChecksum: checksum,
+    policyVersion: UNIFIED_ADMISSION_POLICY_VERSION,
+    promptVersion: UNIFIED_ADMISSION_PROMPT_VERSION,
+    decision,
+    source: evaluationSource,
+    model: evaluationSource === 'GLYPH_CLUSTER' && secondOpinion ? secondOpinion.model : primary.model,
+    provider: evaluationSource === 'GLYPH_CLUSTER' ? 'freeai' : primary.provider,
+    probability: evaluationSource === 'GLYPH_CLUSTER' && secondOpinion ? secondOpinion.probability : primary.probability,
+    activityProbability: primary.activityProbability,
+    citations,
+    reasonCodes: [...new Set(reasonCodes)],
+    secondOpinion,
+    evidenceSnapshot: snapshot,
+    latencyMs: primary.latencyMs + (secondOpinion?.latencyMs || 0),
+    inputTokens: primary.inputTokens,
+    outputTokens: primary.outputTokens,
+    createdAt: new Date(now()).toISOString(),
+    reused: false,
+  };
+  await write(evaluation).catch(error => {
+    console.warn(`[UnifiedAdmission] evaluation persist failed for ${input.channelId}:`, error instanceof Error ? error.message : String(error));
+  });
+  console.log(JSON.stringify({
+    event: 'unified_admission_evaluation',
+    channelId: evaluation.channelId,
+    evidenceChecksum: evaluation.evidenceChecksum,
+    decision: evaluation.decision,
+    source: evaluation.source,
+    model: evaluation.model,
+    probability: evaluation.probability,
+    activityProbability: evaluation.activityProbability,
+    secondaryDecision: evaluation.secondOpinion?.decision || null,
+    reasonCodes: evaluation.reasonCodes,
+    latencyMs: evaluation.latencyMs,
+  }));
+  return evaluation;
+}
+
+/** Classification-side lookup: no provider call, no cache write. */
+export async function findUnifiedEvaluation(channelId: string, checksum: string): Promise<UnifiedEvaluation | null> {
+  return readEvaluationRow(evaluationKey(channelId, checksum)).catch(() => null);
+}
+
+export async function getUnifiedAdmissionMetrics(hours = 24): Promise<UnifiedAdmissionMetrics> {
+  const db = await getDb();
+  const bounded = Math.min(Math.max(Math.floor(Number(hours) || 24), 1), 24 * 30);
+  const [evaluations, calls] = await Promise.all([
+    db.query(
+      `SELECT decision, decision_source, COUNT(*)::int AS n, ROUND(AVG(latency_ms))::int AS avg_latency
+         FROM unified_admission_evaluations
+        WHERE created_at >= now() - ($1::int * interval '1 hour')
+        GROUP BY decision, decision_source`,
+      [bounded],
+    ),
+    db.query(
+      `SELECT COUNT(*) FILTER (WHERE outcome IN ('ERROR','RATE_LIMITED'))::int AS errors
+         FROM semantic_admission_model_calls
+        WHERE created_at >= now() - ($1::int * interval '1 hour')`,
+      [bounded],
+    ),
+  ]);
+  const decisions: Record<string, number> = {};
+  const sources: Record<string, number> = {};
+  let total = 0;
+  let latencyWeighted = 0;
+  for (const row of evaluations.rows) {
+    const count = Number(row.n || 0);
+    total += count;
+    decisions[String(row.decision)] = (decisions[String(row.decision)] || 0) + count;
+    sources[String(row.decision_source)] = (sources[String(row.decision_source)] || 0) + count;
+    latencyWeighted += count * Number(row.avg_latency || 0);
+  }
+  return {
+    windowHours: bounded,
+    total,
+    decisions,
+    sources,
+    errors: Number(calls.rows[0]?.errors || 0),
+    // Process-local reuse counter: every cache hit is also visible in the
+    // structured `unified_admission_evaluation` logs.
+    reused: evaluationCacheHits,
+    requests: evaluationRequests,
+    averageLatencyMs: total > 0 ? Math.round(latencyWeighted / total) : null,
+  };
+}

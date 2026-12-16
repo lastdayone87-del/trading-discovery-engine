@@ -16,6 +16,8 @@ const METHOD_LABELS: Record<string, string> = {
   SEMANTIC_GEMINI_FREE: 'Gemini',
   HUMAN_REVIEW_ADMISSION: 'Human review',
   SEMANTIC_ADMISSION: 'Semantic admission',
+  UNIFIED_DECISION_2: 'Gemini Decision 2',
+  UNIFIED_GLYPH_CLUSTER: 'Glyph Cluster',
   SEMANTIC_ABSTAINED: 'AI abstained',
   SEMANTIC_NO_MATCH: 'AI no match',
   DEGRADED_HEURISTIC: 'Degraded heuristic',
@@ -32,6 +34,8 @@ const MODEL_BACKED_METHODS = new Set([
   'SEMANTIC_GROQ',
   'SEMANTIC_GEMINI_FREE',
   'AI_SEMANTIC_CLASSIFIER',
+  'UNIFIED_DECISION_2',
+  'UNIFIED_GLYPH_CLUSTER',
 ]);
 
 export function classifierDisplayLabel(

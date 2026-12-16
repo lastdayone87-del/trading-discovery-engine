@@ -1,14 +1,5 @@
 import type { ChannelRecord, DiscoverySource } from '../src/types';
 
-const DEFAULT_MACHINE_NON_TRADING_RECONSIDER_HOURS = 24;
-
-function machineNonTradingReconsiderAfterMs(): number {
-  const configured = Number(process.env.MACHINE_NON_TRADING_RECONSIDER_HOURS ?? DEFAULT_MACHINE_NON_TRADING_RECONSIDER_HOURS);
-  const hours = Number.isFinite(configured) ? Math.max(1, configured) : DEFAULT_MACHINE_NON_TRADING_RECONSIDER_HOURS;
-  return hours * 60 * 60 * 1000;
-}
-
-
 /** Confirmed trading classification is a permanent terminal state. */
 export function isPermanentTradingConfirmation(status: string | null | undefined): boolean {
   return status === 'TRADING_CONFIRMED';
@@ -148,20 +139,36 @@ export function countryPolicySnapshotMatches(
   return true;
 }
 
-export function machineNonTradingRediscoveryEligible(existing: ChannelRecord, now = Date.now()): boolean {
+/**
+ * Machine NON_TRADING rows may be reconsidered only when the freshly observed
+ * creator evidence differs from the evidence checksum that produced the
+ * rejection. There is no time-based recheck: age alone is not new evidence.
+ * Legacy rows without a persisted checksum stay preserved, and the absence of
+ * a current checksum fails closed.
+ */
+export function machineNonTradingRediscoveryEligible(
+  existing: ChannelRecord,
+  currentEvidenceChecksum?: string | null,
+): boolean {
   const machineNonTrading = existing.trading_status === 'NON_TRADING' || existing.scan_status === 'SKIPPED_NON_TRADING';
   if (!machineNonTrading) return false;
 
   // Human and country-policy decisions remain authoritative. Only a machine
-  // semantic rejection can age back into autonomous reconsideration.
+  // semantic rejection can be reconsidered when its evidence changes.
   if (existing.trading_status === 'HUMAN_REJECTED' || existing.country_status === 'REJECTED' || existing.scan_status === 'SKIPPED_EXCLUDED') {
     return false;
   }
 
-  if (!existing.last_checked) return true;
-  const checkedAt = Date.parse(existing.last_checked);
-  if (!Number.isFinite(checkedAt)) return false;
-  return now - checkedAt >= machineNonTradingReconsiderAfterMs();
+  // Prefer the discovery-visible fingerprint (channel name + bio) captured at
+  // rejection time. The full admission checksum also covers the fetched video
+  // sample, which an ordinary rediscovery sighting cannot reproduce.
+  const stored = existing.trading_relevance_breakdown?.rediscovery_evidence_checksum
+    || existing.trading_relevance_breakdown?.evidence_checksum
+    || existing.trading_relevance_breakdown?.admission_evidence_checksum
+    || null;
+  const current = String(currentEvidenceChecksum || '').trim();
+  if (!stored || !current) return false;
+  return stored !== current;
 }
 
 export interface ChannelPreservationOptions {
@@ -172,6 +179,8 @@ export interface ChannelPreservationOptions {
    * skipped by the completed-row preservation rule.
    */
   allowActiveEnrichmentClassification?: boolean;
+  /** Fresh creator-evidence checksum, when this pass acquired authoritative evidence. */
+  currentEvidenceChecksum?: string | null;
 }
 
 /**
@@ -179,12 +188,13 @@ export interface ChannelPreservationOptions {
  * country/trading/community work begins.
  *
  * Human and country-policy terminal decisions remain immutable to ordinary
- * discovery. Machine NON_TRADING decisions are different: after a bounded
- * cooling period, a fresh autonomous rediscovery may pass through the current
- * retrieval firewall again. The search hit itself is not creator evidence; it
- * merely earns the channel another chance to collect fresh independent creator
- * evidence if the current retrieval-admission policy still finds a plausible
- * trading hypothesis.
+ * discovery. Machine NON_TRADING decisions are different: a fresh autonomous
+ * rediscovery may pass through the current retrieval firewall again only when
+ * the observed creator-evidence checksum differs from the checksum that
+ * produced the rejection — age alone never earns a recheck. The search hit
+ * itself is not creator evidence; it merely earns the channel another chance
+ * to collect fresh independent creator evidence if the current
+ * retrieval-admission policy still finds a plausible trading hypothesis.
  *
  * IMPORTANT: an existing row whose country is still UNCERTAIN is not a
  * country-terminal decision. It must be allowed back through Gate 1 so fresh
@@ -238,7 +248,8 @@ export function shouldPreserveExistingChannel(
     const machineNonTrading = existing.trading_status === 'NON_TRADING' || existing.scan_status === 'SKIPPED_NON_TRADING';
     if (machineNonTrading) {
       const autonomousRediscovery = source === 'automated_query' || String(source) === 'autonomous';
-      if (autonomousRediscovery && !isManualScan && machineNonTradingRediscoveryEligible(existing, now)) {
+      if (autonomousRediscovery && !isManualScan
+        && machineNonTradingRediscoveryEligible(existing, options.currentEvidenceChecksum)) {
         return false;
       }
       return true;

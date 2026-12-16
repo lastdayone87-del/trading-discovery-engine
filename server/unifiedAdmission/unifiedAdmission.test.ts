@@ -1,0 +1,571 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import type { AdmissionEvidence, SemanticCitation } from '../channelAdmission/types';
+import type { RawChannelInput } from '../evidenceEngine/types';
+import {
+  canonicalEvidenceSnapshot,
+  discoveryEvidenceChecksum,
+  extractUnifiedCitations,
+  isRelevanceBearingQuote,
+  unifiedEvidenceChecksum,
+} from './evidence';
+import {
+  applyGlyphSecondOpinion,
+  decideUnifiedPolicy,
+  unifiedLaneEnabled,
+} from './policy';
+import { callDecision2, parseDecision2Response, resetDecision2Cooldowns } from './decision2';
+import { evaluateUnifiedAdmission } from './evaluator';
+import { buildUnifiedEvaluationClassification, unifiedClassificationStatus } from './classification';
+import type {
+  CanonicalEvidenceSnapshot,
+  UnifiedEvaluation,
+  UnifiedEvaluationDeps,
+  UnifiedProviderResult,
+} from './types';
+
+const CONTENT = {
+  channelId: 'UCgenuine-trading',
+  channelName: 'Vision Securities',
+  description: 'Daily stock market analysis, technical analysis and risk management education for active traders.',
+  links: ['https://example.com/trading'],
+  playlists: [{ name: 'Market analysis', description: 'Weekly forex and equities breakdowns' }],
+  videos: [
+    { title: 'Bitcoin breakout trade setup and risk management', description: 'Live trading review with entry and stop levels.' },
+    { title: 'Forex market structure explained', description: 'Technical analysis lesson for beginners.' },
+  ],
+};
+
+function admissionEvidence(overrides: Partial<AdmissionEvidence> = {}): AdmissionEvidence {
+  return {
+    channelId: CONTENT.channelId,
+    channelName: CONTENT.channelName,
+    youtubeUrl: 'https://youtube.com/channel/UCgenuine-trading',
+    description: CONTENT.description,
+    links: CONTENT.links,
+    videos: CONTENT.videos.map(video => ({ ...video })),
+    playlists: CONTENT.playlists.map(playlist => ({ ...playlist })),
+    source: 'manual_search',
+    targetCountry: 'United States',
+    evidenceCoverage: 'COMPLETE',
+    evidenceSample: 'VIDEO_SAMPLE',
+    ...overrides,
+  } as AdmissionEvidence;
+}
+
+function rawInput(overrides: Partial<RawChannelInput> = {}): RawChannelInput {
+  return {
+    channel_id: CONTENT.channelId,
+    channel_name: CONTENT.channelName,
+    description: CONTENT.description,
+    external_links: [...CONTENT.links],
+    videos: CONTENT.videos.map(video => ({ ...video })),
+    playlists: CONTENT.playlists.map(playlist => ({ ...playlist })),
+    ...overrides,
+  };
+}
+
+function providerResult(overrides: Partial<UnifiedProviderResult> = {}): UnifiedProviderResult {
+  return {
+    ok: true,
+    source: 'GEMINI_DECISION_2',
+    model: 'gemini-decision-2',
+    provider: 'gemini',
+    probability: 0.93,
+    activityProbability: 0.81,
+    categoryProbabilities: {
+      generalNewsOrEntertainment: 0.01,
+      cryptoProjectOrTokenPromotion: 0.02,
+      makeMoneyOrGenericBusinessPromotion: 0.01,
+      personalFinanceWithoutInvestingEducation: 0.03,
+    },
+    latencyMs: 400,
+    inputTokens: 900,
+    outputTokens: 0,
+    ...overrides,
+  };
+}
+
+function storedEvaluation(overrides: Partial<UnifiedEvaluation> = {}): UnifiedEvaluation {
+  return {
+    evaluationKey: `${CONTENT.channelId}:checksum:unified-admission-v1`,
+    channelId: CONTENT.channelId,
+    evidenceChecksum: 'checksum',
+    policyVersion: 'unified-admission-v1',
+    promptVersion: 'unified-admission-v1',
+    decision: 'ADMIT',
+    source: 'GEMINI_DECISION_2',
+    model: 'gemini-decision-2',
+    provider: 'gemini',
+    probability: 0.93,
+    activityProbability: 0.81,
+    citations: [{
+      field: 'bio',
+      quote: 'Daily stock market analysis, technical analysis and risk management education for active traders.',
+      supports: 'TRADING',
+    }],
+    reasonCodes: ['TRADING_PROBABILITY_IN_ADMIT_BAND', 'SUBSTANTIVE_ACTIVITY_CONFIRMED'],
+    secondOpinion: null,
+    evidenceSnapshot: canonicalEvidenceSnapshot(admissionEvidence()),
+    latencyMs: 400,
+    inputTokens: 900,
+    outputTokens: 0,
+    createdAt: '2026-12-16T00:00:00.000Z',
+    reused: false,
+    ...overrides,
+  };
+}
+
+test('canonical evidence checksum is symmetric across admission evidence and classification input', () => {
+  const fromAdmission = canonicalEvidenceSnapshot(admissionEvidence());
+  const fromClassification = canonicalEvidenceSnapshot(rawInput());
+  assert.deepEqual(fromAdmission, fromClassification);
+  assert.equal(
+    unifiedEvidenceChecksum(admissionEvidence()),
+    unifiedEvidenceChecksum(rawInput()),
+  );
+});
+
+test('whitespace, link order and retrieval provenance do not change the checksum', () => {
+  const first = unifiedEvidenceChecksum(admissionEvidence());
+  const second = unifiedEvidenceChecksum(admissionEvidence({
+    description: `  ${CONTENT.description.replace(/ /g, '   ')}  `,
+    links: [...CONTENT.links].reverse(),
+    query: 'different retrieval query',
+    resultRank: 42,
+    source: 'automated_query',
+  }));
+  assert.equal(first, second);
+});
+
+test('changed representative video evidence changes the checksum', () => {
+  const first = unifiedEvidenceChecksum(admissionEvidence());
+  const second = unifiedEvidenceChecksum(admissionEvidence({
+    videos: [
+      { title: 'Regional election results and weather report', description: 'Evening news bulletin.' },
+    ],
+  }));
+  assert.notEqual(first, second);
+});
+
+test('discovery fingerprint fails closed without a substantive bio', () => {
+  assert.equal(discoveryEvidenceChecksum({ channelName: 'Earth News', description: '' }), null);
+  assert.equal(discoveryEvidenceChecksum({ channelName: 'Earth News', description: 'crypto' }), null);
+  const first = discoveryEvidenceChecksum({ channelName: 'Earth News', description: 'Regional news and weather updates' });
+  const second = discoveryEvidenceChecksum({ channelName: 'Earth News', description: 'Regional news and weather updates' });
+  const changed = discoveryEvidenceChecksum({ channelName: 'Earth News', description: 'Trading education and market analysis' });
+  assert.ok(first);
+  assert.equal(first, second);
+  assert.notEqual(first, changed);
+});
+
+test('single-token citations never establish relevance', () => {
+  assert.equal(isRelevanceBearingQuote('crypto'), false);
+  assert.equal(isRelevanceBearingQuote('Trading'), false);
+  assert.equal(isRelevanceBearingQuote('Bybit'), false);
+  assert.equal(isRelevanceBearingQuote('  crypto  '), false);
+  assert.equal(isRelevanceBearingQuote('Bitcoin trading strategies'), true);
+  // Scripts without inter-word spaces keep substantive single-token quotes.
+  assert.equal(isRelevanceBearingQuote('テクニカル分析'), true);
+  assert.equal(isRelevanceBearingQuote('ટ્રેડિંગ'), true);
+  assert.equal(isRelevanceBearingQuote('تحليل فني'), true);
+  assert.equal(isRelevanceBearingQuote('Cryptocurrency'), false);
+  const snapshot = canonicalEvidenceSnapshot(admissionEvidence({
+    description: 'crypto',
+    videos: [{ title: 'Trading', description: '' }, { title: 'Bybit', description: '' }],
+    playlists: [],
+  }));
+  assert.deepEqual(extractUnifiedCitations(snapshot, 'TRADING'), []);
+});
+
+test('admit band requires substantive activity and no blocking category', () => {
+  const admit = decideUnifiedPolicy(providerResult());
+  assert.equal(admit.decision, 'ADMIT');
+
+  const thin = decideUnifiedPolicy(providerResult({ activityProbability: 0.12 }));
+  assert.equal(thin.decision, 'UNCERTAIN');
+  assert.ok(thin.reasonCodes.includes('ADMIT_BAND_WITHOUT_SUBSTANTIVE_ACTIVITY'));
+
+  const news = decideUnifiedPolicy(providerResult({
+    categoryProbabilities: {
+      generalNewsOrEntertainment: 0.94,
+      cryptoProjectOrTokenPromotion: 0.01,
+      makeMoneyOrGenericBusinessPromotion: 0.01,
+      personalFinanceWithoutInvestingEducation: 0.01,
+    },
+  }));
+  assert.equal(news.decision, 'UNCERTAIN');
+  assert.ok(news.reasonCodes.includes('CATEGORY_GENERAL_NEWS_OR_ENTERTAINMENT'));
+
+  const tokenPromotion = decideUnifiedPolicy(providerResult({
+    categoryProbabilities: {
+      generalNewsOrEntertainment: 0.01,
+      cryptoProjectOrTokenPromotion: 0.91,
+      makeMoneyOrGenericBusinessPromotion: 0.01,
+      personalFinanceWithoutInvestingEducation: 0.01,
+    },
+  }));
+  assert.equal(tokenPromotion.decision, 'UNCERTAIN');
+  assert.ok(tokenPromotion.reasonCodes.includes('CATEGORY_CRYPTO_PROJECT_OR_TOKEN_PROMOTION'));
+});
+
+test('reject and uncertain bands are exact and never implicit admits', () => {
+  assert.equal(decideUnifiedPolicy(providerResult({ probability: 0.15 })).decision, 'REJECT');
+  assert.equal(decideUnifiedPolicy(providerResult({ probability: 0.032 })).decision, 'REJECT');
+  assert.equal(decideUnifiedPolicy(providerResult({ probability: 0.35, activityProbability: 0.4 })).decision, 'UNCERTAIN');
+  assert.equal(decideUnifiedPolicy(providerResult({ probability: 0.84, activityProbability: 0.9 })).decision, 'UNCERTAIN');
+  assert.equal(decideUnifiedPolicy(providerResult({ probability: Number.NaN })).decision, 'UNCERTAIN');
+});
+
+test('glyph is bounded by both its own band and the Decision 2 floor', () => {
+  const admit = applyGlyphSecondOpinion(providerResult({ probability: 0.5 }), {
+    probability: 0.96,
+    model: 'cheaperinference/glyph-cluster',
+    latencyMs: 120,
+  });
+  assert.equal(admit?.decision, 'ADMIT');
+
+  const belowFloor = applyGlyphSecondOpinion(providerResult({ probability: 0.2 }), {
+    probability: 0.96,
+    model: 'cheaperinference/glyph-cluster',
+    latencyMs: 120,
+  });
+  assert.equal(belowFloor?.decision, 'UNCERTAIN');
+
+  const thinActivity = applyGlyphSecondOpinion(providerResult({ probability: 0.5, activityProbability: 0.1 }), {
+    probability: 0.97,
+    model: 'cheaperinference/glyph-cluster',
+    latencyMs: 120,
+  });
+  assert.equal(thinActivity?.decision, 'UNCERTAIN');
+
+  const reject = applyGlyphSecondOpinion(providerResult({ probability: 0.5 }), {
+    probability: 0.02,
+    model: 'cheaperinference/glyph-cluster',
+    latencyMs: 120,
+  });
+  assert.equal(reject?.decision, 'REJECT');
+
+  const unavailable = applyGlyphSecondOpinion(providerResult({ probability: 0.5 }), null, 'GLYPH_NOT_CONFIGURED');
+  assert.equal(unavailable?.decision, 'UNCERTAIN');
+  assert.ok(unavailable?.reasonCodes.includes('GLYPH_SECOND_OPINION_UNAVAILABLE'));
+});
+
+test('feature flag disables the unified lane only for explicit off values', () => {
+  assert.equal(unifiedLaneEnabled({}), true);
+  assert.equal(unifiedLaneEnabled({ UNIFIED_ADMISSION_LANE_ENABLED: 'on' }), true);
+  assert.equal(unifiedLaneEnabled({ UNIFIED_ADMISSION_LANE_ENABLED: 'off' }), false);
+  assert.equal(unifiedLaneEnabled({ UNIFIED_ADMISSION_LANE_ENABLED: 'false' }), false);
+  assert.equal(unifiedLaneEnabled({ UNIFIED_ADMISSION_LANE_ENABLED: '0' }), false);
+});
+
+test('a matching-checksum persisted evaluation is reused without a model call', async () => {
+  const persisted = storedEvaluation();
+  let modelCalls = 0;
+  const evaluation = await evaluateUnifiedAdmission({
+    channelId: CONTENT.channelId,
+    evidence: admissionEvidence(),
+    env: {},
+    deps: {
+      readEvaluation: async () => persisted,
+      writeEvaluation: async () => { throw new Error('must not write a reuse'); },
+      callDecision2: async () => { modelCalls += 1; return providerResult(); },
+    },
+  });
+  assert.equal(modelCalls, 0);
+  assert.equal(evaluation?.reused, true);
+  assert.equal(evaluation?.decision, 'ADMIT');
+});
+
+test('changed evidence earns a new evaluation and logs the actual model call', async () => {
+  const reservations: Array<{ role: string; checksum: string; channelId: string }> = [];
+  const completions: Array<{ id: string; outcome: string; latencyMs: number }> = [];
+  const writes: UnifiedEvaluation[] = [];
+  const deps: UnifiedEvaluationDeps = {
+    readEvaluation: async () => null,
+    writeEvaluation: async evaluation => { writes.push(evaluation); },
+    reserveModelCall: async input => {
+      reservations.push({ role: input.role, checksum: input.evidenceChecksum, channelId: input.channelId });
+      return 'call-1';
+    },
+    completeModelCall: async input => { completions.push({ id: input.id, outcome: input.outcome, latencyMs: input.latencyMs }); },
+    callDecision2: async () => providerResult(),
+  };
+  const evaluation = await evaluateUnifiedAdmission({
+    channelId: CONTENT.channelId,
+    evidence: admissionEvidence(),
+    env: {},
+    deps,
+  });
+  assert.equal(evaluation?.decision, 'ADMIT');
+  assert.equal(evaluation?.reused, false);
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].evidenceChecksum, evaluation?.evidenceChecksum);
+  // The provider call was injected, so the evaluator itself does not reserve;
+  // the real provider adapter owns its ledger rows. Verify the adapter below.
+  assert.equal(reservations.length, 0);
+  assert.equal(completions.length, 0);
+});
+
+test('provider exhaustion produces an ephemeral uncertain hold and never persists an admit', async () => {
+  let writes = 0;
+  const evaluation = await evaluateUnifiedAdmission({
+    channelId: CONTENT.channelId,
+    evidence: admissionEvidence(),
+    env: {},
+    deps: {
+      readEvaluation: async () => null,
+      writeEvaluation: async () => { writes += 1; },
+      callDecision2: async () => ({
+        ok: false,
+        source: 'GEMINI_DECISION_2',
+        errorCode: 'DECISION2_ALL_KEYS_COOLING:1000',
+        retryable: true,
+        latencyMs: 0,
+      }),
+    },
+  });
+  assert.equal(evaluation?.decision, 'UNCERTAIN');
+  assert.equal(evaluation?.source, 'GEMINI_DECISION_2');
+  assert.equal(writes, 0);
+  assert.ok(evaluation?.reasonCodes.includes('DECISION2_UNAVAILABLE'));
+  assert.ok(evaluation?.reasonCodes.includes('NO_AUTO_ADMIT_ON_PROVIDER_EXHAUSTION'));
+});
+
+test('a glyph extreme resolves an uncertain Decision 2 outcome and is recorded as source', async () => {
+  const evaluation = await evaluateUnifiedAdmission({
+    channelId: CONTENT.channelId,
+    evidence: admissionEvidence(),
+    env: { FREEAI_API_KEY: 'test-freeai-key' },
+    deps: {
+      readEvaluation: async () => null,
+      writeEvaluation: async () => undefined,
+      callDecision2: async () => providerResult({ probability: 0.5, activityProbability: 0.8 }),
+      callGlyph: async () => ({
+        ok: true,
+        source: 'GLYPH_CLUSTER',
+        model: 'cheaperinference/glyph-cluster',
+        provider: 'freeai',
+        probability: 0.96,
+        activityProbability: 0.8,
+        categoryProbabilities: {
+          generalNewsOrEntertainment: null,
+          cryptoProjectOrTokenPromotion: null,
+          makeMoneyOrGenericBusinessPromotion: null,
+          personalFinanceWithoutInvestingEducation: null,
+        },
+        latencyMs: 90,
+        inputTokens: null,
+        outputTokens: null,
+      }),
+    },
+  });
+  assert.equal(evaluation?.decision, 'ADMIT');
+  assert.equal(evaluation?.source, 'GLYPH_CLUSTER');
+  assert.equal(evaluation?.secondOpinion?.decision, 'ADMIT');
+});
+
+test('Decision 2 adapter reserves and completes a ledger row for the actual provider call', async () => {
+  resetDecision2Cooldowns();
+  const reservations: Array<Record<string, unknown>> = [];
+  const completions: Array<Record<string, unknown>> = [];
+  const outcome = await callDecision2({
+    text: 'Channel name: Vision Securities',
+    channelId: CONTENT.channelId,
+    checksum: 'abc123',
+    env: { GEMINI_API_KEY: 'test-key' },
+    logger: {
+      reserve: async input => { reservations.push(input); return 'call-1'; },
+      complete: async input => { completions.push(input); },
+    },
+    fetchImpl: (async () => new Response(JSON.stringify({
+      answers: {
+        is_trading_activity: { noul: 0.92 },
+        has_substantive_trading_evidence: { noul: 0.81 },
+        is_general_news_or_entertainment: { noul: 0.02 },
+        is_crypto_project_or_token_promotion: { noul: 0.02 },
+        is_make_money_or_generic_business_promotion: { noul: 0.01 },
+        is_personal_finance_without_investing_education: { noul: 0.01 },
+      },
+      usage: { total_input_tokens: 900, total_output_tokens: 0 },
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } })) as typeof fetch,
+  });
+  assert.equal(outcome.ok, true);
+  assert.equal(reservations.length, 1);
+  assert.equal(reservations[0].role, 'PRIMARY');
+  assert.equal(reservations[0].evidenceChecksum, 'abc123');
+  assert.equal(reservations[0].channelId, CONTENT.channelId);
+  assert.equal(completions.length, 1);
+  assert.equal(completions[0].id, 'call-1');
+  assert.equal(completions[0].outcome, 'SUCCESS');
+  resetDecision2Cooldowns();
+});
+
+test('Decision 2 adapter records a rate-limited ledger outcome even when the call fails', async () => {
+  resetDecision2Cooldowns();
+  const completions: Array<Record<string, unknown>> = [];
+  const outcome = await callDecision2({
+    text: 'Channel name: Vision Securities',
+    channelId: CONTENT.channelId,
+    checksum: 'abc123',
+    env: { GEMINI_API_KEY: 'test-key' },
+    now: () => Date.parse('2026-12-16T05:00:00.000Z'),
+    logger: {
+      reserve: async () => 'call-1',
+      complete: async input => { completions.push(input); },
+    },
+    fetchImpl: (async () => new Response(
+      JSON.stringify({ error: { message: 'quota exceeded' } }),
+      { status: 429, headers: { 'Content-Type': 'application/json' } },
+    )) as typeof fetch,
+  });
+  assert.equal(outcome.ok, false);
+  assert.equal(completions.length, 1);
+  assert.equal(completions[0].outcome, 'RATE_LIMITED');
+  assert.equal(completions[0].errorCode, 'DECISION2_HTTP_429');
+  resetDecision2Cooldowns();
+});
+
+test('Decision 2 parsing requires both primary probabilities', () => {
+  assert.equal(parseDecision2Response({ answers: {} }), null);
+  assert.equal(parseDecision2Response({
+    answers: {
+      is_trading_activity: { noul: 0.92 },
+      has_substantive_trading_evidence: { noul: 1.2 },
+    },
+  }), null);
+  const parsed = parseDecision2Response({
+    answers: {
+      is_trading_activity: { noul: 0.92 },
+      has_substantive_trading_evidence: { noul: 0.81 },
+      is_general_news_or_entertainment: { noul: 0.02 },
+    },
+  });
+  assert.equal(parsed?.probability, 0.92);
+  assert.equal(parsed?.activityProbability, 0.81);
+  assert.equal(parsed?.categoryProbabilities.generalNewsOrEntertainment, 0.02);
+});
+
+test('classification maps a shared admit evaluation to TRADING_CONFIRMED with preserved admission audit', () => {
+  const evaluation = storedEvaluation({
+    citations: [{ field: 'bio', quote: CONTENT.description, supports: 'TRADING' }],
+  });
+  const classification = buildUnifiedEvaluationClassification(rawInput(), evaluation, {
+    originalAdmissionDecisionId: 'decision-1',
+    originalAdmissionSource: 'GEMINI_DECISION_2',
+    originalAdmissionModel: 'gemini-decision-2',
+    originalAdmissionChecksum: 'admission-checksum',
+    originalAdmissionCategory: 'Crypto Trading',
+    originalAdmissionProbability: 0.93,
+    originalAdmissionEvaluatedAt: '2026-12-15T23:00:00.000Z',
+  });
+  assert.equal(classification.result.status, 'TRADING_CONFIRMED');
+  assert.equal(classification.decision.status, 'TRADING_CONFIRMED');
+  assert.equal(classification.result.breakdown.classification_method, 'UNIFIED_DECISION_2');
+  assert.equal(classification.result.breakdown.admission_source, 'GEMINI_DECISION_2');
+  assert.equal(classification.result.breakdown.admission_model, 'gemini-decision-2');
+  assert.equal(classification.result.breakdown.admission_evidence_checksum, 'admission-checksum');
+  assert.equal(classification.result.breakdown.admission_probability, 0.93);
+  assert.equal(classification.result.breakdown.admission_evaluated_at, '2026-12-15T23:00:00.000Z');
+  assert.equal(classification.result.breakdown.classification_source, 'GEMINI_DECISION_2');
+  assert.equal(classification.result.breakdown.classification_evidence_checksum, evaluation.evidenceChecksum);
+});
+
+test('classification keeps a reject terminal only with substantive evidence', () => {
+  const withEvidence = storedEvaluation({
+    decision: 'REJECT',
+    probability: 0.03,
+    citations: [{ field: 'video_title', index: 0, quote: 'Regional election results and weather report', supports: 'UNRELATED' }],
+  });
+  const rejected = buildUnifiedEvaluationClassification(rawInput(), withEvidence, {});
+  assert.equal(rejected.result.status, 'NON_TRADING');
+  assert.equal(rejected.decision.status, 'NON_TRADING');
+
+  const withoutEvidence = storedEvaluation({ decision: 'REJECT', probability: 0.03, citations: [] });
+  const uncertain = buildUnifiedEvaluationClassification(rawInput(), withoutEvidence, {});
+  assert.equal(uncertain.result.status, 'UNCERTAIN');
+  assert.equal(unifiedClassificationStatus(withoutEvidence), 'UNCERTAIN');
+});
+
+test('classification holds an admit evaluation without supporting creator evidence', () => {
+  const evaluation = storedEvaluation({ decision: 'ADMIT', probability: 0.97, citations: [] });
+  const classification = buildUnifiedEvaluationClassification(rawInput(), evaluation, {});
+  assert.equal(classification.result.status, 'UNCERTAIN');
+  assert.equal(classification.decision.status, 'UNCERTAIN');
+  assert.equal(unifiedClassificationStatus(evaluation), 'UNCERTAIN');
+  assert.ok(classification.decision.decisionPolicy?.reasonCodes.includes('UNIFIED_ADMIT_WITHOUT_SUPPORTING_EVIDENCE'));
+});
+
+test('classification never admits an uncertain evaluation, even at high probability', () => {
+  const evaluation = storedEvaluation({
+    decision: 'UNCERTAIN',
+    probability: 0.84,
+    activityProbability: 0.2,
+    reasonCodes: ['ADMIT_BAND_WITHOUT_SUBSTANTIVE_ACTIVITY'],
+  });
+  const classification = buildUnifiedEvaluationClassification(rawInput(), evaluation, {});
+  assert.equal(classification.result.status, 'UNCERTAIN');
+  assert.equal(classification.decision.status, 'UNCERTAIN');
+  assert.equal(classification.decision.deterministicRouting?.humanReview, true);
+});
+
+test('classification records a glyph-sourced decision with its own method label', () => {
+  const evaluation = storedEvaluation({
+    source: 'GLYPH_CLUSTER',
+    model: 'cheaperinference/glyph-cluster',
+    secondOpinion: {
+      source: 'GLYPH_CLUSTER',
+      model: 'cheaperinference/glyph-cluster',
+      probability: 0.96,
+      decision: 'ADMIT',
+      reasonCodes: ['GLYPH_ADMIT_BAND'],
+      latencyMs: 90,
+    },
+  });
+  const classification = buildUnifiedEvaluationClassification(rawInput(), evaluation, {});
+  assert.equal(classification.result.breakdown.classification_method, 'UNIFIED_GLYPH_CLUSTER');
+  assert.equal(classification.result.breakdown.classification_source, 'GLYPH_CLUSTER');
+  assert.equal(classification.result.status, 'TRADING_CONFIRMED');
+});
+
+test('Qwen projector retirement preserves historical results and only retires inert pending jobs', () => {
+  const migration = readFileSync(new URL('../db/migrations/217_unified_admission_lane.sql', import.meta.url), 'utf8');
+  assert.match(migration, /UPDATE jobs[\s\S]*type = 'QWEN_CLASSIFY_CHANNEL'[\s\S]*status = 'PENDING'/);
+  assert.match(migration, /last_error = 'QWEN_LANE_RETIRED'/);
+  assert.match(migration, /attempts = GREATEST\(attempts, max_attempts\)/);
+  assert.doesNotMatch(migration, /DELETE\s+FROM\s+qwen_classification_results/i);
+  assert.doesNotMatch(migration, /DELETE\s+FROM\s+jobs/i);
+  assert.doesNotMatch(migration, /DROP\s+TABLE/i);
+});
+
+test('empty creator evidence stays an explicit uncertain hold', async () => {
+  const evaluation = await evaluateUnifiedAdmission({
+    channelId: 'empty-channel',
+    evidence: rawInput({ channel_name: 'Empty', description: '', videos: [], playlists: [], external_links: [] }),
+    env: {},
+    deps: {
+      readEvaluation: async () => null,
+      writeEvaluation: async () => { throw new Error('must not persist an empty-evidence hold'); },
+      callDecision2: async () => { throw new Error('must not call a provider without evidence'); },
+    },
+  });
+  assert.equal(evaluation?.decision, 'UNCERTAIN');
+  assert.ok(evaluation?.reasonCodes.includes('NO_CREATOR_EVIDENCE'));
+  assert.equal(evaluation?.citations.length, 0);
+});
+
+test('citations extracted for an admit quote creator-owned evidence only', () => {
+  const snapshot: CanonicalEvidenceSnapshot = canonicalEvidenceSnapshot(admissionEvidence());
+  const citations = extractUnifiedCitations(snapshot, 'TRADING');
+  assert.ok(citations.length > 0);
+  for (const citation of citations) {
+    assert.ok(isRelevanceBearingQuote(citation.quote), `single-token citation leaked: ${citation.quote}`);
+  }
+  const unrelated = extractUnifiedCitations(canonicalEvidenceSnapshot(admissionEvidence({
+    description: '',
+    videos: [{ title: 'Regional election results and weather report', description: 'Evening news bulletin.' }],
+    playlists: [],
+  })), 'UNRELATED');
+  assert.ok(unrelated.some(citation => citation.quote.includes('Regional election results')));
+});

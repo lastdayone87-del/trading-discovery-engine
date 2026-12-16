@@ -42,7 +42,15 @@ import { recordReviewEligibilityShadow } from './reviewEligibility/store';
 import { evaluateReviewEligibilityV2, resolveReviewProviderDegraded } from './reviewEligibility/policy';
 import { isPermanentTradingConfirmation, shouldBypassPreservationForDiscordEvidence, shouldPreserveExistingChannel, shouldPreserveResolvedCountry, shouldRevalidateConfirmedCountry, terminalScanStatusForConfirmedRediscovery } from './terminalPreservationPolicy';
 import { CANDIDATE_TRIAGE_POLICY_VERSION, hasIndependentTradingHypothesis, triageAutonomousSearchCandidate } from './candidateTriage';
-import { buildAdmissionConfirmedClassification } from './channelAdmission/confirmedTrading';
+import { buildAdmissionConfirmedClassification, normalizeAdmissionTradingConfidence } from './channelAdmission/confirmedTrading';
+import {
+  buildUnifiedEvaluationClassification,
+  discoveryEvidenceChecksum,
+  evaluateUnifiedAdmission,
+  findUnifiedEvaluation,
+  unifiedEvidenceChecksum,
+  type UnifiedEvaluation,
+} from './unifiedAdmission';
 import { buildQwenDirectClassification } from './qwenLane/directClassification';
 import { CLASSIFIER_V12_TAU_T, buildClassifierV12Snapshot, classifierV12Enabled, scoreClassifierV12Snapshot } from './classifierV12/scorer';
 import { buildClassifierV12DirectClassification } from './classifierV12/directClassification';
@@ -162,6 +170,9 @@ export function admissionShortcutEligible(
     || candidate.admissionDecisionSource === 'CLASSIFIER_V12'
     || candidate.admissionDecisionSource === 'QWEN'
     || candidate.admissionDecisionSource === 'HUMAN'
+    || ((candidate.admissionDecisionSource === 'GEMINI_DECISION_2'
+      || candidate.admissionDecisionSource === 'GLYPH_CLUSTER')
+      && candidate.admissionClassified === true)
     || (candidate.admissionDecisionSource === 'SEMANTIC' && candidate.admissionClassified === true);
   return candidate.admissionConfirmedTrading === true
     && Boolean(candidate.admissionDecisionId)
@@ -853,7 +864,14 @@ async function processChannelThroughPipelineInContext(
     }
     // Preserve terminal rows for every ordinary discovery lane. Explicit
     // operator recheck is the only supported terminal override.
-    if (shouldPreserveExistingChannel(existing, source, isManualScan, Date.now(), { allowActiveEnrichmentClassification: isEnrichmentPass === true && existing.trading_status === 'UNCERTAIN' }) && !shouldBypassPreservationForDiscordEvidence(existing, options?.forceClassification === true)) {
+    const rediscoveryEvidenceChecksum = discoveryEvidenceChecksum({
+      channelName: candidate.channelName,
+      description: candidate.description,
+    });
+    if (shouldPreserveExistingChannel(existing, source, isManualScan, Date.now(), {
+      allowActiveEnrichmentClassification: isEnrichmentPass === true && existing.trading_status === 'UNCERTAIN',
+      currentEvidenceChecksum: rediscoveryEvidenceChecksum,
+    }) && !shouldBypassPreservationForDiscordEvidence(existing, options?.forceClassification === true)) {
       let confirmedCountryChecked = false;
       const countryRevalidation = shouldRevalidateConfirmedCountry(existing, isManualScan);
       // Capture the policy this pass read; the write below must not overwrite
@@ -1493,18 +1511,61 @@ async function processChannelThroughPipelineInContext(
     search_match_context:candidate.matchedDocument?{type:candidate.matchedDocument.type,provider_native_id:candidate.matchedDocument.providerNativeId,title:candidate.matchedDocument.title,description:candidate.matchedDocument.description,published_at:candidate.matchedDocument.publishedAt,locator:candidate.matchedDocument.locator}:undefined,
     activity_metadata:{latest_upload_at:candidate.latestUploadAt,uploads_last_30_days:candidate.uploadsLast30Days,uploads_last_90_days:candidate.uploadsLast90Days,uploads_last_365_days:candidate.uploadsLast365Days,activity_band:candidate.activityBand,activity_score:candidate.activityScore,observed_at:candidate.activityObservedAt}
   };
-  // Only a deterministic or human admission with a real confidence may use
-  // the first-class confirmation shortcut. Semantic admission is a router: it
-  // must run the full classifier so the decision uses the original evidence,
-  // content category and composition safeguards. An undefined source or low
-  // confidence also falls through to the full classifier.
+  // Unified Lane classification consumption. A unified admission handoff whose
+  // creator evidence is byte-for-byte the evaluated evidence reuses the
+  // admission result (the shortcut below). Enrichment can change the checksum;
+  // then classification asks the same shared evaluator (persisted row first,
+  // one new evaluation otherwise) instead of letting a second semantic judge
+  // re-decide the channel. A non-admit outcome stays a hold/non-trading result
+  // and never falls through to the old ambiguity-admits path.
+  const unifiedAdmissionSource = candidate.admissionDecisionSource === 'GEMINI_DECISION_2'
+    || candidate.admissionDecisionSource === 'GLYPH_CLUSTER';
+  const liveUnifiedChecksum = unifiedAdmissionSource ? unifiedEvidenceChecksum(classifierInput) : null;
+  let unifiedReevaluation: UnifiedEvaluation | null = null;
+  if (unifiedAdmissionSource
+    && (!candidate.admissionEvidenceHash || liveUnifiedChecksum !== candidate.admissionEvidenceHash)) {
+    unifiedReevaluation = await findUnifiedEvaluation(candidate.channelId, liveUnifiedChecksum as string)
+      .catch(error => {
+        console.warn(`[UnifiedAdmission] classification lookup failed for ${candidate.channelId}:`, error instanceof Error ? error.message : String(error));
+        return null;
+      });
+    if (!unifiedReevaluation) {
+      unifiedReevaluation = await evaluateUnifiedAdmission({
+        channelId: candidate.channelId,
+        evidence: classifierInput,
+      }).catch(error => {
+        console.warn(`[UnifiedAdmission] classification re-evaluation failed for ${candidate.channelId}:`, error instanceof Error ? error.message : String(error));
+        return null;
+      });
+    }
+  }
+  const unifiedEvaluationClassification = unifiedReevaluation
+    ? buildUnifiedEvaluationClassification(classifierInput, unifiedReevaluation, {
+      originalAdmissionDecisionId: candidate.admissionDecisionId,
+      originalAdmissionSource: candidate.admissionDecisionSource,
+      originalAdmissionModel: candidate.admissionModel,
+      originalAdmissionChecksum: candidate.admissionEvidenceHash,
+      originalAdmissionCategory: candidate.admissionCategory,
+      originalAdmissionProbability: candidate.admissionTradingConfidence == null
+        ? undefined
+        : normalizeAdmissionTradingConfidence(candidate.admissionTradingConfidence) / 100,
+      originalAdmissionEvaluatedAt: existing?.admitted_at || existing?.last_checked || undefined,
+    })
+    : null;
+  // Only a deterministic, human or unified admission with a real confidence
+  // may use the first-class confirmation shortcut. Legacy semantic admission
+  // is a router: it must run the full classifier so the decision uses the
+  // original evidence, content category and composition safeguards. An
+  // undefined source or low confidence also falls through to the full
+  // classifier.
   const admissionShortcut = admissionShortcutEligible(candidate, await getAdmissionMode());
+  const classificationDecisionReady = admissionShortcut || Boolean(unifiedEvaluationClassification);
   // Validated direct Qwen decisions (flag-gated): a stratum-validated local
   // classification stands through the decision policy with no cloud call.
   // Default off until per-stratum precision gates pass (§6 of the target plan).
   // Lookup is per-tier against the LIVE candidate snapshot: canonical
   // checksums must match the content the stored verdict actually classified.
-  const qwenDirect = !admissionShortcut && String(process.env.QWEN_DIRECT_APPLY_ENABLED || '').trim().toLowerCase() === 'true'
+  const qwenDirect = !classificationDecisionReady && String(process.env.QWEN_DIRECT_APPLY_ENABLED || '').trim().toLowerCase() === 'true'
     ? await (async () => {
       const liveSnapshot = snapshotFromRawInput(classifierInput);
       const latestRow = await getLatestQwenResultRow(candidate.channelId);
@@ -1531,7 +1592,7 @@ async function processChannelThroughPipelineInContext(
   // drain fail-open via the sweeper when the flag/key is removed.
   const cascadeGlmEnabled = glmCascadeOperational();
   let classifierV12Direct: ReturnType<typeof buildClassifierV12DirectClassification> | null = null;
-  if (!admissionShortcut && !qwenDirect && cascadeV12Enabled) {
+  if (!classificationDecisionReady && !qwenDirect && cascadeV12Enabled) {
     try {
       const scores = scoreClassifierV12Snapshot(buildClassifierV12Snapshot(scoringInput));
       if (scores.pT >= CLASSIFIER_V12_TAU_T) {
@@ -1552,13 +1613,13 @@ async function processChannelThroughPipelineInContext(
   // an async batch; they run the engine inline exactly as before. Any GLM
   // job queued earlier for this channel is invalidated so its later handoff
   // cannot re-apply pre-scan evidence over the operator's fresher verdict.
-  if (!admissionShortcut && !qwenDirect && !classifierV12Direct && cascadeGlmEnabled && isManualScan) {
+  if (!classificationDecisionReady && !qwenDirect && !classifierV12Direct && cascadeGlmEnabled && isManualScan) {
     await invalidatePendingGlmJobs(candidate.channelId).catch((error) => {
       console.warn(`[GlmLane] manual-scan invalidation failed for ${candidate.channelId}:`, error instanceof Error ? error.message : String(error));
       return 0;
     });
   }
-  if (!admissionShortcut && !qwenDirect && !classifierV12Direct && cascadeGlmEnabled && !isManualScan) {
+  if (!classificationDecisionReady && !qwenDirect && !classifierV12Direct && cascadeGlmEnabled && !isManualScan) {
     try {
       const liveSnapshot = snapshotFromRawInput(scoringInput);
       const glmRow = await findGlmDecisionForSnapshot(candidate.channelId, liveSnapshot);
@@ -1634,7 +1695,9 @@ async function processChannelThroughPipelineInContext(
     };
     return classifyTradingRelevanceDetailed(enrichedInput);
   };
-  const productionClassification = admissionShortcut
+  const productionClassification = unifiedEvaluationClassification
+    ? unifiedEvaluationClassification
+    : admissionShortcut
     ? buildAdmissionConfirmedClassification(classifierInput, candidate)
     : qwenDirect
       ? buildQwenDirectClassification(classifierInput, qwenDirect)
@@ -1662,6 +1725,22 @@ async function processChannelThroughPipelineInContext(
   const classificationDiagnosticId=await observeProductionDiagnosticReliably({type:'PRODUCTION_DIAGNOSTIC',input:{channelId:candidate.channelId,input:productionClassification.input,decision:productionClassification.decision,jobId:activeJobId,queryRunId:activeRunId,nominationId:candidate.nominationId}})
     .catch(error=>{console.warn(`[ClassificationDiagnostics] write failed for ${candidate.channelId}:`,error instanceof Error?error.message:error);return undefined;});
   let tradingVal = productionClassification.result;
+  // Persist the discovery-visible evidence fingerprint with the classification
+  // breakdown. Machine NON_TRADING rows are only reconsidered when a later
+  // sighting presents a different channel name/bio fingerprint.
+  const classificationRediscoveryChecksum = discoveryEvidenceChecksum({
+    channelName: classifierInput.channel_name,
+    description: classifierInput.description,
+  });
+  if (classificationRediscoveryChecksum) {
+    tradingVal = {
+      ...tradingVal,
+      breakdown: {
+        ...tradingVal.breakdown,
+        rediscovery_evidence_checksum: tradingVal.breakdown.rediscovery_evidence_checksum || classificationRediscoveryChecksum,
+      },
+    };
+  }
   void recordAdmissionShadow({channelId:candidate.channelId,priorState:'NOT_EVALUATED',classificationStatus:productionClassification.decision.status,
     investigationState:productionClassification.decision.status==='UNCERTAIN'?'ACTIVE':'COMPLETED',classificationDiagnosticId,
     candidateHypothesis:{category:productionClassification.decision.category,positiveEvidenceCount:productionClassification.decision.positiveEvidence.length},

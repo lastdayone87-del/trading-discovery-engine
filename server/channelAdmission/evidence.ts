@@ -1,25 +1,15 @@
-import { createHash } from 'node:crypto';
 import { fetchVideoSnippetsByIds, fetchYouTubeChannelEnrichment, type DiscoveredChannelRaw } from '../youtube';
 import type { AdmissionEvidence } from './types';
 import { hasMeaningfulCreatorText } from '../evidenceEngine/creatorText';
+import { unifiedEvidenceChecksum } from '../unifiedAdmission/evidence';
 
-/** Stable evidence fingerprint for decisions and the one semantic cache. */
+/**
+ * Stable evidence fingerprint for decisions and the one semantic cache.
+ * Delegates to the Unified Lane's symmetric canonical projection so Admission
+ * and Classification produce the same checksum for the same creator evidence.
+ */
 export function admissionEvidenceChecksum(evidence: AdmissionEvidence): string {
-  // Discovery provenance and fetch timestamps must not break the cache: the
-  // same creator found through another query has the same subject.
-  const stable = {
-    channelId: evidence.channelId,
-    channelName: evidence.channelName,
-    description: evidence.description,
-    links: evidence.links,
-    declaredLanguage: evidence.declaredLanguage,
-    country: evidence.country,
-    subscriberCount: evidence.subscriberCount,
-    topics: evidence.topics,
-    playlists: evidence.playlists,
-    videos: evidence.videos,
-  };
-  return createHash('sha256').update(JSON.stringify(stable)).digest('hex');
+  return unifiedEvidenceChecksum(evidence);
 }
 
 function uniqueLinks(values: Array<string | undefined | null>): string[] {
