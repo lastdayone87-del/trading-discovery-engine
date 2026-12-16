@@ -122,6 +122,44 @@ test('structured fingerprint: truncated snippet of unchanged bio preserves, suff
   }), true);
   // No fingerprint input on a structured row fails closed.
   assert.equal(machineNonTradingRediscoveryEligible(channel, 'anything'), false);
+
+  // End-of-bio edit: first 100 chars identical, change near the end of the
+  // complete (>400 char) hydrated bio. Detected via the complete-bio hash
+  // when both surfaces are hydrated/complete...
+  const endBio = 'Regional news, weather updates and community reports for the evening bulletin. '.repeat(6).trim();
+  const endStored = serializeDiscoveryFingerprint(discoveryEvidenceFingerprint({ channelName: 'Earth News', description: endBio })!);
+  const endChannel = base({
+    trading_status: 'NON_TRADING',
+    scan_status: 'SKIPPED_NON_TRADING',
+    trading_relevance_breakdown: {
+      stage_a_score: 0, consistency_ratio: 1, ai_reviewed: true, reasoning: [],
+      rediscovery_evidence_checksum: endStored,
+    },
+  });
+  const endEdited = `${endBio.slice(0, -60).trimEnd()} Now publishing daily technical trading analysis and risk lessons.`;
+  assert.equal(machineNonTradingRediscoveryEligible(endChannel, null, { channelName: 'Earth News', description: endEdited }), true);
+  // ...and when the rediscovery surface is a snippet whose observable
+  // window still contains the edit (edit before the snippet cut):
+  const windowBio = endBio.slice(0, 145).trimEnd();
+  const windowEdited = `${windowBio.slice(0, 120).trimEnd()} Daily trading analysis lessons.`;
+  const windowStored = serializeDiscoveryFingerprint(discoveryEvidenceFingerprint({ channelName: 'Earth News', description: windowBio })!);
+  const windowChannel = base({
+    trading_status: 'NON_TRADING',
+    scan_status: 'SKIPPED_NON_TRADING',
+    trading_relevance_breakdown: {
+      stage_a_score: 0, consistency_ratio: 1, ai_reviewed: true, reasoning: [],
+      rediscovery_evidence_checksum: windowStored,
+    },
+  });
+  assert.equal(machineNonTradingRediscoveryEligible(windowChannel, null, { channelName: 'Earth News', description: `${windowEdited}...` }), true);
+  // Honest boundary: a snippet truncated BEFORE the edit cannot observe it.
+  // Unchanged-prefix snippet vs edited complete bio still reconciles equal
+  // (truncation tolerance) — detection requires the edit inside the
+  // observable window, which is exactly the two-surface contract.
+  assert.equal(machineNonTradingRediscoveryEligible(endChannel, null, {
+    channelName: 'Earth News',
+    description: `${endBio.slice(0, 150).trimEnd()}...`,
+  }), false);
 });
 
 test('legacy autonomous source alias receives the same checksum-change behavior', () => {

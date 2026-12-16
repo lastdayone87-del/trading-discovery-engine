@@ -1245,6 +1245,27 @@ test('structured discovery fingerprint is truncation-tolerant but suffix-change-
   const changedName = discoveryEvidenceFingerprint({ channelName: 'Other News', description: longBio });
   assert.equal(discoveryFingerprintsEqual(stored, changedName), false);
 
+  // Owner-demonstration: first 100 chars byte-identical, edit near the END
+  // of a >400-char complete bio. The legacy prefix checksum cannot see it;
+  // the structured fingerprint (fullHash over the complete bio) must.
+  const endBio = 'Regional news, weather updates and community reports for the evening bulletin. '.repeat(6).trim();
+  assert.ok(endBio.length > 400);
+  const storedEnd = discoveryEvidenceFingerprint({ channelName: 'Earth News', description: endBio });
+  const editedEnd = discoveryEvidenceFingerprint({
+    channelName: 'Earth News',
+    description: `${endBio.slice(0, -60).trimEnd()} Now publishing daily technical trading analysis and risk lessons.`,
+  });
+  assert.ok(storedEnd && editedEnd);
+  assert.equal(editedEnd.prefix, storedEnd.prefix, 'first 100 chars unchanged');
+  assert.notEqual(editedEnd.fullHash, storedEnd.fullHash, 'complete-bio hash sees the end edit');
+  assert.equal(discoveryFingerprintsEqual(storedEnd, editedEnd), false);
+  // Legacy prefix checksum is blind to the same edit (why structured
+  // fingerprints are the preferred stored form).
+  assert.equal(
+    discoveryEvidenceChecksum({ channelName: 'Earth News', description: editedEnd.bio }),
+    discoveryEvidenceChecksum({ channelName: 'Earth News', description: endBio }),
+  );
+
   // Serialize/parse round-trip preserves equality semantics; legacy hashes
   // and garbage fail closed (null).
   const roundTripped = parseDiscoveryFingerprint(serializeDiscoveryFingerprint(stored));
