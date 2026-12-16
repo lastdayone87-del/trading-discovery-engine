@@ -16,7 +16,7 @@ import {
   renderUnifiedEvidenceText,
   unifiedEvidenceChecksum,
 } from './evidence';
-import { parseGlyphResponse } from './glyph';
+import { parseGlyphResponse, glyphApiKey, glyphConfigured } from './glyph';
 import {
   applyGlyphSecondOpinion,
   decideUnifiedPolicy,
@@ -320,6 +320,12 @@ test('glyph second opinion flag parses off/false/0 consistently', () => {
   assert.equal(glyphSecondOpinionEnabled({ FREEAI_API_KEY: 'k', GLYPH_SECOND_OPINION_ENABLED: 'off' }), false);
   assert.equal(glyphSecondOpinionEnabled({ FREEAI_API_KEY: 'k', GLYPH_SECOND_OPINION_ENABLED: '0' }), false);
   assert.equal(glyphSecondOpinionEnabled({}), false);
+  // Whitespace-only primary slot must not mask a valid fallback key.
+  assert.equal(glyphSecondOpinionEnabled({ FREEAI_API_KEY: '   ', GLYPH_API_KEY: 'fallback-key' }), true);
+  assert.equal(glyphApiKey({ FREEAI_API_KEY: '   ', GLYPH_API_KEY: 'fallback-key' }), 'fallback-key');
+  assert.equal(glyphApiKey({ FREEAI_API_KEY: '  primary-key  ' }), 'primary-key');
+  assert.equal(glyphConfigured({ FREEAI_API_KEY: '   ' }), false);
+  assert.equal(glyphConfigured({ FREEAI_API_KEY: '   ', GLYPH_API_KEY: 'fallback-key' }), true);
 });
 
 test('an uncertain verdict leaning on a failed glyph opinion is not persisted', async () => {
@@ -1196,6 +1202,41 @@ test('structured discovery fingerprint is truncation-tolerant but suffix-change-
   assert.equal(discoveryFingerprintsEqual(roundTripped, snippet), true);
   assert.equal(parseDiscoveryFingerprint('9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08'), null);
   assert.equal(parseDiscoveryFingerprint('legacy-hex-not-json'), null);
+});
+
+test('citations never claim support from text past the rendered window or quote cap', () => {
+  // Activity term lives ONLY past the 280-char video-description render
+  // window: the model never saw it, so it cannot support a TRADING citation.
+  const pastWindow = canonicalEvidenceSnapshot(admissionEvidence({
+    description: '',
+    videos: [{
+      title: 'Evening market diary entry number one',
+      description: `${'Community bulletins and regional weather notes for tonight. '.repeat(6)}Detailed technical trading analysis and risk management lessons.`,
+    }],
+    playlists: [],
+  }));
+  assert.deepEqual(extractUnifiedCitations(pastWindow, 'TRADING'), []);
+
+  // Activity term inside the render window but past the 240-char quote cap
+  // within ONE segment: the emitted quote would not carry the term, so no
+  // support is claimed from that segment.
+  const pastCap = canonicalEvidenceSnapshot(admissionEvidence({
+    description: `${'Regional weather and community bulletin notes for tonight '.repeat(5)}technical trading analysis and risk management education for traders`,
+    videos: [],
+    playlists: [],
+  }));
+  assert.deepEqual(extractUnifiedCitations(pastCap, 'TRADING'), []);
+
+  // Control: activity inside both windows still extracts.
+  const inside = canonicalEvidenceSnapshot(admissionEvidence({
+    description: '',
+    videos: [{
+      title: 'Market diary',
+      description: 'Technical analysis and risk management lessons for active traders.',
+    }],
+    playlists: [],
+  }));
+  assert.ok(extractUnifiedCitations(inside, 'TRADING').length > 0);
 });
 
 test('classification routes transient provider failures to the bounded adjudicator deferral path', () => {

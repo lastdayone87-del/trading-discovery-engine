@@ -13,6 +13,7 @@ export {
   hasUnifiedCreatorEvidence,
   UNIFIED_RENDER_VIDEO_LIMIT,
   UNIFIED_RENDER_PLAYLIST_LIMIT,
+  UNIFIED_RENDER_LIMITS,
 } from './evidence';
 export {
   decideUnifiedPolicy,

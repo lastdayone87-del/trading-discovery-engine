@@ -57,8 +57,14 @@ export function parseGlyphResponse(content: string): { probability: number; labe
   }
 }
 
+/** Trim BEFORE choosing between key slots: a whitespace-only FREEAI_API_KEY
+ * is truthy pre-trim and would otherwise mask a valid GLYPH_API_KEY. */
+export function glyphApiKey(env: NodeJS.ProcessEnv = process.env): string {
+  return String(env.FREEAI_API_KEY || '').trim() || String(env.GLYPH_API_KEY || '').trim();
+}
+
 export function glyphConfigured(env: NodeJS.ProcessEnv = process.env): boolean {
-  return Boolean(String(env.FREEAI_API_KEY || env.GLYPH_API_KEY || '').trim());
+  return Boolean(glyphApiKey(env));
 }
 
 export async function callGlyph(input: {
@@ -73,7 +79,7 @@ export async function callGlyph(input: {
   const env = input.env || process.env;
   const now = input.now || Date.now;
   const fetchImpl = input.fetchImpl || fetch;
-  const key = String(env.FREEAI_API_KEY || env.GLYPH_API_KEY || '').trim();
+  const key = glyphApiKey(env);
   if (!key) return failure('GLYPH_NOT_CONFIGURED', false, 0);
   if (glypthCooldownUntilMs > now()) {
     return failure(`GLYPH_COOLING:${glypthCooldownUntilMs - now()}`, true, 0);

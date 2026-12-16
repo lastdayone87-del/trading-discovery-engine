@@ -219,6 +219,9 @@ export function unifiedLaneEnabled(env: NodeJS.ProcessEnv = process.env): boolea
 
 export function glyphSecondOpinionEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   const flag = String(env.GLYPH_SECOND_OPINION_ENABLED ?? 'true').trim().toLowerCase();
-  return Boolean(String(env.FREEAI_API_KEY || env.GLYPH_API_KEY || '').trim())
+  // Trim each slot before fallback: whitespace-only FREEAI_API_KEY must not
+  // mask a valid GLYPH_API_KEY (the same rule glyphApiKey applies).
+  const configured = Boolean(String(env.FREEAI_API_KEY || '').trim() || String(env.GLYPH_API_KEY || '').trim());
+  return configured
     && flag !== 'false' && flag !== 'off' && flag !== '0';
 }
