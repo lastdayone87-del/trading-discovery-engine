@@ -577,6 +577,23 @@ test('classification re-evaluation degrades unprovisioned lanes and defers trans
   assert.match(classification, /unifiedProviderUnavailable\(evaluation\)/);
 });
 
+test('failed-glyph uncertainty maps to a bounded provider-deferred admission hold', () => {
+  const admission = readFileSync(new URL('./index.ts', import.meta.url), 'utf8');
+  const store = readFileSync(new URL('./store.ts', import.meta.url), 'utf8');
+  // Admission hold branch: provider-unavailable evaluations (incl. the
+  // synthesized GLYPH_UNAVAILABLE:* code) persist PROVIDER_DEFERRED with a
+  // delayed nextCheckAt and attempts/expiry preserved; plain uncertainty
+  // stays WAITING_EVIDENCE with no scheduled retry.
+  assert.match(admission, /const providerUnavailable = unifiedProviderUnavailable\(evaluation\);/);
+  assert.match(admission, /const status = providerUnavailable \? 'PROVIDER_DEFERRED' : 'WAITING_EVIDENCE';/);
+  assert.match(admission, /\.\.\.\(providerUnavailable \? providerDeferredCandidateFields\(row\.attempts\) : \{\}\)/);
+  assert.match(admission, /nextCheckAt: providerUnavailable\s*\?\s*new Date\(Date\.now\(\) \+ retryDelayMs\(1\)\)\.toISOString\(\)\s*:\s*null,/);
+  assert.match(admission, /decision: providerUnavailable \? 'PROVIDER_DEFERRED' : 'HOLD_MISSING_EVIDENCE',/);
+  // Bounded: verification jobs cap at maxAttempts 3, and provider retries
+  // follow the durable job attempt (not the frozen candidate counter).
+  assert.match(store, /maxAttempts: 3,/);
+});
+
 test('unified rejects require terminal-negative coverage on both admission and classification', () => {
   const classification = readFileSync(new URL('../unifiedAdmission/classification.ts', import.meta.url), 'utf8');
   const admission = readFileSync(new URL('./index.ts', import.meta.url), 'utf8');

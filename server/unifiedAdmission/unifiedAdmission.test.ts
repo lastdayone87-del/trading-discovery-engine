@@ -1018,6 +1018,10 @@ test('a failed configured glyph second opinion earns a bounded provider retry ho
   assert.equal(evaluation?.decision, 'UNCERTAIN');
   assert.ok(evaluation?.reasonCodes.includes('GLYPH_UNAVAILABLE:GLYPH_HTTP_503'));
   assert.equal(unifiedProviderUnavailable(evaluation), true);
+  // Admission consumes exactly this predicate: providerUnavailable selects
+  // PROVIDER_DEFERRED + delayed nextCheckAt + providerDeferredCandidateFields
+  // (attempts preserved); the mapping itself is asserted in
+  // pipelineIntegration.test.ts ('failed-glyph uncertainty maps to...').
 
   // Classification maps the same failure to the bounded deferral lifecycle.
   const classification = buildUnifiedEvaluationClassification(rawInput(), evaluation!, {});
