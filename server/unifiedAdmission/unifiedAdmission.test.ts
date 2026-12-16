@@ -1329,6 +1329,21 @@ test('no-space-script one-token bios and titles are substantive creator evidence
   assert.equal(hasUnifiedCreatorEvidence(japanese), true);
   assert.ok(discoveryEvidenceFingerprint({ channelName: 'Earth News', description: japanese.description }));
 
+  // Isolated title path: empty bio, substantive no-space-script VIDEO TITLE
+  // alone must pass the gate.
+  const titleOnly = canonicalEvidenceSnapshot(admissionEvidence({
+    description: '',
+    videos: [{ title: '日経平均テクニカル分析とトレード戦略', description: '' }],
+    playlists: [],
+  }));
+  assert.equal(hasUnifiedCreatorEvidence(titleOnly), true);
+  const latinTitleOnly = canonicalEvidenceSnapshot(admissionEvidence({
+    description: '',
+    videos: [{ title: 'Trading', description: '' }],
+    playlists: [],
+  }));
+  assert.equal(hasUnifiedCreatorEvidence(latinTitleOnly), false);
+
   // Latin one-token gate behavior is unchanged.
   const latinKeyword = canonicalEvidenceSnapshot(admissionEvidence({
     description: 'crypto',
@@ -1353,6 +1368,7 @@ test('a non-retryable Decision 2 failure is not marked provider-unavailable', as
   assert.equal(permanent?.decision, 'UNCERTAIN');
   assert.ok(permanent?.reasonCodes.includes('DECISION2_HTTP_400'));
   assert.equal(permanent?.reasonCodes.includes('DECISION2_UNAVAILABLE'), false);
+  assert.equal(permanent?.reasonCodes.includes('NO_AUTO_ADMIT_ON_PROVIDER_EXHAUSTION'), false);
   assert.equal(unifiedProviderUnavailable(permanent), false);
   // Classification therefore holds as plain uncertainty (no ENRICH deferral).
   const classification = buildUnifiedEvaluationClassification(rawInput(), permanent!, {});
@@ -1373,7 +1389,41 @@ test('a non-retryable Decision 2 failure is not marked provider-unavailable', as
   });
   assert.equal(transient?.decision, 'UNCERTAIN');
   assert.ok(transient?.reasonCodes.includes('DECISION2_UNAVAILABLE'));
+  assert.ok(transient?.reasonCodes.includes('NO_AUTO_ADMIT_ON_PROVIDER_EXHAUSTION'));
   assert.equal(unifiedProviderUnavailable(transient), true);
+});
+
+test('multi-key failover aggregates failures: any retryable outranks permanent auth errors', async () => {
+  resetDecision2Cooldowns();
+  const logger = { reserve: async () => 'call-agg', complete: async () => undefined };
+  const sequence = (statuses: number[]) => {
+    let index = 0;
+    return (async () => new Response(JSON.stringify({ error: { message: 'x' } }), {
+      status: statuses[Math.min(index++, statuses.length - 1)],
+      headers: { 'Content-Type': 'application/json' },
+    })) as typeof fetch;
+  };
+  const twoKeys = { GEMINI_API_KEY: 'key-a', GEMINI_API_KEY_2: 'key-b' };
+  const base = { text: 'evidence', channelId: CONTENT.channelId, checksum: 'abc123', env: twoKeys, logger };
+
+  // 503 (retryable) then 401 (permanent): aggregate stays retryable so the
+  // evaluator synthesizes DECISION2_UNAVAILABLE instead of the lane falling
+  // through to legacy on a transient outage.
+  const mixed = await callDecision2({ ...base, fetchImpl: sequence([503, 401]) });
+  assert.equal(mixed.ok, false);
+  if (!mixed.ok) {
+    assert.equal(mixed.retryable, true);
+    assert.equal(mixed.errorCode, 'DECISION2_HTTP_503');
+  }
+  resetDecision2Cooldowns();
+  // Unanimous permanent: every key rejected -> permanent aggregate stands.
+  const unanimous = await callDecision2({ ...base, fetchImpl: sequence([401, 403]) });
+  assert.equal(unanimous.ok, false);
+  if (!unanimous.ok) {
+    assert.equal(unanimous.retryable, false);
+    assert.equal(unanimous.errorCode, 'DECISION2_HTTP_401');
+  }
+  resetDecision2Cooldowns();
 });
 
 test('classification routes transient provider failures to the bounded adjudicator deferral path', () => {

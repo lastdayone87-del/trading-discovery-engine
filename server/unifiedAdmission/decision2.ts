@@ -194,6 +194,22 @@ export async function callDecision2(input: {
     return failure({ errorCode: `DECISION2_ALL_KEYS_COOLING:${Math.max(0, nextReady - now())}`, retryable: true, latencyMs: 0 });
   }
   let last: UnifiedProviderFailure | null = null;
+  // Aggregate failure semantics across keys: a single retryable failure
+  // (503/429/transport) means the lane may recover, so it must outrank a
+  // later key's permanent 401/403 during failover. Otherwise a transient
+  // outage followed by one rejected key would be misread by callers as a
+  // permanently unprovisioned lane (legacy fallthrough) — only a UNANIMOUS
+  // auth/permission failure across every attempted key proves that.
+  let retryableFailure: UnifiedProviderFailure | null = null;
+  let permanentFailure: UnifiedProviderFailure | null = null;
+  const recordFailure = (candidate: UnifiedProviderFailure) => {
+    last = candidate;
+    if (candidate.retryable) {
+      retryableFailure = retryableFailure || candidate;
+    } else {
+      permanentFailure = permanentFailure || candidate;
+    }
+  };
   let attemptIndex = 0;
   for (const slot of ready) {
     attemptIndex += 1;
@@ -254,13 +270,13 @@ export async function callDecision2(input: {
           outputTokens: Number.isFinite(outputTokens) ? outputTokens : null,
           errorCode,
         }).catch(error => console.warn('[UnifiedAdmission] Decision 2 ledger complete failed:', error instanceof Error ? error.message : String(error)));
-        last = failure({
+        recordFailure(failure({
           errorCode,
           retryable: rateLimited || response.status >= 500,
           latencyMs,
           inputTokens: Number.isFinite(inputTokens) ? inputTokens : null,
           outputTokens: Number.isFinite(outputTokens) ? outputTokens : null,
-        });
+        }));
         if (response.status === 400) break;
         continue;
       }
@@ -274,7 +290,7 @@ export async function callDecision2(input: {
           outputTokens: Number.isFinite(outputTokens) ? outputTokens : null,
           errorCode: 'DECISION2_INVALID_RESPONSE',
         }).catch(error => console.warn('[UnifiedAdmission] Decision 2 ledger complete failed:', error instanceof Error ? error.message : String(error)));
-        last = failure({ errorCode: 'DECISION2_INVALID_RESPONSE', retryable: true, latencyMs });
+        recordFailure(failure({ errorCode: 'DECISION2_INVALID_RESPONSE', retryable: true, latencyMs }));
         continue;
       }
       await input.logger.complete({
@@ -301,8 +317,13 @@ export async function callDecision2(input: {
         ? 'DECISION2_TIMEOUT'
         : `DECISION2_TRANSPORT:${error instanceof Error ? error.name : 'UNKNOWN'}`;
       await input.logger.complete({ id: callId, outcome: 'ERROR', latencyMs, errorCode }).catch(error => console.warn('[UnifiedAdmission] Decision 2 ledger complete failed:', error instanceof Error ? error.message : String(error)));
-      last = failure({ errorCode, retryable: true, latencyMs });
+      recordFailure(failure({ errorCode, retryable: true, latencyMs }));
     }
   }
-  return last || failure({ errorCode: 'DECISION2_UNAVAILABLE', retryable: true, latencyMs: 0 });
+  // Retryable wins: any transient failure means hold-and-retry, not the
+  // legacy fallthrough reserved for unanimously unprovisioned lanes.
+  return retryableFailure
+    || permanentFailure
+    || last
+    || failure({ errorCode: 'DECISION2_UNAVAILABLE', retryable: true, latencyMs: 0 });
 }

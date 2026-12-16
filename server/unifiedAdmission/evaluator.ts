@@ -338,10 +338,9 @@ async function evaluateUnifiedAdmissionInner(input: {
       probability: 0,
       activityProbability: 0,
       reasonCodes: [
-        ...(retryableUnavailable ? ['DECISION2_UNAVAILABLE'] : []),
+        ...(retryableUnavailable ? ['DECISION2_UNAVAILABLE', 'NO_AUTO_ADMIT_ON_PROVIDER_EXHAUSTION'] : []),
         primary.errorCode,
         'SEMANTIC_HOLD',
-        'NO_AUTO_ADMIT_ON_PROVIDER_EXHAUSTION',
       ],
       latencyMs: primary.latencyMs,
     });
