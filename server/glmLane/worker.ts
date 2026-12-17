@@ -702,11 +702,13 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
     rescheduleJob(jobId, whenIso, reason, { workerId }, payload));
   /**
    * Merge retry counters into the DURABLE payload row and return the
-   * payload argument for reschedule (null = leave payload untouched).
-   * rescheduleJob with a payload REPLACES the row payload, so spreading
-   * the claimed snapshot would erase a glmAdmissionHandoff marker merged
-   * after claim; merging via UPDATE preserves it on every failure path.
-   * The injected-seam path (tests, no lock client) keeps the spread.
+   * payload argument for reschedule (undefined = leave payload untouched;
+   * null would REPLACE it with JSONB null — rescheduleJob only treats
+   * undefined as "keep"). rescheduleJob with a payload REPLACES the row
+   * payload, so spreading the claimed snapshot would erase a
+   * glmAdmissionHandoff marker merged after claim; merging via UPDATE
+   * preserves it on every failure path. The injected-seam path (tests,
+   * no lock client) keeps the spread.
    */
   const durableRetryPayload = async (job: DurableJob, patch: Record<string, number>, client: any): Promise<any> => {
     const mergeClient = client?.query ? client : (deps.reschedule ? null : await getDb().catch(() => null));
@@ -715,7 +717,7 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
         `UPDATE jobs SET payload = COALESCE(payload,'{}'::jsonb) || $2::jsonb, updated_at=now() WHERE id=$1`,
         [job.id, JSON.stringify(patch)],
       ).catch(() => undefined);
-      return null;
+      return undefined;
     }
     return { ...((job.payload as any) || {}), ...patch };
   };

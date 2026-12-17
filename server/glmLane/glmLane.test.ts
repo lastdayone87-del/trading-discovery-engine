@@ -643,3 +643,42 @@ test('non-parked job on a missing channel still reschedules (tolerance is parked
   assert.equal(reschedules, 1);
   assert.equal(completions, 0);
 });
+
+test('handoff-failure reschedule merges counters via the lock client and passes undefined payload', async () => {
+  // Regression: returning null made rescheduleJob replace the durable
+  // payload with JSONB null (only undefined means "keep"), wiping the
+  // job payload including any post-claim admission marker.
+  const jobs = [fakeJob('mj1', 'UC_MERGE', '2026-12-14T00:00:00Z')];
+  const mergeQueries: Array<{ text: string; values: any[] }> = [];
+  const fakeClient = {
+    query: async (text: string, values: any[] = []) => {
+      mergeQueries.push({ text, values });
+      if (text.includes('marked FROM jobs')) return { rows: [{ marked: false }], rowCount: 1 };
+      return { rows: [], rowCount: 1 };
+    },
+  };
+  const rescheduleArgs: any[][] = [];
+  await processGlmBatchJobs({
+    env: { GLM_API_KEY: 'test-key', GLM_CASCADE_ENABLED: 'true' } as NodeJS.ProcessEnv,
+    claimJobs: async () => jobs,
+    loadEvidence: async (channelId: string) => snapshot(channelId),
+    callGlm: async () => ({
+      ok: true,
+      verdicts: new Map<number, 'T' | 'N' | 'U'>([[0, 'T']]),
+      attempts: 1, failures: [], latencyMs: 42, promptTokens: 300, completionTokens: 27,
+    }),
+    record: async (record) => record.channelId,
+    getLatestRow: async () => null,
+    acquireChannelLock: async () => ({ client: fakeClient, release: async () => undefined }),
+    freshInvalidatedIds: async () => new Set<string>(),
+    handoff: async () => { throw new Error('GLM_HANDOFF_UNAVAILABLE: successor not durable'); },
+    complete: async () => undefined,
+    reschedule: async (...args: any[]) => { rescheduleArgs.push(args); return undefined; },
+    nowMs: () => Date.parse('2026-12-14T00:01:00Z'),
+  });
+  assert.equal(rescheduleArgs.length, 1);
+  assert.equal(rescheduleArgs[0][3], undefined, 'reschedule payload arg must be undefined (keep durable payload), never null');
+  const merges = mergeQueries.filter(q => q.text.includes("COALESCE(payload,'{}'::jsonb) ||"));
+  assert.equal(merges.length, 1, 'counter merged into the durable row via UPDATE');
+  assert.match(String(merges[0].values[1]), /glmHandoffRetries/);
+});

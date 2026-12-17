@@ -1183,7 +1183,10 @@ export async function verifyAdmissionCandidate(
       // Exception: a persisted evaluation for this exact checksum is
       // reused by the evaluator with ZERO provider calls, so exhaustion
       // must not divert the candidate to GLM/a hold while it exists.
-      const cachedEvaluation = await findUnifiedEvaluation(evidence.channelId, hash).catch(() => null);
+      const cachedEvaluation = await findUnifiedEvaluation(evidence.channelId, hash).catch(error => {
+        console.warn(`[ChannelAdmission] cached Decision 2 evaluation lookup failed for ${evidence.channelId}:`, error instanceof Error ? error.message : String(error));
+        return null;
+      });
       decision2Exhausted = !cachedEvaluation && (decision2AllKeysCooling()
         || !(await decision2CapacityAvailable().catch(() => {
           console.warn(`[ChannelAdmission] Decision 2 capacity lookup failed for ${evidence.channelId}; treating as exhausted`);
