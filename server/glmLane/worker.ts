@@ -831,7 +831,13 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
     // Marker/counts follow the PERSISTED row: on a handoff-failure retry the
     // original DIRECT row survives ON CONFLICT DO NOTHING even if this
     // attempt re-derives a different verdict for the same checksum.
-    const persisted = await getLatestRow(channelId, lockClient || undefined).catch(() => null);
+    // Fail closed like the marker re-read when running under the held
+    // lock (production): a swallowed read failure could hand off a
+    // persisted DIRECT_TRADING checksum as fallthrough on retry. Without
+    // a lock client (injected test seams) keep the legacy tolerant read.
+    const persisted = lockClient
+      ? await getLatestRow(channelId, lockClient)
+      : await getLatestRow(channelId, undefined).catch(() => null);
     const currentChecksum = snapshot ? glmEvidenceChecksum(snapshot) : 'none';
     const persistedDirect = persisted?.route_action === 'DIRECT_TRADING'
       && persisted.evidence_checksum === currentChecksum;
@@ -869,6 +875,8 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
       // the admission resume-check is checksum-bound, so a stale or
       // duplicate wake-up cannot misapply evidence.
       if (admissionParked) {
+        // No swallow: a failed VERIFY successor must reach the reschedule
+        // path below, never fall through to complete() and lose the wake-up.
         await enqueueGlmAdmissionHandoff(channelId, job.id, lockClient || (await getDb()), {
           targetCountry: String((job.payload as any)?.targetCountry || ''),
           source: String((job.payload as any)?.source || ''),
@@ -879,8 +887,6 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
           directTrading: effectiveDirect,
           admissionHandoff: true,
           glmCreatedAtMs: Date.parse(job.created_at),
-        }).catch((error: any) => {
-          console.warn(`[GlmLane] admission handoff for ${channelId}:`, error instanceof Error ? error.message : String(error));
         });
       }
     } catch (error) {
