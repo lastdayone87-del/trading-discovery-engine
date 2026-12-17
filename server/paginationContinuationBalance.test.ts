@@ -51,7 +51,8 @@ test('provisional low-value stops wait for page admission settlement but hard st
   assert.match(queue, /'PROVIDER_EXHAUSTED'/);
   assert.match(queue, /'NO_NEXT_PAGE'/);
   assert.match(queue, /'DUPLICATE_HEAVY'/);
-  assert.match(queue, /const admissionPagePending = Number\(admissionPageOutcomes\?\.pending \|\| 0\) > 0/);
+  assert.match(queue, /const admissionPageUnresolved = \(Number\(admissionPageOutcomes\?\.pending \|\| 0\) > 0/);
+  assert.match(queue, /const admissionPagePending = admissionPageUnresolved;/);
   assert.match(queue, /const admissionReviewEligible = admissionPagePending/);
   assert.match(queue, /deferAutonomousRunForAdmissionReview\(queryRunId, pageNumber/);
   assert.match(pageStore, /markAutonomousPageDeferredForAdmissionReview/);
