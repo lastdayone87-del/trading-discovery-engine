@@ -4,6 +4,7 @@ import {
   claimNextJob,
   completeJob,
   enqueueClassificationJobAtomic,
+  failJob,
   enqueueJob,
   getJobByIdempotencyKey,
   heartbeatJob,
@@ -584,7 +585,8 @@ export interface GlmBatchDeps {
   handoff?: (channelId: string, glmJobId?: string, options?: GlmHandoffOptions, lockClient?: any) => Promise<string | null>;
   heartbeat?: (jobId: string, workerId: string) => Promise<void>;
   complete?: (jobId: string) => Promise<void>;
-  reschedule?: (jobId: string, whenIso: string, reason: string) => Promise<unknown>;
+  reschedule?: (jobId: string, whenIso: string, reason: string, payload?: any) => Promise<unknown>;
+  fail?: (jobId: string, error: unknown) => Promise<unknown>;
   env?: NodeJS.ProcessEnv;
   nowMs?: () => number;
 }
@@ -689,8 +691,8 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
     }, options);
   });
   const complete = deps.complete || completeJob;
-  const reschedule = deps.reschedule || ((jobId: string, whenIso: string, reason: string) =>
-    rescheduleJob(jobId, whenIso, reason, { workerId }));
+  const reschedule = deps.reschedule || ((jobId: string, whenIso: string, reason: string, payload?: any) =>
+    rescheduleJob(jobId, whenIso, reason, { workerId }, payload));
 
   const jobs = await claimJobs(workerId, glmBatchSize(env));
   if (!jobs.length) {
@@ -892,10 +894,27 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       console.warn(`[GlmLane] handoff unavailable for ${channelId}:`, message);
+      // Bounded reschedule budget: rescheduleJob refunds the claim attempt,
+      // so without a durable counter a permanent handoff error (missing
+      // admission candidate, non-durable successor) would re-claim and
+      // re-call the provider hourly forever. Count reschedules in the job
+      // payload; after the cap, fail the job terminally (bounded retry
+      // machinery owns the corpse; the admission candidate's own
+      // provider-deferred successor still wakes it independently).
+      const handoffRetries = Math.floor(Number((job.payload as any)?.glmHandoffRetries || 0)) || 0;
+      const MAX_HANDOFF_RESCHEDULES = 6;
+      if (handoffRetries >= MAX_HANDOFF_RESCHEDULES) {
+        console.warn(`[GlmLane] handoff retry budget exhausted for ${channelId} after ${handoffRetries} reschedules; failing terminally`);
+        await (deps.fail || failJob)(job.id, `GLM_HANDOFF_UNAVAILABLE: retry budget exhausted (${message.slice(0, 200)})`).catch(() => undefined);
+        continue;
+      }
       // A still-processing predecessor clears in moments: retry soon.
       // Other handoff failures keep the long park.
       const delayMs = message.includes('GLM_HANDOFF_PREDECESSOR_PROCESSING') ? 120_000 : 3_600_000;
-      await reschedule(job.id, new Date(nowMs() + delayMs).toISOString(), 'GLM_HANDOFF_UNAVAILABLE').catch(() => undefined);
+      await reschedule(job.id, new Date(nowMs() + delayMs).toISOString(), 'GLM_HANDOFF_UNAVAILABLE', {
+        ...(job.payload as any),
+        glmHandoffRetries: handoffRetries + 1,
+      }).catch(() => undefined);
       continue;
     }
     if (effectiveDirect) directTrading += 1;
