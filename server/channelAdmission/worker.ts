@@ -113,6 +113,10 @@ export async function processAdmissionVerificationJob(job: DurableJob, overrides
         queued = await enqueueAdmissionRediscoveryVerification({
           candidate: input,
           row: refreshed,
+          // Provider-deferred passes do not advance row.attempts; the
+          // fallback key must follow this job's attempt (see store) or a
+          // rediscovery job deferring again would key onto itself.
+          jobAttempt: Number(payload.attempt || 1),
         }).catch(() => null);
       }
       if (!queued || queued.id === job.id || queued.reopen_blocked

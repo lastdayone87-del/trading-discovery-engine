@@ -1157,6 +1157,29 @@ test('rediscovery of a held candidate enqueues a fresh job when the completed in
   assert.equal(retryCalls[0].attempt, 3);
   assert.equal(retryCalls[0].retryKind, 'provider');
   assert.equal(retryCalls[0].runAfter, future);
+
+  // Regression: a rediscovery job (durable attempt 2) that defers again
+  // with PROVIDER_DEFERRED does not advance row.attempts (still 1), so a
+  // fallback keyed on row.attempts alone reproduces rediscovery:2 — the
+  // in-flight job's own key — and collides with itself. With jobAttempt
+  // threaded through, the successor is attempt 3 on both calls.
+  const selfCollisionCalls: Array<Record<string, any>> = [];
+  const selfCollisionEnqueue = (async (input: any) => {
+    selfCollisionCalls.push(input);
+    return selfCollisionCalls.length === 1
+      ? { id: 'completed-v1', status: 'COMPLETED', reopen_blocked: true }
+      : { id: 'fresh', status: 'PENDING' };
+  }) as any;
+  await enqueueAdmissionRediscoveryVerification({
+    candidate,
+    row: { channel_id: 'UCheld', status: 'PROVIDER_DEFERRED', attempts: 1, next_check_at: future },
+    jobAttempt: 2,
+    enqueue: selfCollisionEnqueue,
+  });
+  assert.equal(selfCollisionCalls.length, 2);
+  assert.equal(selfCollisionCalls[0].attempt, 3);
+  assert.equal(selfCollisionCalls[1].attempt, 3);
+  assert.match(String(selfCollisionCalls[1].idempotencyKey), /^admission:UCheld:rediscovery:3:[0-9a-f]{16}$/);
 });
 
 test('admission statuses keep provider waits, review, and terminal rediscovery distinct', () => {
@@ -1595,6 +1618,12 @@ test('guardrail 1: capacity precheck precedes every admission semantic call (str
   assert.ok(gateIdx > 0 && unifiedIdx > gateIdx, 'precheck must precede the unified evaluator');
   assert.ok(legacyIdx > gateIdx, 'precheck must precede the legacy judge');
   assert.match(admission.slice(gateIdx, unifiedIdx), /decision2Exhausted/);
+  // The durable-circuit arm is a NON-MUTATING peek (no PROBING lease is
+  // granted/discarded here) OR-ed with the daily-budget predicate, so a
+  // cap-exhausted but circuit-healthy lane still routes to GLM.
+  assert.match(admission, /peekSemanticCapacityAvailable\(accounts\)/);
+  assert.match(admission, /unifiedDailyBudgetExhausted\(\)/);
+  assert.doesNotMatch(admission, /getSemanticCapacityStatus/, 'admission precheck must not consume lease-granting capacity reads');
   assert.match(admission, /if \(!classified && !decision2Exhausted && unifiedLaneEnabled\(\)\)/);
   // GLM tier is only entered while Decision 2 is exhausted.
   assert.match(admission, /if \(!classified && decision2Exhausted\)/);
@@ -1682,6 +1711,14 @@ test('guardrail 3: settlement sweep exists and requires full settlement (structu
   const sweep = queue.slice(queue.indexOf('export async function settleAdmissionDeferredPages'), queue.indexOf('export async function resumeOrphanedAutonomousPages'));
   assert.ok(sweep.indexOf('unsettled') < sweep.indexOf('settleAutonomousPageAdmissionDeferral'), 'unsettled check must precede settlement');
   assert.match(store, /COUNT\(\*\) FILTER \(WHERE status='PROVIDER_DEFERRED'\)::int deferred/);
+  // LOW_NOVELTY parity with the resume boundary: marginal new creators
+  // alone never reopen a provisional low-novelty stop in the sweep.
+  assert.match(sweep, /const lowNoveltyStop = stopReason === 'LOW_NOVELTY' \|\| stopReason === 'LOW_NOVELTY_PROBE';/);
+  assert.match(sweep, /\(\!lowNoveltyStop && Number\(settledMarginal\.marginalNewCreators \|\| 0\) > 0\)/);
+  // Per-page cursor: the run-level token belongs to the latest page and
+  // must not overwrite an earlier decoupled page's continuation.
+  assert.match(sweep, /const hasCursor = Boolean\(observation\.nextPageToken\);/);
+  assert.doesNotMatch(sweep, /run\.next_page_token/, 'sweep must not read the run-level cursor');
 });
 
 test('diagnostics persist classificationMethod (structure)', () => {

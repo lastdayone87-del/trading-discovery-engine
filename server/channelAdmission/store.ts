@@ -220,11 +220,24 @@ export function admissionVerificationPriority(priority?: number | null): number 
 export async function enqueueAdmissionRediscoveryVerification(input: {
   candidate: AdmissionCandidateInput;
   row: Pick<AdmissionCandidateRow, 'channel_id' | 'status' | 'attempts' | 'next_check_at'>;
+  /**
+   * Durable attempt of the job currently being processed, when called from
+   * the verification worker. Provider deferrals do not advance the
+   * candidate attempt counter, so a PROVIDER_DEFERRED fallback keyed on
+   * row.attempts alone would reproduce the in-flight job's own rediscovery
+   * key and collide with it (queued.id === job.id). Provider-deferred
+   * retries therefore follow jobAttempt+1, mirroring
+   * nextAdmissionVerificationAttempt in the worker.
+   */
+  jobAttempt?: number;
   /** Test seam: defaults to the durable admission verification enqueue. */
   enqueue?: typeof enqueueAdmissionVerification;
 }): Promise<Awaited<ReturnType<typeof enqueueAdmissionVerification>> | undefined> {
   const { candidate, row } = input;
   const enqueue = input.enqueue || enqueueAdmissionVerification;
+  const attempt = row.status === 'PROVIDER_DEFERRED' && input.jobAttempt
+    ? Math.max(2, Number(input.jobAttempt) + 1)
+    : Math.max(2, Number(row.attempts || 0) + 1);
   const waiting = row.status === 'WAITING_EVIDENCE' || row.status === 'PROVIDER_DEFERRED';
   const nextCheckAt = row.next_check_at && Date.parse(row.next_check_at) > Date.now()
     ? row.next_check_at
@@ -232,13 +245,12 @@ export async function enqueueAdmissionRediscoveryVerification(input: {
   const scheduled = waiting && nextCheckAt
     ? {
       runAfter: nextCheckAt,
-      attempt: Math.max(2, Number(row.attempts || 0) + 1),
+      attempt,
       retryKind: row.status === 'PROVIDER_DEFERRED' ? 'provider' as const : 'evidence' as const,
     }
     : {};
   const queued = await enqueue({ candidate, ...scheduled });
   if (!queued?.reopen_blocked) return queued;
-  const attempt = Math.max(2, Number(row.attempts || 0) + 1);
   const observed = candidate.candidate;
   const evidenceDigest = createHash('sha256')
     .update(JSON.stringify({

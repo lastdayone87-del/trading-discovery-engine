@@ -208,6 +208,21 @@ export function unifiedLaneUnavailable(evaluation: { reasonCodes?: string[] } | 
  * reason code (see evaluator) — only retryable failures defer; permanent
  * configuration errors (no key, auth) hold for manual/operator recheck.
  */
+/**
+ * Pure Decision 2 provider exhaustion: the evaluator rendered NO Decision 2
+ * verdict (all keys cooling, daily budget spent, or an equivalent retryable
+ * primary failure). Deliberately narrower than unifiedProviderUnavailable:
+ * a failed Glyph second opinion still carries a real Decision 2 verdict and
+ * must never be discarded by classification fallbacks.
+ */
+export function unifiedDecision2Unavailable(evaluation: { decision?: string; reasonCodes?: string[] } | null | undefined): boolean {
+  if (!evaluation || evaluation.decision !== 'UNCERTAIN') return false;
+  return (evaluation.reasonCodes || []).some(code =>
+    code === 'DECISION2_UNAVAILABLE'
+    || code === 'ADMISSION_SEMANTIC_BUDGET_EXHAUSTED'
+    || code.startsWith('DECISION2_ALL_KEYS_COOLING'));
+}
+
 export function unifiedProviderUnavailable(evaluation: { reasonCodes?: string[] } | null | undefined): boolean {
   return Boolean(evaluation?.reasonCodes?.some(code =>
     code === 'DECISION2_UNAVAILABLE'

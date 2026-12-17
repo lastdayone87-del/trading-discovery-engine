@@ -178,6 +178,49 @@ interface CapacityRow {
   reason_code: string | null;
 }
 
+interface EffectiveCapacity {
+  healthy: boolean;
+  blockers: CapacityRow[];
+}
+
+/**
+ * Shared effective-row selection: a daily ('*') non-healthy row overrides
+ * stale per-operation health for the same account. Used by both the
+ * lease-granting status read and the non-mutating peek so the two can
+ * never disagree about which rows block a route set.
+ */
+function effectiveCapacity(rows: CapacityRow[], accounts: ProviderCapacityAccount[]): EffectiveCapacity {
+  const configured = new Map<string, ProviderCapacityAccount>();
+  for (const account of accounts) configured.set(accountKey(account.provider, account.scopeKey), account);
+  // With no explicit account list, derive the universe from persisted rows.
+  if (!configured.size) {
+    for (const row of rows) configured.set(accountKey(row.provider, row.scope_key), { provider: row.provider as 'gemini' | 'groq', scopeKey: row.scope_key });
+  }
+  const rowsByAccount = new Map<string, CapacityRow[]>();
+  for (const row of rows) {
+    const key = accountKey(row.provider, row.scope_key);
+    rowsByAccount.set(key, [...(rowsByAccount.get(key) || []), row]);
+  }
+  let healthy = configured.size === 0;
+  const blockers: CapacityRow[] = [];
+  for (const [key] of configured) {
+    const accountRows = rowsByAccount.get(key) || [];
+    if (!accountRows.length) {
+      healthy = true;
+      continue;
+    }
+    const daily = accountRows.find(row => row.operation === '*');
+    const exact = accountRows.find(row => row.operation === 'multilingual-semantic-classification');
+    const effective = daily && daily.state !== 'HEALTHY' ? daily : exact || daily;
+    if (!effective || effective.state === 'HEALTHY') {
+      healthy = true;
+    } else {
+      blockers.push(effective);
+    }
+  }
+  return { healthy, blockers };
+}
+
 /**
  * Pool-level semantic availability. Missing account state is healthy: a
  * configured route that has never failed must remain eligible. A daily ('*')
@@ -210,34 +253,7 @@ export async function getSemanticCapacityStatus(
            FROM provider_capacity_state
           WHERE provider IN ('gemini','groq') AND operation IN ('*','multilingual-semantic-classification')`,
       )).rows as CapacityRow[];
-      const configured = new Map<string, ProviderCapacityAccount>();
-      for (const account of accounts) configured.set(accountKey(account.provider, account.scopeKey), account);
-      // With no explicit account list, derive the universe from persisted rows.
-      if (!configured.size) {
-        for (const row of rows) configured.set(accountKey(row.provider, row.scope_key), { provider: row.provider as 'gemini' | 'groq', scopeKey: row.scope_key });
-      }
-      const rowsByAccount = new Map<string, CapacityRow[]>();
-      for (const row of rows) {
-        const key = accountKey(row.provider, row.scope_key);
-        rowsByAccount.set(key, [...(rowsByAccount.get(key) || []), row]);
-      }
-      let healthy = configured.size === 0;
-      const blockers: CapacityRow[] = [];
-      for (const [key] of configured) {
-        const accountRows = rowsByAccount.get(key) || [];
-        if (!accountRows.length) {
-          healthy = true;
-          continue;
-        }
-        const daily = accountRows.find(row => row.operation === '*');
-        const exact = accountRows.find(row => row.operation === 'multilingual-semantic-classification');
-        const effective = daily && daily.state !== 'HEALTHY' ? daily : exact || daily;
-        if (!effective || effective.state === 'HEALTHY') {
-          healthy = true;
-        } else {
-          blockers.push(effective);
-        }
-      }
+      const { healthy, blockers } = effectiveCapacity(rows, accounts);
       let value: ProviderCapacityStatus = { available: true, probe: false, resumeAt: null, reason: null };
       if (!healthy) {
         // One statement, one row lock: concurrent callers serialize on the
@@ -318,6 +334,37 @@ export async function getSemanticCapacityStatus(
   })();
   inFlight = { signature, promise };
   return promise;
+}
+
+/**
+ * Non-mutating availability precheck for callers that only need a boolean
+ * and will never record probe outcomes against the circuit (admission's
+ * Guardrail-1 Decision 2 precheck). Unlike getSemanticCapacityStatus this
+ * NEVER grants a PROBING lease: a discarded lease would strand the row in
+ * PROBING (false `available: false` for concurrent workers until expiry,
+ * recovery never recorded as HEALTHY). Probe-eligible rows (every blocker
+ * at/past resume_at) count as available — the actual provider call's own
+ * slot/cooldown machinery governs the attempt, and a served call through
+ * the legacy lane records success. Read errors PROPAGATE so callers can
+ * fail closed instead of silently authorizing a call.
+ */
+export async function peekSemanticCapacityAvailable(
+  accounts: ProviderCapacityAccount[] = [],
+  nowMs: number = Date.now(),
+  dbOverride?: CapacityDb,
+): Promise<boolean> {
+  const client = await db(dbOverride);
+  const rows = (await client.query(
+    `SELECT provider, scope_key, operation, state, resume_at, probe_lease_until, reason_code
+       FROM provider_capacity_state
+      WHERE provider IN ('gemini','groq') AND operation IN ('*','multilingual-semantic-classification')`,
+  )).rows as CapacityRow[];
+  const { healthy, blockers } = effectiveCapacity(rows, accounts);
+  if (healthy) return true;
+  return blockers.every(row => {
+    const resumeMs = expiryMs(row.resume_at);
+    return resumeMs === null || resumeMs <= nowMs;
+  });
 }
 
 export async function getProviderCapacitySnapshot(dbOverride?: CapacityDb): Promise<Array<Record<string, unknown>>> {

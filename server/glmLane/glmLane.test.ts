@@ -566,6 +566,10 @@ test('admission-parked GLM jobs dual-wake: classification handoff plus VERIFY su
       else classificationEnqueues.push(options);
       return 'h1';
     },
+    enqueueAdmissionHandoff: async (_channelId: string, _glmJobId: string | undefined, _db: any, options?: any) => {
+      admissionEnqueues.push(options);
+      return 'verify-1';
+    },
     complete: async () => undefined,
     nowMs: () => Date.parse('2026-12-14T00:01:00Z'),
   });
@@ -573,7 +577,69 @@ test('admission-parked GLM jobs dual-wake: classification handoff plus VERIFY su
   // the VERIFY wake-up is the explicit second enqueue, so a marked cascade
   // job and an admission-parked job both wake classification AND admission.
   assert.equal(classificationEnqueues.length, 1);
-  assert.equal(admissionEnqueues.length, 0, 'primary handoff must not short-circuit to admission');
+  assert.equal(admissionEnqueues.length, 1, 'VERIFY successor must be enqueued through the admission seam');
+  assert.equal(admissionEnqueues[0].admissionHandoff, true);
   assert.equal(handoffOptionsSeen[0].admissionHandoff, false);
   assert.equal(typeof enqueueGlmHandoff, 'function');
+});
+
+test('admission-parked job on a not-yet-inserted channel still enqueues VERIFY and completes in one GLM call', async () => {
+  // Regression: newly discovered candidates have no `channels` row until
+  // admission succeeds, so the classification handoff throws
+  // GLM_HANDOFF_UNAVAILABLE channel-not-found. That must not gate (or
+  // repeatedly re-call GLM for) the VERIFY successor.
+  const jobs = [fakeJob('aj2', 'UC_NEW', '2026-12-14T00:00:00Z')];
+  (jobs[0].payload as any).glmAdmissionHandoff = true;
+  let glmCalls = 0;
+  let admissionHandoffs = 0;
+  let reschedules = 0;
+  let completions = 0;
+  await processGlmBatchJobs({
+    env: { GLM_API_KEY: 'test-key', GLM_CASCADE_ENABLED: 'true' } as NodeJS.ProcessEnv,
+    claimJobs: async () => jobs,
+    loadEvidence: async (channelId: string) => snapshot(channelId),
+    callGlm: async () => {
+      glmCalls += 1;
+      return {
+        ok: true,
+        verdicts: new Map<number, 'T' | 'N' | 'U'>([[0, 'T']]),
+        attempts: 1, failures: [], latencyMs: 42, promptTokens: 300, completionTokens: 27,
+      };
+    },
+    record: async (record) => record.channelId,
+    getLatestRow: async () => null,
+    handoff: async () => { throw new Error('GLM_HANDOFF_UNAVAILABLE: channel UC_NEW not found'); },
+    enqueueAdmissionHandoff: async () => { admissionHandoffs += 1; return 'verify-2'; },
+    complete: async () => { completions += 1; },
+    reschedule: async () => { reschedules += 1; return undefined; },
+    nowMs: () => Date.parse('2026-12-14T00:01:00Z'),
+  });
+  assert.equal(glmCalls, 1, 'exactly one provider call');
+  assert.equal(admissionHandoffs, 1, 'VERIFY successor enqueued despite missing channel row');
+  assert.equal(completions, 1, 'job completes on the same pass');
+  assert.equal(reschedules, 0, 'no hourly reschedule/re-call loop');
+});
+
+test('non-parked job on a missing channel still reschedules (tolerance is parked-only)', async () => {
+  const jobs = [fakeJob('aj3', 'UC_GONE', '2026-12-14T00:00:00Z')];
+  let reschedules = 0;
+  let completions = 0;
+  await processGlmBatchJobs({
+    env: { GLM_API_KEY: 'test-key', GLM_CASCADE_ENABLED: 'true' } as NodeJS.ProcessEnv,
+    claimJobs: async () => jobs,
+    loadEvidence: async (channelId: string) => snapshot(channelId),
+    callGlm: async () => ({
+      ok: true,
+      verdicts: new Map<number, 'T' | 'N' | 'U'>([[0, 'T']]),
+      attempts: 1, failures: [], latencyMs: 42, promptTokens: 300, completionTokens: 27,
+    }),
+    record: async (record) => record.channelId,
+    getLatestRow: async () => null,
+    handoff: async () => { throw new Error('GLM_HANDOFF_UNAVAILABLE: channel UC_GONE not found'); },
+    complete: async () => { completions += 1; },
+    reschedule: async () => { reschedules += 1; return undefined; },
+    nowMs: () => Date.parse('2026-12-14T00:01:00Z'),
+  });
+  assert.equal(reschedules, 1);
+  assert.equal(completions, 0);
 });

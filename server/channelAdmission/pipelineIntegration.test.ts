@@ -575,6 +575,15 @@ test('classification re-evaluation degrades unprovisioned lanes and defers trans
   assert.match(pipeline, /'UNIFIED_REEVALUATION_UNAVAILABLE', 'DECISION2_UNAVAILABLE', 'SEMANTIC_HOLD'/);
   assert.match(classification, /ADJUDICATOR_DEFERRAL_REASON/);
   assert.match(classification, /unifiedProviderUnavailable\(evaluation\)/);
+  // GLM-admitted cohort on changed evidence: a pure Decision 2 outage
+  // outcome falls through to Tier 3 GLM (cascade operational) instead of
+  // parking UNCERTAIN ahead of the cascade. The nulling sits before the
+  // unified classification is built / decision-ready is computed.
+  const nullIdx = pipeline.indexOf("candidate.admissionDecisionSource === 'GLM'\n    && cascadeGlmEnabled\n    && unifiedDecision2Unavailable(unifiedReevaluation)");
+  const buildIdx = pipeline.indexOf('const unifiedEvaluationClassification = unifiedReevaluation');
+  const readyIdx = pipeline.indexOf('const classificationDecisionReady =');
+  assert.ok(nullIdx > 0 && buildIdx > nullIdx && readyIdx > buildIdx, 'GLM outage fallback must precede ready computation');
+  assert.match(pipeline, /unifiedReevaluation = null;\s*\}\s*const unifiedEvaluationClassification/);
 });
 
 test('failed-glyph uncertainty maps to a bounded provider-deferred admission hold', () => {

@@ -54,6 +54,7 @@ import {
   unifiedEvidenceChecksum,
   unifiedLaneEnabled,
   unifiedLaneUnavailable,
+  unifiedDecision2Unavailable,
   UNIFIED_ADMISSION_POLICY_VERSION,
   UNIFIED_ADMISSION_PROMPT_VERSION,
   type UnifiedEvaluation,
@@ -1639,6 +1640,19 @@ async function processChannelThroughPipelineInContext(
         reused: false,
       };
     }
+  }
+  // GLM-admitted cohort on changed evidence: a pure Decision 2 provider
+  // exhaustion outcome (keys cooling / daily cap — no Decision 2 verdict
+  // was rendered) must fall through to the Tier 3 GLM cascade for the
+  // CHANGED evidence instead of parking the already-admitted channel as
+  // UNCERTAIN (which set classificationDecisionReady and skipped Tier 3).
+  // Scoped to GLM admissions + an operational cascade; Decision-2/Glyph
+  // admission mismatches keep the unified-owned hold above, and a failed
+  // Glyph second opinion (real Decision 2 verdict) is never nulled.
+  if (candidate.admissionDecisionSource === 'GLM'
+    && cascadeGlmEnabled
+    && unifiedDecision2Unavailable(unifiedReevaluation)) {
+    unifiedReevaluation = null;
   }
   const unifiedEvaluationClassification = unifiedReevaluation
     ? buildUnifiedEvaluationClassification(classifierInput, unifiedReevaluation, {

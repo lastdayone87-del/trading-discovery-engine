@@ -35,13 +35,13 @@ import type {
   SemanticCitation,
   SemanticJudgment,
 } from './types';
-import { decision2AllKeysCooling, discoveryEvidenceChecksum, discoveryEvidenceFingerprint, serializeDiscoveryFingerprint, evaluateUnifiedAdmission, unifiedLaneEnabled, unifiedLaneUnavailable, unifiedProviderUnavailable, type UnifiedEvaluation } from '../unifiedAdmission';
+import { decision2AllKeysCooling, discoveryEvidenceChecksum, discoveryEvidenceFingerprint, serializeDiscoveryFingerprint, evaluateUnifiedAdmission, unifiedDailyBudgetExhausted, unifiedLaneEnabled, unifiedLaneUnavailable, unifiedProviderUnavailable, type UnifiedEvaluation } from '../unifiedAdmission';
 import { providerDeferredCandidateFields } from './types';
 import type { DiscoveredChannelRaw } from '../youtube';
 import { buildGlmDirectClassification } from '../glmLane/directClassification';
 import { glmCascadeOperational } from '../glmLane/policy';
 import { boundGlmCandidate, enqueueGlmClassification, findGlmDecisionForSnapshot, glmPendingJobExists, markGlmAdmissionHandoff } from '../glmLane/worker';
-import { getSemanticCapacityStatus } from '../providerCapacityState';
+import { peekSemanticCapacityAvailable } from '../providerCapacityState';
 import { configuredGeminiRoutes, geminiRouteOrg } from '../evidenceEngine/providers/GeminiSemanticProvider';
 
 function evidenceHash(evidence: AdmissionEvidence): string {
@@ -1115,7 +1115,14 @@ export async function verifyAdmissionCandidate(
         if (!accounts.length) return true;
         // Fail closed on lookup error: unknown capacity must not authorize
         // a Decision 2 call (the exhausted-path hold is the safe outcome).
-        return (await getSemanticCapacityStatus(accounts)).available;
+        // Non-mutating peek + daily-budget predicate: the lease-granting
+        // status read stranded PROBING rows (this precheck never records
+        // probe outcomes), and a cap-exhausted lane with a healthy circuit
+        // previously sailed through to a guaranteed DECISION2_UNAVAILABLE
+        // park, skipping GLM. Errors propagate to the fail-closed catch at
+        // the call site below.
+        if (await unifiedDailyBudgetExhausted()) return false;
+        return peekSemanticCapacityAvailable(accounts);
       });
     try {
       const gate = await evaluatePreSemanticGate(gateSnapshot, {

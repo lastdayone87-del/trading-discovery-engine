@@ -583,6 +583,8 @@ export interface GlmBatchDeps {
   /** Advisory-lock acquisition for the invalidation critical section; null = proceed unlocked (test injection). */
   acquireChannelLock?: (channelId: string) => Promise<null | { client: any; release: () => Promise<void> }>;
   handoff?: (channelId: string, glmJobId?: string, options?: GlmHandoffOptions, lockClient?: any) => Promise<string | null>;
+  /** Admission-successor enqueue seam (defaults to the durable store-backed enqueue). */
+  enqueueAdmissionHandoff?: (channelId: string, glmJobId: string | undefined, db: any, options: GlmHandoffOptions) => Promise<string>;
   heartbeat?: (jobId: string, workerId: string) => Promise<void>;
   complete?: (jobId: string) => Promise<void>;
   reschedule?: (jobId: string, whenIso: string, reason: string, payload?: any) => Promise<unknown>;
@@ -880,17 +882,30 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
       // Primary handoff is ALWAYS the classification wake-up (admissionHandoff
       // false): admission-parked jobs get their VERIFY successor from the
       // explicit second call below — dual wake-up, classification preserved.
-      await handoff(channelId, job.id, {
-        targetCountry: String((job.payload as any)?.targetCountry || ''),
-        source: String((job.payload as any)?.source || ''),
-        enrichmentStage: Number((job.payload as any)?.enrichmentStage ?? 1),
-        quotaOrigin: String((job.payload as any)?.quotaOrigin || ''),
-        snapshot: snapshot || undefined,
-        candidate: (job.payload as any)?.candidate || undefined,
-        directTrading: effectiveDirect,
-        admissionHandoff: false,
-        glmCreatedAtMs: Date.parse(job.created_at),
-      }, lockClient || undefined);
+      try {
+        await handoff(channelId, job.id, {
+          targetCountry: String((job.payload as any)?.targetCountry || ''),
+          source: String((job.payload as any)?.source || ''),
+          enrichmentStage: Number((job.payload as any)?.enrichmentStage ?? 1),
+          quotaOrigin: String((job.payload as any)?.quotaOrigin || ''),
+          snapshot: snapshot || undefined,
+          candidate: (job.payload as any)?.candidate || undefined,
+          directTrading: effectiveDirect,
+          admissionHandoff: false,
+          glmCreatedAtMs: Date.parse(job.created_at),
+        }, lockClient || undefined);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        // Admission-parked NEW discoveries are not inserted into `channels`
+        // until admission succeeds, so the classification handoff's channel
+        // lookup legitimately finds no row. That must never gate the VERIFY
+        // successor below (rebuilt from the durable admission candidate):
+        // skip classification for this pass — a DIRECT admission inserts the
+        // channel and normal downstream classification follows. Every other
+        // classification-handoff error still fails into the reschedule path.
+        if (!(admissionParked && /GLM_HANDOFF_UNAVAILABLE: channel .* not found/.test(message))) throw error;
+        console.warn(`[GlmLane] classification handoff skipped for admission-parked ${channelId} (channel row not created yet); VERIFY successor still enqueued`);
+      }
       // Dual wake-up for admission-parked jobs: the classification handoff
       // above preserves existing downstream behavior, and this VERIFY
       // successor applies the verdict at admission. Both are idempotent;
@@ -899,7 +914,7 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
       if (admissionParked) {
         // No swallow: a failed VERIFY successor must reach the reschedule
         // path below, never fall through to complete() and lose the wake-up.
-        await enqueueGlmAdmissionHandoff(channelId, job.id, lockClient || (await getDb()), {
+        await (deps.enqueueAdmissionHandoff || enqueueGlmAdmissionHandoff)(channelId, job.id, lockClient || (deps.enqueueAdmissionHandoff ? undefined : await getDb()), {
           targetCountry: String((job.payload as any)?.targetCountry || ''),
           source: String((job.payload as any)?.source || ''),
           enrichmentStage: Number((job.payload as any)?.enrichmentStage ?? 1),

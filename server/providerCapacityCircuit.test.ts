@@ -33,3 +33,44 @@ test('semantic claim gate and provider circuit are wired', () => {
   assert.match(groqProvider, /recordProviderCapacitySuccess/);
   assert.match(groqProvider, /groqCooldownDeferral/);
 });
+
+test('peekSemanticCapacityAvailable never mutates circuit state (no PROBING lease)', async () => {
+  const { peekSemanticCapacityAvailable } = await import('./providerCapacityState.ts');
+  const accounts = [{ provider: 'gemini' as const, scopeKey: 'org1' }];
+  const now = Date.parse('2026-12-17T10:00:00Z');
+  const makeDb = (rows: any[]) => {
+    const queries: string[] = [];
+    return {
+      queries,
+      query: async (text: string) => {
+        queries.push(text);
+        return { rows, rowCount: rows.length };
+      },
+    };
+  };
+  const exhausted = (resumeAt: string) => ([{
+    provider: 'gemini', scope_key: 'org1', operation: '*', state: 'EXHAUSTED',
+    resume_at: resumeAt, probe_lease_until: null, reason_code: 'DAILY_QUOTA',
+  }]);
+
+  // Future resume: unavailable, and the read issued no UPDATE (no lease granted).
+  const futureDb = makeDb(exhausted('2026-12-18T08:00:00Z'));
+  assert.equal(await peekSemanticCapacityAvailable(accounts, now, futureDb as any), false);
+  assert.ok(futureDb.queries.length >= 1);
+  assert.ok(futureDb.queries.every(q => !/UPDATE/i.test(q)), 'peek must never write PROBING');
+
+  // Past resume (quota reset): probe-eligible counts available — still read-only.
+  const pastDb = makeDb(exhausted('2026-12-17T08:00:00Z'));
+  assert.equal(await peekSemanticCapacityAvailable(accounts, now, pastDb as any), true);
+  assert.ok(pastDb.queries.every(q => !/UPDATE/i.test(q)), 'peek must never write PROBING');
+
+  // Missing rows = healthy; a healthy row stays available.
+  assert.equal(await peekSemanticCapacityAvailable(accounts, now, makeDb([]) as any), true);
+  assert.equal(await peekSemanticCapacityAvailable(accounts, now, makeDb([{ ...exhausted('2026-12-18T08:00:00Z')[0], state: 'HEALTHY', resume_at: null }]) as any), true);
+
+  // Read errors propagate so the admission precheck can fail closed.
+  await assert.rejects(
+    peekSemanticCapacityAvailable(accounts, now, { query: async () => { throw new Error('db down'); } } as any),
+    /db down/,
+  );
+});

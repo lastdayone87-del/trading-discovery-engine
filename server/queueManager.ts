@@ -3966,11 +3966,21 @@ export async function settleAdmissionDeferredPages(limit = 200): Promise<{ settl
         }
         continue;
       }
-      const hasCursor = Boolean(run.next_page_token) && String(run.resume_mode || '') !== 'NONE';
+      // Per-PAGE cursor, never the run-level one: query_runs.next_page_token
+      // is the LATEST page's cursor, so a later NO_NEXT_PAGE (NULL) would
+      // overwrite this earlier decoupled page's continuation (and a later
+      // cursor would wrongly continue a page that had none).
+      const hasCursor = Boolean(observation.nextPageToken);
       const wasProvisionalStop = observation.shouldContinue === false;
+      const stopReason = String(observation.stoppingReason || observation.primaryReason || '');
+      const lowNoveltyStop = stopReason === 'LOW_NOVELTY' || stopReason === 'LOW_NOVELTY_PROBE';
+      // Mirror resumeOrphanedAutonomousPages exactly: a new creator alone
+      // never reopens a provisional LOW_NOVELTY stop. This sweep runs
+      // BEFORE that guard, so it must apply the same rule or it would
+      // clear the deferred marker and flip should_continue ahead of it.
       const settledProductive = Number(settledMarginal.marginalFreshConfirmedCreators || 0) > 0
         || Number(settledMarginal.marginalFreshQualityCreators || 0) > 0
-        || Number(settledMarginal.marginalNewCreators || 0) > 0;
+        || (!lowNoveltyStop && Number(settledMarginal.marginalNewCreators || 0) > 0);
       if (wasProvisionalStop && !settledProductive) {
         const changed = await settleAutonomousPageAdmissionDeferral(page.runId, page.pageNumber, false, observation.stoppingReason || observation.primaryReason);
         if (changed) settled++;
