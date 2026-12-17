@@ -171,8 +171,9 @@ test('pending admission verdicts mark continuable pages for settlement and never
   const queue = readFileSync(new URL('../queueManager.ts', import.meta.url), 'utf8');
   const pageStore = readFileSync(new URL('../autonomousPageStore.ts', import.meta.url), 'utf8');
   const deferStart = queue.indexOf('const admissionPageUnresolved');
-  assert.ok(deferStart > -1, 'admission defer branch must exist');
-  const deferBlock = queue.slice(deferStart, deferStart + 1600);
+  const deferEnd = queue.indexOf('const admissionReviewEligible', deferStart);
+  assert.ok(deferStart > -1 && deferEnd > deferStart, 'admission defer branch must exist and be bounded');
+  const deferBlock = queue.slice(deferStart, deferEnd);
   assert.match(deferBlock, /admissionPageOutcomes\?\.pending/);
   assert.match(deferBlock, /deferred/);
   assert.match(deferBlock, /continuationEnabled/);

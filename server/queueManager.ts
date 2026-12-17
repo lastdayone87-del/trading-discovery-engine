@@ -3493,8 +3493,12 @@ export async function processNextSearchJob(
         && !queryResultHold
         && continuationEnabled;
       const admissionPagePending = admissionPageUnresolved;
+      // Deferred-only pages (no PENDING, only PROVIDER_DEFERRED) are
+      // equally unfinalizable: the guard's defer flag only fires on
+      // pending, so unresolved-deferred pages must suppress terminal
+      // contamination/quarantine here too and mark for settlement.
       const admissionDeferEligible = admissionPagePending
-        && admissionGuard.defer === true
+        && (admissionGuard.defer === true || Number((admissionPageOutcomes as any)?.deferred || 0) > 0)
         && decision.shouldContinue === true;
       if (admissionDeferEligible) {
         // Discovery decoupling: ADMISSION_PENDING_WAIT now gates only

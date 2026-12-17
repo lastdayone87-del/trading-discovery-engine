@@ -159,7 +159,7 @@ export async function markGlmAdmissionHandoff(channelId: string): Promise<number
     );
     return res.rowCount || 0;
   } finally {
-    await client.query(`SELECT pg_advisory_unlock(hashtext($1))`).catch(() => undefined);
+    await client.query(`SELECT pg_advisory_unlock(hashtext($1))`, [`glm-inval:${channelId}`]).catch(() => undefined);
     client.release();
   }
 }
@@ -836,8 +836,20 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
     const persistedDirect = persisted?.route_action === 'DIRECT_TRADING'
       && persisted.evidence_checksum === currentChecksum;
     const effectiveDirect = route.routeAction === 'DIRECT_TRADING' || persistedDirect;
-    const admissionParked = (job.payload as any)?.glmAdmissionHandoff === true;
+    // Re-read the durable marker under the lock: markGlmAdmissionHandoff may
+    // have set it after this job was claimed (stale in-memory payload).
+    let admissionParked = (job.payload as any)?.glmAdmissionHandoff === true;
+    if (!admissionParked && lockClient) {
+      const fresh = await lockClient.query(
+        `SELECT COALESCE(payload->>'glmAdmissionHandoff','false')='true' AS marked FROM jobs WHERE id=$1 LIMIT 1`,
+        [job.id],
+      ).catch(() => ({ rows: [] as any[] }));
+      admissionParked = fresh.rows?.[0]?.marked === true;
+    }
     try {
+      // Primary handoff is ALWAYS the classification wake-up (admissionHandoff
+      // false): admission-parked jobs get their VERIFY successor from the
+      // explicit second call below — dual wake-up, classification preserved.
       await handoff(channelId, job.id, {
         targetCountry: String((job.payload as any)?.targetCountry || ''),
         source: String((job.payload as any)?.source || ''),
@@ -846,7 +858,7 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
         snapshot: snapshot || undefined,
         candidate: (job.payload as any)?.candidate || undefined,
         directTrading: effectiveDirect,
-        admissionHandoff: admissionParked,
+        admissionHandoff: false,
         glmCreatedAtMs: Date.parse(job.created_at),
       }, lockClient || undefined);
       // Dual wake-up for admission-parked jobs: the classification handoff

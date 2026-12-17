@@ -540,7 +540,7 @@ test('batch token usage is persisted once per flush via the batch ledger', async
   assert.ok(records.every((record) => record.promptTokens === undefined && record.completionTokens === undefined));
 });
 
-test('admission-parked GLM jobs hand off to VERIFY, never to classification', async () => {
+test('admission-parked GLM jobs dual-wake: classification handoff plus VERIFY successor', async () => {
   const { enqueueGlmHandoff } = await import('./worker.ts');
   const admissionEnqueues: any[] = [];
   const classificationEnqueues: any[] = [];
@@ -569,8 +569,11 @@ test('admission-parked GLM jobs hand off to VERIFY, never to classification', as
     complete: async () => undefined,
     nowMs: () => Date.parse('2026-12-14T00:01:00Z'),
   });
-  assert.equal(classificationEnqueues.length, 0);
-  assert.equal(admissionEnqueues.length, 1);
-  assert.equal(handoffOptionsSeen[0].admissionHandoff, true);
+  // Primary handoff is ALWAYS classification (admissionHandoff:false);
+  // the VERIFY wake-up is the explicit second enqueue, so a marked cascade
+  // job and an admission-parked job both wake classification AND admission.
+  assert.equal(classificationEnqueues.length, 1);
+  assert.equal(admissionEnqueues.length, 0, 'primary handoff must not short-circuit to admission');
+  assert.equal(handoffOptionsSeen[0].admissionHandoff, false);
   assert.equal(typeof enqueueGlmHandoff, 'function');
 });
