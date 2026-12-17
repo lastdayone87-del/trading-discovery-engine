@@ -1575,3 +1575,111 @@ test('a legitimate trading creator with a music-topic tag is not rejected', asyn
   const decision = await evaluateDeterministicAdmission(fixture);
   assert.notEqual(decision.outcome, 'REJECT');
 });
+
+// ── Sequential-routing resilience (Fix #1 + Guardrails 1–3, GLM tier) ──
+
+test('claim gate: VERIFY is claimable during semantic exhaustion (structure)', () => {
+  const queue = readFileSync(new URL('../queueManager.ts', import.meta.url), 'utf8');
+  const verifyLine = queue.split('\n').find(line => line.includes("claimableTypes.push('VERIFY_CHANNEL_ADMISSION')"));
+  assert.ok(verifyLine, 'VERIFY claim line must exist');
+  assert.doesNotMatch(verifyLine, /semanticRoutesCooling|semanticCapacity/, 'VERIFY must not be gated on semantic health');
+  assert.match(verifyLine, /admissionSemanticClaimable/);
+  assert.match(verifyLine, /!qStatus\.channelProcessing\.isPaused/);
+});
+
+test('guardrail 1: capacity precheck precedes every admission semantic call (structure)', () => {
+  const admission = readFileSync(new URL('./index.ts', import.meta.url), 'utf8');
+  const gateIdx = admission.indexOf('decision2Exhausted = !(await decision2CapacityAvailable()');
+  const unifiedIdx = admission.indexOf('evaluateUnifiedAdmission({', gateIdx);
+  const legacyIdx = admission.indexOf('classifyTradingRelevanceDetailed(admissionInput)', gateIdx);
+  assert.ok(gateIdx > 0 && unifiedIdx > gateIdx, 'precheck must precede the unified evaluator');
+  assert.ok(legacyIdx > gateIdx, 'precheck must precede the legacy judge');
+  assert.match(admission.slice(gateIdx, unifiedIdx), /decision2Exhausted/);
+  assert.match(admission, /if \(!classified && !decision2Exhausted && unifiedLaneEnabled\(\)\)/);
+  // GLM tier is only entered while Decision 2 is exhausted.
+  assert.match(admission, /if \(!classified && decision2Exhausted\)/);
+  // Groq is never referenced by the new admission routing.
+  const glmTier = admission.slice(admission.indexOf('Stage 2/3 (sequential)'), admission.indexOf('Unified Lane: one shared evaluator'));
+  assert.doesNotMatch(glmTier, /Groq|groq_semantic/, 'Groq must not participate in new admission routing');
+});
+
+test('deterministic and v12 continue with all external providers exhausted', async () => {
+  const det = await evaluateDeterministicAdmission(deterministicTrading);
+  assert.equal(det.outcome, 'PASS', 'deterministic fast-pass is provider-free');
+  const { scoreClassifierV12Snapshot, buildClassifierV12Snapshot } = await import('../classifierV12/scorer');
+  const snap = buildClassifierV12Snapshot({
+    channel_id: det.citations.length ? 'UC-v12' : 'UC-v12',
+    channel_name: 'Vision Securities',
+    description: 'Daily stock market analysis, technical analysis and risk management education for active traders.',
+    videos: [
+      { title: 'Bitcoin breakout trade setup and risk management', description: 'Live trading review with entry and stop levels.' },
+      { title: 'Forex market structure explained', description: 'Technical analysis lesson for beginners.' },
+    ],
+    video_titles: ['Bitcoin breakout trade setup and risk management', 'Forex market structure explained'],
+    video_descriptions: ['Live trading review with entry and stop levels.', 'Technical analysis lesson for beginners.'],
+    playlists: [{ name: 'Market analysis', description: 'Weekly forex and equities breakdowns' }],
+  } as any);
+  const scores = scoreClassifierV12Snapshot(snap);
+  assert.ok(scores.pT >= 0.85, `genuine trading evidence must clear admission v12 tau (got ${scores.pT})`);
+});
+
+test('GLM admission tier never rejects and only DIRECT_TRADING admits (structure + routing)', async () => {
+  const { routeGlmVerdict } = await import('../glmLane/policy');
+  assert.equal(routeGlmVerdict('T').routeAction, 'DIRECT_TRADING');
+  assert.equal(routeGlmVerdict('N').routeAction, 'FALLTHROUGH', 'GLM-N must never reject');
+  assert.equal(routeGlmVerdict('U').routeAction, 'FALLTHROUGH');
+  assert.equal(routeGlmVerdict(null).routeAction, 'FALLTHROUGH');
+  const admission = readFileSync(new URL('./index.ts', import.meta.url), 'utf8');
+  const glmWorker = readFileSync(new URL('../glmLane/worker.ts', import.meta.url), 'utf8');
+  assert.match(admission, /admissionHandoff: true/);
+  assert.match(glmWorker, /glmAdmissionHandoff/);
+  assert.match(admission, /glmFindDecision\(evidence\.channelId, gateSnapshot\)/);
+  assert.match(admission, /route_action === 'DIRECT_TRADING'/);
+  assert.match(admission, /GLM_FALLTHROUGH/);
+  // Synchronous one-off GLM calls are forbidden in admission: only the
+  // durable enqueue helper may be used.
+  assert.doesNotMatch(admission, /callGlmBatch/, 'admission must use the async batch lane only');
+});
+
+test('guardrail 2: provider-deferred successor scheduling is reopen-safe (structure)', () => {
+  const worker = readFileSync(new URL('./worker.ts', import.meta.url), 'utf8');
+  assert.match(worker, /enqueueAdmissionRediscoveryVerification\(/);
+  assert.match(worker, /ADMISSION_RETRY_NOT_QUEUED/);
+  // Successor must be attempted even when next_check_at is absent: the
+  // fallback runs whenever the primary enqueue is blocked/invalid.
+  assert.match(worker, /if \(!queued \|\| queued\.id === job\.id \|\| queued\.reopen_blocked/);
+});
+
+test('discovery decoupling: productive pages continue while admissions pend (structure)', () => {
+  const queue = readFileSync(new URL('../queueManager.ts', import.meta.url), 'utf8');
+  // Productive-page branch no longer returns early on pending admissions:
+  // it marks the page and falls through to the continuation enqueue.
+  assert.match(queue, /Discovery decoupling: ADMISSION_PENDING_WAIT now gates only/);
+  assert.doesNotMatch(queue, /await deferAutonomousRunForAdmission\(queryRunId, pageNumber, admissionGuard\.reasonCodes\.join\(','\)\);\s*await completeJob\(job\.id\);/);
+  // Provisional stops still park (finalization ownership preserved).
+  assert.match(queue, /admissionReviewEligible[\s\S]{0,400}deferAutonomousRunForAdmissionReview\(queryRunId, pageNumber/);
+  // Resume sweep: productive deferred pages are NOT re-parked.
+  assert.match(queue, /admissionUnsettled[\s\S]{0,300}shouldContinue === false[\s\S]{0,200}deferAutonomousRunForAdmissionReview/);
+});
+
+test('guardrail 3: settlement sweep exists and requires full settlement (structure)', () => {
+  const queue = readFileSync(new URL('../queueManager.ts', import.meta.url), 'utf8');
+  const store = readFileSync(new URL('./store.ts', import.meta.url), 'utf8');
+  const pageStore = readFileSync(new URL('../autonomousPageStore.ts', import.meta.url), 'utf8');
+  assert.match(queue, /export async function settleAdmissionDeferredPages/);
+  assert.match(queue, /await settleAdmissionDeferredPages\(\)\.catch/);
+  assert.match(queue, /Number\(outcomes\.pending \|\| 0\) > 0 \|\| Number\(\(outcomes as any\)\.deferred \|\| 0\) > 0/);
+  assert.match(pageStore, /export async function listAdmissionDeferredPages/);
+  assert.match(pageStore, /deferred_reason='ADMISSION'/);
+  // Settlement never finalizes while provider-deferred candidates remain:
+  // the unsettled check gates before any settle call in the sweep.
+  const sweep = queue.slice(queue.indexOf('export async function settleAdmissionDeferredPages'), queue.indexOf('export async function resumeOrphanedAutonomousPages'));
+  assert.ok(sweep.indexOf('unsettled') < sweep.indexOf('settleAutonomousPageAdmissionDeferral'), 'unsettled check must precede settlement');
+  assert.match(store, /COUNT\(\*\) FILTER \(WHERE status='PROVIDER_DEFERRED'\)::int deferred/);
+});
+
+test('diagnostics persist classificationMethod (structure)', () => {
+  const diagnostics = readFileSync(new URL('../classificationDiagnostics.ts', import.meta.url), 'utf8');
+  assert.match(diagnostics, /classificationMethod: diagnostic\.decision\.classificationMethod/);
+  assert.match(diagnostics, /production-decision-envelope-v4/);
+});

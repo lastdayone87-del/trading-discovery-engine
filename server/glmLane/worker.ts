@@ -134,6 +134,37 @@ export async function findGlmDecisionForSnapshot(
   }]);
 }
 
+/** Admission-parked GLM jobs carry this payload marker (set at enqueue from
+ * the admission tier). The batch worker routes their handoff to VERIFY. */
+export const GLM_ADMISSION_HANDOFF_MARKER = 'glmAdmissionHandoff';
+
+/**
+ * Batch-level GLM token ledger: one row per provider call (never copied onto
+ * per-channel result rows, which would inflate usage by the batch size).
+ * Idempotent on (batch_key) across handoff retries of the same flush.
+ */
+export async function recordGlmBatchUsage(input: {
+  batchKey: string;
+  modelVersion: string;
+  channelCount: number;
+  promptTokens?: number;
+  completionTokens?: number;
+  latencyMs?: number;
+  attempts?: number;
+  outcome: string;
+}, client?: any): Promise<void> {
+  const db = client || (await getDb());
+  await db.query(
+    `INSERT INTO glm_batch_calls
+       (batch_key, model_version, channel_count, prompt_tokens, completion_tokens, latency_ms, attempts, outcome)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+     ON CONFLICT (batch_key) DO NOTHING`,
+    [input.batchKey, input.modelVersion, input.channelCount,
+     input.promptTokens ?? null, input.completionTokens ?? null,
+     input.latencyMs ?? null, input.attempts ?? null, input.outcome],
+  ).catch(() => undefined);
+}
+
 /** Any active (pending/processing) GLM job for the channel, across days. */
 export async function glmPendingJobExists(channelId: string): Promise<boolean> {
   const db = await getDb();
@@ -154,6 +185,8 @@ export interface GlmEnqueueContext {
   snapshot?: QwenEvidenceSnapshot | null;
   /** Bounded original pipeline candidate for handoff reconstruction. */
   candidate?: Record<string, unknown> | null;
+  /** Admission-parked job: batch handoff targets VERIFY, not CLASSIFY. */
+  admissionHandoff?: boolean;
 }
 
 export function glmMaxPending(env: NodeJS.ProcessEnv = process.env): number {
@@ -259,6 +292,7 @@ export async function enqueueGlmClassification(
       quotaOrigin: context.quotaOrigin || '',
       snapshot: context.snapshot ? boundGlmSnapshot(context.snapshot) : null,
       candidate: context.candidate ? boundGlmCandidate(context.candidate) : null,
+      ...(context.admissionHandoff ? { glmAdmissionHandoff: true } : {}),
     }, {
       priority: GLM_CLASSIFY_PRIORITY,
       maxAttempts: 2,
@@ -317,8 +351,64 @@ export interface GlmHandoffDeps {
 export interface GlmHandoffOptions extends GlmEnqueueContext {
   /** True when this handoff carries a DIRECT_TRADING GLM verdict (claim-gate bypass marker). */
   directTrading?: boolean;
+  /** Admission-parked GLM job: handoff target is a fresh VERIFY job whose
+   * resume pass applies DIRECT_TRADING (or falls through to Decision 2),
+   * instead of a classification job. Set from the job payload marker. */
+  admissionHandoff?: boolean;
   /** GLM job creation time: only COMPLETED successors newer than it count. */
   glmCreatedAtMs?: number;
+}
+
+/**
+ * Admission-parked GLM handoff: enqueue a fresh VERIFY_CHANNEL_ADMISSION
+ * successor (reopen-safe deterministic key) whose resume pass applies a
+ * checksum-valid DIRECT_TRADING row or falls through to Decision 2/hold.
+ * Never targets classification. Idempotent per GLM job + channel.
+ */
+async function enqueueGlmAdmissionHandoff(
+  channelId: string,
+  glmJobId: string | undefined,
+  db: any,
+  options: GlmHandoffOptions,
+): Promise<string> {
+  const { enqueueAdmissionVerification } = await import('../channelAdmission/store');
+  const { findAdmissionCandidate } = await import('../channelAdmission/store');
+  const row = await findAdmissionCandidate(channelId).catch(() => null);
+  if (!row) throw new Error(`GLM_HANDOFF_UNAVAILABLE: admission candidate ${channelId} not found`);
+  const retained = options.candidate && typeof options.candidate === 'object' ? options.candidate : null;
+  const snapshot = options.snapshot;
+  const candidate = {
+    channelId,
+    channelName: String(retained?.channelName || row.channel_name || ''),
+    youtubeUrl: String(retained?.youtubeUrl || row.youtube_url || ''),
+    description: String(retained?.description ?? snapshot?.description ?? ''),
+    videoTitles: (Array.isArray(retained?.videoTitles) && retained.videoTitles.length ? retained.videoTitles : snapshot?.titles || []) as string[],
+    videoDescriptions: (Array.isArray(retained?.videoDescriptions) && retained.videoDescriptions.length ? retained.videoDescriptions : snapshot?.descriptions || []) as string[],
+    ...(Array.isArray(retained?.videos) && retained.videos.length ? { videos: retained.videos } : {}),
+    channelLinks: Array.isArray(retained?.channelLinks) ? retained.channelLinks as string[] : [],
+    enrichmentStage: options.enrichmentStage ?? 1,
+  } as unknown as DiscoveredChannelRaw;
+  const attempt = Math.max(2, Number((row as any).attempts || 0) + 1);
+  const day = new Date().toISOString().slice(0, 10);
+  const queued: any = await enqueueAdmissionVerification({
+    candidate: {
+      candidate,
+      targetCountry: String(options.targetCountry || (row as any).target_country || ''),
+      source: (options.source || (row as any).source || 'automated_query') as DiscoverySource,
+      queryRunId: (row as any).query_run_id || undefined,
+      queryId: (row as any).query_id || undefined,
+      discoveryJobId: (row as any).job_id || undefined,
+      pageNumber: (row as any).page_number || undefined,
+      resultRank: (row as any).result_rank || undefined,
+    },
+    attempt,
+    retryKind: 'provider',
+    idempotencyKey: `admission:${channelId}:glm-handoff:${day}:${glmJobId || 'manual'}`,
+  }).catch((error: any) => { throw new Error(`GLM_HANDOFF_UNAVAILABLE: admission successor enqueue failed: ${error instanceof Error ? error.message : String(error)}`); });
+  if (!queued || (queued.status !== 'PENDING' && queued.status !== 'PROCESSING' && queued.status !== 'COMPLETED')) {
+    throw new Error('GLM_HANDOFF_UNAVAILABLE: admission successor not durable');
+  }
+  return String(queued.id);
 }
 
 export async function enqueueGlmHandoff(
@@ -329,6 +419,9 @@ export async function enqueueGlmHandoff(
 ): Promise<string | null> {
   if (!channelId) return null;
   const db = deps.client || (await getDb());
+  if (options.admissionHandoff) {
+    return enqueueGlmAdmissionHandoff(channelId, glmJobId, db, options);
+  }
   const loadChannelRow = deps.loadChannelRow ?? (async (id: string) => {
     const res = await db.query(
       `SELECT channel_id, channel_name, youtube_url, country, country_status,
@@ -714,6 +807,9 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
         snapshot: snapshot || undefined,
         candidate: (job.payload as any)?.candidate || undefined,
         directTrading: effectiveDirect,
+        // Admission-parked jobs (marker committed at enqueue) hand off to a
+        // VERIFY successor, never to classification.
+        admissionHandoff: (job.payload as any)?.glmAdmissionHandoff === true,
         glmCreatedAtMs: Date.parse(job.created_at),
       }, lockClient || undefined);
     } catch (error) {
@@ -736,6 +832,22 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
     } finally {
       if (releaseLock) await releaseLock().catch(() => undefined);
     }
+  }
+
+  // Batch-level token ledger (once per flush; never 50× per-channel rows).
+  // Keyed by the sorted claimed job ids so handoff retries of this flush
+  // cannot double-count the same provider call.
+  if (callAttempts > 0 || promptTokens != null || completionTokens != null) {
+    await recordGlmBatchUsage({
+      batchKey: jobs.map((job) => String(job.id)).sort().join(','),
+      modelVersion: glmModelVersion(env),
+      channelCount: jobs.length,
+      promptTokens,
+      completionTokens,
+      latencyMs: callLatencyMs || undefined,
+      attempts: callAttempts || undefined,
+      outcome: callError ? 'ERROR' : 'SUCCESS',
+    }).catch(() => undefined);
   }
 
   const summary: GlmBatchSummary = {

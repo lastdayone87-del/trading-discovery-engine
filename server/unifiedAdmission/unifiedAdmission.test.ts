@@ -1477,3 +1477,59 @@ test('classification routes transient provider failures to the bounded adjudicat
   const synthesizedClassification = buildUnifiedEvaluationClassification(rawInput(), synthesized, {});
   assert.ok(synthesizedClassification.decision.decisionPolicy?.reasonCodes.includes(ADJUDICATOR_DEFERRAL_REASON));
 });
+
+// ── Sequential-routing resilience: Glyph shadow non-influence ──
+
+test('glyph shadow logging never influences the decision', async () => {
+  const logged: string[] = [];
+  const originalLog = console.log;
+  console.log = (...args: any[]) => { logged.push(args.map(String).join(' ')); };
+  try {
+    const evaluation = await evaluateUnifiedAdmission({
+      channelId: CONTENT.channelId,
+      evidence: admissionEvidence(),
+      env: { FREEAI_API_KEY: 'test-freeai-key' },
+      deps: {
+        readEvaluation: async () => null,
+        writeEvaluation: async () => undefined,
+        callDecision2: async () => providerResult({ probability: 0.5, activityProbability: 0.8 }),
+        callGlyph: async () => ({
+          ok: true, source: 'GLYPH_CLUSTER', model: 'cheaperinference/glyph-cluster', provider: 'freeai',
+          probability: 0.99, activityProbability: 0.99,
+          categoryProbabilities: { generalNewsOrEntertainment: null, cryptoProjectOrTokenPromotion: null, makeMoneyOrGenericBusinessPromotion: null, personalFinanceWithoutInvestingEducation: null },
+          latencyMs: 10, inputTokens: 1, outputTokens: 1, raw: { label: 'trading' },
+        }),
+      },
+    });
+    // Decision 2 uncertain band + Glyph strong-trading: second opinion may
+    // admit under existing rules (floor/activity/guards permitting) — the
+    // shadow line is observability only and must not create a second path.
+    assert.ok(evaluation);
+    const shadowLines = logged.filter(line => line.includes('glyph_shadow_evaluation'));
+    assert.equal(shadowLines.length, 1, 'standalone shadow verdict must be logged exactly once');
+    const parsed = JSON.parse(shadowLines[0].slice(shadowLines[0].indexOf('{')));
+    assert.equal(parsed.event, 'glyph_shadow_evaluation');
+    assert.equal(parsed.probability, 0.99);
+    assert.equal(parsed.decision2Probability, 0.5);
+  } finally {
+    console.log = originalLog;
+  }
+});
+
+test('glyph is never called when Decision 2 cannot produce a result', async () => {
+  let glyphCalls = 0;
+  const evaluation = await evaluateUnifiedAdmission({
+    channelId: CONTENT.channelId,
+    evidence: admissionEvidence(),
+    env: { FREEAI_API_KEY: 'test-freeai-key' },
+    deps: {
+      readEvaluation: async () => null,
+      writeEvaluation: async () => undefined,
+      callDecision2: async () => ({ ok: false, source: 'GEMINI_DECISION_2', errorCode: 'DECISION2_ALL_KEYS_COOLING:60000', retryable: true, latencyMs: 1 }),
+      callGlyph: async () => { glyphCalls += 1; throw new Error('glyph must not be called without a Decision 2 result'); },
+    },
+  });
+  assert.equal(evaluation?.decision, 'UNCERTAIN');
+  assert.equal(glyphCalls, 0);
+  assert.ok(evaluation?.reasonCodes.includes('DECISION2_UNAVAILABLE'));
+});

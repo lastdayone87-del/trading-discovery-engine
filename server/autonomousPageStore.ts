@@ -271,6 +271,29 @@ export async function markAutonomousPageDeferredForAdmissionReview(runId: string
  * deferred_reason prevents the page from being mistaken for an unresolved
  * admission wait on a later sweep.
  */
+/**
+ * All pages still marked admission-deferred, oldest first. The settlement
+ * sweep owns finalization for pages whose pagination already advanced past
+ * them (discovery decoupling): a page is settleable only when it has no
+ * PENDING/VERIFYING candidates AND no unresolved PROVIDER_DEFERRED ones.
+ */
+export async function listAdmissionDeferredPages(limit = 200): Promise<Array<{ runId: string; pageNumber: number; shouldContinue: boolean }>> {
+  const db = await getDb();
+  const result = await db.query(
+    `SELECT query_run_id, page_number, should_continue
+       FROM autonomous_query_page_observations
+      WHERE deferred_reason='ADMISSION'
+      ORDER BY created_at ASC
+      LIMIT $1`,
+    [Math.max(1, Math.min(1000, Math.trunc(limit) || 200))],
+  );
+  return result.rows.map((row: any) => ({
+    runId: String(row.query_run_id),
+    pageNumber: Number(row.page_number),
+    shouldContinue: row.should_continue === true,
+  }));
+}
+
 export async function settleAutonomousPageAdmissionDeferral(
   runId: string,
   pageNumber: number,

@@ -10,7 +10,11 @@ test('semantic claim gate and provider circuit are wired', () => {
   assert.match(queue, /getSemanticCapacityStatus/);
   assert.match(queue, /await semanticCapacity\(\)/);
   assert.match(queue, /getSemanticCapacityStatus\(semanticCapacityAccounts\)/);
-  assert.match(queue, /admissionSemanticClaimable && \(!claimableOverride \|\| claimableOverride\.includes\('VERIFY_CHANNEL_ADMISSION'\)\) && !\(await semanticRoutesCooling\(\)\)/);
+  // Fix #1: admission claims are NOT gated on semantic health (local
+  // stages run regardless; semantic stages precheck capacity inside the
+  // admission job). The durable circuit still gates classification/process.
+  assert.match(queue, /claimableTypes\.push\('VERIFY_CHANNEL_ADMISSION'\)/);
+  assert.doesNotMatch(queue, /claimableTypes\.push\('VERIFY_CHANNEL_ADMISSION'\)[^)]*semanticRoutesCooling/);
   assert.match(queue, /claimableOverride\.includes\('ENRICH_CHANNEL'\)/);
   assert.match(queue, /releaseUnusedCapacityProbe\(\)/);
   assert.match(queue, /claimableOverride\?\.includes\('PROCESS_DISCOVERED_CHANNEL'\) && !\(await semanticRoutesCooling\(\)\) && await semanticCapacity\(\)/);

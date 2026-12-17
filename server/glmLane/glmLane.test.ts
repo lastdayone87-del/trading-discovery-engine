@@ -483,3 +483,94 @@ test('invalidation recheck failure fails closed: reschedule, no record/handoff/c
   assert.equal(completes, 0);
   assert.deepEqual(rescheduled, ['GLM_INVALIDATION_RECHECK_FAILED']);
 });
+
+test('batch token usage is persisted once per flush via the batch ledger', async () => {
+  const { recordGlmBatchUsage } = await import('./worker.ts');
+  const inserts: Array<{ sql: string; params: any[] }> = [];
+  const fakeClient = {
+    query: async (sql: string, params?: any[]) => {
+      inserts.push({ sql, params: params || [] });
+      return { rows: [], rowCount: 1 };
+    },
+  };
+  await recordGlmBatchUsage({
+    batchKey: 'job-a,job-b',
+    modelVersion: 'glm-4.7-flash',
+    channelCount: 2,
+    promptTokens: 300,
+    completionTokens: 27,
+    latencyMs: 42,
+    attempts: 1,
+    outcome: 'SUCCESS',
+  }, fakeClient as any);
+  await recordGlmBatchUsage({
+    batchKey: 'job-a,job-b',
+    modelVersion: 'glm-4.7-flash',
+    channelCount: 2,
+    promptTokens: 300,
+    completionTokens: 27,
+    latencyMs: 42,
+    attempts: 1,
+    outcome: 'SUCCESS',
+  }, fakeClient as any);
+  assert.equal(inserts.length, 2);
+  assert.match(inserts[0].sql, /INSERT INTO glm_batch_calls/);
+  assert.match(inserts[0].sql, /ON CONFLICT \(batch_key\) DO NOTHING/);
+  assert.deepEqual(inserts[0].params.slice(0, 3), ['job-a,job-b', 'glm-4.7-flash', 2]);
+  // Per-channel rows still carry no token totals (no 50x inflation).
+  const jobs = [fakeJob('b1', 'UC_T1', '2026-12-14T00:00:00Z')];
+  const records: GlmResultRecord[] = [];
+  let batchWrites = 0;
+  const originalQuery = (globalThis as any).__glmBatchQuery;
+  void originalQuery;
+  await processGlmBatchJobs({
+    env: { GLM_API_KEY: 'test-key', GLM_CASCADE_ENABLED: 'true' } as NodeJS.ProcessEnv,
+    claimJobs: async () => jobs,
+    loadEvidence: async (channelId: string) => snapshot(channelId),
+    callGlm: async () => ({
+      ok: true,
+      verdicts: new Map<number, 'T' | 'N' | 'U'>([[0, 'T']]),
+      attempts: 1, failures: [], latencyMs: 42, promptTokens: 300, completionTokens: 27,
+    }),
+    record: async (record) => { records.push(record); return record.channelId; },
+    handoff: async () => 'h1',
+    complete: async () => { batchWrites += 1; },
+    nowMs: () => Date.parse('2026-12-14T00:01:00Z'),
+  });
+  assert.ok(records.every((record) => record.promptTokens === undefined && record.completionTokens === undefined));
+});
+
+test('admission-parked GLM jobs hand off to VERIFY, never to classification', async () => {
+  const { enqueueGlmHandoff } = await import('./worker.ts');
+  const admissionEnqueues: any[] = [];
+  const classificationEnqueues: any[] = [];
+  // Admission branch is selected by the payload marker carried on the job;
+  // batch processing threads it through GlmHandoffOptions.admissionHandoff.
+  const jobs = [fakeJob('aj1', 'UC_ADM', '2026-12-14T00:00:00Z')];
+  (jobs[0].payload as any).glmAdmissionHandoff = true;
+  const handoffOptionsSeen: any[] = [];
+  await processGlmBatchJobs({
+    env: { GLM_API_KEY: 'test-key', GLM_CASCADE_ENABLED: 'true' } as NodeJS.ProcessEnv,
+    claimJobs: async () => jobs,
+    loadEvidence: async (channelId: string) => snapshot(channelId),
+    callGlm: async () => ({
+      ok: true,
+      verdicts: new Map<number, 'T' | 'N' | 'U'>([[0, 'T']]),
+      attempts: 1, failures: [], latencyMs: 42, promptTokens: 300, completionTokens: 27,
+    }),
+    record: async (record) => record.channelId,
+    getLatestRow: async () => null,
+    handoff: async (_channelId: string, _jobId?: string, options?: any) => {
+      handoffOptionsSeen.push(options);
+      if (options?.admissionHandoff) admissionEnqueues.push(options);
+      else classificationEnqueues.push(options);
+      return 'h1';
+    },
+    complete: async () => undefined,
+    nowMs: () => Date.parse('2026-12-14T00:01:00Z'),
+  });
+  assert.equal(classificationEnqueues.length, 0);
+  assert.equal(admissionEnqueues.length, 1);
+  assert.equal(handoffOptionsSeen[0].admissionHandoff, true);
+  assert.equal(typeof enqueueGlmHandoff, 'function');
+});

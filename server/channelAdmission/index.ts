@@ -38,6 +38,11 @@ import type {
 import { discoveryEvidenceChecksum, discoveryEvidenceFingerprint, serializeDiscoveryFingerprint, evaluateUnifiedAdmission, unifiedLaneEnabled, unifiedLaneUnavailable, unifiedProviderUnavailable, type UnifiedEvaluation } from '../unifiedAdmission';
 import { providerDeferredCandidateFields } from './types';
 import type { DiscoveredChannelRaw } from '../youtube';
+import { buildGlmDirectClassification } from '../glmLane/directClassification';
+import { glmCascadeOperational } from '../glmLane/policy';
+import { boundGlmCandidate, enqueueGlmClassification, findGlmDecisionForSnapshot, glmPendingJobExists } from '../glmLane/worker';
+import { getSemanticCapacityStatus } from '../providerCapacityState';
+import { configuredGeminiRoutes, geminiRouteOrg } from '../evidenceEngine/providers/GeminiSemanticProvider';
 
 function evidenceHash(evidence: AdmissionEvidence): string {
   return admissionEvidenceChecksum(evidence);
@@ -321,7 +326,7 @@ export function candidateFromAdmissionRow(row: AdmissionCandidateRow): Discovere
 export function resumeAdmissionDecisionSource(input: {
   decisionKey?: string | null;
   semanticOutput?: Record<string, any> | null;
-}): 'HUMAN' | 'DETERMINISTIC' | 'SEMANTIC' | 'CLASSIFIER_V12' | 'QWEN' | 'GEMINI_DECISION_2' | 'GLYPH_CLUSTER' {
+}): 'HUMAN' | 'DETERMINISTIC' | 'SEMANTIC' | 'CLASSIFIER_V12' | 'QWEN' | 'GEMINI_DECISION_2' | 'GLYPH_CLUSTER' | 'GLM' {
   if (String(input.decisionKey || '').includes(':HUMAN:')) return 'HUMAN';
   if (String(input.decisionKey || '').includes(':DETERMINISTIC_AMBIGUOUS:')) return 'DETERMINISTIC';
   if (input.semanticOutput?.model === 'deterministic-first-v1') return 'DETERMINISTIC';
@@ -333,9 +338,11 @@ export function resumeAdmissionDecisionSource(input: {
   const recordedSource = String(input.semanticOutput?.raw?.source || '').toUpperCase();
   if (recordedProvider === 'gemini_decision2' || recordedSource === 'GEMINI_DECISION_2') return 'GEMINI_DECISION_2';
   if (recordedProvider === 'glyph_cluster' || recordedSource === 'GLYPH_CLUSTER') return 'GLYPH_CLUSTER';
+  if (recordedProvider === 'glm_cascade' || recordedSource === 'GLM') return 'GLM';
   const model = String(input.semanticOutput?.model || '').toLowerCase();
   if (model.includes('gemini-decision-2')) return 'GEMINI_DECISION_2';
   if (model.includes('glyph-cluster')) return 'GLYPH_CLUSTER';
+  if (model.startsWith('glm')) return 'GLM';
   if (model.startsWith('qwen')) return 'QWEN';
   return 'SEMANTIC';
 }
@@ -801,6 +808,20 @@ export interface VerifyAdmissionOptions {
   row?: AdmissionCandidateRow;
   existingChannel?: ChannelRecord | null;
   dryRun?: boolean;
+  /** Test seam: whether Gemini Decision 2 semantic capacity is available.
+   * Production defaults to the durable provider-capacity circuit; the
+   * Guardrail-1 precheck consults this before any semantic call. */
+  decision2CapacityAvailable?: () => Promise<boolean>;
+  /** Test seam: GLM async-lane enqueue (defaults to the durable GLM lane). */
+  glmEnqueue?: (
+    channelId: string,
+    reasonOrContext: string | Parameters<typeof enqueueGlmClassification>[2],
+    maybeContext?: Parameters<typeof enqueueGlmClassification>[2],
+  ) => Promise<string | null>;
+  /** Test seam: existing GLM verdict lookup for the live snapshot. */
+  glmFindDecision?: typeof findGlmDecisionForSnapshot;
+  /** Test seam: whether any GLM job already exists for the channel. */
+  glmPendingExists?: (channelId: string) => Promise<boolean>;
   /** Legacy revalidation only: retire an existing unrelated row from the dashboard. */
   archiveRejectedExistingChannel?: boolean;
   /** Test/cohort seam: evaluate this evidence instead of refetching it. */
@@ -956,7 +977,7 @@ export async function verifyAdmissionCandidate(
     };
   }
 
-  let decisionSource: 'DETERMINISTIC' | 'SEMANTIC' | 'CLASSIFIER_V12' | 'QWEN' | 'GEMINI_DECISION_2' | 'GLYPH_CLUSTER' = 'SEMANTIC';
+  let decisionSource: 'DETERMINISTIC' | 'SEMANTIC' | 'CLASSIFIER_V12' | 'QWEN' | 'GEMINI_DECISION_2' | 'GLYPH_CLUSTER' | 'GLM' = 'SEMANTIC';
   let deterministicRoute: string | null = null;
   let judgment: SemanticJudgment | undefined;
   let secondJudgment: SemanticJudgment | undefined;
@@ -1075,10 +1096,26 @@ export async function verifyAdmissionCandidate(
     // evidence-floored) → semantic judge. Any gate failure falls through to
     // the judge unchanged; admission outcomes remain citation-backed below.
     let classified: Awaited<ReturnType<typeof classifyTradingRelevanceDetailed>> | null = null;
-    let preSemanticDecisionSource: 'CLASSIFIER_V12' | 'QWEN' | null = null;
+    let preSemanticDecisionSource: 'CLASSIFIER_V12' | 'QWEN' | 'GLM' | null = null;
     let unifiedHandled = false;
+    const gateSnapshot = admissionEvidenceToSnapshot(evidence);
+    // Sequential admission routing (approved architecture):
+    // Country → Deterministic → Qwen row → v12 → Decision 2 → GLM → HOLD.
+    // Guardrail 1: resolve Decision-2 capacity ONCE here, before any
+    // semantic call. When exhausted the unified evaluator and the legacy
+    // judge are both skipped (zero model calls — including Glyph, which
+    // only fires on a served D2 verdict); GLM's async T-only tier is tried
+    // next, and only then does the candidate hold attempt-free.
+    const glmFindDecision = options.glmFindDecision || findGlmDecisionForSnapshot;
+    const glmEnqueue = options.glmEnqueue || enqueueGlmClassification;
+    const glmPendingExists = options.glmPendingExists || glmPendingJobExists;
+    const decision2CapacityAvailable = options.decision2CapacityAvailable
+      || (async () => {
+        const accounts = configuredGeminiRoutes().map(route => ({ provider: 'gemini' as const, scopeKey: geminiRouteOrg(route) }));
+        if (!accounts.length) return true;
+        return (await getSemanticCapacityStatus(accounts)).available;
+      });
     try {
-      const gateSnapshot = admissionEvidenceToSnapshot(evidence);
       const gate = await evaluatePreSemanticGate(gateSnapshot, {
         lookupQwenDirect: async () => {
           const latest = await getLatestQwenResultRow(evidence.channelId);
@@ -1117,12 +1154,149 @@ export async function verifyAdmissionCandidate(
     } catch (error) {
       console.warn(`[PreSemanticGate] gate failed for ${evidence.channelId}; falling through to semantic judge:`, error instanceof Error ? error.message : String(error));
     }
+    // Stage 2/3 (sequential): Decision 2 is primary; GLM is the T-only
+    // async fallback used ONLY while Decision 2 capacity is exhausted.
+    // Capacity is resolved once, before any semantic call, so an exhausted
+    // provider is never called (Guardrail 1). A parked GLM candidate
+    // resumes here on its successor pass: a checksum-valid DIRECT_TRADING
+    // row is applied through the same citation-backed legacy block below;
+    // N/U/missing/fallthrough rows never reject and never block Decision 2
+    // once it recovers.
+    let decision2Exhausted = false;
+    if (!classified) {
+      decision2Exhausted = !(await decision2CapacityAvailable().catch(() => true));
+    }
+    if (!classified && decision2Exhausted) {
+      // GLM resume-check first: a completed batch verdict for THIS snapshot.
+      try {
+        const glmRow = await glmFindDecision(evidence.channelId, gateSnapshot).catch(() => null);
+        if (glmRow?.route_action === 'DIRECT_TRADING') {
+          const built = buildGlmDirectClassification(admissionInput, {
+            evidenceChecksum: glmRow.evidence_checksum,
+            modelVersion: glmRow.model_version,
+          });
+          built.decision = withAdmissionEvidenceFields(built.decision, evidence);
+          classified = built;
+          preSemanticDecisionSource = 'GLM';
+          console.log(`[AdmissionGlm] DIRECT_TRADING applied for ${evidence.channelId} checksum=${glmRow.evidence_checksum.slice(0, 12)}`);
+        } else if (!glmRow && glmCascadeOperational()) {
+          // Park on the durable GLM batch lane (reuse existing queued work;
+          // never enqueue a duplicate). The candidate holds attempt-free
+          // with a scheduled successor; the GLM handoff target for
+          // admission-parked jobs is a fresh VERIFY job, applied via this
+          // same resume-check on the next claim.
+          const alreadyPending = await glmPendingExists(evidence.channelId).catch(() => false);
+          if (!alreadyPending) {
+            await glmEnqueue(evidence.channelId, 'admission_decision2_exhausted', {
+              targetCountry: input.targetCountry,
+              source: input.source,
+              enrichmentStage: evidence.evidenceStage || 1,
+              quotaOrigin: input.candidate.quotaOrigin,
+              snapshot: gateSnapshot,
+              candidate: boundGlmCandidate(classificationCandidateForAdmission(input.candidate, { ...row, evidence_snapshot: evidence }) as unknown as Record<string, unknown>),
+              admissionHandoff: true,
+            }).catch(() => null);
+          }
+          const reasonCodes = ['UNIFIED_SEMANTIC_HOLD', 'GLM_BATCH_PENDING', 'SEMANTIC_HOLD', 'NO_AUTO_ADMIT_ON_PROVIDER_EXHAUSTION'];
+          if (!options.dryRun) {
+            const updated = await updateAdmissionCandidate({
+              id: row.id,
+              ...providerDeferredCandidateFields(row.attempts),
+              decision: null,
+              reasonCodes,
+              evidence,
+              evidenceHash: hash,
+              nextCheckAt: new Date(Date.now() + retryDelayMs(1)).toISOString(),
+              expectedStatus: row.status,
+              expectedAttempts: row.attempts,
+            });
+            if (!updated) throw new Error('ADMISSION_CANDIDATE_STALE');
+          }
+          return {
+            channelId: evidence.channelId,
+            channelName: evidence.channelName,
+            decision: 'PROVIDER_DEFERRED',
+            status: 'PROVIDER_DEFERRED',
+            reasonCodes,
+            evidence,
+            decisionSource: 'GLM',
+            deterministicRoute,
+            priority: 20,
+          };
+        }
+        // FALLTHROUGH row (GLM N/U/missing verdict recorded): never rejects.
+        // Decision 2 is still exhausted this pass, so hold attempt-free for
+        // the recovery successor instead of falling into the legacy judge.
+        if (glmRow && glmRow.route_action === 'FALLTHROUGH') {
+          const reasonCodes = ['UNIFIED_SEMANTIC_HOLD', 'GLM_FALLTHROUGH', 'SEMANTIC_HOLD', 'NO_AUTO_ADMIT_ON_PROVIDER_EXHAUSTION'];
+          if (!options.dryRun) {
+            const updated = await updateAdmissionCandidate({
+              id: row.id,
+              ...providerDeferredCandidateFields(row.attempts),
+              decision: null,
+              reasonCodes,
+              evidence,
+              evidenceHash: hash,
+              nextCheckAt: new Date(Date.now() + retryDelayMs(1)).toISOString(),
+              expectedStatus: row.status,
+              expectedAttempts: row.attempts,
+            });
+            if (!updated) throw new Error('ADMISSION_CANDIDATE_STALE');
+          }
+          return {
+            channelId: evidence.channelId,
+            channelName: evidence.channelName,
+            decision: 'PROVIDER_DEFERRED',
+            status: 'PROVIDER_DEFERRED',
+            reasonCodes,
+            evidence,
+            decisionSource: 'GLM',
+            deterministicRoute,
+            priority: 20,
+          };
+        }
+      } catch (error) {
+        console.warn(`[AdmissionGlm] tier failed for ${evidence.channelId}; holding for Decision 2 recovery:`, error instanceof Error ? error.message : String(error));
+      }
+      if (!classified) {
+        // Both semantic lanes unavailable this pass (GLM not operational,
+        // capped, or tier errored): attempt-free hold, zero model calls.
+        const reasonCodes = ['UNIFIED_SEMANTIC_HOLD', 'DECISION2_CAPACITY_EXHAUSTED', 'SEMANTIC_HOLD', 'NO_AUTO_ADMIT_ON_PROVIDER_EXHAUSTION'];
+        if (!options.dryRun) {
+          const updated = await updateAdmissionCandidate({
+            id: row.id,
+            ...providerDeferredCandidateFields(row.attempts),
+            decision: null,
+            reasonCodes,
+            evidence,
+            evidenceHash: hash,
+            nextCheckAt: new Date(Date.now() + retryDelayMs(1)).toISOString(),
+            expectedStatus: row.status,
+            expectedAttempts: row.attempts,
+          });
+          if (!updated) throw new Error('ADMISSION_CANDIDATE_STALE');
+        }
+        return {
+          channelId: evidence.channelId,
+          channelName: evidence.channelName,
+          decision: 'PROVIDER_DEFERRED',
+          status: 'PROVIDER_DEFERRED',
+          reasonCodes,
+          evidence,
+          decisionSource: 'GEMINI_DECISION_2',
+          deterministicRoute,
+          priority: 20,
+        };
+      }
+      // GLM DIRECT_TRADING applied: fall through to the citation-backed
+      // legacy block below (classified set, unifiedHandled stays false).
+    }
     // Unified Lane: one shared evaluator. Local validated fast passes above
     // already decided; otherwise Decision 2 (with a bounded Glyph second
     // opinion) owns the semantic verdict. Uncertainty is an explicit HOLD,
     // never an implicit admit and never a fall-through to the old
     // ambiguity-admits policy.
-    if (!classified && unifiedLaneEnabled()) {
+    if (!classified && !decision2Exhausted && unifiedLaneEnabled()) {
       const evaluation = await evaluateUnifiedAdmission({
         channelId: evidence.channelId,
         evidence,
@@ -1299,7 +1473,9 @@ export async function verifyAdmissionCandidate(
         ? 'classifier-v12'
         : preSemanticDecisionSource === 'QWEN'
           ? (decision.positiveEvidence[0]?.provenance?.semantic?.modelVersion || decision.negativeEvidence[0]?.provenance?.semantic?.modelVersion || 'qwen')
-          : (decision.geminiSemanticSummary?.modelUsed || decision.versions?.geminiModelVersion || 'evidence-engine');
+          : preSemanticDecisionSource === 'GLM'
+            ? (decision.positiveEvidence[0]?.provenance?.semantic?.modelVersion || 'glm-4.7-flash')
+            : (decision.geminiSemanticSummary?.modelUsed || decision.versions?.geminiModelVersion || 'evidence-engine');
       const positiveCitations = tradingCitations(evidence, decision);
       let negativeCitations = unrelatedCitations(evidence, decision);
       const pending = async (reasonCodes: string[]): Promise<AdmissionVerificationResult> => {

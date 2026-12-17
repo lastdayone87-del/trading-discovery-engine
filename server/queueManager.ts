@@ -146,6 +146,7 @@ import {
   getPageNoveltyMetrics,
   getAutonomousRunMetrics,
   getAutonomousRunSettledYield,
+  listAdmissionDeferredPages,
   listPendingAutonomousRuns,
   markAutonomousPageDeferredForAdmission,
   markAutonomousPageDeferredForAdmissionReview,
@@ -2224,7 +2225,13 @@ export async function processNextSearchJob(
       claimableTypes.push('PROCESS_DISCOVERED_CHANNEL');
     }
   }
-  if (!qStatus.channelProcessing.isPaused && admissionSemanticClaimable && (!claimableOverride || claimableOverride.includes('VERIFY_CHANNEL_ADMISSION')) && !(await semanticRoutesCooling()) && await semanticCapacity()) claimableTypes.push('VERIFY_CHANNEL_ADMISSION');
+  // Fix #1 (admission resilience): VERIFY jobs are claimable whenever
+  // admission is active and channel processing is not paused, regardless of
+  // semantic-provider health. Country, deterministic, Qwen-row and v12
+  // stages need no external provider; semantic stages check capacity inside
+  // verifyAdmissionCandidate and hold attempt-free instead of spending
+  // calls (Guardrail 1). Semantic health no longer freezes the whole lane.
+  if (!qStatus.channelProcessing.isPaused && admissionSemanticClaimable && (!claimableOverride || claimableOverride.includes('VERIFY_CHANNEL_ADMISSION'))) claimableTypes.push('VERIFY_CHANNEL_ADMISSION');
   if (!qStatus.channelProcessing.isPaused && (!claimableOverride || claimableOverride.includes('RESOLVE_STAGED_CANDIDATE'))) claimableTypes.push('RESOLVE_STAGED_CANDIDATE');
   if (!qStatus.channelProcessing.isPaused && claimableOverride?.includes('POST_APPROVAL_ENRICH')) claimableTypes.push('POST_APPROVAL_ENRICH');
   if (!qStatus.channelProcessing.isPaused && claimableOverride?.includes('FORCE_REVIEW_RESCAN')) claimableTypes.push('FORCE_REVIEW_RESCAN');
@@ -3488,9 +3495,14 @@ export async function processNextSearchJob(
         && admissionGuard.defer === true
         && decision.shouldContinue === true;
       if (admissionDeferEligible) {
-        await deferAutonomousRunForAdmission(queryRunId, pageNumber, admissionGuard.reasonCodes.join(','));
-        await completeJob(job.id);
-        return true;
+        // Discovery decoupling: ADMISSION_PENDING_WAIT now gates only
+        // FINALIZATION of this page's stop/contamination decision, never
+        // fetch continuation. Mark the page admission-deferred (the
+        // settlement sweep owns finalization) and fall through to the
+        // normal continuation enqueue below, still bounded by portfolio
+        // reservation, page ceilings and duplicate protections. Provider
+        // exhaustion therefore cannot freeze discovery.
+        await markAutonomousPageDeferredForAdmission(queryRunId, pageNumber).catch(() => undefined);
       }
       // A low-value/wrong-country/novelty stop is provisional while this
       // page's own admissions are unresolved. Do not finalize it on incomplete
@@ -3508,7 +3520,7 @@ export async function processNextSearchJob(
       }
       // A provisional pending-admission guard must never be recorded as
       // terminal contamination, including on a final page with no cursor.
-      if (admissionGuard.stop && !admissionGuard.defer) {
+      if (admissionGuard.stop && !admissionGuard.defer && !admissionDeferEligible) {
         await (await getDb()).query(
           `UPDATE autonomous_query_page_observations SET stopping_reason=$3,decision_reason_codes=COALESCE(decision_reason_codes,'[]'::jsonb)||$4::jsonb WHERE query_run_id=$1 AND page_number=$2`,
           [queryRunId, pageNumber, 'ADMISSION_CONTAMINATION', JSON.stringify(admissionGuard.reasonCodes)],
@@ -3882,6 +3894,96 @@ export function planContinuationResume<T extends { country: string; runId: strin
  * per sweep, under a per-run advisory lock. Never bypasses quota admission:
  * the worker's normal reservation gate still applies to the resumed page.
  */
+/**
+ * Guardrail 3 — settlement sweep for admission-deferred pages.
+ *
+ * Discovery decoupling means pagination advances while a page's admissions
+ * are still pending, so the resume boundary (which only examines the
+ * latest completed page) can no longer own every deferred page's
+ * finalization. This sweep owns it: for every page still marked
+ * deferred_reason='ADMISSION', once its candidates have fully settled
+ * (no PENDING/VERIFYING and no unresolved PROVIDER_DEFERRED), re-apply the
+ * existing admission guard and settle the page (finalize / continue /
+ * quarantine) idempotently. A page is NEVER finalized while any candidate
+ * still requires a future provider decision — including after successor
+ * failures, because PROVIDER_DEFERRED candidates remain counted here
+ * until they reach a durable outcome or a scheduled wake-up resolves.
+ */
+export async function settleAdmissionDeferredPages(limit = 200): Promise<{ settled: number; skipped: number }> {
+  let settled = 0;
+  let skipped = 0;
+  const pages = await listAdmissionDeferredPages(limit).catch(() => [] as Array<{ runId: string; pageNumber: number; shouldContinue: boolean }>);
+  for (const page of pages) {
+    try {
+      const outcomes = await getAdmissionPageOutcomes(page.runId, page.pageNumber);
+      const unsettled = Number(outcomes.pending || 0) > 0 || Number((outcomes as any).deferred || 0) > 0;
+      if (unsettled) { skipped++; continue; }
+      await replayPageAdmissionOutcomesSafe(page.runId, page.pageNumber, true).catch(() => undefined);
+      const observation = await getAutonomousPageObservation(page.runId, page.pageNumber).catch(() => null);
+      if (!observation || observation.deferredReason !== 'ADMISSION') { skipped++; continue; }
+      const runRow = await (await getDb()).query(
+        `SELECT query_id, next_page_token, resume_mode, continued_to_run_id FROM query_runs WHERE id=$1 LIMIT 1`,
+        [page.runId],
+      ).catch(() => ({ rows: [] as any[] }));
+      const run = runRow.rows?.[0];
+      if (!run) { skipped++; continue; }
+      const [settledMetrics, settledMarginal, settledRunYield] = await Promise.all([
+        getAutonomousPageSettledGuardMetrics(page.runId, page.pageNumber).catch(() => null),
+        getAutonomousPageMarginalMetrics(page.runId, page.pageNumber).catch(() => null),
+        getAutonomousRunSettledYield(page.runId).catch(() => null),
+      ]);
+      if (!settledMetrics || !settledMarginal) { skipped++; continue; }
+      const queryRecord = await getQueryById(Number(run.query_id)).catch(() => null);
+      const guard = evaluateQueryAdmissionGuard({
+        pageNumber: page.pageNumber,
+        outcomes,
+        tradingPrecision: settledMetrics.tradingPrecision,
+        qualityChannels: settledMetrics.qualityChannels,
+        tradingConfirmed: settledMetrics.tradingConfirmed,
+        freshConfirmedCreators: settledMarginal.marginalFreshConfirmedCreators,
+        productiveContinuation: observation.shouldContinue === true && String(observation.primaryReason) === 'CONTINUE_PRODUCTIVE',
+        runQualityChannels: settledRunYield?.qualityChannels,
+        runTradingConfirmed: settledRunYield?.tradingConfirmed,
+        runClassificationPending: settledRunYield?.classificationPending,
+        runYieldAvailable: settledRunYield !== null,
+        classificationPending: settledMetrics.classificationPending,
+        priorZeroQualityPages: 0,
+        priorQueryRuns: Number(queryRecord?.times_executed || 0),
+        priorQueryQualityChannels: Number(queryRecord?.quality_channels_found || 0),
+        priorQueryUniqueChannels: Number(queryRecord?.unique_channels_found || 0),
+      });
+      if (guard.stop && !guard.defer) {
+        const changed = await settleAutonomousPageAdmissionDeferral(page.runId, page.pageNumber, false, 'ADMISSION_CONTAMINATION', guard.reasonCodes);
+        if (changed) {
+          settled++;
+          if (guard.quarantine) {
+            await quarantineQuery(Number(run.query_id), guard.reasonCodes).catch(() => undefined);
+          }
+        }
+        continue;
+      }
+      const hasCursor = Boolean(run.next_page_token) && String(run.resume_mode || '') !== 'NONE';
+      const wasProvisionalStop = observation.shouldContinue === false;
+      const settledProductive = Number(settledMarginal.marginalFreshConfirmedCreators || 0) > 0
+        || Number(settledMarginal.marginalFreshQualityCreators || 0) > 0
+        || Number(settledMarginal.marginalNewCreators || 0) > 0;
+      if (wasProvisionalStop && !settledProductive) {
+        const changed = await settleAutonomousPageAdmissionDeferral(page.runId, page.pageNumber, false, observation.stoppingReason || observation.primaryReason);
+        if (changed) settled++;
+        continue;
+      }
+      const changed = await settleAutonomousPageAdmissionDeferral(
+        page.runId, page.pageNumber, hasCursor, hasCursor ? null : 'NO_NEXT_PAGE', [], wasProvisionalStop && settledProductive,
+      );
+      if (changed) settled++;
+    } catch (error) {
+      console.warn('[AdmissionSettlement] page settlement failed:', error instanceof Error ? error.message : String(error));
+      skipped++;
+    }
+  }
+  return { settled, skipped };
+}
+
 export async function resumeOrphanedAutonomousPages(options: {
   force?: boolean;
   limit?: number;
@@ -3912,6 +4014,9 @@ export async function resumeOrphanedAutonomousPages(options: {
   // The store returns a ranked fallback list per pending country, without a
   // global row limit, so the fairness cursor can rotate across every country
   // and a blocked top candidate cannot starve another run in that country.
+  // Settlement sweep first (Guardrail 3): finalize admission-deferred
+  // pages whose pagination already advanced. Idempotent; never enqueues.
+  await settleAdmissionDeferredPages().catch(() => undefined);
   const runs = await listPendingAutonomousRuns();
   if (!runs.length) return { swept: true, enqueued: 0, skipped: 0, unavailable: 0 };
   // Continuation fairness cursor: rotate countries every sweep so a low-yield
@@ -4027,15 +4132,23 @@ export async function resumeOrphanedAutonomousPages(options: {
           getAdmissionPageOutcomes(run.runId, run.pagesCompleted),
           getAdmissionRunOutcomes(run.runId),
         ]);
-        if (Number(pageOutcomes.pending || 0) > 0) {
+        // Discovery decoupling: a productive page (shouldContinue=true)
+        // whose only deferral cause is pending admission work no longer
+        // parks. The settlement sweep owns its finalization; pagination
+        // continues below under the existing ceilings/caps. Only a
+        // provisional STOP (shouldContinue=false) re-parks while unsettled.
+        const admissionUnsettled = Number(pageOutcomes.pending || 0) > 0
+          || Number((pageOutcomes as any).deferred || 0) > 0;
+        if (admissionUnsettled) {
           if (lastObservation.shouldContinue === false) {
             await deferAutonomousRunForAdmissionReview(run.runId, run.pagesCompleted, 'ADMISSION_PENDING_WAIT');
-          } else {
-            await deferAutonomousRunForAdmission(run.runId, run.pagesCompleted, 'ADMISSION_PENDING_WAIT');
+            skipped++;
+            continue;
           }
-          skipped++;
-          continue;
-        }
+          // Productive: clear nothing, enqueue next page below. The page
+          // stays marked deferred_reason='ADMISSION' for the settlement
+          // sweep; do NOT re-defer the run (that was the fetch gate).
+        } else {
         await replayPageAdmissionOutcomesSafe(run.runId, run.pagesCompleted, true);
         const [settledMetrics, priorState, settledMarginal, settledRunYield] = await Promise.all([
           getAutonomousPageSettledGuardMetrics(run.runId, run.pagesCompleted),
@@ -4122,6 +4235,7 @@ export async function resumeOrphanedAutonomousPages(options: {
             skipped++;
             continue;
           }
+        }
         }
       }
       if (lastObservation && lastObservation.shouldContinue === false) {

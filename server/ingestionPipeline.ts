@@ -178,7 +178,8 @@ export function admissionShortcutEligible(
     || candidate.admissionDecisionSource === 'QWEN'
     || candidate.admissionDecisionSource === 'HUMAN'
     || ((candidate.admissionDecisionSource === 'GEMINI_DECISION_2'
-      || candidate.admissionDecisionSource === 'GLYPH_CLUSTER')
+      || candidate.admissionDecisionSource === 'GLYPH_CLUSTER'
+      || candidate.admissionDecisionSource === 'GLM')
       && candidate.admissionClassified === true)
     || (candidate.admissionDecisionSource === 'SEMANTIC' && candidate.admissionClassified === true);
   return candidate.admissionConfirmedTrading === true
