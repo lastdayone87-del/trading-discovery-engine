@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { assessExtractedQueryAdmission, decideAdmission, hasStrongTradingSupport, validCitations } from './policy';
 import { categoryFallbackCitations, decisionTradingVideoIndexes, evaluateDeterministicAdmission, evaluateStrictRejection, hasDecisiveTradingShare, isFinanceAdjacentWithoutActiveTrading, unrelatedCitations } from './deterministic';
 import { isProviderEvidenceFailure } from './evidence';
 import { isSemanticDecisionFailure } from './semanticJudge';
 import { nextAdmissionVerificationAttempt } from './worker';
-import { ADMISSION_VERIFICATION_PRIORITY, admissionModeFromOverrides, admissionVerificationPriority } from './store';
+import { ADMISSION_VERIFICATION_PRIORITY, admissionModeFromOverrides, admissionVerificationPriority, enqueueAdmissionRediscoveryVerification } from './store';
 import { CLASSIFICATION_JOB_PRIORITY_DEFAULT } from '../classificationDecoupling';
 import { OPERATIONAL_ENRICHMENT_RECOVERY_PRIORITY } from '../operationalEnrichmentRecovery';
 import { judgeRoutePoolHealthy } from './routeHealth';
@@ -1072,6 +1073,92 @@ test('strict rejection needs exactly three matches, not merely two', () => {
   assert.equal(rejection.domain, 'COOKING');
 });
 
+test('rediscovery of a held candidate enqueues a fresh job when the completed initial key blocks reopen', async () => {
+  const storeSource = readFileSync(new URL('./store.ts', import.meta.url), 'utf8');
+  const upsertStart = storeSource.indexOf('export async function upsertAdmissionCandidate');
+  const upsertEnd = storeSource.indexOf('export async function hasActiveAdmissionJob');
+  const upsert = storeSource.slice(upsertStart, upsertEnd);
+  assert.ok(upsertStart >= 0 && upsertEnd > upsertStart);
+  assert.match(upsert, /WHEN semantic_admission_candidates\.status IN \('WAITING_EVIDENCE','PROVIDER_DEFERRED'\)\s+THEN semantic_admission_candidates\.status/);
+
+  const candidate = {
+    candidate: {
+      channelId: 'UCheld', channelName: 'Held', youtubeUrl: 'https://youtube.com/channel/UCheld',
+      description: '', videoTitles: [],
+    },
+    targetCountry: 'US',
+    source: 'automated_query',
+  } as any;
+  const calls: Array<Record<string, any>> = [];
+  const enqueue = (async (input: any) => {
+    calls.push(input);
+    return calls.length === 1
+      ? { id: 'completed-v1', status: 'COMPLETED', reopen_blocked: true }
+      : { id: 'fresh', status: 'PENDING' };
+  }) as any;
+  await enqueueAdmissionRediscoveryVerification({
+    candidate,
+    row: { channel_id: 'UCheld', status: 'WAITING_EVIDENCE', attempts: 1, next_check_at: null },
+    enqueue,
+  });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].attempt, undefined);
+  assert.equal(calls[1].attempt, 2);
+  assert.match(String(calls[1].idempotencyKey), /^admission:UCheld:rediscovery:2:[0-9a-f]{16}$/);
+
+  // Deterministic fallback identity: a simultaneous rediscovery of the same
+  // held candidate with the same observed evidence converges on the same
+  // idempotency key (no duplicate verification jobs), while changed
+  // observed evidence earns a distinct verification.
+  const twinCalls: Array<Record<string, any>> = [];
+  const twinEnqueue = (async (input: any) => {
+    twinCalls.push(input);
+    return twinCalls.length === 1
+      ? { id: 'completed-v1', status: 'COMPLETED', reopen_blocked: true }
+      : { id: 'fresh', status: 'PENDING' };
+  }) as any;
+  await enqueueAdmissionRediscoveryVerification({
+    candidate,
+    row: { channel_id: 'UCheld', status: 'WAITING_EVIDENCE', attempts: 1, next_check_at: null },
+    enqueue: twinEnqueue,
+  });
+  assert.equal(String(twinCalls[1].idempotencyKey), String(calls[1].idempotencyKey));
+
+  const changedCalls: Array<Record<string, any>> = [];
+  const changedEnqueue = (async (input: any) => {
+    changedCalls.push(input);
+    return changedCalls.length === 1
+      ? { id: 'completed-v1', status: 'COMPLETED', reopen_blocked: true }
+      : { id: 'fresh', status: 'PENDING' };
+  }) as any;
+  await enqueueAdmissionRediscoveryVerification({
+    candidate: {
+      candidate: { ...candidate.candidate, description: 'Daily technical trading education and market analysis lessons', videoTitles: ['Trading strategies explained'] },
+      targetCountry: 'US',
+      source: 'automated_query',
+    } as any,
+    row: { channel_id: 'UCheld', status: 'WAITING_EVIDENCE', attempts: 1, next_check_at: null },
+    enqueue: changedEnqueue,
+  });
+  assert.notEqual(String(changedCalls[1].idempotencyKey), String(calls[1].idempotencyKey));
+
+  const retryCalls: Array<Record<string, any>> = [];
+  const future = new Date(Date.now() + 60_000).toISOString();
+  const retryEnqueue = (async (input: any) => {
+    retryCalls.push(input);
+    return { id: 'provider-retry', status: 'PENDING' };
+  }) as any;
+  await enqueueAdmissionRediscoveryVerification({
+    candidate,
+    row: { channel_id: 'UCheld', status: 'PROVIDER_DEFERRED', attempts: 2, next_check_at: future },
+    enqueue: retryEnqueue,
+  });
+  assert.equal(retryCalls.length, 1);
+  assert.equal(retryCalls[0].attempt, 3);
+  assert.equal(retryCalls[0].retryKind, 'provider');
+  assert.equal(retryCalls[0].runAfter, future);
+});
+
 test('admission statuses keep provider waits, review, and terminal rediscovery distinct', () => {
   for (const status of ['PENDING', 'VERIFYING', 'WAITING_EVIDENCE', 'PROVIDER_DEFERRED'] as const) {
     assert.equal(isRetryableAdmissionStatus(status), true, status);
@@ -1322,6 +1409,10 @@ test('resume infers human provenance only from the explicit review key', () => {
   assert.equal(resumeAdmissionDecisionSource({ decisionKey: 'candidate:ADMIT:ABC', semanticOutput: { model: 'deterministic-first-v1' } }), 'DETERMINISTIC');
   assert.equal(resumeAdmissionDecisionSource({ decisionKey: 'candidate:ADMIT:ABC', semanticOutput: { model: 'gemini-3.6-flash' } }), 'SEMANTIC');
   assert.equal(resumeAdmissionDecisionSource({ decisionKey: 'candidate:ADMIT:ABC', semanticOutput: { provider: 'gemini_semantic' } }), 'SEMANTIC');
+  // Recorded unified provenance wins over env-overridable model names.
+  assert.equal(resumeAdmissionDecisionSource({ decisionKey: 'candidate:ADMIT:ABC', semanticOutput: { provider: 'gemini_decision2', model: 'custom-decision-model' } }), 'GEMINI_DECISION_2');
+  assert.equal(resumeAdmissionDecisionSource({ decisionKey: 'candidate:ADMIT:ABC', semanticOutput: { provider: 'glyph_cluster', model: 'custom-glyph-model' } }), 'GLYPH_CLUSTER');
+  assert.equal(resumeAdmissionDecisionSource({ decisionKey: 'candidate:ADMIT:ABC', semanticOutput: { model: 'custom-decision-model', raw: { source: 'GEMINI_DECISION_2' } } }), 'GEMINI_DECISION_2');
   assert.equal(resumeAdmissionDecisionSource({ decisionKey: null, semanticOutput: null }), 'SEMANTIC');
   assert.equal(resumeAdmissionDecisionSource({}), 'SEMANTIC');
 });

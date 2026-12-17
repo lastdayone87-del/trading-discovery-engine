@@ -140,6 +140,17 @@ export async function flushSemanticPrefilterOutcomes(
   }
 }
 
+/**
+ * The Qwen-on-Lightning lane is retired. Projector supply stays off unless an
+ * operator explicitly opts in with QWEN_PROJECTOR_ENABLED=true; existing
+ * historical result rows remain readable authority. This gate is independent
+ * of the legacy QWEN_LANE_ENABLED/QWEN_REMOTE_WORKER_ENABLED switches so a
+ * stale remote-worker flag cannot restart the dead projector sweep.
+ */
+export function qwenProjectorEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return String(env.QWEN_PROJECTOR_ENABLED || '').trim().toLowerCase() === 'true';
+}
+
 /** Projector wake interval: env minutes parsed first, then clamped [1,10];
  * unset/invalid defaults to 2. Sub-minute values clamp to the 1-min floor
  * instead of falling through to the default. */
@@ -300,6 +311,7 @@ export function createOperationalMaintenanceScheduler(
       await isolate('prefilter_qwen_retention', () => dependencies.prunePrefilterAndQwenRetention!());
     }
     if (dependencies.runQwenProjectorSweep
+      && qwenProjectorEnabled(process.env)
       && ((String(process.env.QWEN_LANE_ENABLED || '').trim().toLowerCase() === 'true'
         && String(process.env.QWEN_LOCAL_LANE_DISABLED || '').trim().toLowerCase() !== 'true'
         && String(process.env.QWEN_LOCAL_LANE_ENABLED || '').trim().toLowerCase() === 'true')

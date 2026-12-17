@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { enqueueJob, getAppSetting, getDb } from '../db';
 import type {
   AdmissionCandidateInput,
@@ -142,9 +143,11 @@ export async function upsertAdmissionCandidate(input: AdmissionCandidateInput): 
        status=CASE
          WHEN semantic_admission_candidates.status IN ('REJECTED_UNRELATED','REJECTED_COUNTRY','ADMITTED','ADMITTED_AMBIGUOUS','EXPIRED_MISSING_EVIDENCE','NEEDS_REVIEW')
            THEN semantic_admission_candidates.status
+         -- Evidence/provider holds survive rediscovery (including a semantic
+         -- hold with no scheduled retry); only a terminal outcome or an
+         -- active job changes them. Resetting a hold to PENDING would make
+         -- the completed initial verification job key block re-verification.
          WHEN semantic_admission_candidates.status IN ('WAITING_EVIDENCE','PROVIDER_DEFERRED')
-           AND semantic_admission_candidates.next_check_at IS NOT NULL
-           AND semantic_admission_candidates.next_check_at > now()
            THEN semantic_admission_candidates.status
          ELSE 'PENDING'
        END,
@@ -198,6 +201,60 @@ export const ADMISSION_VERIFICATION_PRIORITY = 40;
  * priority is lower; higher explicit priorities remain allowed. */
 export function admissionVerificationPriority(priority?: number | null): number {
   return Math.max(priority ?? 0, ADMISSION_VERIFICATION_PRIORITY);
+}
+
+/**
+ * Re-enqueue verification for a rediscovered candidate. A held candidate
+ * (semantic uncertainty or provider wait with no scheduled retry) has a
+ * COMPLETED initial `admission:<channel>:v1` job; the normal enqueue refuses
+ * to reopen it and would strand the candidate in PENDING forever. When the
+ * ordinary attempt is blocked, enqueue one fresh rediscovery job.
+ *
+ * The fallback key is deterministic per (channel, candidate attempt count,
+ * observed evidence fingerprint) rather than timestamped: simultaneous
+ * rediscoveries of the same held candidate converge on one job row instead
+ * of racing into duplicates, while genuinely new evidence (or a later held
+ * round with a higher attempt count) earns a fresh verification. Callers
+ * still check hasActiveAdmissionJob first.
+ */
+export async function enqueueAdmissionRediscoveryVerification(input: {
+  candidate: AdmissionCandidateInput;
+  row: Pick<AdmissionCandidateRow, 'channel_id' | 'status' | 'attempts' | 'next_check_at'>;
+  /** Test seam: defaults to the durable admission verification enqueue. */
+  enqueue?: typeof enqueueAdmissionVerification;
+}): Promise<Awaited<ReturnType<typeof enqueueAdmissionVerification>> | undefined> {
+  const { candidate, row } = input;
+  const enqueue = input.enqueue || enqueueAdmissionVerification;
+  const waiting = row.status === 'WAITING_EVIDENCE' || row.status === 'PROVIDER_DEFERRED';
+  const nextCheckAt = row.next_check_at && Date.parse(row.next_check_at) > Date.now()
+    ? row.next_check_at
+    : null;
+  const scheduled = waiting && nextCheckAt
+    ? {
+      runAfter: nextCheckAt,
+      attempt: Math.max(2, Number(row.attempts || 0) + 1),
+      retryKind: row.status === 'PROVIDER_DEFERRED' ? 'provider' as const : 'evidence' as const,
+    }
+    : {};
+  const queued = await enqueue({ candidate, ...scheduled });
+  if (!queued?.reopen_blocked) return queued;
+  const attempt = Math.max(2, Number(row.attempts || 0) + 1);
+  const observed = candidate.candidate;
+  const evidenceDigest = createHash('sha256')
+    .update(JSON.stringify({
+      channelName: observed.channelName || '',
+      description: String(observed.description || '').slice(0, 2000),
+      videoTitles: (observed.videoTitles || []).slice(0, 20),
+      videoDescriptions: (observed.videoDescriptions || []).map(value => String(value || '').slice(0, 500)).slice(0, 20),
+    }))
+    .digest('hex')
+    .slice(0, 16);
+  return enqueue({
+    candidate,
+    ...scheduled,
+    attempt,
+    idempotencyKey: `admission:${row.channel_id}:rediscovery:${attempt}:${evidenceDigest}`,
+  });
 }
 
 export async function enqueueAdmissionVerification(input: {
@@ -263,6 +320,7 @@ const ADMISSION_SIGHTING_DISPOSITIONS: Partial<Record<AdmissionStatus, Admission
   REJECTED_COUNTRY: { persisted: false, funnelOutcome: 'COUNTRY_REJECTED', countryOutcome: 'REJECTED', tradingOutcome: 'UNCERTAIN' },
   REJECTED_UNRELATED: { persisted: false, funnelOutcome: 'NON_TRADING', countryOutcome: null, tradingOutcome: 'UNCERTAIN' },
   NEEDS_REVIEW: { persisted: false, funnelOutcome: 'NEEDS_REVIEW', countryOutcome: null, tradingOutcome: 'UNCERTAIN' },
+  WAITING_EVIDENCE: { persisted: false, funnelOutcome: 'UNCERTAIN', countryOutcome: null, tradingOutcome: 'UNCERTAIN' },
   EXPIRED_MISSING_EVIDENCE: { persisted: false, funnelOutcome: 'UNCERTAIN', countryOutcome: null, tradingOutcome: 'UNCERTAIN' },
 };
 
@@ -402,7 +460,7 @@ export async function replayAdmissionOutcomesForPage(input: {
         AND cs.was_known=false
         AND lc.status IN (
           'ADMITTED','ADMITTED_AMBIGUOUS','REJECTED_COUNTRY','REJECTED_UNRELATED',
-          'NEEDS_REVIEW','EXPIRED_MISSING_EVIDENCE'
+          'NEEDS_REVIEW','WAITING_EVIDENCE','EXPIRED_MISSING_EVIDENCE'
         )
         -- A repeat replay of the same terminal outcome is a no-op; only a
         -- changed candidate status may replace an admission-owned projection.

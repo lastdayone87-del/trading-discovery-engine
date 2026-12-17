@@ -104,9 +104,33 @@ export interface TradingRelevanceBreakdown {
   /** True when a semantic provider was actually attempted, including abstention/failure. */
   semantic_attempted?: boolean;
   fast_heuristic_status?: 'FAST_ACCEPT' | 'FAST_REJECT' | 'UNCERTAIN';
-  classification_method?: 'FAST_HEURISTIC_ACCEPT' | 'FAST_HEURISTIC_REJECT' | 'AI_SEMANTIC_CLASSIFIER' | 'SEMANTIC_ABSTAINED' | 'SEMANTIC_NO_MATCH' | 'DETERMINISTIC_EVIDENCE' | 'SEMANTIC_ADMISSION' | 'QWEN_DIRECT' | 'CLASSIFIER_V12_DIRECT' | 'GLM_CASCADE_DIRECT' | 'GLM_BATCH_PENDING' | 'HUMAN_REVIEW_ADMISSION' | 'HEURISTIC_ONLY' | 'DEGRADED_HEURISTIC';
+  classification_method?: 'FAST_HEURISTIC_ACCEPT' | 'FAST_HEURISTIC_REJECT' | 'AI_SEMANTIC_CLASSIFIER' | 'SEMANTIC_ABSTAINED' | 'SEMANTIC_NO_MATCH' | 'DETERMINISTIC_EVIDENCE' | 'SEMANTIC_ADMISSION' | 'QWEN_DIRECT' | 'CLASSIFIER_V12_DIRECT' | 'GLM_CASCADE_DIRECT' | 'GLM_BATCH_PENDING' | 'HUMAN_REVIEW_ADMISSION' | 'UNIFIED_DECISION_2' | 'UNIFIED_GLYPH_CLUSTER' | 'HEURISTIC_ONLY' | 'DEGRADED_HEURISTIC';
   /** C3 display basis: never present a neutral prior as a measured score. */
   confidence_basis?: 'CALIBRATED' | 'NEUTRAL_PRIOR' | 'HEURISTIC' | 'NONE';
+  /** Unified Lane admission audit. Decision labels never create a decision. */
+  admission_decision?: 'ADMIT' | 'REJECT' | 'UNCERTAIN';
+  admission_source?: string;
+  admission_model?: string;
+  admission_probability?: number;
+  admission_evidence_checksum?: string;
+  admission_evaluated_at?: string;
+  admission_supporting_evidence?: string[];
+  /** Audit for a later classification-time re-evaluation on changed evidence. */
+  classification_decision?: 'ADMIT' | 'REJECT' | 'UNCERTAIN';
+  classification_source?: string;
+  classification_model?: string;
+  classification_probability?: number;
+  classification_evidence_checksum?: string;
+  classification_evaluated_at?: string;
+  /** Creator-evidence fingerprint used for checksum-change-only rechecks. */
+  evidence_checksum?: string;
+  /**
+   * Discovery-visible fingerprint (channel name + bio) captured when a machine
+   * NON_TRADING row was rejected. Only a change to this fingerprint earns an
+   * autonomous recheck; the full checksum also covers evidence rediscovery
+   * cannot reproduce.
+   */
+  rediscovery_evidence_checksum?: string;
   ai_prompt_payload?: string;
   ai_raw_response?: string;
   ai_model?: string;

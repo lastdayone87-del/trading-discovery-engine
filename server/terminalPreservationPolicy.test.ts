@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import type { ChannelRecord, DiscoverySource } from '../src/types';
 import { countryPolicySnapshotFromRow, countryPolicySnapshotMatches, isConfirmedTradingDowngrade, isConfirmedTradingProtectionError, machineNonTradingRediscoveryEligible, shouldPreserveResolvedCountry, shouldBypassPreservationForDiscordEvidence, shouldPreserveExistingChannel, shouldRevalidateConfirmedCountry, shouldShortCircuitConfirmedRediscovery, terminalScanStatusForConfirmedRediscovery } from './terminalPreservationPolicy';
+import { discoveryEvidenceFingerprint, discoveryFingerprintsEqual, serializeDiscoveryFingerprint } from './unifiedAdmission/evidence';
 
 const NOW = Date.parse('2026-08-16T04:00:00.000Z');
 
@@ -27,31 +28,202 @@ const base = (overrides: Partial<ChannelRecord> = {}): ChannelRecord => ({
 
 const source = (value: string) => value as DiscoverySource;
 
-test('recent machine non-trading decision remains preserved from autonomous churn', () => {
+test('a full canonical checksum is never compared against a discovery fingerprint', () => {
+  // Cross-family comparison would manufacture spurious eligibility: legacy
+  // rows carrying only the full evidence checksum (which also covers the
+  // fetched video sample) fail closed until a fingerprint is recorded.
+  const channel = base({
+    trading_status: 'NON_TRADING',
+    scan_status: 'SKIPPED_NON_TRADING',
+    last_checked: '2024-01-01T03:00:00.000Z',
+    trading_relevance_breakdown: {
+      stage_a_score: 0,
+      consistency_ratio: 1,
+      ai_reviewed: true,
+      reasoning: [],
+      evidence_checksum: 'full-canonical-checksum',
+      admission_evidence_checksum: 'full-canonical-checksum',
+    },
+  });
+  assert.equal(machineNonTradingRediscoveryEligible(channel, 'fingerprint-new'), false);
+  assert.equal(shouldPreserveExistingChannel(channel, source('automated_query'), false, NOW, {
+    currentEvidenceChecksum: 'fingerprint-new',
+  }), true);
+});
+
+test('machine non-trading decisions without a persisted checksum stay preserved', () => {
   const channel = base({ trading_status: 'NON_TRADING', scan_status: 'SKIPPED_NON_TRADING', last_checked: '2026-08-16T03:00:00.000Z' });
   assert.equal(shouldPreserveExistingChannel(channel, source('automated_query'), false, NOW), true);
-  assert.equal(machineNonTradingRediscoveryEligible(channel, NOW), false);
+  assert.equal(machineNonTradingRediscoveryEligible(channel, 'fingerprint-any'), false);
 });
 
-test('aged machine non-trading decision may be reconsidered by fresh autonomous rediscovery', () => {
-  const channel = base({ trading_status: 'NON_TRADING', scan_status: 'SKIPPED_NON_TRADING', last_checked: '2026-08-14T03:00:00.000Z' });
-  assert.equal(machineNonTradingRediscoveryEligible(channel, NOW), true);
-  assert.equal(shouldPreserveExistingChannel(channel, source('automated_query'), false, NOW), false);
+test('unchanged evidence checksum preserves a machine non-trading row regardless of age', () => {
+  const channel = base({
+    trading_status: 'NON_TRADING',
+    scan_status: 'SKIPPED_NON_TRADING',
+    last_checked: '2024-01-01T03:00:00.000Z',
+    trading_relevance_breakdown: {
+      stage_a_score: 0,
+      consistency_ratio: 1,
+      ai_reviewed: true,
+      reasoning: [],
+      rediscovery_evidence_checksum: 'fingerprint-old',
+    },
+  });
+  assert.equal(machineNonTradingRediscoveryEligible(channel, 'fingerprint-old'), false);
+  assert.equal(shouldPreserveExistingChannel(channel, source('automated_query'), false, NOW, {
+    currentEvidenceChecksum: 'fingerprint-old',
+  }), true);
 });
 
-test('legacy autonomous source alias receives the same bounded reconsideration behavior', () => {
-  const channel = base({ trading_status: 'NON_TRADING', scan_status: 'SKIPPED_NON_TRADING', last_checked: '2026-08-14T03:00:00.000Z' });
-  assert.equal(shouldPreserveExistingChannel(channel, source('autonomous'), false, NOW), false);
+test('changed evidence checksum allows fresh autonomous rediscovery', () => {
+  const channel = base({
+    trading_status: 'NON_TRADING',
+    scan_status: 'SKIPPED_NON_TRADING',
+    last_checked: '2026-08-14T03:00:00.000Z',
+    trading_relevance_breakdown: {
+      stage_a_score: 0,
+      consistency_ratio: 1,
+      ai_reviewed: true,
+      reasoning: [],
+      rediscovery_evidence_checksum: 'fingerprint-old',
+    },
+  });
+  assert.equal(machineNonTradingRediscoveryEligible(channel, 'fingerprint-new'), true);
+  assert.equal(shouldPreserveExistingChannel(channel, source('automated_query'), false, NOW, {
+    currentEvidenceChecksum: 'fingerprint-new',
+  }), false);
+});
+
+test('structured fingerprint: truncated snippet of unchanged bio preserves, suffix change rechecks', () => {
+  const longBio = 'Regional news, weather updates and community reports for the evening bulletin. '.repeat(4).trim();
+  const stored = serializeDiscoveryFingerprint(discoveryEvidenceFingerprint({ channelName: 'Earth News', description: longBio })!);
+  const channel = base({
+    trading_status: 'NON_TRADING',
+    scan_status: 'SKIPPED_NON_TRADING',
+    last_checked: '2026-08-14T03:00:00.000Z',
+    trading_relevance_breakdown: {
+      stage_a_score: 0,
+      consistency_ratio: 1,
+      ai_reviewed: true,
+      reasoning: [],
+      rediscovery_evidence_checksum: stored,
+    },
+  });
+  // Unchanged: search snippet is a truncation of the stored bio.
+  assert.equal(machineNonTradingRediscoveryEligible(channel, null, {
+    channelName: 'Earth News',
+    description: `${longBio.slice(0, 150).trimEnd()}...`,
+  }), false);
+  // Changed after the legacy 100-char prefix, inside the snippet window.
+  assert.equal(machineNonTradingRediscoveryEligible(channel, null, {
+    channelName: 'Earth News',
+    description: `${longBio.slice(0, 130).trimEnd()} Daily stock market analysis and technical trading education.`,
+  }), true);
+  // No fingerprint input on a structured row fails closed.
+  assert.equal(machineNonTradingRediscoveryEligible(channel, 'anything'), false);
+
+  // End-of-bio edit: first 100 chars identical, change near the end of the
+  // complete (>400 char) hydrated bio. Detected via the complete-bio hash
+  // when both surfaces are hydrated/complete...
+  const endBio = 'Regional news, weather updates and community reports for the evening bulletin. '.repeat(6).trim();
+  const endStored = serializeDiscoveryFingerprint(discoveryEvidenceFingerprint({ channelName: 'Earth News', description: endBio })!);
+  const endChannel = base({
+    trading_status: 'NON_TRADING',
+    scan_status: 'SKIPPED_NON_TRADING',
+    trading_relevance_breakdown: {
+      stage_a_score: 0, consistency_ratio: 1, ai_reviewed: true, reasoning: [],
+      rediscovery_evidence_checksum: endStored,
+    },
+  });
+  const endEdited = `${endBio.slice(0, -60).trimEnd()} Now publishing daily technical trading analysis and risk lessons.`;
+  assert.equal(machineNonTradingRediscoveryEligible(endChannel, null, { channelName: 'Earth News', description: endEdited }), true);
+  // ...and when the rediscovery surface is a snippet whose observable
+  // window still contains the edit (edit before the snippet cut):
+  const windowBio = endBio.slice(0, 145).trimEnd();
+  const windowEdited = `${windowBio.slice(0, 120).trimEnd()} Daily trading analysis lessons.`;
+  const windowStored = serializeDiscoveryFingerprint(discoveryEvidenceFingerprint({ channelName: 'Earth News', description: windowBio })!);
+  const windowChannel = base({
+    trading_status: 'NON_TRADING',
+    scan_status: 'SKIPPED_NON_TRADING',
+    trading_relevance_breakdown: {
+      stage_a_score: 0, consistency_ratio: 1, ai_reviewed: true, reasoning: [],
+      rediscovery_evidence_checksum: windowStored,
+    },
+  });
+  assert.equal(machineNonTradingRediscoveryEligible(windowChannel, null, { channelName: 'Earth News', description: `${windowEdited}...` }), true);
+  // Honest boundary: a snippet truncated BEFORE the edit cannot observe it.
+  // Unchanged-prefix snippet vs edited complete bio still reconciles equal
+  // (truncation tolerance) — detection requires the edit inside the
+  // observable window, which is exactly the two-surface contract.
+  assert.equal(machineNonTradingRediscoveryEligible(endChannel, null, {
+    channelName: 'Earth News',
+    description: `${endBio.slice(0, 150).trimEnd()}...`,
+  }), false);
+});
+
+test('one-token no-space-script bio is fingerprinted and change-detectable', () => {
+  const bioA = '毎日のテクニカル分析とトレード戦略、リスク管理';
+  // Genuine edit (not a verbatim append, which truncation tolerance treats
+  // as unchanged): risk-management wording replaced mid-bio.
+  const bioB = '毎日のテクニカル分析とトレード入門、株価チャートの読み方';
+  const stored = serializeDiscoveryFingerprint(discoveryEvidenceFingerprint({ channelName: '日本株トレード', description: bioA })!);
+  const channel = base({
+    trading_status: 'NON_TRADING',
+    scan_status: 'SKIPPED_NON_TRADING',
+    trading_relevance_breakdown: {
+      stage_a_score: 0, consistency_ratio: 1, ai_reviewed: true, reasoning: [],
+      rediscovery_evidence_checksum: stored,
+    },
+  });
+  assert.equal(machineNonTradingRediscoveryEligible(channel, null, { channelName: '日本株トレード', description: bioA }), false);
+  assert.equal(machineNonTradingRediscoveryEligible(channel, null, { channelName: '日本株トレード', description: bioB }), true);
+  // Bare Latin keyword bios still fail closed (no fingerprint).
+  assert.equal(discoveryFingerprintsEqual(
+    discoveryEvidenceFingerprint({ channelName: 'X', description: 'crypto' }),
+    discoveryEvidenceFingerprint({ channelName: 'X', description: 'crypto' }),
+  ), false);
+});
+
+test('legacy autonomous source alias receives the same checksum-change behavior', () => {
+  const channel = base({
+    trading_status: 'NON_TRADING',
+    scan_status: 'SKIPPED_NON_TRADING',
+    last_checked: '2026-08-14T03:00:00.000Z',
+    trading_relevance_breakdown: {
+      stage_a_score: 0,
+      consistency_ratio: 1,
+      ai_reviewed: true,
+      reasoning: [],
+      rediscovery_evidence_checksum: 'fingerprint-old',
+    },
+  });
+  assert.equal(shouldPreserveExistingChannel(channel, source('autonomous'), false, NOW, {
+    currentEvidenceChecksum: 'fingerprint-new',
+  }), false);
 });
 
 test('ordinary manual search still preserves machine non-trading channels', () => {
-  const channel = base({ trading_status: 'NON_TRADING', scan_status: 'SKIPPED_NON_TRADING', last_checked: '2026-08-14T03:00:00.000Z' });
-  assert.equal(shouldPreserveExistingChannel(channel, source('manual_search'), true, NOW), true);
+  const channel = base({
+    trading_status: 'NON_TRADING',
+    scan_status: 'SKIPPED_NON_TRADING',
+    last_checked: '2026-08-14T03:00:00.000Z',
+    trading_relevance_breakdown: {
+      stage_a_score: 0,
+      consistency_ratio: 1,
+      ai_reviewed: true,
+      reasoning: [],
+      rediscovery_evidence_checksum: 'fingerprint-old',
+    },
+  });
+  assert.equal(shouldPreserveExistingChannel(channel, source('manual_search'), true, NOW, {
+    currentEvidenceChecksum: 'fingerprint-new',
+  }), true);
 });
 
 test('human rejected rows remain terminal even when old', () => {
   const channel = base({ trading_status: 'HUMAN_REJECTED', last_checked: '2026-01-01T00:00:00.000Z' });
-  assert.equal(machineNonTradingRediscoveryEligible(channel, NOW), false);
+  assert.equal(machineNonTradingRediscoveryEligible(channel, 'fingerprint-any'), false);
   assert.equal(shouldPreserveExistingChannel(channel, source('automated_query'), false, NOW), true);
 });
 
@@ -74,7 +246,7 @@ test('machine-deferred evidence states wait for the bounded recovery sweep', () 
 
 test('country rejected rows remain terminal even when old', () => {
   const channel = base({ country_status: 'REJECTED', trading_status: 'NON_TRADING', scan_status: 'SKIPPED_EXCLUDED', last_checked: '2026-01-01T00:00:00.000Z' });
-  assert.equal(machineNonTradingRediscoveryEligible(channel, NOW), false);
+  assert.equal(machineNonTradingRediscoveryEligible(channel, 'fingerprint-any'), false);
   assert.equal(shouldPreserveExistingChannel(channel, source('automated_query'), false, NOW), true);
 });
 

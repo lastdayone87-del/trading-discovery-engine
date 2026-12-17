@@ -136,7 +136,7 @@ async function assertAdmissionBudgetAvailable(): Promise<void> {
   const cap = Number.isFinite(configuredCap) && configuredCap > 0 ? Math.floor(configuredCap) : 5000;
   try {
     const db = await getDb();
-    const count = await db.query(`SELECT COUNT(*)::int AS used FROM semantic_admission_model_calls WHERE created_at >= date_trunc('day', now())`);
+    const count = await db.query(`SELECT COUNT(*)::int AS used FROM semantic_admission_model_calls WHERE created_at >= date_trunc('day', now()) AND (request_metadata->>'budgetCharged') IS DISTINCT FROM 'false'`);
     if (Number(count.rows[0]?.used || 0) >= cap) throw new Error('ADMISSION_SEMANTIC_BUDGET_EXHAUSTED');
   } catch (error) {
     if (error instanceof Error && error.message === 'ADMISSION_SEMANTIC_BUDGET_EXHAUSTED') throw error;
@@ -161,7 +161,7 @@ async function reserveAdmissionModelCall(role: 'PRIMARY' | 'SECOND', provider: s
     await client.query('BEGIN');
     await client.query(`SELECT pg_advisory_xact_lock(hashtext('semantic_admission_model_budget'))`);
     const count = await client.query(
-      `SELECT COUNT(*)::int AS used FROM semantic_admission_model_calls WHERE created_at >= date_trunc('day', now())`,
+      `SELECT COUNT(*)::int AS used FROM semantic_admission_model_calls WHERE created_at >= date_trunc('day', now()) AND (request_metadata->>'budgetCharged') IS DISTINCT FROM 'false'`,
     );
     if (Number(count.rows[0]?.used || 0) >= cap) {
       await client.query('ROLLBACK');

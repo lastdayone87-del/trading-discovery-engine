@@ -120,15 +120,26 @@ test('semantic judgment focus is normalized before policy thresholds', () => {
 });
 
 test('confirmed admission branch precedes the legacy classifier in the pipeline slice', () => {
-  const start = pipeline.indexOf('const admissionShortcut =');
+  const start = pipeline.indexOf('const admissionShortcutEligibleRaw =');
   const end = pipeline.indexOf('const classificationRouting = productionClassification.decision.deterministicRouting;', start);
   assert.ok(start > -1 && end > start, 'classification branch must exist');
   const slice = pipeline.slice(start, end);
-  const confirmed = slice.indexOf('admissionShortcutEligible(candidate');
+  // The actual ternary selection branch, not the eligibility precomputation.
+  const confirmed = slice.indexOf(': admissionShortcut');
   // Cascade seam: the legacy engine is invoked via classifyWithCascadeRss()
   // (RSS-before-engine for sparse channels), selected last in the ternary.
   const classifier = slice.indexOf('await classifyWithCascadeRss()');
   assert.ok(confirmed > -1 && classifier > confirmed, 'confirmed admission must be selected before the full classifier');
+  // Validated Qwen direct and v12 auto-T keep precedence over unified
+  // semantic re-evaluation, mirroring admission (validated row -> v12 ->
+  // semantic judge). The Qwen guard keys on whether the shortcut will
+  // actually fire (checksum match), so a changed-evidence candidate still
+  // reaches the validated tiers.
+  assert.match(slice, /const qwenDirect = !admissionShortcutWillUse/);
+  const qwen = slice.indexOf('const qwenDirect =');
+  const v12 = slice.indexOf('scoreClassifierV12Snapshot(buildClassifierV12Snapshot(scoringInput))');
+  const unified = slice.indexOf('findUnifiedEvaluation(candidate.channelId');
+  assert.ok(qwen > -1 && v12 > qwen && unified > v12, 'validated Qwen and v12 must precede unified re-evaluation');
   assert.match(slice, /buildAdmissionConfirmedClassification/);
   assert.match(slice, /classifyTradingRelevanceDetailed\(enrichedInput\)/, 'legacy engine still invoked after RSS enrichment');
   assert.match(slice, /admissionShortcutEligible\(candidate, await getAdmissionMode\(\)\)/);
@@ -549,6 +560,81 @@ test('a low-confidence confirmed semantic admission still requires review', () =
   assert.equal(built.result.status, 'UNCERTAIN');
   assert.equal(built.decision.deterministicRouting?.humanReview, true);
   assert.equal(built.decision.evidenceCollection.sufficiency, 'SUFFICIENT');
+});
+
+test('rediscovery paths enqueue held candidates through the reopen-safe helper', () => {
+  const admit = functionSource(queue, 'admitDiscoveredChannel');
+  const shared = functionSource(queue, 'processDiscoveredChannel');
+  assert.match(admit, /enqueueAdmissionRediscoveryVerification/);
+  assert.match(shared, /enqueueAdmissionRediscoveryVerification/);
+});
+
+test('classification re-evaluation degrades unprovisioned lanes and defers transient outages', () => {
+  const classification = readFileSync(new URL('../unifiedAdmission/classification.ts', import.meta.url), 'utf8');
+  assert.match(pipeline, /if \(unifiedLaneUnavailable\(unifiedReevaluation\)\) \{\s*unifiedReevaluation = null;/);
+  assert.match(pipeline, /'UNIFIED_REEVALUATION_UNAVAILABLE', 'DECISION2_UNAVAILABLE', 'SEMANTIC_HOLD'/);
+  assert.match(classification, /ADJUDICATOR_DEFERRAL_REASON/);
+  assert.match(classification, /unifiedProviderUnavailable\(evaluation\)/);
+});
+
+test('failed-glyph uncertainty maps to a bounded provider-deferred admission hold', () => {
+  const admission = readFileSync(new URL('./index.ts', import.meta.url), 'utf8');
+  const store = readFileSync(new URL('./store.ts', import.meta.url), 'utf8');
+  // Admission hold branch: provider-unavailable evaluations (incl. the
+  // synthesized GLYPH_UNAVAILABLE:* code) persist PROVIDER_DEFERRED with a
+  // delayed nextCheckAt and attempts/expiry preserved; plain uncertainty
+  // stays WAITING_EVIDENCE with no scheduled retry.
+  assert.match(admission, /const providerUnavailable = unifiedProviderUnavailable\(evaluation\);/);
+  assert.match(admission, /const status = providerUnavailable \? 'PROVIDER_DEFERRED' : 'WAITING_EVIDENCE';/);
+  assert.match(admission, /\.\.\.\(providerUnavailable \? providerDeferredCandidateFields\(row\.attempts\) : \{\}\)/);
+  assert.match(admission, /nextCheckAt: providerUnavailable\s*\?\s*new Date\(Date\.now\(\) \+ retryDelayMs\(1\)\)\.toISOString\(\)\s*:\s*null,/);
+  assert.match(admission, /decision: providerUnavailable \? 'PROVIDER_DEFERRED' : 'HOLD_MISSING_EVIDENCE',/);
+  // Bounded: verification jobs cap at maxAttempts 3, and provider retries
+  // follow the durable job attempt (not the frozen candidate counter).
+  assert.match(store, /maxAttempts: 3,/);
+});
+
+test('unified rejects require terminal-negative coverage on both admission and classification', () => {
+  const classification = readFileSync(new URL('../unifiedAdmission/classification.ts', import.meta.url), 'utf8');
+  const admission = readFileSync(new URL('./index.ts', import.meta.url), 'utf8');
+  assert.match(classification, /unifiedTerminalNegativeCoverage/);
+  assert.match(classification, /UNIFIED_REJECT_WITHOUT_TERMINAL_COVERAGE/);
+  assert.match(admission, /independentUnrelated < 2/);
+  assert.match(admission, /UNIFIED_REJECT_WITHOUT_TERMINAL_COVERAGE/);
+  assert.match(admission, /independentCitationCount\(evidence, judged, 'UNRELATED'\)/);
+});
+
+test('unified confirmed admission carries one consistent effective model identity', () => {
+  const built = buildAdmissionConfirmedClassification(
+    { channel_name: 'Unified Trader', description: 'Daily technical analysis and risk management education' },
+    {
+      channelId: 'UC-unified-model',
+      channelName: 'Unified Trader',
+      youtubeUrl: 'https://youtube.com/channel/UC-unified-model',
+      description: 'Daily technical analysis and risk management education',
+      videoTitles: [],
+      admissionDecisionId: 'decision-unified-model',
+      admissionStatus: 'ADMITTED',
+      admissionDecisionSource: 'GEMINI_DECISION_2',
+      admissionConfirmedTrading: true,
+      admissionTradingConfidence: 93,
+      admissionCitations: [
+        { field: 'bio', quote: 'Daily technical analysis and risk management education', supports: 'TRADING' },
+      ],
+    },
+  );
+  assert.equal(built.result.breakdown.admission_model, 'gemini-decision-2');
+  assert.equal(built.result.breakdown.ai_model, 'gemini-decision-2');
+  assert.equal(built.decision.positiveEvidence[0]?.provenance?.semantic?.modelVersion, 'gemini-decision-2');
+});
+
+test('admission handoff records the acquired evidence stage, not just 1', () => {
+  const admission = readFileSync(new URL('./index.ts', import.meta.url), 'utf8');
+  // The handoff takes the evidence snapshot stage and records the maximum of
+  // (1, candidate stage, evidence stage): a stage-2 retry fetch must not be
+  // recorded as stage 1 or downstream enrichment repeats stage 2.
+  assert.match(admission, /enrichmentStage: Math\.max\(1, input\.candidate\.enrichmentStage \|\| 0, Number\(input\.evidenceStage \|\| 0\)\)/);
+  assert.match(admission, /evidenceStage: evidence\.evidenceStage,/);
 });
 
 test('admission dedupe and admitted preservation prevent duplicate classification/enrichment', () => {

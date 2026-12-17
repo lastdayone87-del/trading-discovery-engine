@@ -149,6 +149,66 @@ export const InspectionModal: React.FC<Props> = ({ channel, onClose }) => {
                   </span>
                 </div>
               </div>
+              {(channel.trading_relevance_breakdown.admission_source === 'GEMINI_DECISION_2'
+                || channel.trading_relevance_breakdown.admission_source === 'GLYPH_CLUSTER'
+                || channel.trading_relevance_breakdown.classification_decision) && (
+                <div className="mt-2 rounded border border-indigo-200 dark:border-indigo-900 bg-indigo-50/60 dark:bg-indigo-950/20 p-2 space-y-1 text-[11px]">
+                  <span className="font-bold text-indigo-700 dark:text-indigo-300 block">
+                    Unified Lane Admission Audit
+                  </span>
+                  <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-slate-700 dark:text-slate-300">
+                    <span>Admission decision:</span>
+                    <span className="font-semibold">{channel.trading_relevance_breakdown.admission_decision || '—'}</span>
+                    <span>Admission source:</span>
+                    <span className="font-semibold">{channel.trading_relevance_breakdown.admission_source || '—'}</span>
+                    <span>Admission model:</span>
+                    <span className="font-semibold">{channel.trading_relevance_breakdown.admission_model || '—'}</span>
+                    <span>Admission probability:</span>
+                    <span className="font-semibold">
+                      {channel.trading_relevance_breakdown.admission_probability == null
+                        ? '—'
+                        : `${Math.round(channel.trading_relevance_breakdown.admission_probability * 100)}%`}
+                    </span>
+                    {channel.trading_relevance_breakdown.classification_decision && (
+                      <>
+                        <span>Classification re-evaluation:</span>
+                        <span className="font-semibold">
+                          {channel.trading_relevance_breakdown.classification_decision}
+                          {channel.trading_relevance_breakdown.classification_source
+                            ? ` · ${channel.trading_relevance_breakdown.classification_source}`
+                            : ''}
+                          {channel.trading_relevance_breakdown.classification_model
+                            ? ` · ${channel.trading_relevance_breakdown.classification_model}`
+                            : ''}
+                          {channel.trading_relevance_breakdown.classification_probability != null
+                            ? ` · ${Math.round(channel.trading_relevance_breakdown.classification_probability * 100)}%`
+                            : ''}
+                          {channel.trading_relevance_breakdown.classification_evaluated_at
+                            ? ` · ${new Date(channel.trading_relevance_breakdown.classification_evaluated_at).toLocaleString()}`
+                            : ''}
+                        </span>
+                      </>
+                    )}
+                  </div>
+                  {channel.trading_relevance_breakdown.admission_evidence_checksum && (
+                    <div className="font-mono text-[10px] text-slate-500 break-all">
+                      Admission checksum: {channel.trading_relevance_breakdown.admission_evidence_checksum}
+                    </div>
+                  )}
+                  {channel.trading_relevance_breakdown.classification_evidence_checksum
+                    && channel.trading_relevance_breakdown.classification_evidence_checksum !== channel.trading_relevance_breakdown.admission_evidence_checksum && (
+                    <div className="font-mono text-[10px] text-slate-500 break-all">
+                      Classification checksum: {channel.trading_relevance_breakdown.classification_evidence_checksum}
+                    </div>
+                  )}
+                  {channel.trading_relevance_breakdown.admission_supporting_evidence
+                    && channel.trading_relevance_breakdown.admission_supporting_evidence.length > 0 && (
+                    <div className="text-slate-600 dark:text-slate-400">
+                      Supporting evidence: {channel.trading_relevance_breakdown.admission_supporting_evidence.slice(0, 3).join(' · ')}
+                    </div>
+                  )}
+                </div>
+              )}
               {channel.trading_relevance_breakdown.routing_fallback_reason && (
                 <div className="text-[11px] text-amber-600 dark:text-amber-400">
                   Fallback: {channel.trading_relevance_breakdown.routing_fallback_reason}

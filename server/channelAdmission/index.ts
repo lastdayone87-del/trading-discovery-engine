@@ -6,7 +6,7 @@ import { enqueueClassificationJobAtomic } from '../dbCore';
 import { validateChannelCountry } from '../countryValidator';
 import { assertCountryAllowed } from '../countryExclusion';
 import { admissionEvidenceChecksum, fetchAdmissionEvidence, isProviderEvidenceFailure } from './evidence';
-import { ADMISSION_POLICY_VERSION, DEFAULT_AMBIGUOUS_RATE_CAP } from './policy';
+import { ADMISSION_POLICY_VERSION, DEFAULT_AMBIGUOUS_RATE_CAP, independentCitationCount } from './policy';
 import { classifyTradingRelevanceDetailed } from '../tradingRelevanceClassifier';
 import { buildQwenDirectClassification } from '../qwenLane/directClassification';
 import { buildDirectLookupCandidates, directDecisionFromRow, dominantScriptLanguage, getLatestQwenResultRow } from '../qwenLane/worker';
@@ -32,13 +32,77 @@ import type {
   AdmissionEvidence,
   AdmissionPolicyResult,
   AdmissionVerificationResult,
+  SemanticCitation,
   SemanticJudgment,
 } from './types';
+import { discoveryEvidenceChecksum, discoveryEvidenceFingerprint, serializeDiscoveryFingerprint, evaluateUnifiedAdmission, unifiedLaneEnabled, unifiedLaneUnavailable, unifiedProviderUnavailable, type UnifiedEvaluation } from '../unifiedAdmission';
 import { providerDeferredCandidateFields } from './types';
 import type { DiscoveredChannelRaw } from '../youtube';
 
 function evidenceHash(evidence: AdmissionEvidence): string {
   return admissionEvidenceChecksum(evidence);
+}
+
+function unifiedSourceReasonPrefix(evaluation: UnifiedEvaluation): string {
+  return evaluation.source === 'GLYPH_CLUSTER' ? 'UNIFIED_GLYPH_CLUSTER' : 'UNIFIED_DECISION_2';
+}
+
+/**
+ * Map the persisted unified evaluation onto the existing admission judgment
+ * shape. The verdict is not recomputed here: the evaluator owns the decision,
+ * and its citations are audit evidence extracted from the same snapshot.
+ */
+function unifiedJudgment(evaluation: UnifiedEvaluation): SemanticJudgment {
+  const citations: SemanticCitation[] = evaluation.citations.map(citation => ({
+    ...citation,
+    supports: evaluation.decision === 'REJECT' ? 'UNRELATED' : 'TRADING',
+  }));
+  return {
+    mainSubject: evaluation.decision === 'REJECT' ? 'UNRELATED' : 'TRADING',
+    tradingFocus: Math.max(0, Math.min(100, evaluation.probability * 100)),
+    unrelatedDomains: evaluation.decision === 'REJECT'
+      ? [{ domain: 'NON_TRADING_SEMANTIC', confidence: 1 - evaluation.probability }]
+      : [],
+    incidentalTradingMentions: [],
+    citations,
+    explanation: `${evaluation.source} classified the channel ${evaluation.decision} at p=${evaluation.probability.toFixed(3)} (activity=${evaluation.activityProbability.toFixed(3)}). Evidence checksum ${evaluation.evidenceChecksum}.`,
+    model: evaluation.model,
+    provider: evaluation.source === 'GLYPH_CLUSTER' ? 'glyph_cluster' : 'gemini_decision2',
+    raw: {
+      evaluationKey: evaluation.evaluationKey,
+      decision: evaluation.decision,
+      source: evaluation.source,
+      probability: evaluation.probability,
+      activityProbability: evaluation.activityProbability,
+      secondOpinion: evaluation.secondOpinion,
+      reasonCodes: evaluation.reasonCodes,
+    },
+  };
+}
+
+function unifiedPolicy(
+  evaluation: UnifiedEvaluation,
+  independent: { trading: number; unrelated: number },
+): AdmissionPolicyResult {
+  const prefix = unifiedSourceReasonPrefix(evaluation);
+  const admitted = evaluation.decision === 'ADMIT';
+  return {
+    decision: admitted ? 'ADMIT' : 'REJECT_UNRELATED',
+    status: admitted ? 'ADMITTED' : 'REJECTED_UNRELATED',
+    reasonCodes: [`${prefix}_${admitted ? 'ADMIT' : 'REJECT'}`, ...evaluation.reasonCodes],
+    rejected: !admitted,
+    admitted,
+    hold: false,
+    ambiguous: false,
+    // Honest terminal-reject accounting: a reject is only committed after
+    // the >=2-independent-citation coverage gate in the caller, never on a
+    // raw non-empty citation list.
+    citationsValid: admitted ? independent.trading >= 1 : independent.unrelated >= 2,
+    independentUnrelatedCitations: admitted ? 0 : independent.unrelated,
+    independentTradingCitations: admitted ? independent.trading : 0,
+    effectiveRole: 'PRIMARY',
+    review: false,
+  };
 }
 
 /**
@@ -142,6 +206,10 @@ export async function markChannelAdmitted(input: {
 
 async function enqueueClassificationAfterAdmission(input: {
   candidate: DiscoveredChannelRaw;
+  /** Stage that produced the admission evidence snapshot (1 on first
+   * acquisition, 2 on a bounded retry). A retry may have collected stage-2
+   * playlists/videos while the candidate still reports stage 0. */
+  evidenceStage?: number;
   targetCountry: string;
   source: DiscoverySource;
   query?: string;
@@ -151,12 +219,22 @@ async function enqueueClassificationAfterAdmission(input: {
   pageNumber?: number;
   admissionDecisionId?: string;
 }): Promise<boolean> {
-  // Admission has already completed its evidence-acquisition side effect. Mark
-  // the classification handoff without mutating hydration state: stage-based
-  // evidence planning and paid metadata fetches still use `enrichmentStage`.
+  // Admission has already completed its evidence-acquisition side effect when
+  // it captured a video or playlist sample. Record that acquisition stage on
+  // the handoff so a later stage-1 ENRICH_CHANNEL job does not fetch the same
+  // channel evidence a second time. A metadata-only admission keeps the
+  // original stage and remains eligible for legitimate enrichment.
+  const admissionAlreadyEnriched = Boolean(input.candidate.videos?.length || input.candidate.playlists?.length);
   const candidate: DiscoveredChannelRaw = {
     ...input.candidate,
     admissionClassified: true,
+    // Record the MAXIMUM acquired stage: the evidence snapshot's own stage
+    // (a retry's stage-2 fetch), the candidate's prior stage, and 1. Never
+    // downgrade to 1 — that would make a later stage-2 job repeat evidence
+    // this admission already fetched.
+    ...(admissionAlreadyEnriched ? {
+      enrichmentStage: Math.max(1, input.candidate.enrichmentStage || 0, Number(input.evidenceStage || 0)),
+    } : {}),
   };
   const payload = buildClassificationJobPayload({
     candidate,
@@ -243,12 +321,22 @@ export function candidateFromAdmissionRow(row: AdmissionCandidateRow): Discovere
 export function resumeAdmissionDecisionSource(input: {
   decisionKey?: string | null;
   semanticOutput?: Record<string, any> | null;
-}): 'HUMAN' | 'DETERMINISTIC' | 'SEMANTIC' | 'CLASSIFIER_V12' | 'QWEN' {
+}): 'HUMAN' | 'DETERMINISTIC' | 'SEMANTIC' | 'CLASSIFIER_V12' | 'QWEN' | 'GEMINI_DECISION_2' | 'GLYPH_CLUSTER' {
   if (String(input.decisionKey || '').includes(':HUMAN:')) return 'HUMAN';
   if (String(input.decisionKey || '').includes(':DETERMINISTIC_AMBIGUOUS:')) return 'DETERMINISTIC';
   if (input.semanticOutput?.model === 'deterministic-first-v1') return 'DETERMINISTIC';
   if (input.semanticOutput?.model === 'classifier-v12') return 'CLASSIFIER_V12';
-  if (String(input.semanticOutput?.model || '').toLowerCase().startsWith('qwen')) return 'QWEN';
+  // Persisted evaluator provenance wins over model-name substrings: model
+  // names are env-overridable (DECISION_2_MODEL / GLYPH_MODEL), the recorded
+  // provider/source are not. Model checks remain as legacy fallback.
+  const recordedProvider = String(input.semanticOutput?.provider || '').toLowerCase();
+  const recordedSource = String(input.semanticOutput?.raw?.source || '').toUpperCase();
+  if (recordedProvider === 'gemini_decision2' || recordedSource === 'GEMINI_DECISION_2') return 'GEMINI_DECISION_2';
+  if (recordedProvider === 'glyph_cluster' || recordedSource === 'GLYPH_CLUSTER') return 'GLYPH_CLUSTER';
+  const model = String(input.semanticOutput?.model || '').toLowerCase();
+  if (model.includes('gemini-decision-2')) return 'GEMINI_DECISION_2';
+  if (model.includes('glyph-cluster')) return 'GLYPH_CLUSTER';
+  if (model.startsWith('qwen')) return 'QWEN';
   return 'SEMANTIC';
 }
 
@@ -654,7 +742,7 @@ export async function resumeAdmittedCandidate(input: AdmissionCandidateInput, ro
     : Number(savedConfidence);
   input.candidate.admissionCitations = Array.isArray(semanticOutput?.citations) ? semanticOutput.citations : [];
   input.candidate.admissionModel = semanticOutput?.model || undefined;
-  input.candidate.admissionProvider = ['gemini_semantic', 'groq_semantic', 'gemini_free_semantic'].includes(String(semanticOutput?.provider || ''))
+  input.candidate.admissionProvider = ['gemini_semantic', 'groq_semantic', 'gemini_free_semantic', 'gemini_decision2', 'glyph_cluster'].includes(String(semanticOutput?.provider || ''))
     ? semanticOutput.provider
     : undefined;
   input.candidate.admissionEvidenceHash = decision?.rows[0]?.evidence_hash || row.evidence_hash || undefined;
@@ -868,7 +956,7 @@ export async function verifyAdmissionCandidate(
     };
   }
 
-  let decisionSource: 'DETERMINISTIC' | 'SEMANTIC' | 'CLASSIFIER_V12' | 'QWEN' = 'SEMANTIC';
+  let decisionSource: 'DETERMINISTIC' | 'SEMANTIC' | 'CLASSIFIER_V12' | 'QWEN' | 'GEMINI_DECISION_2' | 'GLYPH_CLUSTER' = 'SEMANTIC';
   let deterministicRoute: string | null = null;
   let judgment: SemanticJudgment | undefined;
   let secondJudgment: SemanticJudgment | undefined;
@@ -988,6 +1076,7 @@ export async function verifyAdmissionCandidate(
     // the judge unchanged; admission outcomes remain citation-backed below.
     let classified: Awaited<ReturnType<typeof classifyTradingRelevanceDetailed>> | null = null;
     let preSemanticDecisionSource: 'CLASSIFIER_V12' | 'QWEN' | null = null;
+    let unifiedHandled = false;
     try {
       const gateSnapshot = admissionEvidenceToSnapshot(evidence);
       const gate = await evaluatePreSemanticGate(gateSnapshot, {
@@ -1028,207 +1117,300 @@ export async function verifyAdmissionCandidate(
     } catch (error) {
       console.warn(`[PreSemanticGate] gate failed for ${evidence.channelId}; falling through to semantic judge:`, error instanceof Error ? error.message : String(error));
     }
-    if (!classified) {
+    // Unified Lane: one shared evaluator. Local validated fast passes above
+    // already decided; otherwise Decision 2 (with a bounded Glyph second
+    // opinion) owns the semantic verdict. Uncertainty is an explicit HOLD,
+    // never an implicit admit and never a fall-through to the old
+    // ambiguity-admits policy.
+    if (!classified && unifiedLaneEnabled()) {
+      const evaluation = await evaluateUnifiedAdmission({
+        channelId: evidence.channelId,
+        evidence,
+      });
+      // A permanently unprovisioned lane (no Decision 2 key configured, or
+      // every key rejected with 401) must degrade to the legacy judge rather
+      // than stall admission in a PROVIDER_DEFERRED retry loop. Transient
+      // exhaustion (429/cooling/budget) still holds with bounded retry.
+      const laneUnavailable = unifiedLaneUnavailable(evaluation);
+      if (evaluation && !laneUnavailable) {
+        const judged = unifiedJudgment(evaluation);
+        const independentTrading = independentCitationCount(evidence, judged, 'TRADING');
+        const independentUnrelated = independentCitationCount(evidence, judged, 'UNRELATED');
+        // Terminal-reject coverage mirrors the legacy rule: a REJECT needs
+        // >=2 independent unrelated citations before it may persist as
+        // REJECTED_UNRELATED; thinner rejection evidence holds instead of
+        // hiding the channel on one excerpt. An ADMIT symmetrically needs
+        // at least one independent trading citation.
+        const missingAdmitSupport = evaluation.decision === 'ADMIT' && independentTrading === 0;
+        const thinRejectCoverage = evaluation.decision === 'REJECT' && independentUnrelated < 2;
+        if (evaluation.decision === 'UNCERTAIN' || missingAdmitSupport || thinRejectCoverage) {
+          const providerUnavailable = unifiedProviderUnavailable(evaluation);
+          const reasonCodes = [
+            'UNIFIED_SEMANTIC_HOLD',
+            ...(evaluation.decision === 'ADMIT' && independentTrading === 0 ? ['UNIFIED_ADMIT_WITHOUT_SUPPORTING_EVIDENCE'] : []),
+            ...(evaluation.decision === 'REJECT' && evaluation.citations.length === 0 ? ['UNIFIED_REJECT_WITHOUT_SUPPORTING_EVIDENCE'] : []),
+            ...(evaluation.decision === 'REJECT' && independentUnrelated > 0 && independentUnrelated < 2 ? ['UNIFIED_REJECT_WITHOUT_TERMINAL_COVERAGE'] : []),
+            ...evaluation.reasonCodes,
+          ];
+          const status = providerUnavailable ? 'PROVIDER_DEFERRED' : 'WAITING_EVIDENCE';
+          if (!options.dryRun) {
+            const updated = await updateAdmissionCandidate({
+              id: row.id,
+              ...(providerUnavailable ? providerDeferredCandidateFields(row.attempts) : {}),
+              status,
+              decision: null,
+              reasonCodes,
+              evidence,
+              evidenceHash: hash,
+              // A semantic hold is not an evidence-acquisition attempt. Keep
+              // the attempt counter and expiry untouched, and do not schedule
+              // an unchanged-evidence retry. Provider exhaustion earns one
+              // bounded retry because the evaluator only fails open to HOLD.
+              nextCheckAt: providerUnavailable
+                ? new Date(Date.now() + retryDelayMs(1)).toISOString()
+                : null,
+              ...(providerUnavailable ? {} : { expiresAt: null }),
+              expectedStatus: row.status,
+              expectedAttempts: row.attempts,
+            });
+            if (!updated) throw new Error('ADMISSION_CANDIDATE_STALE');
+          }
+          console.log(JSON.stringify({
+            event: 'unified_admission_hold',
+            channelId: evidence.channelId,
+            decision: evaluation.decision,
+            source: evaluation.source,
+            probability: evaluation.probability,
+            activityProbability: evaluation.activityProbability,
+            evidenceChecksum: evaluation.evidenceChecksum,
+            providerUnavailable,
+            reasonCodes,
+            timestamp: new Date().toISOString(),
+          }));
+          return {
+            channelId: evidence.channelId,
+            channelName: evidence.channelName,
+            decision: providerUnavailable ? 'PROVIDER_DEFERRED' : 'HOLD_MISSING_EVIDENCE',
+            status,
+            reasonCodes,
+            evidence,
+            decisionSource: evaluation.source,
+            deterministicRoute,
+            priority: 20,
+          };
+        }
+        judgment = judged;
+        policy = unifiedPolicy(evaluation, { trading: independentTrading, unrelated: independentUnrelated });
+        decisionSource = evaluation.source;
+        unifiedHandled = true;
+      }
+    }
+    if (!classified && !unifiedHandled) {
       classified = await classifyTradingRelevanceDetailed(admissionInput).catch(error => {
         preCatalogError = error instanceof Error ? error.message : String(error);
         return null;
       });
     }
-    if (!classified) {
-      const reasonCodes = ['EVIDENCE_PROVIDER_DEFERRED', 'PRE_CATALOG_CLASSIFIER_FAILED', preCatalogError || 'UNKNOWN'];
-      if (!options.dryRun) {
-        const updated = await updateAdmissionCandidate({
-          id: row.id,
-          ...providerDeferredCandidateFields(row.attempts),
-          decision: null,
+    // Legacy-judge block. Guarded by unifiedHandled: when the Unified Lane
+    // owned the verdict above, judgment/policy/decisionSource are already
+    // set and this entire block is skipped.
+    if (!unifiedHandled) {
+      if (!classified) {
+        const reasonCodes = ['EVIDENCE_PROVIDER_DEFERRED', 'PRE_CATALOG_CLASSIFIER_FAILED', preCatalogError || 'UNKNOWN'];
+        if (!options.dryRun) {
+          const updated = await updateAdmissionCandidate({
+            id: row.id,
+            ...providerDeferredCandidateFields(row.attempts),
+            decision: null,
+            reasonCodes,
+            evidence,
+            evidenceHash: hash,
+            nextCheckAt: new Date(Date.now() + retryDelayMs(1)).toISOString(),
+            expectedStatus: row.status,
+            expectedAttempts: row.attempts,
+          });
+          if (!updated) throw new Error('ADMISSION_CANDIDATE_STALE');
+        }
+        return {
+          channelId: evidence.channelId,
+          channelName: evidence.channelName,
+          decision: 'PROVIDER_DEFERRED',
+          status: 'PROVIDER_DEFERRED',
           reasonCodes,
           evidence,
-          evidenceHash: hash,
-          nextCheckAt: new Date(Date.now() + retryDelayMs(1)).toISOString(),
-          expectedStatus: row.status,
-          expectedAttempts: row.attempts,
-        });
-        if (!updated) throw new Error('ADMISSION_CANDIDATE_STALE');
+          decisionSource: 'SEMANTIC',
+          priority: 20,
+        };
       }
-      return {
-        channelId: evidence.channelId,
-        channelName: evidence.channelName,
-        decision: 'PROVIDER_DEFERRED',
-        status: 'PROVIDER_DEFERRED',
-        reasonCodes,
-        evidence,
-        decisionSource: 'SEMANTIC',
-        priority: 20,
-      };
-    }
 
-    const decision = classified.decision;
-    if (!options.dryRun) {
-      // The pre-catalog judge is the authoritative classification decision.
-      // Persist its diagnostic before any catalog row exists so the
-      // post-catalog recheck reuses it instead of running a second judgment.
-      await recordProductionClassification({
-        channelId: evidence.channelId,
-        input: classified.input,
-        decision,
-        queryRunId: input.queryRunId,
-        jobId: resolvedJobId,
-      });
-    }
-    if (isPreCatalogProviderDeferredDecision(decision)) {
-      const reasonCodes = [
-        'EVIDENCE_PROVIDER_DEFERRED',
-        'PRE_CATALOG_CLASSIFIER_PROVIDER_FAILURE',
-        ...(decision.decisionPolicy?.reasonCodes || []),
-      ];
+      const decision = classified.decision;
       if (!options.dryRun) {
-        const updated = await updateAdmissionCandidate({
-          id: row.id,
-          ...providerDeferredCandidateFields(row.attempts),
-          decision: null,
+        // The pre-catalog judge is the authoritative classification decision.
+        // Persist its diagnostic before any catalog row exists so the
+        // post-catalog recheck reuses it instead of running a second judgment.
+        await recordProductionClassification({
+          channelId: evidence.channelId,
+          input: classified.input,
+          decision,
+          queryRunId: input.queryRunId,
+          jobId: resolvedJobId,
+        });
+      }
+      if (isPreCatalogProviderDeferredDecision(decision)) {
+        const reasonCodes = [
+          'EVIDENCE_PROVIDER_DEFERRED',
+          'PRE_CATALOG_CLASSIFIER_PROVIDER_FAILURE',
+          ...(decision.decisionPolicy?.reasonCodes || []),
+        ];
+        if (!options.dryRun) {
+          const updated = await updateAdmissionCandidate({
+            id: row.id,
+            ...providerDeferredCandidateFields(row.attempts),
+            decision: null,
+            reasonCodes,
+            evidence,
+            evidenceHash: hash,
+            nextCheckAt: new Date(Date.now() + retryDelayMs(1)).toISOString(),
+            expectedStatus: row.status,
+            expectedAttempts: row.attempts,
+          });
+          if (!updated) throw new Error('ADMISSION_CANDIDATE_STALE');
+        }
+        return {
+          channelId: evidence.channelId,
+          channelName: evidence.channelName,
+          decision: 'PROVIDER_DEFERRED',
+          status: 'PROVIDER_DEFERRED',
           reasonCodes,
           evidence,
-          evidenceHash: hash,
-          nextCheckAt: new Date(Date.now() + retryDelayMs(1)).toISOString(),
-          expectedStatus: row.status,
-          expectedAttempts: row.attempts,
-        });
-        if (!updated) throw new Error('ADMISSION_CANDIDATE_STALE');
+          deterministicRoute,
+          decisionSource: 'SEMANTIC',
+          priority: 20,
+        };
       }
-      return {
-        channelId: evidence.channelId,
-        channelName: evidence.channelName,
-        decision: 'PROVIDER_DEFERRED',
-        status: 'PROVIDER_DEFERRED',
-        reasonCodes,
-        evidence,
-        deterministicRoute,
-        decisionSource: 'SEMANTIC',
-        priority: 20,
-      };
-    }
-    const semanticProvider = decision.classificationMethod === 'SEMANTIC_GROQ'
-      ? 'groq_semantic'
-      : decision.classificationMethod === 'SEMANTIC_GEMINI_FREE'
-        ? 'gemini_free_semantic'
-        : decision.classificationMethod === 'SEMANTIC_GEMINI'
-          ? 'gemini_semantic'
-          : undefined;
-    const semanticModel = preSemanticDecisionSource === 'CLASSIFIER_V12'
-      ? 'classifier-v12'
-      : preSemanticDecisionSource === 'QWEN'
-        ? (decision.positiveEvidence[0]?.provenance?.semantic?.modelVersion || decision.negativeEvidence[0]?.provenance?.semantic?.modelVersion || 'qwen')
-        : (decision.geminiSemanticSummary?.modelUsed || decision.versions?.geminiModelVersion || 'evidence-engine');
-    const positiveCitations = tradingCitations(evidence, decision);
-    let negativeCitations = unrelatedCitations(evidence, decision);
-    const pending = async (reasonCodes: string[]): Promise<AdmissionVerificationResult> => {
-      const attempts = nextAdmissionEvidenceAttempt(row.attempts, options.evidenceAttemptsPreserved === true);
-      const expired = admissionEvidenceExpired(attempts, options.evidenceAttemptsPreserved === true, row.expires_at);
-      const status = expired ? 'EXPIRED_MISSING_EVIDENCE' : 'WAITING_EVIDENCE';
-      const codes = [
-        ...reasonCodes,
-        expired ? 'EVIDENCE_ACQUISITION_EXHAUSTED'
-          : attempts >= 2 ? 'EVIDENCE_ACQUISITION_IN_PROGRESS' : 'EVIDENCE_ACQUISITION_REQUIRED',
-      ];
-      if (!options.dryRun) {
-        const updated = await updateAdmissionCandidate({
-          id: row.id,
-          status,
-          decision: null,
+      const semanticProvider = decision.classificationMethod === 'SEMANTIC_GROQ'
+        ? 'groq_semantic'
+        : decision.classificationMethod === 'SEMANTIC_GEMINI_FREE'
+          ? 'gemini_free_semantic'
+          : decision.classificationMethod === 'SEMANTIC_GEMINI'
+            ? 'gemini_semantic'
+            : undefined;
+      const semanticModel = preSemanticDecisionSource === 'CLASSIFIER_V12'
+        ? 'classifier-v12'
+        : preSemanticDecisionSource === 'QWEN'
+          ? (decision.positiveEvidence[0]?.provenance?.semantic?.modelVersion || decision.negativeEvidence[0]?.provenance?.semantic?.modelVersion || 'qwen')
+          : (decision.geminiSemanticSummary?.modelUsed || decision.versions?.geminiModelVersion || 'evidence-engine');
+      const positiveCitations = tradingCitations(evidence, decision);
+      let negativeCitations = unrelatedCitations(evidence, decision);
+      const pending = async (reasonCodes: string[]): Promise<AdmissionVerificationResult> => {
+        const attempts = nextAdmissionEvidenceAttempt(row.attempts, options.evidenceAttemptsPreserved === true);
+        const expired = admissionEvidenceExpired(attempts, options.evidenceAttemptsPreserved === true, row.expires_at);
+        const status = expired ? 'EXPIRED_MISSING_EVIDENCE' : 'WAITING_EVIDENCE';
+        const codes = [
+          ...reasonCodes,
+          expired ? 'EVIDENCE_ACQUISITION_EXHAUSTED'
+            : attempts >= 2 ? 'EVIDENCE_ACQUISITION_IN_PROGRESS' : 'EVIDENCE_ACQUISITION_REQUIRED',
+        ];
+        if (!options.dryRun) {
+          const updated = await updateAdmissionCandidate({
+            id: row.id,
+            status,
+            decision: null,
+            reasonCodes: codes,
+            evidence,
+            evidenceHash: hash,
+            attempts,
+            nextCheckAt: expired ? null : new Date(Date.now() + retryDelayMs(attempts)).toISOString(),
+            expiresAt: row.expires_at || new Date(Date.now() + 72 * 60 * 60 * 1000).toISOString(),
+            expectedStatus: row.status,
+            expectedAttempts: row.attempts,
+          });
+          if (!updated) throw new Error('ADMISSION_CANDIDATE_STALE');
+        }
+        return {
+          channelId: evidence.channelId,
+          channelName: evidence.channelName,
+          decision: 'HOLD_MISSING_EVIDENCE',
+          status: status as AdmissionVerificationResult['status'],
           reasonCodes: codes,
           evidence,
-          evidenceHash: hash,
-          attempts,
-          nextCheckAt: expired ? null : new Date(Date.now() + retryDelayMs(attempts)).toISOString(),
-          expiresAt: row.expires_at || new Date(Date.now() + 72 * 60 * 60 * 1000).toISOString(),
-          expectedStatus: row.status,
-          expectedAttempts: row.attempts,
-        });
-        if (!updated) throw new Error('ADMISSION_CANDIDATE_STALE');
-      }
-      return {
-        channelId: evidence.channelId,
-        channelName: evidence.channelName,
-        decision: 'HOLD_MISSING_EVIDENCE',
-        status: status as AdmissionVerificationResult['status'],
-        reasonCodes: codes,
-        evidence,
-        deterministicRoute,
-        decisionSource: 'SEMANTIC' as const,
-        priority: 20,
+          deterministicRoute,
+          decisionSource: 'SEMANTIC' as const,
+          priority: 20,
+        };
       };
-    };
 
-    if (decision.status === 'TRADING_CONFIRMED') {
-      if (positiveCitations.length === 0) {
-        return pending(['PRE_CATALOG_TRADING_WITHOUT_CITATIONS', 'SEMANTIC_ABSTENTION']);
-      }
-      judgment = {
-        mainSubject: 'TRADING',
-        tradingFocus: decision.confidenceScore,
-        unrelatedDomains: [],
-        incidentalTradingMentions: [],
-        citations: positiveCitations,
-        explanation: decision.mathematicalJustification,
-        model: semanticModel,
-        provider: semanticProvider,
-      };
-      policy = {
-        decision: 'ADMIT',
-        status: 'ADMITTED',
-        reasonCodes: ['PRE_CATALOG_TRADING_CONFIRMED', ...(decision.decisionPolicy?.reasonCodes || [])],
-        rejected: false,
-        admitted: true,
-        hold: false,
-        ambiguous: false,
-        citationsValid: true,
-        independentUnrelatedCitations: 0,
-        independentTradingCitations: positiveCitations.length,
-        effectiveRole: 'PRIMARY',
-      };
-      decisionSource = preSemanticDecisionSource ?? 'SEMANTIC';
-    } else if (decision.status === 'NON_TRADING') {
-      const taxonomyLabel = String(decision.geminiSemanticSummary?.taxonomyLabel || decision.category || '');
-      const financeAdjacent = ['FINANCIAL_NEWS', 'PERSONAL_FINANCE'].includes(taxonomyLabel);
-      if (negativeCitations.length === 0) {
-        negativeCitations = categoryFallbackCitations(evidence);
-      }
-      if (negativeCitations.length === 0) {
-        return pending(['PRE_CATALOG_NON_TRADING_WITHOUT_CITATIONS', 'SEMANTIC_ABSTENTION']);
-      }
-      judgment = {
-        mainSubject: financeAdjacent ? 'FINANCE_ADJACENT' : 'UNRELATED',
-        tradingFocus: decision.confidenceScore,
-        unrelatedDomains: [{ domain: taxonomyLabel || 'NON_TRADING', confidence: Math.max(0, Math.min(1, decision.confidenceScore / 100)) }],
-        incidentalTradingMentions: [],
-        citations: negativeCitations,
-        explanation: decision.mathematicalJustification,
-        model: semanticModel,
-        provider: semanticProvider,
-      };
-      policy = {
-        decision: financeAdjacent ? 'REJECT_NON_TRADING' : 'REJECT_UNRELATED',
-        status: 'REJECTED_UNRELATED',
-        reasonCodes: [
-          financeAdjacent ? 'PRE_CATALOG_FINANCE_ADJACENT_NON_TRADING' : 'PRE_CATALOG_NON_TRADING_CONFIRMED',
+      if (decision.status === 'TRADING_CONFIRMED') {
+        if (positiveCitations.length === 0) {
+          return pending(['PRE_CATALOG_TRADING_WITHOUT_CITATIONS', 'SEMANTIC_ABSTENTION']);
+        }
+        judgment = {
+          mainSubject: 'TRADING',
+          tradingFocus: decision.confidenceScore,
+          unrelatedDomains: [],
+          incidentalTradingMentions: [],
+          citations: positiveCitations,
+          explanation: decision.mathematicalJustification,
+          model: semanticModel,
+          provider: semanticProvider,
+        };
+        policy = {
+          decision: 'ADMIT',
+          status: 'ADMITTED',
+          reasonCodes: ['PRE_CATALOG_TRADING_CONFIRMED', ...(decision.decisionPolicy?.reasonCodes || [])],
+          rejected: false,
+          admitted: true,
+          hold: false,
+          ambiguous: false,
+          citationsValid: true,
+          independentUnrelatedCitations: 0,
+          independentTradingCitations: positiveCitations.length,
+          effectiveRole: 'PRIMARY',
+        };
+        decisionSource = preSemanticDecisionSource ?? 'SEMANTIC';
+      } else if (decision.status === 'NON_TRADING') {
+        const taxonomyLabel = String(decision.geminiSemanticSummary?.taxonomyLabel || decision.category || '');
+        const financeAdjacent = ['FINANCIAL_NEWS', 'PERSONAL_FINANCE'].includes(taxonomyLabel);
+        if (negativeCitations.length === 0) {
+          negativeCitations = categoryFallbackCitations(evidence);
+        }
+        if (negativeCitations.length === 0) {
+          return pending(['PRE_CATALOG_NON_TRADING_WITHOUT_CITATIONS', 'SEMANTIC_ABSTENTION']);
+        }
+        judgment = {
+          mainSubject: financeAdjacent ? 'FINANCE_ADJACENT' : 'UNRELATED',
+          tradingFocus: decision.confidenceScore,
+          unrelatedDomains: [{ domain: taxonomyLabel || 'NON_TRADING', confidence: Math.max(0, Math.min(1, decision.confidenceScore / 100)) }],
+          incidentalTradingMentions: [],
+          citations: negativeCitations,
+          explanation: decision.mathematicalJustification,
+          model: semanticModel,
+          provider: semanticProvider,
+        };
+        policy = {
+          decision: financeAdjacent ? 'REJECT_NON_TRADING' : 'REJECT_UNRELATED',
+          status: 'REJECTED_UNRELATED',
+          reasonCodes: [
+            financeAdjacent ? 'PRE_CATALOG_FINANCE_ADJACENT_NON_TRADING' : 'PRE_CATALOG_NON_TRADING_CONFIRMED',
+            ...(decision.decisionPolicy?.reasonCodes || []),
+          ],
+          rejected: true,
+          admitted: false,
+          hold: false,
+          ambiguous: false,
+          citationsValid: true,
+          independentUnrelatedCitations: negativeCitations.length,
+          independentTradingCitations: 0,
+          effectiveRole: 'PRIMARY',
+        };
+        decisionSource = preSemanticDecisionSource ?? 'SEMANTIC';
+      } else {
+        return pending([
+          'PRE_CATALOG_CLASSIFICATION_UNCERTAIN',
+          ...(decision.evidenceCollection?.reasonCodes || []),
           ...(decision.decisionPolicy?.reasonCodes || []),
-        ],
-        rejected: true,
-        admitted: false,
-        hold: false,
-        ambiguous: false,
-        citationsValid: true,
-        independentUnrelatedCitations: negativeCitations.length,
-        independentTradingCitations: 0,
-        effectiveRole: 'PRIMARY',
-      };
-      decisionSource = preSemanticDecisionSource ?? 'SEMANTIC';
-    } else {
-      return pending([
-        'PRE_CATALOG_CLASSIFICATION_UNCERTAIN',
-        ...(decision.evidenceCollection?.reasonCodes || []),
-        ...(decision.decisionPolicy?.reasonCodes || []),
-      ]);
+        ]);
+      }
     }
   }
 
@@ -1270,6 +1452,32 @@ export async function verifyAdmissionCandidate(
         details: `Admission ${ADMISSION_POLICY_VERSION}: ${policy.reasonCodes.join(', ')}. Evidence hash ${hash}.`,
         timestamp: existing.last_checked,
       }];
+      existing.trading_relevance_breakdown = {
+        ...(existing.trading_relevance_breakdown || {
+          stage_a_score: 0,
+          consistency_ratio: 1,
+          ai_reviewed: false,
+          reasoning: [],
+        }),
+        evidence_checksum: hash,
+        rediscovery_evidence_checksum: (() => {
+          const fingerprint = discoveryEvidenceFingerprint({
+            channelName: evidence.channelName,
+            description: evidence.description,
+          });
+          return (fingerprint ? serializeDiscoveryFingerprint(fingerprint) : undefined)
+            || discoveryEvidenceChecksum({
+              channelName: evidence.channelName,
+              description: evidence.description,
+            }) || undefined;
+        })(),
+        admission_decision: 'REJECT',
+        admission_source: decisionSource,
+        admission_model: effectiveJudgment.model,
+        admission_probability: Number(effectiveJudgment.tradingFocus) / 100,
+        admission_evaluated_at: existing.last_checked,
+        admission_supporting_evidence: effectiveJudgment.citations.slice(0, 5).map(citation => citation.quote),
+      } as typeof existing.trading_relevance_breakdown;
       const written = await upsertChannelWithResult(existing, { allowDiscordClear: true });
       if (!written) {
         console.warn(JSON.stringify({
@@ -1396,6 +1604,7 @@ export async function verifyAdmissionCandidate(
         // row. On a first attempt the stored snapshot may still be null; the
         // classifier must receive the same bio/video sample as the judge.
         candidate: classificationCandidateForAdmission(input.candidate, { ...row, evidence_snapshot: evidence }),
+        evidenceStage: evidence.evidenceStage,
         targetCountry: input.targetCountry,
         source: input.source,
         query: input.query,
