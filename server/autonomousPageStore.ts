@@ -265,35 +265,59 @@ export async function markAutonomousPageDeferredForAdmissionReview(runId: string
 }
 
 /**
+ * Admission-deferred pages (bounded result, oldest first) for the settlement
+ * sweep. The sweep owns finalization for pages whose pagination already
+ * advanced past them (discovery decoupling): a page is settleable only
+ * when it has no PENDING/VERIFYING candidates AND no unresolved
+ * PROVIDER_DEFERRED ones. Ordering rotates by a persisted cursor
+ * (app_settings) so unsettleable older pages cannot starve newer ones.
+ */
+export async function listAdmissionDeferredPages(limit = 200): Promise<Array<{ runId: string; pageNumber: number; shouldContinue: boolean }>> {
+  const db = await getDb();
+  const cursorResult = await db.query(
+    `SELECT value FROM app_settings WHERE key='admission_settlement_cursor' LIMIT 1`,
+  ).catch(() => ({ rows: [] as any[] }));
+  const cursor = String(cursorResult.rows?.[0]?.value || '');
+  const result = await db.query(
+    `SELECT query_run_id, page_number, should_continue
+       FROM autonomous_query_page_observations
+      WHERE deferred_reason='ADMISSION'
+        AND ($2 = '' OR (query_run_id, page_number) > ($2::uuid, $3::int))
+      ORDER BY query_run_id, page_number
+      LIMIT $1`,
+    [Math.max(1, Math.min(1000, Math.trunc(limit) || 200)), ...splitSettlementCursor(cursor)],
+  );
+  const mapped = result.rows.map((row: any) => ({
+    runId: String(row.query_run_id),
+    pageNumber: Number(row.page_number),
+    shouldContinue: row.should_continue === true,
+  }));
+  // Advance the rotation cursor past this window (wrap at the end).
+  if (mapped.length) {
+    const last = mapped[mapped.length - 1];
+    await db.query(
+      `INSERT INTO app_settings(key,value) VALUES('admission_settlement_cursor',$1)
+       ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value`,
+      [`${last.runId}:${last.pageNumber}`],
+    ).catch(() => undefined);
+  }
+  return mapped;
+}
+
+function splitSettlementCursor(cursor: string): [string, number] {
+  const idx = cursor.lastIndexOf(':');
+  if (idx <= 0) return ['', 0];
+  const page = Number(cursor.slice(idx + 1));
+  return [cursor.slice(0, idx), Number.isFinite(page) ? page : 0];
+}
+
+/**
  * The resume boundary owns the final admission-deferral decision. Once the
  * page's verdicts are settled, either keep the page continuable (cursor
  * present and no guard stop) or record the real terminal decision. Clearing
  * deferred_reason prevents the page from being mistaken for an unresolved
  * admission wait on a later sweep.
  */
-/**
- * All pages still marked admission-deferred, oldest first. The settlement
- * sweep owns finalization for pages whose pagination already advanced past
- * them (discovery decoupling): a page is settleable only when it has no
- * PENDING/VERIFYING candidates AND no unresolved PROVIDER_DEFERRED ones.
- */
-export async function listAdmissionDeferredPages(limit = 200): Promise<Array<{ runId: string; pageNumber: number; shouldContinue: boolean }>> {
-  const db = await getDb();
-  const result = await db.query(
-    `SELECT query_run_id, page_number, should_continue
-       FROM autonomous_query_page_observations
-      WHERE deferred_reason='ADMISSION'
-      ORDER BY created_at ASC
-      LIMIT $1`,
-    [Math.max(1, Math.min(1000, Math.trunc(limit) || 200))],
-  );
-  return result.rows.map((row: any) => ({
-    runId: String(row.query_run_id),
-    pageNumber: Number(row.page_number),
-    shouldContinue: row.should_continue === true,
-  }));
-}
-
 export async function settleAutonomousPageAdmissionDeferral(
   runId: string,
   pageNumber: number,

@@ -1531,7 +1531,8 @@ async function processChannelThroughPipelineInContext(
   // re-decide the channel. A non-admit outcome stays a hold/non-trading result
   // and never falls through to the old ambiguity-admits path.
   const unifiedAdmissionSource = candidate.admissionDecisionSource === 'GEMINI_DECISION_2'
-    || candidate.admissionDecisionSource === 'GLYPH_CLUSTER';
+    || candidate.admissionDecisionSource === 'GLYPH_CLUSTER'
+    || candidate.admissionDecisionSource === 'GLM';
   const unifiedLaneActive = unifiedLaneEnabled();
   const liveUnifiedChecksum = unifiedAdmissionSource ? unifiedEvidenceChecksum(classifierInput) : null;
   const unifiedChecksumMismatch = unifiedAdmissionSource

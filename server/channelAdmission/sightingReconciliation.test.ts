@@ -167,20 +167,22 @@ test('a failed candidate lookup fails admission instead of silently skipping rec
   );
 });
 
-test('pending admission verdicts defer only continuable pages and never write contamination', () => {
+test('pending admission verdicts mark continuable pages for settlement and never write contamination', () => {
   const queue = readFileSync(new URL('../queueManager.ts', import.meta.url), 'utf8');
   const pageStore = readFileSync(new URL('../autonomousPageStore.ts', import.meta.url), 'utf8');
-  const deferStart = queue.indexOf('const admissionPagePending');
-  const deferReturn = queue.indexOf('return true;', deferStart);
-  assert.ok(deferStart > -1 && deferReturn > deferStart, 'admission defer branch must exist');
-  const deferBlock = queue.slice(deferStart, deferReturn);
+  const deferStart = queue.indexOf('const admissionPageUnresolved');
+  assert.ok(deferStart > -1, 'admission defer branch must exist');
+  const deferBlock = queue.slice(deferStart, deferStart + 1600);
   assert.match(deferBlock, /admissionPageOutcomes\?\.pending/);
+  assert.match(deferBlock, /deferred/);
   assert.match(deferBlock, /continuationEnabled/);
   assert.match(deferBlock, /decision\.shouldContinue === true/);
   assert.doesNotMatch(deferBlock, /ADMISSION_CONTAMINATION/);
-  const terminalIndex = queue.indexOf("'ADMISSION_CONTAMINATION'", deferReturn);
-  assert.ok(terminalIndex > deferReturn, 'terminal contamination must only follow the provisional return');
-  assert.match(queue, /admissionGuard\.stop && !admissionGuard\.defer/);
+  assert.doesNotMatch(deferBlock, /await completeJob\(job\.id\);\s*return true;/, 'decoupled branch must fall through to continuation, not park');
+  const terminalIndex = queue.indexOf("'ADMISSION_CONTAMINATION'", deferStart);
+  assert.ok(terminalIndex > deferStart, 'terminal contamination must follow the deferral marker');
+  assert.match(queue, /admissionGuard\.stop && !admissionGuard\.defer && !admissionDeferEligible/);
+  assert.match(queue, /\(!admissionGuard\.stop \|\| admissionDeferEligible\) && shouldContinueSearchAfterConsistency/);
   assert.match(pageStore, /markAutonomousPageDeferredForAdmission/);
   assert.match(pageStore, /AND should_continue=true/);
   assert.match(pageStore, /AND stopping_reason IS NULL/);

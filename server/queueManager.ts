@@ -3488,9 +3488,11 @@ export async function processNextSearchJob(
       // Page-level pending count, independent of the query-contamination guard
       // (which deliberately does not judge page 1). A page-1 LOW_NOVELTY_PROBE
       // is exactly the case where a pending verdict can change the stop.
-      const admissionPagePending = Number(admissionPageOutcomes?.pending || 0) > 0
+      const admissionPageUnresolved = (Number(admissionPageOutcomes?.pending || 0) > 0
+        || Number((admissionPageOutcomes as any)?.deferred || 0) > 0)
         && !queryResultHold
         && continuationEnabled;
+      const admissionPagePending = admissionPageUnresolved;
       const admissionDeferEligible = admissionPagePending
         && admissionGuard.defer === true
         && decision.shouldContinue === true;
@@ -3501,8 +3503,11 @@ export async function processNextSearchJob(
         // settlement sweep owns finalization) and fall through to the
         // normal continuation enqueue below, still bounded by portfolio
         // reservation, page ceilings and duplicate protections. Provider
-        // exhaustion therefore cannot freeze discovery.
-        await markAutonomousPageDeferredForAdmission(queryRunId, pageNumber).catch(() => undefined);
+        // exhaustion therefore cannot freeze discovery. Marker failure
+        // propagates: without the durable marker the settlement sweep
+        // could never finalize this page, so the job retries instead of
+        // advancing without it.
+        await markAutonomousPageDeferredForAdmission(queryRunId, pageNumber);
       }
       // A low-value/wrong-country/novelty stop is provisional while this
       // page's own admissions are unresolved. Do not finalize it on incomplete
@@ -3538,7 +3543,7 @@ export async function processNextSearchJob(
           timestamp: new Date().toISOString(),
         }));
       }
-      if (!admissionGuard.stop && shouldContinueSearchAfterConsistency({
+      if ((!admissionGuard.stop || admissionDeferEligible) && shouldContinueSearchAfterConsistency({
         queryResultHold,
         continuationEnabled,
         decisionShouldContinue: decision.shouldContinue === true,
@@ -3889,12 +3894,6 @@ export function planContinuationResume<T extends { country: string; runId: strin
 }
 
 /**
- * Orphan reconciler for resumable autonomous runs. Enqueues exactly one
- * missing next-page job per eligible run, at most one continuation per country
- * per sweep, under a per-run advisory lock. Never bypasses quota admission:
- * the worker's normal reservation gate still applies to the resumed page.
- */
-/**
  * Guardrail 3 — settlement sweep for admission-deferred pages.
  *
  * Discovery decoupling means pagination advances while a page's admissions
@@ -3934,6 +3933,7 @@ export async function settleAdmissionDeferredPages(limit = 200): Promise<{ settl
       ]);
       if (!settledMetrics || !settledMarginal) { skipped++; continue; }
       const queryRecord = await getQueryById(Number(run.query_id)).catch(() => null);
+      const priorState = await getAutonomousContinuationState(page.runId, page.pageNumber).catch(() => null);
       const guard = evaluateQueryAdmissionGuard({
         pageNumber: page.pageNumber,
         outcomes,
@@ -3947,7 +3947,7 @@ export async function settleAdmissionDeferredPages(limit = 200): Promise<{ settl
         runClassificationPending: settledRunYield?.classificationPending,
         runYieldAvailable: settledRunYield !== null,
         classificationPending: settledMetrics.classificationPending,
-        priorZeroQualityPages: 0,
+        priorZeroQualityPages: priorState?.v2Streaks?.lowValue ?? 0,
         priorQueryRuns: Number(queryRecord?.times_executed || 0),
         priorQueryQualityChannels: Number(queryRecord?.quality_channels_found || 0),
         priorQueryUniqueChannels: Number(queryRecord?.unique_channels_found || 0),
@@ -3984,6 +3984,12 @@ export async function settleAdmissionDeferredPages(limit = 200): Promise<{ settl
   return { settled, skipped };
 }
 
+/**
+ * Orphan reconciler for resumable autonomous runs. Enqueues exactly one
+ * missing next-page job per eligible run, at most one continuation per country
+ * per sweep, under a per-run advisory lock. Never bypasses quota admission:
+ * the worker's normal reservation gate still applies to the resumed page.
+ */
 export async function resumeOrphanedAutonomousPages(options: {
   force?: boolean;
   limit?: number;

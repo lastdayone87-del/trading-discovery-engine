@@ -1599,11 +1599,17 @@ test('guardrail 1: capacity precheck precedes every admission semantic call (str
   // GLM tier is only entered while Decision 2 is exhausted.
   assert.match(admission, /if \(!classified && decision2Exhausted\)/);
   // Groq is never referenced by the new admission routing.
-  const glmTier = admission.slice(admission.indexOf('Stage 2/3 (sequential)'), admission.indexOf('Unified Lane: one shared evaluator'));
-  assert.doesNotMatch(glmTier, /Groq|groq_semantic/, 'Groq must not participate in new admission routing');
+  const glmStart = admission.indexOf('Stage 2/3 (sequential)');
+  const glmEnd = admission.indexOf('Unified Lane: one shared evaluator');
+  assert.ok(glmStart > 0 && glmEnd > glmStart, 'GLM tier markers must exist before slicing');
+  const glmTier = admission.slice(glmStart, glmEnd);
+  assert.ok(glmTier.length > 500, 'tier slice must be non-trivial');
+  // The precheck comment may MENTION Groq (legacy selection note); the tier
+  // code itself must never CALL a Groq provider.
+  assert.doesNotMatch(glmTier, /GroqSemanticProvider|groq_semantic|callGroq/, 'Groq must not participate in new admission routing');
 });
 
-test('deterministic and v12 continue with all external providers exhausted', async () => {
+test('deterministic fast-pass and v12 score work without external providers', async () => {
   const det = await evaluateDeterministicAdmission(deterministicTrading);
   assert.equal(det.outcome, 'PASS', 'deterministic fast-pass is provider-free');
   const { scoreClassifierV12Snapshot, buildClassifierV12Snapshot } = await import('../classifierV12/scorer');

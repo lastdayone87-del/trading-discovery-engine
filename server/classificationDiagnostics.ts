@@ -95,7 +95,8 @@ export async function recordProductionClassification(
         confidenceScore: diagnostic.decision.confidenceScore,
         category: diagnostic.decision.category,
         // Decision-method attribution (v4): which decider produced this
-        // verdict. v3 omitted it, leaving the column permanently NULL.
+        // verdict. v3 envelopes lacked this key, so
+        // decision->>'classificationMethod' reads NULL on old rows.
         classificationMethod: diagnostic.decision.classificationMethod || null,
         positiveWeight: diagnostic.decision.totalPositiveWeight,
         negativeWeight: diagnostic.decision.totalNegativeWeight,

@@ -81,8 +81,8 @@ function mapRow(row: any): AdmissionCandidateRow {
   } as AdmissionCandidateRow;
 }
 
-export async function findAdmissionCandidate(channelId: string): Promise<AdmissionCandidateRow | null> {
-  const db = await getDb();
+export async function findAdmissionCandidate(channelId: string, client?: any): Promise<AdmissionCandidateRow | null> {
+  const db = client || await getDb();
   const result = await db.query(
     `SELECT * FROM semantic_admission_candidates WHERE candidate_key=$1 LIMIT 1`,
     [admissionCandidateKey(channelId)],
@@ -266,6 +266,9 @@ export async function enqueueAdmissionVerification(input: {
   retryKind?: 'evidence' | 'provider';
   /** Explicit key for operator-initiated requeue work. */
   idempotencyKey?: string;
+  /** Held-lock client (e.g. GLM per-channel advisory lock): all touches run
+   * on it so no fresh pool checkout occurs inside the critical section. */
+  clientOverride?: any;
 }): Promise<Awaited<ReturnType<typeof enqueueJob>>> {
   const attempt = Math.max(1, input.attempt || 1);
   const retryKind = input.retryKind === 'provider' ? 'provider-retry' : 'retry';
@@ -293,6 +296,7 @@ export async function enqueueAdmissionVerification(input: {
     idempotencyKey: input.idempotencyKey || key,
     ...(input.runAfter ? { runAfter: input.runAfter } : {}),
     ...(attempt === 1 ? { preventCompletedReopen: true } : {}),
+    ...(input.clientOverride ? { clientOverride: input.clientOverride } : {}),
   });
 }
 

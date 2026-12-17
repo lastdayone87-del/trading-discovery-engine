@@ -230,7 +230,7 @@ export interface DiscoveredChannelRaw {
   /** Validated semantic citations and model provenance carried into classification. */
   admissionCitations?: Array<{ field: string; index?: number; quote: string; supports: string }>;
   admissionModel?: string;
-  admissionProvider?: 'gemini_semantic' | 'groq_semantic' | 'gemini_free_semantic' | 'qwen_semantic' | 'gemini_decision2' | 'glyph_cluster';
+  admissionProvider?: 'gemini_semantic' | 'groq_semantic' | 'gemini_free_semantic' | 'qwen_semantic' | 'gemini_decision2' | 'glyph_cluster' | 'glm_cascade';
   admissionDecisionSource?: 'DETERMINISTIC' | 'SEMANTIC' | 'HUMAN' | 'CLASSIFIER_V12' | 'QWEN' | 'GEMINI_DECISION_2' | 'GLYPH_CLUSTER' | 'GLM';
   admissionEvidenceHash?: string;
   admissionCategory?: string;

@@ -40,7 +40,7 @@ import { providerDeferredCandidateFields } from './types';
 import type { DiscoveredChannelRaw } from '../youtube';
 import { buildGlmDirectClassification } from '../glmLane/directClassification';
 import { glmCascadeOperational } from '../glmLane/policy';
-import { boundGlmCandidate, enqueueGlmClassification, findGlmDecisionForSnapshot, glmPendingJobExists } from '../glmLane/worker';
+import { boundGlmCandidate, enqueueGlmClassification, findGlmDecisionForSnapshot, glmPendingJobExists, markGlmAdmissionHandoff } from '../glmLane/worker';
 import { getSemanticCapacityStatus } from '../providerCapacityState';
 import { configuredGeminiRoutes, geminiRouteOrg } from '../evidenceEngine/providers/GeminiSemanticProvider';
 
@@ -749,7 +749,7 @@ export async function resumeAdmittedCandidate(input: AdmissionCandidateInput, ro
     : Number(savedConfidence);
   input.candidate.admissionCitations = Array.isArray(semanticOutput?.citations) ? semanticOutput.citations : [];
   input.candidate.admissionModel = semanticOutput?.model || undefined;
-  input.candidate.admissionProvider = ['gemini_semantic', 'groq_semantic', 'gemini_free_semantic', 'gemini_decision2', 'glyph_cluster'].includes(String(semanticOutput?.provider || ''))
+  input.candidate.admissionProvider = ['gemini_semantic', 'groq_semantic', 'gemini_free_semantic', 'gemini_decision2', 'glyph_cluster', 'glm_cascade'].includes(String(semanticOutput?.provider || ''))
     ? semanticOutput.provider
     : undefined;
   input.candidate.admissionEvidenceHash = decision?.rows[0]?.evidence_hash || row.evidence_hash || undefined;
@@ -1113,6 +1113,8 @@ export async function verifyAdmissionCandidate(
       || (async () => {
         const accounts = configuredGeminiRoutes().map(route => ({ provider: 'gemini' as const, scopeKey: geminiRouteOrg(route) }));
         if (!accounts.length) return true;
+        // Fail closed on lookup error: unknown capacity must not authorize
+        // a Decision 2 call (the exhausted-path hold is the safe outcome).
         return (await getSemanticCapacityStatus(accounts)).available;
       });
     try {
@@ -1163,8 +1165,14 @@ export async function verifyAdmissionCandidate(
     // N/U/missing/fallthrough rows never reject and never block Decision 2
     // once it recovers.
     let decision2Exhausted = false;
-    if (!classified) {
-      decision2Exhausted = !(await decision2CapacityAvailable().catch(() => true));
+    // The Decision-2 precheck gates ONLY the unified evaluator (its sole
+    // consumer). Lane-disabled deployments keep the previous behavior:
+    // the legacy judge (Gemini/Groq/free selection) decides ungated here.
+    if (!classified && unifiedLaneEnabled()) {
+      decision2Exhausted = !(await decision2CapacityAvailable().catch(() => {
+        console.warn(`[ChannelAdmission] Decision 2 capacity lookup failed for ${evidence.channelId}; treating as exhausted`);
+        return false;
+      }));
     }
     if (!classified && decision2Exhausted) {
       // GLM resume-check first: a completed batch verdict for THIS snapshot.
@@ -1186,7 +1194,16 @@ export async function verifyAdmissionCandidate(
           // admission-parked jobs is a fresh VERIFY job, applied via this
           // same resume-check on the next claim.
           const alreadyPending = await glmPendingExists(evidence.channelId).catch(() => false);
-          if (!alreadyPending) {
+          if (alreadyPending && !options.dryRun) {
+            // Reuse: an existing GLM job (possibly enqueued by the ordinary
+            // classification cascade, hence UNMARKED) will hand off to
+            // CLASSIFY, never to this parked admission. Durably mark it so
+            // the batch also wakes admission; claiming the classification
+            // job's own handoff is unaffected (classification still applies
+            // a DIRECT row at its seam).
+            await markGlmAdmissionHandoff(evidence.channelId).catch(() => undefined);
+          }
+          if (!alreadyPending && !options.dryRun) {
             await glmEnqueue(evidence.channelId, 'admission_decision2_exhausted', {
               targetCountry: input.targetCountry,
               source: input.source,
@@ -1468,7 +1485,9 @@ export async function verifyAdmissionCandidate(
           ? 'gemini_free_semantic'
           : decision.classificationMethod === 'SEMANTIC_GEMINI'
             ? 'gemini_semantic'
-            : undefined;
+            : decision.classificationMethod === 'GLM_CASCADE_DIRECT'
+              ? 'glm_cascade'
+              : undefined;
       const semanticModel = preSemanticDecisionSource === 'CLASSIFIER_V12'
         ? 'classifier-v12'
         : preSemanticDecisionSource === 'QWEN'

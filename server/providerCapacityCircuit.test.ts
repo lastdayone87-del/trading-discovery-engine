@@ -14,7 +14,8 @@ test('semantic claim gate and provider circuit are wired', () => {
   // stages run regardless; semantic stages precheck capacity inside the
   // admission job). The durable circuit still gates classification/process.
   assert.match(queue, /claimableTypes\.push\('VERIFY_CHANNEL_ADMISSION'\)/);
-  assert.doesNotMatch(queue, /claimableTypes\.push\('VERIFY_CHANNEL_ADMISSION'\)[^)]*semanticRoutesCooling/);
+  const verifyLine = queue.split('\n').find(line => line.includes("claimableTypes.push('VERIFY_CHANNEL_ADMISSION')")) || '';
+  assert.doesNotMatch(verifyLine, /semanticRoutesCooling|semanticCapacity/, 'VERIFY claim condition must not consult semantic health');
   assert.match(queue, /claimableOverride\.includes\('ENRICH_CHANNEL'\)/);
   assert.match(queue, /releaseUnusedCapacityProbe\(\)/);
   assert.match(queue, /claimableOverride\?\.includes\('PROCESS_DISCOVERED_CHANNEL'\) && !\(await semanticRoutesCooling\(\)\) && await semanticCapacity\(\)/);

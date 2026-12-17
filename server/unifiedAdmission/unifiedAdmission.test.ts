@@ -1480,7 +1480,7 @@ test('classification routes transient provider failures to the bounded adjudicat
 
 // ── Sequential-routing resilience: Glyph shadow non-influence ──
 
-test('glyph shadow logging never influences the decision', async () => {
+test('glyph shadow record is logged exactly once with Decision 2 context and does not change the second-opinion outcome', async () => {
   const logged: string[] = [];
   const originalLog = console.log;
   console.log = (...args: any[]) => { logged.push(args.map(String).join(' ')); };
@@ -1501,10 +1501,13 @@ test('glyph shadow logging never influences the decision', async () => {
         }),
       },
     });
-    // Decision 2 uncertain band + Glyph strong-trading: second opinion may
-    // admit under existing rules (floor/activity/guards permitting) — the
-    // shadow line is observability only and must not create a second path.
-    assert.ok(evaluation);
+    // Decision 2 is uncertain (0.5) with strong glyph (0.99): under
+    // EXISTING second-opinion rules (floor 0.35 met, activity 0.8 met,
+    // category guards clear in providerResult) the outcome is ADMIT via
+    // GLYPH_CLUSTER — asserted so the shadow line cannot silently become
+    // a second decision path.
+    assert.equal(evaluation?.decision, 'ADMIT');
+    assert.equal(evaluation?.source, 'GLYPH_CLUSTER');
     const shadowLines = logged.filter(line => line.includes('glyph_shadow_evaluation'));
     assert.equal(shadowLines.length, 1, 'standalone shadow verdict must be logged exactly once');
     const parsed = JSON.parse(shadowLines[0].slice(shadowLines[0].indexOf('{')));
