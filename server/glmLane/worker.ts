@@ -840,10 +840,12 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
     // have set it after this job was claimed (stale in-memory payload).
     let admissionParked = (job.payload as any)?.glmAdmissionHandoff === true;
     if (!admissionParked && lockClient) {
+      // Fail closed into the existing reschedule path (outer catch): a
+      // failed re-read must never silently drop the VERIFY wake-up.
       const fresh = await lockClient.query(
         `SELECT COALESCE(payload->>'glmAdmissionHandoff','false')='true' AS marked FROM jobs WHERE id=$1 LIMIT 1`,
         [job.id],
-      ).catch(() => ({ rows: [] as any[] }));
+      );
       admissionParked = fresh.rows?.[0]?.marked === true;
     }
     try {

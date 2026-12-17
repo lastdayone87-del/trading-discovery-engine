@@ -1201,7 +1201,7 @@ export async function verifyAdmissionCandidate(
             // the batch also wakes admission; claiming the classification
             // job's own handoff is unaffected (classification still applies
             // a DIRECT row at its seam).
-            await markGlmAdmissionHandoff(evidence.channelId).catch(error => console.warn(`[AdmissionGlm] handoff marker failed for ${evidence.channelId}; relying on successor:`, error instanceof Error ? error.message : String(error)));
+            await markGlmAdmissionHandoff(evidence.channelId).catch(error => console.warn(`[AdmissionGlm] handoff marker failed for ${evidence.channelId}; admission wake-up relies on the 1h deferred successor:`, error instanceof Error ? error.message : String(error)));
           }
           if (!alreadyPending && !options.dryRun) {
             await glmEnqueue(evidence.channelId, 'admission_decision2_exhausted', {

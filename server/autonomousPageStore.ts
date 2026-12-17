@@ -281,10 +281,10 @@ export async function listAdmissionDeferredPages(limit = 200): Promise<Array<{ r
   const cursor = String(cursorResult.rows?.[0]?.setting_value || '');
   const [cursorCreatedAt, cursorRunId, cursorPage] = splitSettlementCursor(cursor);
   const queryWindow = async (afterCreatedAt: string, afterRunId: string, afterPage: number) => db.query(
-    `SELECT query_run_id, page_number, should_continue, created_at
+    `SELECT query_run_id, page_number, should_continue, created_at::text AS created_at_text
        FROM autonomous_query_page_observations
       WHERE deferred_reason='ADMISSION'
-        AND ($2 = '' OR (created_at, query_run_id, page_number) > ($2::timestamptz, $3::uuid, $4::int))
+        AND ($2::text = '' OR (created_at, query_run_id, page_number) > ($2::timestamptz, $3::text::uuid, $4::int))
       ORDER BY created_at, query_run_id, page_number
       LIMIT $1`,
     [boundedLimit, afterCreatedAt, afterRunId, afterPage],
@@ -306,7 +306,7 @@ export async function listAdmissionDeferredPages(limit = 200): Promise<Array<{ r
     const lastRow = result.rows[result.rows.length - 1] as any;
     const nextCursor = mapped.length < boundedLimit
       ? ''
-      : `${lastRow.created_at}:${lastRow.query_run_id}:${lastRow.page_number}`;
+      : `${lastRow.created_at_text}:${lastRow.query_run_id}:${lastRow.page_number}`;
     await db.query(
       `INSERT INTO app_settings(setting_key,setting_value) VALUES('admission_settlement_cursor',$1)
        ON CONFLICT(setting_key) DO UPDATE SET setting_value=EXCLUDED.setting_value`,
