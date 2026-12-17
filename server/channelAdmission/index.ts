@@ -35,7 +35,7 @@ import type {
   SemanticCitation,
   SemanticJudgment,
 } from './types';
-import { discoveryEvidenceChecksum, discoveryEvidenceFingerprint, serializeDiscoveryFingerprint, evaluateUnifiedAdmission, unifiedLaneEnabled, unifiedLaneUnavailable, unifiedProviderUnavailable, type UnifiedEvaluation } from '../unifiedAdmission';
+import { decision2AllKeysCooling, discoveryEvidenceChecksum, discoveryEvidenceFingerprint, serializeDiscoveryFingerprint, evaluateUnifiedAdmission, unifiedLaneEnabled, unifiedLaneUnavailable, unifiedProviderUnavailable, type UnifiedEvaluation } from '../unifiedAdmission';
 import { providerDeferredCandidateFields } from './types';
 import type { DiscoveredChannelRaw } from '../youtube';
 import { buildGlmDirectClassification } from '../glmLane/directClassification';
@@ -1169,10 +1169,15 @@ export async function verifyAdmissionCandidate(
     // consumer). Lane-disabled deployments keep the previous behavior:
     // the legacy judge (Gemini/Groq/free selection) decides ungated here.
     if (!classified && unifiedLaneEnabled()) {
-      decision2Exhausted = !(await decision2CapacityAvailable().catch(() => {
-        console.warn(`[ChannelAdmission] Decision 2 capacity lookup failed for ${evidence.channelId}; treating as exhausted`);
-        return false;
-      }));
+      // Durable circuit OR in-process Decision 2 cooldowns: a 429/503
+      // cooldown never writes provider_capacity_state, so without the
+      // process-local check this precheck would authorize a call into a
+      // cooling lane (and park instead of falling through to GLM).
+      decision2Exhausted = decision2AllKeysCooling()
+        || !(await decision2CapacityAvailable().catch(() => {
+          console.warn(`[ChannelAdmission] Decision 2 capacity lookup failed for ${evidence.channelId}; treating as exhausted`);
+          return false;
+        }));
     }
     if (!classified && decision2Exhausted) {
       // GLM resume-check first: a completed batch verdict for THIS snapshot.

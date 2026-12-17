@@ -32,5 +32,5 @@ export {
 } from './policy';
 export { evaluateUnifiedAdmission, findUnifiedEvaluation, getUnifiedAdmissionMetrics } from './evaluator';
 export { buildUnifiedEvaluationClassification, unifiedClassificationStatus, unifiedTerminalNegativeCoverage, unifiedIndependentCitationSources } from './classification';
-export { callDecision2, parseDecision2Response, DECISION_2_QUESTIONS, nextPacificMidnightMs } from './decision2';
+export { callDecision2, parseDecision2Response, DECISION_2_QUESTIONS, nextPacificMidnightMs, decision2AllKeysCooling } from './decision2';
 export { callGlyph, parseGlyphResponse, glyphConfigured } from './glyph';

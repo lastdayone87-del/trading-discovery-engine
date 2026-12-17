@@ -1589,7 +1589,7 @@ test('claim gate: VERIFY is claimable during semantic exhaustion (structure)', (
 
 test('guardrail 1: capacity precheck precedes every admission semantic call (structure)', () => {
   const admission = readFileSync(new URL('./index.ts', import.meta.url), 'utf8');
-  const gateIdx = admission.indexOf('decision2Exhausted = !(await decision2CapacityAvailable()');
+  const gateIdx = admission.indexOf('decision2Exhausted = decision2AllKeysCooling()');
   const unifiedIdx = admission.indexOf('evaluateUnifiedAdmission({', gateIdx);
   const legacyIdx = admission.indexOf('classifyTradingRelevanceDetailed(admissionInput)', gateIdx);
   assert.ok(gateIdx > 0 && unifiedIdx > gateIdx, 'precheck must precede the unified evaluator');

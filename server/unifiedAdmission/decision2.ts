@@ -43,6 +43,19 @@ export function resetDecision2Cooldowns(): void {
   cooldowns.clear();
 }
 
+/**
+ * True when every configured Decision 2 key is inside its in-process
+ * cooldown (429/503 rate-limit windows, which never reach the durable
+ * provider_capacity_state circuit). Admission's Guardrail-1 precheck
+ * ORs this with the durable circuit so a cooling Decision 2 routes to
+ * the GLM tier instead of parking as PROVIDER_DEFERRED.
+ */
+export function decision2AllKeysCooling(env: NodeJS.ProcessEnv = process.env, nowMs: number = Date.now()): boolean {
+  const slots = geminiKeySlots(env);
+  if (!slots.length) return false;
+  return slots.every(slot => cooldownRemaining(slot.routeId, nowMs) > 0);
+}
+
 function cooldownRemaining(routeId: string, nowMs: number): number {
   return Math.max(0, Number(cooldowns.get(routeId) || 0) - nowMs);
 }

@@ -27,7 +27,7 @@ import {
   unifiedProviderUnavailable,
 } from './policy';
 import { ADJUDICATOR_DEFERRAL_REASON } from '../evidenceEngine/adjudicatorRetryPolicy';
-import { callDecision2, parseDecision2Response, resetDecision2Cooldowns } from './decision2';
+import { callDecision2, parseDecision2Response, resetDecision2Cooldowns, decision2AllKeysCooling } from './decision2';
 import { evaluateUnifiedAdmission } from './evaluator';
 import { buildUnifiedEvaluationClassification, unifiedClassificationStatus } from './classification';
 import type {
@@ -1535,4 +1535,30 @@ test('glyph is never called when Decision 2 cannot produce a result', async () =
   assert.equal(evaluation?.decision, 'UNCERTAIN');
   assert.equal(glyphCalls, 0);
   assert.ok(evaluation?.reasonCodes.includes('DECISION2_UNAVAILABLE'));
+});
+
+test('in-process Decision 2 cooldown is visible to the admission precheck predicate', async () => {
+  resetDecision2Cooldowns();
+  const coolingEnv = { GEMINI_API_KEY: 'cool-key' };
+  assert.equal(decision2AllKeysCooling(coolingEnv), false, 'fresh keys are not cooling');
+  let fetches = 0;
+  const outcome = await callDecision2({
+    text: 'evidence', channelId: CONTENT.channelId, checksum: 'abc123',
+    env: coolingEnv,
+    logger: { reserve: async () => 'call-cool', complete: async () => undefined },
+    fetchImpl: (async () => {
+      fetches += 1;
+      return new Response(JSON.stringify({ error: { message: 'rate limited' } }), {
+        status: 429, headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch,
+  });
+  assert.equal(outcome.ok, false);
+  assert.equal(fetches, 1);
+  assert.equal(decision2AllKeysCooling(coolingEnv), true, 'a 429 must park the key in-process');
+  // Route ids are positional (gemini-1): a second slot in the same env is
+  // not cooling, so the all-keys predicate is false.
+  assert.equal(decision2AllKeysCooling({ GEMINI_API_KEY: 'cool-key', GEMINI_API_KEY_2: 'fresh-key' }), false);
+  resetDecision2Cooldowns();
+  assert.equal(decision2AllKeysCooling(coolingEnv), false, 'reset clears cooldowns (test seam)');
 });
