@@ -35,7 +35,7 @@ import type {
   SemanticCitation,
   SemanticJudgment,
 } from './types';
-import { decision2AllKeysCooling, discoveryEvidenceChecksum, discoveryEvidenceFingerprint, serializeDiscoveryFingerprint, evaluateUnifiedAdmission, unifiedDailyBudgetExhausted, unifiedLaneEnabled, unifiedLaneUnavailable, unifiedProviderUnavailable, type UnifiedEvaluation } from '../unifiedAdmission';
+import { decision2AllKeysCooling, discoveryEvidenceChecksum, discoveryEvidenceFingerprint, serializeDiscoveryFingerprint, evaluateUnifiedAdmission, findUnifiedEvaluation, unifiedDailyBudgetExhausted, unifiedLaneEnabled, unifiedLaneUnavailable, unifiedProviderUnavailable, type UnifiedEvaluation } from '../unifiedAdmission';
 import { providerDeferredCandidateFields } from './types';
 import type { DiscoveredChannelRaw } from '../youtube';
 import { buildGlmDirectClassification } from '../glmLane/directClassification';
@@ -1180,11 +1180,15 @@ export async function verifyAdmissionCandidate(
       // cooldown never writes provider_capacity_state, so without the
       // process-local check this precheck would authorize a call into a
       // cooling lane (and park instead of falling through to GLM).
-      decision2Exhausted = decision2AllKeysCooling()
+      // Exception: a persisted evaluation for this exact checksum is
+      // reused by the evaluator with ZERO provider calls, so exhaustion
+      // must not divert the candidate to GLM/a hold while it exists.
+      const cachedEvaluation = await findUnifiedEvaluation(evidence.channelId, hash).catch(() => null);
+      decision2Exhausted = !cachedEvaluation && (decision2AllKeysCooling()
         || !(await decision2CapacityAvailable().catch(() => {
           console.warn(`[ChannelAdmission] Decision 2 capacity lookup failed for ${evidence.channelId}; treating as exhausted`);
           return false;
-        }));
+        })));
     }
     if (!classified && decision2Exhausted) {
       // GLM resume-check first: a completed batch verdict for THIS snapshot.

@@ -3970,7 +3970,7 @@ export async function settleAdmissionDeferredPages(limit = 200): Promise<{ settl
       // is the LATEST page's cursor, so a later NO_NEXT_PAGE (NULL) would
       // overwrite this earlier decoupled page's continuation (and a later
       // cursor would wrongly continue a page that had none).
-      const hasCursor = Boolean(observation.nextPageToken);
+      const hasCursor = Boolean(observation.nextPageToken) && observation.resumeMode !== 'NONE';
       const wasProvisionalStop = observation.shouldContinue === false;
       const stopReason = String(observation.stoppingReason || observation.primaryReason || '');
       const lowNoveltyStop = stopReason === 'LOW_NOVELTY' || stopReason === 'LOW_NOVELTY_PROBE';

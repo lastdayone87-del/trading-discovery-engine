@@ -442,6 +442,11 @@ async function enqueueGlmAdmissionHandoff(
     // one successor; a completed successor is treated as already-queued
     // below instead of reopening (preventCompletedReopen semantics).
     idempotencyKey: `admission:${channelId}:glm-handoff:${glmJobId || 'manual'}`,
+    // Completed-reopen protection for this stable key (attempt is always
+    // >=2, so the attempt-1 default in the store does not apply): a stale
+    // GLM retry after the successor COMPLETED must not resurrect it to
+    // PENDING. FAILED successors remain retryable via the same key.
+    preventCompletedReopen: true,
     clientOverride: db,
   }).catch((error: any) => { throw new Error(`GLM_HANDOFF_UNAVAILABLE: admission successor enqueue failed: ${error instanceof Error ? error.message : String(error)}`); });
   if (!queued || (queued.status !== 'PENDING' && queued.status !== 'PROCESSING' && queued.status !== 'COMPLETED')) {
@@ -695,6 +700,25 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
   const complete = deps.complete || completeJob;
   const reschedule = deps.reschedule || ((jobId: string, whenIso: string, reason: string, payload?: any) =>
     rescheduleJob(jobId, whenIso, reason, { workerId }, payload));
+  /**
+   * Merge retry counters into the DURABLE payload row and return the
+   * payload argument for reschedule (null = leave payload untouched).
+   * rescheduleJob with a payload REPLACES the row payload, so spreading
+   * the claimed snapshot would erase a glmAdmissionHandoff marker merged
+   * after claim; merging via UPDATE preserves it on every failure path.
+   * The injected-seam path (tests, no lock client) keeps the spread.
+   */
+  const durableRetryPayload = async (job: DurableJob, patch: Record<string, number>, client: any): Promise<any> => {
+    const mergeClient = client?.query ? client : (deps.reschedule ? null : await getDb().catch(() => null));
+    if (mergeClient?.query) {
+      await mergeClient.query(
+        `UPDATE jobs SET payload = COALESCE(payload,'{}'::jsonb) || $2::jsonb, updated_at=now() WHERE id=$1`,
+        [job.id, JSON.stringify(patch)],
+      ).catch(() => undefined);
+      return null;
+    }
+    return { ...((job.payload as any) || {}), ...patch };
+  };
 
   const jobs = await claimJobs(workerId, glmBatchSize(env));
   if (!jobs.length) {
@@ -855,10 +879,8 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
         await (deps.fail || failJob)(job.id, `GLM_PERSISTED_READ_FAILED: retry budget exhausted (${readError instanceof Error ? readError.message.slice(0, 200) : String(readError)})`).catch(() => undefined);
       } else {
         console.warn(`[GlmLane] persisted-row recheck failed for ${channelId}; rescheduling (${recheckRetries + 1}/${MAX_RECHECK_RESCHEDULES}):`, readError instanceof Error ? readError.message : String(readError));
-        await reschedule(job.id, new Date(nowMs() + 300_000).toISOString(), 'GLM_INVALIDATION_RECHECK_FAILED', {
-          ...(job.payload as any),
-          glmRecheckRetries: recheckRetries + 1,
-        }).catch(() => undefined);
+        await reschedule(job.id, new Date(nowMs() + 300_000).toISOString(), 'GLM_INVALIDATION_RECHECK_FAILED',
+          await durableRetryPayload(job, { glmRecheckRetries: recheckRetries + 1 }, lockClient)).catch(() => undefined);
       }
       continue;
     }
@@ -953,18 +975,8 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
       const patch = predecessorWaiting
         ? {}
         : { glmHandoffRetries: handoffRetries + 1 };
-      if (lockClient) {
-        await lockClient.query(
-          `UPDATE jobs SET payload = COALESCE(payload,'{}'::jsonb) || $2::jsonb, updated_at=now() WHERE id=$1`,
-          [job.id, JSON.stringify(patch)],
-        ).catch(() => undefined);
-        await reschedule(job.id, new Date(nowMs() + delayMs).toISOString(), 'GLM_HANDOFF_UNAVAILABLE').catch(() => undefined);
-      } else {
-        await reschedule(job.id, new Date(nowMs() + delayMs).toISOString(), 'GLM_HANDOFF_UNAVAILABLE', {
-          ...(job.payload as any),
-          ...patch,
-        }).catch(() => undefined);
-      }
+      await reschedule(job.id, new Date(nowMs() + delayMs).toISOString(), 'GLM_HANDOFF_UNAVAILABLE',
+        await durableRetryPayload(job, patch, lockClient)).catch(() => undefined);
       continue;
     }
     if (effectiveDirect) directTrading += 1;
@@ -978,17 +990,9 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
       const recheckRetries = Math.floor(Number((job.payload as any)?.glmRecheckRetries || 0)) || 0;
       if (recheckRetries >= 6) {
         await (deps.fail || failJob)(job.id, `GLM_INVALIDATION_RECHECK_FAILED: retry budget exhausted (${message.slice(0, 200)})`).catch(() => undefined);
-      } else if (lockClient) {
-        await lockClient.query(
-          `UPDATE jobs SET payload = COALESCE(payload,'{}'::jsonb) || $2::jsonb, updated_at=now() WHERE id=$1`,
-          [job.id, JSON.stringify({ glmRecheckRetries: recheckRetries + 1 })],
-        ).catch(() => undefined);
-        await reschedule(job.id, new Date(nowMs() + 300_000).toISOString(), 'GLM_INVALIDATION_RECHECK_FAILED').catch(() => undefined);
       } else {
-        await reschedule(job.id, new Date(nowMs() + 300_000).toISOString(), 'GLM_INVALIDATION_RECHECK_FAILED', {
-          ...(job.payload as any),
-          glmRecheckRetries: recheckRetries + 1,
-        }).catch(() => undefined);
+        await reschedule(job.id, new Date(nowMs() + 300_000).toISOString(), 'GLM_INVALIDATION_RECHECK_FAILED',
+          await durableRetryPayload(job, { glmRecheckRetries: recheckRetries + 1 }, lockClient)).catch(() => undefined);
       }
       continue;
     } finally {

@@ -1579,10 +1579,18 @@ test('unifiedDecision2Unavailable matches only pure Decision 2 exhaustion outcom
   const { unifiedDecision2Unavailable } = await import('./policy.ts');
   assert.equal(unifiedDecision2Unavailable(null), false);
   assert.equal(unifiedDecision2Unavailable({ decision: 'UNCERTAIN', reasonCodes: ['DECISION2_UNAVAILABLE', 'SEMANTIC_HOLD'] }), true);
-  assert.equal(unifiedDecision2Unavailable({ decision: 'UNCERTAIN', reasonCodes: ['ADMISSION_SEMANTIC_BUDGET_EXHAUSTED'] }), true);
+  // Primary budget exhaustion surfaces DECISION2_UNAVAILABLE alongside the
+  // budget token (evaluator retryable path), so the pair matches...
+  assert.equal(unifiedDecision2Unavailable({ decision: 'UNCERTAIN', reasonCodes: ['DECISION2_UNAVAILABLE', 'ADMISSION_SEMANTIC_BUDGET_EXHAUSTED'] }), true);
+  // ...but the budget token ALONE is a failed Glyph second opinion, which
+  // still carries a real Decision 2 verdict and must never count here.
+  assert.equal(unifiedDecision2Unavailable({ decision: 'UNCERTAIN', reasonCodes: ['ADMISSION_SEMANTIC_BUDGET_EXHAUSTED'] }), false);
   assert.equal(unifiedDecision2Unavailable({ decision: 'UNCERTAIN', reasonCodes: ['DECISION2_ALL_KEYS_COOLING:45000'] }), true);
   // A failed Glyph second opinion carries a real Decision 2 verdict: never nulled.
   assert.equal(unifiedDecision2Unavailable({ decision: 'UNCERTAIN', reasonCodes: ['GLYPH_UNAVAILABLE:GLYPH_HTTP_503', 'SEMANTIC_HOLD'] }), false);
+  assert.equal(unifiedDecision2Unavailable({ decision: 'UNCERTAIN', reasonCodes: ['GLYPH_UNAVAILABLE:ADMISSION_SEMANTIC_BUDGET_EXHAUSTED'] }), false);
+  // Synthetic lookup-failure hold: not capacity exhaustion, excluded.
+  assert.equal(unifiedDecision2Unavailable({ decision: 'UNCERTAIN', reasonCodes: ['UNIFIED_REEVALUATION_UNAVAILABLE', 'DECISION2_UNAVAILABLE', 'SEMANTIC_HOLD'] }), false);
   // Decided verdicts are never provider-unavailable, even with stray codes.
   assert.equal(unifiedDecision2Unavailable({ decision: 'TRADING', reasonCodes: ['DECISION2_UNAVAILABLE'] }), false);
   assert.equal(unifiedDecision2Unavailable({ decision: 'NON_TRADING', reasonCodes: [] }), false);

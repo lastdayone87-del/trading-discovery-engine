@@ -178,6 +178,14 @@ interface CapacityRow {
   reason_code: string | null;
 }
 
+const CAPACITY_ROWS_SQL = `SELECT provider, scope_key, operation, state, resume_at, probe_lease_until, reason_code
+       FROM provider_capacity_state
+      WHERE provider IN ('gemini','groq') AND operation IN ('*','multilingual-semantic-classification')`;
+
+async function readCapacityRows(client: CapacityDb): Promise<CapacityRow[]> {
+  return (await client.query(CAPACITY_ROWS_SQL)).rows as CapacityRow[];
+}
+
 interface EffectiveCapacity {
   healthy: boolean;
   blockers: CapacityRow[];
@@ -248,11 +256,7 @@ export async function getSemanticCapacityStatus(
   const promise = (async () => {
     try {
       const client = await db(dbOverride);
-      const rows = (await client.query(
-        `SELECT provider, scope_key, operation, state, resume_at, probe_lease_until, reason_code
-           FROM provider_capacity_state
-          WHERE provider IN ('gemini','groq') AND operation IN ('*','multilingual-semantic-classification')`,
-      )).rows as CapacityRow[];
+      const rows = await readCapacityRows(client);
       const { healthy, blockers } = effectiveCapacity(rows, accounts);
       let value: ProviderCapacityStatus = { available: true, probe: false, resumeAt: null, reason: null };
       if (!healthy) {
@@ -354,14 +358,17 @@ export async function peekSemanticCapacityAvailable(
   dbOverride?: CapacityDb,
 ): Promise<boolean> {
   const client = await db(dbOverride);
-  const rows = (await client.query(
-    `SELECT provider, scope_key, operation, state, resume_at, probe_lease_until, reason_code
-       FROM provider_capacity_state
-      WHERE provider IN ('gemini','groq') AND operation IN ('*','multilingual-semantic-classification')`,
-  )).rows as CapacityRow[];
+  const rows = await readCapacityRows(client);
   const { healthy, blockers } = effectiveCapacity(rows, accounts);
   if (healthy) return true;
+  // Mirror the probe-eligibility rules of getSemanticCapacityStatus: a
+  // BLOCKED row never counts as available, and another worker's active
+  // PROBING lease must not be bypassed. Only EXHAUSTED/PROBING rows whose
+  // resume time has passed (and whose lease, if any, has expired) count.
   return blockers.every(row => {
+    if (row.state === 'BLOCKED') return false;
+    const leaseMs = expiryMs(row.probe_lease_until);
+    if (leaseMs !== null && leaseMs > nowMs) return false;
     const resumeMs = expiryMs(row.resume_at);
     return resumeMs === null || resumeMs <= nowMs;
   });

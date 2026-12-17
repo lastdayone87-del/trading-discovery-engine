@@ -1612,7 +1612,7 @@ test('claim gate: VERIFY is claimable during semantic exhaustion (structure)', (
 
 test('guardrail 1: capacity precheck precedes every admission semantic call (structure)', () => {
   const admission = readFileSync(new URL('./index.ts', import.meta.url), 'utf8');
-  const gateIdx = admission.indexOf('decision2Exhausted = decision2AllKeysCooling()');
+  const gateIdx = admission.indexOf('decision2Exhausted = !cachedEvaluation');
   const unifiedIdx = admission.indexOf('evaluateUnifiedAdmission({', gateIdx);
   const legacyIdx = admission.indexOf('classifyTradingRelevanceDetailed(admissionInput)', gateIdx);
   assert.ok(gateIdx > 0 && unifiedIdx > gateIdx, 'precheck must precede the unified evaluator');
@@ -1623,6 +1623,10 @@ test('guardrail 1: capacity precheck precedes every admission semantic call (str
   // cap-exhausted but circuit-healthy lane still routes to GLM.
   assert.match(admission, /peekSemanticCapacityAvailable\(accounts\)/);
   assert.match(admission, /unifiedDailyBudgetExhausted\(\)/);
+  // A persisted evaluation for this checksum is reused with zero provider
+  // calls, so exhaustion must not divert candidates that already have one.
+  assert.match(admission, /const cachedEvaluation = await findUnifiedEvaluation\(evidence\.channelId, hash\)/);
+  assert.match(admission, /decision2Exhausted = !cachedEvaluation && \(decision2AllKeysCooling\(\)/);
   assert.doesNotMatch(admission, /getSemanticCapacityStatus/, 'admission precheck must not consume lease-granting capacity reads');
   assert.match(admission, /if \(!classified && !decision2Exhausted && unifiedLaneEnabled\(\)\)/);
   // GLM tier is only entered while Decision 2 is exhausted.
@@ -1717,7 +1721,7 @@ test('guardrail 3: settlement sweep exists and requires full settlement (structu
   assert.match(sweep, /\(\!lowNoveltyStop && Number\(settledMarginal\.marginalNewCreators \|\| 0\) > 0\)/);
   // Per-page cursor: the run-level token belongs to the latest page and
   // must not overwrite an earlier decoupled page's continuation.
-  assert.match(sweep, /const hasCursor = Boolean\(observation\.nextPageToken\);/);
+  assert.match(sweep, /const hasCursor = Boolean\(observation\.nextPageToken\) && observation\.resumeMode !== 'NONE';/);
   assert.doesNotMatch(sweep, /run\.next_page_token/, 'sweep must not read the run-level cursor');
 });
 

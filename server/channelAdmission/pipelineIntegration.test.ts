@@ -576,14 +576,18 @@ test('classification re-evaluation degrades unprovisioned lanes and defers trans
   assert.match(classification, /ADJUDICATOR_DEFERRAL_REASON/);
   assert.match(classification, /unifiedProviderUnavailable\(evaluation\)/);
   // GLM-admitted cohort on changed evidence: a pure Decision 2 outage
-  // outcome falls through to Tier 3 GLM (cascade operational) instead of
-  // parking UNCERTAIN ahead of the cascade. The nulling sits before the
-  // unified classification is built / decision-ready is computed.
-  const nullIdx = pipeline.indexOf("candidate.admissionDecisionSource === 'GLM'\n    && cascadeGlmEnabled\n    && unifiedDecision2Unavailable(unifiedReevaluation)");
-  const buildIdx = pipeline.indexOf('const unifiedEvaluationClassification = unifiedReevaluation');
+  // outcome lets Tier 3 GLM run (cascade operational) instead of parking
+  // UNCERTAIN ahead of the cascade. The evaluation is KEPT: Tier 3
+  // DIRECT/park wins below, and GLM FALLTHROUGH lands back on the unified
+  // hold — the legacy engine must never decide this cohort (GLM N/U never
+  // rejects). The re-evaluation is never nulled for the outage cohort.
+  const flagIdx = pipeline.indexOf("const glmOutageFallback = candidate.admissionDecisionSource === 'GLM'");
   const readyIdx = pipeline.indexOf('const classificationDecisionReady =');
-  assert.ok(nullIdx > 0 && buildIdx > nullIdx && readyIdx > buildIdx, 'GLM outage fallback must precede ready computation');
-  assert.match(pipeline, /unifiedReevaluation = null;\s*\}\s*const unifiedEvaluationClassification/);
+  assert.ok(flagIdx > 0 && readyIdx > flagIdx, 'GLM outage flag must precede ready computation');
+  assert.match(pipeline, /&& unifiedDecision2Unavailable\(unifiedReevaluation\);/);
+  assert.match(pipeline, /Boolean\(unifiedEvaluationClassification\) && !glmOutageFallback/);
+  assert.match(pipeline, /const productionClassification = glmOutageFallback && \(glmDirect \|\| glmParkedForBatch\)/);
+  assert.doesNotMatch(pipeline.slice(flagIdx, readyIdx), /unifiedReevaluation = null;/, 'outage cohort evaluation must be kept as the fallthrough hold');
 });
 
 test('failed-glyph uncertainty maps to a bounded provider-deferred admission hold', () => {

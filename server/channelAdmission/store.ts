@@ -210,12 +210,16 @@ export function admissionVerificationPriority(priority?: number | null): number 
  * to reopen it and would strand the candidate in PENDING forever. When the
  * ordinary attempt is blocked, enqueue one fresh rediscovery job.
  *
- * The fallback key is deterministic per (channel, candidate attempt count,
- * observed evidence fingerprint) rather than timestamped: simultaneous
+ * The fallback key is deterministic per (channel, attempt, observed
+ * evidence fingerprint) rather than timestamped: simultaneous
  * rediscoveries of the same held candidate converge on one job row instead
  * of racing into duplicates, while genuinely new evidence (or a later held
- * round with a higher attempt count) earns a fresh verification. Callers
- * still check hasActiveAdmissionJob first.
+ * round at a higher attempt) earns a fresh verification. Evidence retries
+ * key on the candidate attempt count (row.attempts+1); provider-deferred
+ * retries — which never advance row.attempts — key on the in-flight job's
+ * durable attempt (jobAttempt+1, worker-threaded) so a rediscovery job
+ * deferring again cannot reproduce its own key. Callers still check
+ * hasActiveAdmissionJob first.
  */
 export async function enqueueAdmissionRediscoveryVerification(input: {
   candidate: AdmissionCandidateInput;
@@ -278,6 +282,12 @@ export async function enqueueAdmissionVerification(input: {
   retryKind?: 'evidence' | 'provider';
   /** Explicit key for operator-initiated requeue work. */
   idempotencyKey?: string;
+  /** Keep an existing COMPLETED job with this key terminal (returned as-is
+   * with reopen_blocked) instead of reopening it to PENDING. Attempt-1
+   * enqueues always set this; stable-key handoffs (GLM admission successor)
+   * set it explicitly so a later stale retry cannot resurrect a finished
+   * verification. FAILED successors remain retryable. */
+  preventCompletedReopen?: boolean;
   /** Held-lock client (e.g. GLM per-channel advisory lock): all touches run
    * on it so no fresh pool checkout occurs inside the critical section. */
   clientOverride?: any;
@@ -307,7 +317,7 @@ export async function enqueueAdmissionVerification(input: {
     maxAttempts: 3,
     idempotencyKey: input.idempotencyKey || key,
     ...(input.runAfter ? { runAfter: input.runAfter } : {}),
-    ...(attempt === 1 ? { preventCompletedReopen: true } : {}),
+    ...(attempt === 1 || input.preventCompletedReopen ? { preventCompletedReopen: true } : {}),
     ...(input.clientOverride ? { clientOverride: input.clientOverride } : {}),
   });
 }

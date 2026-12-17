@@ -74,3 +74,18 @@ test('peekSemanticCapacityAvailable never mutates circuit state (no PROBING leas
     /db down/,
   );
 });
+
+test('peekSemanticCapacityAvailable mirrors probe eligibility: BLOCKED and active leases are unavailable', async () => {
+  const { peekSemanticCapacityAvailable } = await import('./providerCapacityState.ts');
+  const accounts = [{ provider: 'gemini' as const, scopeKey: 'org1' }];
+  const now = Date.parse('2026-12-17T10:00:00Z');
+  const dbWith = (row: any) => ({ query: async () => ({ rows: [row], rowCount: 1 }) }) as any;
+  const base = { provider: 'gemini', scope_key: 'org1', operation: '*', reason_code: 'X' };
+  // BLOCKED never counts available, even past any resume time.
+  assert.equal(await peekSemanticCapacityAvailable(accounts, now, dbWith({ ...base, state: 'BLOCKED', resume_at: '2026-12-17T08:00:00Z', probe_lease_until: null })), false);
+  assert.equal(await peekSemanticCapacityAvailable(accounts, now, dbWith({ ...base, state: 'BLOCKED', resume_at: null, probe_lease_until: null })), false);
+  // PROBING with an ACTIVE lease belongs to another worker's recovery probe.
+  assert.equal(await peekSemanticCapacityAvailable(accounts, now, dbWith({ ...base, state: 'PROBING', resume_at: '2026-12-17T08:00:00Z', probe_lease_until: '2026-12-17T10:01:00Z' })), false);
+  // PROBING with an EXPIRED lease and past resume is probe-eligible: available.
+  assert.equal(await peekSemanticCapacityAvailable(accounts, now, dbWith({ ...base, state: 'PROBING', resume_at: '2026-12-17T08:00:00Z', probe_lease_until: '2026-12-17T09:59:00Z' })), true);
+});
