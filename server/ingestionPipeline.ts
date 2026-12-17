@@ -54,6 +54,7 @@ import {
   unifiedEvidenceChecksum,
   unifiedLaneEnabled,
   unifiedLaneUnavailable,
+  unifiedDecision2Unavailable,
   UNIFIED_ADMISSION_POLICY_VERSION,
   UNIFIED_ADMISSION_PROMPT_VERSION,
   type UnifiedEvaluation,
@@ -178,7 +179,8 @@ export function admissionShortcutEligible(
     || candidate.admissionDecisionSource === 'QWEN'
     || candidate.admissionDecisionSource === 'HUMAN'
     || ((candidate.admissionDecisionSource === 'GEMINI_DECISION_2'
-      || candidate.admissionDecisionSource === 'GLYPH_CLUSTER')
+      || candidate.admissionDecisionSource === 'GLYPH_CLUSTER'
+      || candidate.admissionDecisionSource === 'GLM')
       && candidate.admissionClassified === true)
     || (candidate.admissionDecisionSource === 'SEMANTIC' && candidate.admissionClassified === true);
   return candidate.admissionConfirmedTrading === true
@@ -1530,7 +1532,8 @@ async function processChannelThroughPipelineInContext(
   // re-decide the channel. A non-admit outcome stays a hold/non-trading result
   // and never falls through to the old ambiguity-admits path.
   const unifiedAdmissionSource = candidate.admissionDecisionSource === 'GEMINI_DECISION_2'
-    || candidate.admissionDecisionSource === 'GLYPH_CLUSTER';
+    || candidate.admissionDecisionSource === 'GLYPH_CLUSTER'
+    || candidate.admissionDecisionSource === 'GLM';
   const unifiedLaneActive = unifiedLaneEnabled();
   const liveUnifiedChecksum = unifiedAdmissionSource ? unifiedEvidenceChecksum(classifierInput) : null;
   const unifiedChecksumMismatch = unifiedAdmissionSource
@@ -1638,6 +1641,21 @@ async function processChannelThroughPipelineInContext(
       };
     }
   }
+  // GLM-admitted cohort on changed evidence: a pure Decision 2 provider
+  // exhaustion outcome (keys cooling / daily cap — no Decision 2 verdict
+  // was rendered) must let the Tier 3 GLM cascade decide the CHANGED
+  // evidence instead of parking the already-admitted channel as UNCERTAIN
+  // ahead of the cascade. The evaluation is KEPT (not nulled): Tier 3
+  // DIRECT_TRADING / batch-park takes precedence below, and a GLM
+  // FALLTHROUGH (or cascade failure) lands back on this unified hold —
+  // GLM N/U never rejects, so the legacy engine must not decide this
+  // cohort. Scoped to GLM admissions + an operational cascade;
+  // Decision-2/Glyph mismatches keep the unified-owned hold, a failed
+  // Glyph opinion (real verdict) is never treated as outage, and the
+  // synthetic lookup-failure hold is excluded by the predicate.
+  const glmOutageFallback = candidate.admissionDecisionSource === 'GLM'
+    && cascadeGlmEnabled
+    && unifiedDecision2Unavailable(unifiedReevaluation);
   const unifiedEvaluationClassification = unifiedReevaluation
     ? buildUnifiedEvaluationClassification(classifierInput, unifiedReevaluation, {
       originalAdmissionDecisionId: candidate.admissionDecisionId,
@@ -1665,7 +1683,7 @@ async function processChannelThroughPipelineInContext(
   const admissionShortcut = admissionShortcutWillUse;
   // Tier 2 (v12) was already scored above, ahead of the unified
   // re-evaluation, to preserve admission precedence on changed evidence.
-  const classificationDecisionReady = admissionShortcut || Boolean(qwenDirect) || Boolean(classifierV12Direct) || Boolean(unifiedEvaluationClassification);
+  const classificationDecisionReady = admissionShortcut || Boolean(qwenDirect) || Boolean(classifierV12Direct) || (Boolean(unifiedEvaluationClassification) && !glmOutageFallback);
   // Tier 3 (GLM cascade, flag-gated, durable async lane): a checksum-valid
   // GLM row applies DIRECT_TRADING here; a FALLTHROUGH row proceeds to the
   // engine without re-enqueueing. With no row, enqueue (or observe the
@@ -1758,7 +1776,12 @@ async function processChannelThroughPipelineInContext(
     };
     return classifyTradingRelevanceDetailed(enrichedInput);
   };
-  const productionClassification = unifiedEvaluationClassification
+  // GLM-outage cohort: a Tier 3 DIRECT_TRADING verdict or batch park wins
+  // over the kept unified hold; FALLTHROUGH/cascade failure falls back to
+  // that hold (below), never to the legacy engine.
+  const productionClassification = glmOutageFallback && (glmDirect || glmParkedForBatch)
+    ? (glmDirect || buildGlmParkedClassification(classifierInput, glmModelVersion()))
+    : unifiedEvaluationClassification
     ? unifiedEvaluationClassification
     : admissionShortcut
     ? buildAdmissionConfirmedClassification(classifierInput, candidate)

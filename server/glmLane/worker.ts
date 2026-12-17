@@ -1,8 +1,10 @@
+import { randomUUID } from 'node:crypto';
 import { getDb } from '../db';
 import {
   claimNextJob,
   completeJob,
   enqueueClassificationJobAtomic,
+  failJob,
   enqueueJob,
   getJobByIdempotencyKey,
   heartbeatJob,
@@ -134,6 +136,65 @@ export async function findGlmDecisionForSnapshot(
   }]);
 }
 
+/** Admission-parked GLM jobs carry this payload marker (set at enqueue from
+ * the admission tier). The batch worker routes their handoff to VERIFY. */
+export const GLM_ADMISSION_HANDOFF_MARKER = 'glmAdmissionHandoff';
+
+/**
+ * Durably mark the channel's active GLM job(s) for an admission handoff.
+ * Used when admission parks on an EXISTING (possibly cascade-enqueued,
+ * unmarked) GLM job: the batch worker checks this marker at handoff time,
+ * so marking after enqueue still routes the wake-up to VERIFY — while the
+ * classification handoff is preserved (both wake-ups are enqueued).
+ */
+export async function markGlmAdmissionHandoff(channelId: string): Promise<number> {
+  const db = await getDb();
+  const client = await db.connect();
+  try {
+    await client.query(`SELECT pg_advisory_lock(hashtext($1))`, [`glm-inval:${channelId}`]);
+    const res = await client.query(
+      `UPDATE jobs
+         SET payload = COALESCE(payload,'{}'::jsonb) || '{"glmAdmissionHandoff":true}'::jsonb, updated_at=now()
+       WHERE type=$1 AND status IN ('PENDING','PROCESSING') AND payload->>'channelId'=$2`,
+      [GLM_CLASSIFY_JOB_TYPE, channelId],
+    );
+    return res.rowCount || 0;
+  } finally {
+    await client.query(`SELECT pg_advisory_unlock(hashtext($1))`, [`glm-inval:${channelId}`]).catch(() => undefined);
+    client.release();
+  }
+}
+
+/**
+ * Batch-level GLM token ledger: one row per provider call (never copied onto
+ * per-channel result rows, which would inflate usage by the batch size).
+ * Idempotent on (batch_key) across handoff retries of the same flush.
+ */
+export async function recordGlmBatchUsage(input: {
+  batchKey: string;
+  modelVersion: string;
+  channelCount: number;
+  promptTokens?: number;
+  completionTokens?: number;
+  latencyMs?: number;
+  attempts?: number;
+  outcome: string;
+}, client?: any): Promise<void> {
+  const db = client || (await getDb());
+  // Failures propagate: silently dropping a consumed batch's usage record
+  // would permanently erase its quota evidence. Callers that must not fail
+  // the batch on ledger errors catch and log explicitly.
+  await db.query(
+    `INSERT INTO glm_batch_calls
+       (batch_key, model_version, channel_count, prompt_tokens, completion_tokens, latency_ms, attempts, outcome)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+     ON CONFLICT (batch_key) DO NOTHING`,
+    [input.batchKey, input.modelVersion, input.channelCount,
+     input.promptTokens ?? null, input.completionTokens ?? null,
+     input.latencyMs ?? null, input.attempts ?? null, input.outcome],
+  );
+}
+
 /** Any active (pending/processing) GLM job for the channel, across days. */
 export async function glmPendingJobExists(channelId: string): Promise<boolean> {
   const db = await getDb();
@@ -154,6 +215,8 @@ export interface GlmEnqueueContext {
   snapshot?: QwenEvidenceSnapshot | null;
   /** Bounded original pipeline candidate for handoff reconstruction. */
   candidate?: Record<string, unknown> | null;
+  /** Admission-parked job: batch handoff targets VERIFY, not CLASSIFY. */
+  admissionHandoff?: boolean;
 }
 
 export function glmMaxPending(env: NodeJS.ProcessEnv = process.env): number {
@@ -259,6 +322,7 @@ export async function enqueueGlmClassification(
       quotaOrigin: context.quotaOrigin || '',
       snapshot: context.snapshot ? boundGlmSnapshot(context.snapshot) : null,
       candidate: context.candidate ? boundGlmCandidate(context.candidate) : null,
+      ...(context.admissionHandoff ? { glmAdmissionHandoff: true } : {}),
     }, {
       priority: GLM_CLASSIFY_PRIORITY,
       maxAttempts: 2,
@@ -317,8 +381,78 @@ export interface GlmHandoffDeps {
 export interface GlmHandoffOptions extends GlmEnqueueContext {
   /** True when this handoff carries a DIRECT_TRADING GLM verdict (claim-gate bypass marker). */
   directTrading?: boolean;
+  /** Admission-parked GLM job: handoff target is a fresh VERIFY job whose
+   * resume pass applies DIRECT_TRADING (or falls through to Decision 2),
+   * instead of a classification job. Set from the job payload marker. */
+  admissionHandoff?: boolean;
   /** GLM job creation time: only COMPLETED successors newer than it count. */
   glmCreatedAtMs?: number;
+}
+
+/**
+ * Admission-parked GLM handoff: enqueue a fresh VERIFY_CHANNEL_ADMISSION
+ * successor (reopen-safe deterministic key) whose resume pass applies a
+ * checksum-valid DIRECT_TRADING row or falls through to Decision 2/hold.
+ * Never targets classification. Idempotent per GLM job + channel.
+ */
+async function enqueueGlmAdmissionHandoff(
+  channelId: string,
+  glmJobId: string | undefined,
+  db: any,
+  options: GlmHandoffOptions,
+): Promise<string> {
+  const { enqueueAdmissionVerification, findAdmissionCandidate } = await import('../channelAdmission/store');
+  const { candidateFromAdmissionRow } = await import('../channelAdmission/index');
+  // Held-lock client threads through every touch (no fresh pool checkout
+  // while the per-channel advisory lock is held).
+  const row = await findAdmissionCandidate(channelId, db).catch(() => null);
+  if (!row) throw new Error(`GLM_HANDOFF_UNAVAILABLE: admission candidate ${channelId} not found`);
+  // Rebuild from the DURABLE admission evidence (full snapshot) merged with
+  // the retained candidate envelope — never a partial payload that would
+  // suppress the worker's row fallback and lose creator evidence fields.
+  const durable = candidateFromAdmissionRow(row) as any;
+  const retained = options.candidate && typeof options.candidate === 'object' ? options.candidate : null;
+  const candidate = {
+    ...durable,
+    ...(retained?.channelName ? { channelName: retained.channelName } : {}),
+    ...(retained?.youtubeUrl ? { youtubeUrl: retained.youtubeUrl } : {}),
+    ...(Array.isArray(retained?.videos) && retained.videos.length ? { videos: retained.videos } : {}),
+    ...(Array.isArray(retained?.channelLinks) && retained.channelLinks.length ? { channelLinks: retained.channelLinks } : {}),
+    enrichmentStage: Math.max(
+      Number(options.enrichmentStage ?? 1) || 1,
+      Number((row as any)?.evidence_snapshot?.evidenceStage ?? 1) || 1,
+      Number((retained as any)?.enrichmentStage ?? 0) || 0,
+    ),
+  } as unknown as DiscoveredChannelRaw;
+  const attempt = Math.max(2, Number((row as any).attempts || 0) + 1);
+  const queued: any = await enqueueAdmissionVerification({
+    candidate: {
+      candidate,
+      targetCountry: String(options.targetCountry || (row as any).target_country || ''),
+      source: (options.source || (row as any).source || 'automated_query') as DiscoverySource,
+      queryRunId: (row as any).query_run_id || undefined,
+      queryId: (row as any).query_id || undefined,
+      discoveryJobId: (row as any).job_id || undefined,
+      pageNumber: (row as any).page_number || undefined,
+      resultRank: (row as any).result_rank || undefined,
+    },
+    attempt,
+    retryKind: 'provider',
+    // Stable per-GLM-job key (no date): retries of THIS handoff converge on
+    // one successor; a completed successor is treated as already-queued
+    // below instead of reopening (preventCompletedReopen semantics).
+    idempotencyKey: `admission:${channelId}:glm-handoff:${glmJobId || 'manual'}`,
+    // Completed-reopen protection for this stable key (attempt is always
+    // >=2, so the attempt-1 default in the store does not apply): a stale
+    // GLM retry after the successor COMPLETED must not resurrect it to
+    // PENDING. FAILED successors remain retryable via the same key.
+    preventCompletedReopen: true,
+    clientOverride: db,
+  }).catch((error: any) => { throw new Error(`GLM_HANDOFF_UNAVAILABLE: admission successor enqueue failed: ${error instanceof Error ? error.message : String(error)}`); });
+  if (!queued || (queued.status !== 'PENDING' && queued.status !== 'PROCESSING' && queued.status !== 'COMPLETED')) {
+    throw new Error('GLM_HANDOFF_UNAVAILABLE: admission successor not durable');
+  }
+  return String(queued.id);
 }
 
 export async function enqueueGlmHandoff(
@@ -329,6 +463,9 @@ export async function enqueueGlmHandoff(
 ): Promise<string | null> {
   if (!channelId) return null;
   const db = deps.client || (await getDb());
+  if (options.admissionHandoff) {
+    return enqueueGlmAdmissionHandoff(channelId, glmJobId, db, options);
+  }
   const loadChannelRow = deps.loadChannelRow ?? (async (id: string) => {
     const res = await db.query(
       `SELECT channel_id, channel_name, youtube_url, country, country_status,
@@ -451,9 +588,12 @@ export interface GlmBatchDeps {
   /** Advisory-lock acquisition for the invalidation critical section; null = proceed unlocked (test injection). */
   acquireChannelLock?: (channelId: string) => Promise<null | { client: any; release: () => Promise<void> }>;
   handoff?: (channelId: string, glmJobId?: string, options?: GlmHandoffOptions, lockClient?: any) => Promise<string | null>;
+  /** Admission-successor enqueue seam (defaults to the durable store-backed enqueue). */
+  enqueueAdmissionHandoff?: (channelId: string, glmJobId: string | undefined, db: any, options: GlmHandoffOptions) => Promise<string>;
   heartbeat?: (jobId: string, workerId: string) => Promise<void>;
   complete?: (jobId: string) => Promise<void>;
-  reschedule?: (jobId: string, whenIso: string, reason: string) => Promise<unknown>;
+  reschedule?: (jobId: string, whenIso: string, reason: string, payload?: any) => Promise<unknown>;
+  fail?: (jobId: string, error: unknown) => Promise<unknown>;
   env?: NodeJS.ProcessEnv;
   nowMs?: () => number;
 }
@@ -558,8 +698,29 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
     }, options);
   });
   const complete = deps.complete || completeJob;
-  const reschedule = deps.reschedule || ((jobId: string, whenIso: string, reason: string) =>
-    rescheduleJob(jobId, whenIso, reason, { workerId }));
+  const reschedule = deps.reschedule || ((jobId: string, whenIso: string, reason: string, payload?: any) =>
+    rescheduleJob(jobId, whenIso, reason, { workerId }, payload));
+  /**
+   * Merge retry counters into the DURABLE payload row and return the
+   * payload argument for reschedule (undefined = leave payload untouched;
+   * null would REPLACE it with JSONB null — rescheduleJob only treats
+   * undefined as "keep"). rescheduleJob with a payload REPLACES the row
+   * payload, so spreading the claimed snapshot would erase a
+   * glmAdmissionHandoff marker merged after claim; merging via UPDATE
+   * preserves it on every failure path. The injected-seam path (tests,
+   * no lock client) keeps the spread.
+   */
+  const durableRetryPayload = async (job: DurableJob, patch: Record<string, number>, client: any): Promise<any> => {
+    const mergeClient = client?.query ? client : (deps.reschedule ? null : await getDb().catch(() => null));
+    if (mergeClient?.query) {
+      await mergeClient.query(
+        `UPDATE jobs SET payload = COALESCE(payload,'{}'::jsonb) || $2::jsonb, updated_at=now() WHERE id=$1`,
+        [job.id, JSON.stringify(patch)],
+      ).catch(() => undefined);
+      return undefined;
+    }
+    return { ...((job.payload as any) || {}), ...patch };
+  };
 
   const jobs = await claimJobs(workerId, glmBatchSize(env));
   if (!jobs.length) {
@@ -700,29 +861,124 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
     // Marker/counts follow the PERSISTED row: on a handoff-failure retry the
     // original DIRECT row survives ON CONFLICT DO NOTHING even if this
     // attempt re-derives a different verdict for the same checksum.
-    const persisted = await getLatestRow(channelId, lockClient || undefined).catch(() => null);
+    // Fail closed like the marker re-read when running under the held
+    // lock (production): a swallowed read failure could hand off a
+    // persisted DIRECT_TRADING checksum as fallthrough on retry. Without
+    // a lock client (injected test seams) keep the legacy tolerant read.
+    let persisted: LatestGlmResultRow | null = null;
+    try {
+      persisted = lockClient
+        ? await getLatestRow(channelId, lockClient)
+        : await getLatestRow(channelId, undefined).catch(() => null);
+    } catch (readError) {
+      // Bounded fail-closed: a persistent read failure must not loop the
+      // provider batch every 300s forever. Count recheck reschedules in
+      // the payload; after the cap, fail terminally.
+      const recheckRetries = Math.floor(Number((job.payload as any)?.glmRecheckRetries || 0)) || 0;
+      const MAX_RECHECK_RESCHEDULES = 6;
+      if (recheckRetries >= MAX_RECHECK_RESCHEDULES) {
+        console.warn(`[GlmLane] persisted-row recheck budget exhausted for ${channelId}; failing terminally`);
+        await (deps.fail || failJob)(job.id, `GLM_PERSISTED_READ_FAILED: retry budget exhausted (${readError instanceof Error ? readError.message.slice(0, 200) : String(readError)})`).catch(() => undefined);
+      } else {
+        console.warn(`[GlmLane] persisted-row recheck failed for ${channelId}; rescheduling (${recheckRetries + 1}/${MAX_RECHECK_RESCHEDULES}):`, readError instanceof Error ? readError.message : String(readError));
+        await reschedule(job.id, new Date(nowMs() + 300_000).toISOString(), 'GLM_INVALIDATION_RECHECK_FAILED',
+          await durableRetryPayload(job, { glmRecheckRetries: recheckRetries + 1 }, lockClient)).catch(() => undefined);
+      }
+      continue;
+    }
     const currentChecksum = snapshot ? glmEvidenceChecksum(snapshot) : 'none';
     const persistedDirect = persisted?.route_action === 'DIRECT_TRADING'
       && persisted.evidence_checksum === currentChecksum;
     const effectiveDirect = route.routeAction === 'DIRECT_TRADING' || persistedDirect;
+    // Re-read the durable marker under the lock: markGlmAdmissionHandoff may
+    // have set it after this job was claimed (stale in-memory payload).
+    let admissionParked = (job.payload as any)?.glmAdmissionHandoff === true;
+    if (!admissionParked && lockClient) {
+      // Fail closed into the existing reschedule path (outer catch): a
+      // failed re-read must never silently drop the VERIFY wake-up.
+      const fresh = await lockClient.query(
+        `SELECT COALESCE(payload->>'glmAdmissionHandoff','false')='true' AS marked FROM jobs WHERE id=$1 LIMIT 1`,
+        [job.id],
+      );
+      admissionParked = fresh.rows?.[0]?.marked === true;
+    }
     try {
-      await handoff(channelId, job.id, {
-        targetCountry: String((job.payload as any)?.targetCountry || ''),
-        source: String((job.payload as any)?.source || ''),
-        enrichmentStage: Number((job.payload as any)?.enrichmentStage ?? 1),
-        quotaOrigin: String((job.payload as any)?.quotaOrigin || ''),
-        snapshot: snapshot || undefined,
-        candidate: (job.payload as any)?.candidate || undefined,
-        directTrading: effectiveDirect,
-        glmCreatedAtMs: Date.parse(job.created_at),
-      }, lockClient || undefined);
+      // Primary handoff is ALWAYS the classification wake-up (admissionHandoff
+      // false): admission-parked jobs get their VERIFY successor from the
+      // explicit second call below — dual wake-up, classification preserved.
+      try {
+        await handoff(channelId, job.id, {
+          targetCountry: String((job.payload as any)?.targetCountry || ''),
+          source: String((job.payload as any)?.source || ''),
+          enrichmentStage: Number((job.payload as any)?.enrichmentStage ?? 1),
+          quotaOrigin: String((job.payload as any)?.quotaOrigin || ''),
+          snapshot: snapshot || undefined,
+          candidate: (job.payload as any)?.candidate || undefined,
+          directTrading: effectiveDirect,
+          admissionHandoff: false,
+          glmCreatedAtMs: Date.parse(job.created_at),
+        }, lockClient || undefined);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        // Admission-parked NEW discoveries are not inserted into `channels`
+        // until admission succeeds, so the classification handoff's channel
+        // lookup legitimately finds no row. That must never gate the VERIFY
+        // successor below (rebuilt from the durable admission candidate):
+        // skip classification for this pass — a DIRECT admission inserts the
+        // channel and normal downstream classification follows. Every other
+        // classification-handoff error still fails into the reschedule path.
+        if (!(admissionParked && /GLM_HANDOFF_UNAVAILABLE: channel .* not found/.test(message))) throw error;
+        console.warn(`[GlmLane] classification handoff skipped for admission-parked ${channelId} (channel row not created yet); VERIFY successor still enqueued`);
+      }
+      // Dual wake-up for admission-parked jobs: the classification handoff
+      // above preserves existing downstream behavior, and this VERIFY
+      // successor applies the verdict at admission. Both are idempotent;
+      // the admission resume-check is checksum-bound, so a stale or
+      // duplicate wake-up cannot misapply evidence.
+      if (admissionParked) {
+        // No swallow: a failed VERIFY successor must reach the reschedule
+        // path below, never fall through to complete() and lose the wake-up.
+        await (deps.enqueueAdmissionHandoff || enqueueGlmAdmissionHandoff)(channelId, job.id, lockClient || (deps.enqueueAdmissionHandoff ? undefined : await getDb()), {
+          targetCountry: String((job.payload as any)?.targetCountry || ''),
+          source: String((job.payload as any)?.source || ''),
+          enrichmentStage: Number((job.payload as any)?.enrichmentStage ?? 1),
+          quotaOrigin: String((job.payload as any)?.quotaOrigin || ''),
+          snapshot: snapshot || undefined,
+          candidate: (job.payload as any)?.candidate || undefined,
+          directTrading: effectiveDirect,
+          admissionHandoff: true,
+          glmCreatedAtMs: Date.parse(job.created_at),
+        });
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       console.warn(`[GlmLane] handoff unavailable for ${channelId}:`, message);
-      // A still-processing predecessor clears in moments: retry soon.
-      // Other handoff failures keep the long park.
-      const delayMs = message.includes('GLM_HANDOFF_PREDECESSOR_PROCESSING') ? 120_000 : 3_600_000;
-      await reschedule(job.id, new Date(nowMs() + delayMs).toISOString(), 'GLM_HANDOFF_UNAVAILABLE').catch(() => undefined);
+      // Bounded reschedule budget: rescheduleJob refunds the claim attempt,
+      // so without a durable counter a permanent handoff error (missing
+      // admission candidate, non-durable successor) would re-claim and
+      // re-call the provider hourly forever. Count reschedules in the job
+      // payload; after the cap, fail the job terminally (bounded retry
+      // machinery owns the corpse; the admission candidate's own
+      // provider-deferred successor still wakes it independently).
+      // Predecessor-still-processing waits are transient coordination, not
+      // failures: they retry soon WITHOUT consuming the failure budget.
+      const predecessorWaiting = message.includes('GLM_HANDOFF_PREDECESSOR_PROCESSING');
+      const handoffRetries = Math.floor(Number((job.payload as any)?.glmHandoffRetries || 0)) || 0;
+      const MAX_HANDOFF_RESCHEDULES = 6;
+      if (!predecessorWaiting && handoffRetries >= MAX_HANDOFF_RESCHEDULES) {
+        console.warn(`[GlmLane] handoff retry budget exhausted for ${channelId} after ${handoffRetries} reschedules; failing terminally`);
+        await (deps.fail || failJob)(job.id, `GLM_HANDOFF_UNAVAILABLE: retry budget exhausted (${message.slice(0, 200)})`).catch(() => undefined);
+        continue;
+      }
+      const delayMs = predecessorWaiting ? 120_000 : 3_600_000;
+      // Merge (never replace) the payload patch onto the DURABLE row's
+      // current payload: spreading the stale claimed snapshot would erase
+      // a glmAdmissionHandoff marker set after claim.
+      const patch = predecessorWaiting
+        ? {}
+        : { glmHandoffRetries: handoffRetries + 1 };
+      await reschedule(job.id, new Date(nowMs() + delayMs).toISOString(), 'GLM_HANDOFF_UNAVAILABLE',
+        await durableRetryPayload(job, patch, lockClient)).catch(() => undefined);
       continue;
     }
     if (effectiveDirect) directTrading += 1;
@@ -731,11 +987,39 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       console.warn(`[GlmLane] invalidation recheck/lock failed for ${channelId}; failing closed:`, message);
-      await reschedule(job.id, new Date(nowMs() + 300_000).toISOString(), 'GLM_INVALIDATION_RECHECK_FAILED').catch(() => undefined);
+      // Bounded like the persisted-read path: refunded reschedules must
+      // never loop the provider batch forever on a permanent failure.
+      const recheckRetries = Math.floor(Number((job.payload as any)?.glmRecheckRetries || 0)) || 0;
+      if (recheckRetries >= 6) {
+        await (deps.fail || failJob)(job.id, `GLM_INVALIDATION_RECHECK_FAILED: retry budget exhausted (${message.slice(0, 200)})`).catch(() => undefined);
+      } else {
+        await reschedule(job.id, new Date(nowMs() + 300_000).toISOString(), 'GLM_INVALIDATION_RECHECK_FAILED',
+          await durableRetryPayload(job, { glmRecheckRetries: recheckRetries + 1 }, lockClient)).catch(() => undefined);
+      }
       continue;
     } finally {
       if (releaseLock) await releaseLock().catch(() => undefined);
     }
+  }
+
+  // Batch-level token ledger (once per flush; never 50× per-channel rows).
+  // Keyed by sorted claimed job ids PLUS a unique provider-call id: a retry
+  // that re-calls the provider for the same jobs is a DISTINCT call and
+  // gets its own row, while re-recording the same invocation dedupes.
+  // channelCount reflects the submitted batch (present snapshots only).
+  if (callAttempts > 0 || promptTokens != null || completionTokens != null) {
+    await recordGlmBatchUsage({
+      batchKey: `${jobs.map((job) => String(job.id)).sort().join(',')}#${randomUUID()}`,
+      modelVersion: glmModelVersion(env),
+      channelCount: present.length,
+      promptTokens,
+      completionTokens,
+      latencyMs: callLatencyMs || undefined,
+      attempts: callAttempts || undefined,
+      outcome: callError ? 'ERROR' : 'SUCCESS',
+    }).catch((error: any) => {
+      console.error('[GlmLane] batch usage ledger write failed (call consumed, evidence at risk):', error instanceof Error ? error.message : String(error));
+    });
   }
 
   const summary: GlmBatchSummary = {

@@ -90,10 +90,14 @@ export async function recordProductionClassification(
       ]),
       JSON.stringify(diagnostic.decision.stagedClassification || {}),
       JSON.stringify({
-        schemaVersion: 'production-decision-envelope-v3',
+        schemaVersion: 'production-decision-envelope-v4',
         status: diagnostic.decision.status,
         confidenceScore: diagnostic.decision.confidenceScore,
         category: diagnostic.decision.category,
+        // Decision-method attribution (v4): which decider produced this
+        // verdict. v3 envelopes lacked this key, so
+        // decision->>'classificationMethod' reads NULL on old rows.
+        classificationMethod: diagnostic.decision.classificationMethod || null,
         positiveWeight: diagnostic.decision.totalPositiveWeight,
         negativeWeight: diagnostic.decision.totalNegativeWeight,
         justification: diagnostic.decision.mathematicalJustification,

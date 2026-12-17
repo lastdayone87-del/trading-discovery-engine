@@ -2,7 +2,7 @@ import type { DurableJob } from '../dbCore';
 import { getChannelById } from '../db';
 import type { DiscoverySource } from '../../src/types';
 import type { DiscoveredChannelRaw } from '../youtube';
-import { enqueueAdmissionVerification, findAdmissionCandidate, getAdmissionMode } from './store';
+import { enqueueAdmissionRediscoveryVerification, enqueueAdmissionVerification, findAdmissionCandidate, getAdmissionMode } from './store';
 import { resumeAdmittedCandidate, verifyAdmissionCandidate } from './index';
 import { isRejectedAdmissionStatus, isWaitingAdmissionStatus } from './types';
 import type { AdmissionCandidateInput, AdmissionEvidence } from './types';
@@ -85,18 +85,40 @@ export async function processAdmissionVerificationJob(job: DurableJob, overrides
 
   if (isWaitingAdmissionStatus(result.status)) {
     const refreshed = await findAdmissionCandidate(channelId);
+    // Guardrail 2: a SCHEDULED waiting candidate (next_check_at set) must
+    // never complete without a durable successor. The retry key follows
+    // the durable job attempt for provider deferrals (attempt-free), so
+    // reopen_blocked is expected whenever that attempt's successor
+    // already completed; fall back to the reopen-safe rediscovery enqueue
+    // (deterministic evidence-digest key) instead of throwing into
+    // ordinary job retry, where exhausted attempts would strand the
+    // candidate with no wake-up. Unscheduled semantic holds
+    // (WAITING_EVIDENCE with null next_check_at) deliberately park until
+    // rediscovery — scheduling them would reopen-loop with no delay.
     if (refreshed?.next_check_at) {
-      const queued = await enqueueAdmissionVerification({
+      const successorInput = {
         candidate: input,
-        runAfter: refreshed.next_check_at,
         attempt: nextAdmissionVerificationAttempt({
           status: result.status,
           jobAttempt: Number(payload.attempt || 1),
           candidateAttempts: Number(refreshed.attempts || 0),
         }),
-        retryKind: result.status === 'PROVIDER_DEFERRED' ? 'provider' : 'evidence',
+        retryKind: result.status === 'PROVIDER_DEFERRED' ? 'provider' as const : 'evidence' as const,
         priority: result.priority,
-      });
+        runAfter: refreshed.next_check_at,
+      };
+      let queued = await enqueueAdmissionVerification(successorInput).catch(() => null);
+      if (!queued || queued.id === job.id || queued.reopen_blocked
+        || (queued.status !== 'PENDING' && queued.status !== 'PROCESSING')) {
+        queued = await enqueueAdmissionRediscoveryVerification({
+          candidate: input,
+          row: refreshed,
+          // Provider-deferred passes do not advance row.attempts; the
+          // fallback key must follow this job's attempt (see store) or a
+          // rediscovery job deferring again would key onto itself.
+          jobAttempt: Number(payload.attempt || 1),
+        }).catch(() => null);
+      }
       if (!queued || queued.id === job.id || queued.reopen_blocked
         || (queued.status !== 'PENDING' && queued.status !== 'PROCESSING')) {
         throw new Error('ADMISSION_RETRY_NOT_QUEUED');

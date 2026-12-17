@@ -157,7 +157,7 @@ export interface SemanticJudgment {
   explanation: string;
   model?: string;
   /** Provider that produced the decisive judgment (not inferred from the model name). */
-  provider?: 'gemini_semantic' | 'groq_semantic' | 'gemini_free_semantic' | 'qwen_semantic' | 'gemini_decision2' | 'glyph_cluster';
+  provider?: 'gemini_semantic' | 'groq_semantic' | 'gemini_free_semantic' | 'qwen_semantic' | 'gemini_decision2' | 'glyph_cluster' | 'glm_cascade';
   raw?: unknown;
 }
 
@@ -197,7 +197,7 @@ export interface AdmissionVerificationResult {
   evidence: AdmissionEvidence;
   judgment?: SemanticJudgment;
   secondJudgment?: SemanticJudgment;
-  decisionSource?: 'DETERMINISTIC' | 'SEMANTIC' | 'HUMAN' | 'CLASSIFIER_V12' | 'QWEN' | 'GEMINI_DECISION_2' | 'GLYPH_CLUSTER';
+  decisionSource?: 'DETERMINISTIC' | 'SEMANTIC' | 'HUMAN' | 'CLASSIFIER_V12' | 'QWEN' | 'GEMINI_DECISION_2' | 'GLYPH_CLUSTER' | 'GLM';
   deterministicRoute?: string | null;
   priority?: number;
   channelRecord?: unknown;

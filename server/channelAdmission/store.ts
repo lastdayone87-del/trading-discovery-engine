@@ -81,8 +81,8 @@ function mapRow(row: any): AdmissionCandidateRow {
   } as AdmissionCandidateRow;
 }
 
-export async function findAdmissionCandidate(channelId: string): Promise<AdmissionCandidateRow | null> {
-  const db = await getDb();
+export async function findAdmissionCandidate(channelId: string, client?: any): Promise<AdmissionCandidateRow | null> {
+  const db = client || await getDb();
   const result = await db.query(
     `SELECT * FROM semantic_admission_candidates WHERE candidate_key=$1 LIMIT 1`,
     [admissionCandidateKey(channelId)],
@@ -210,21 +210,38 @@ export function admissionVerificationPriority(priority?: number | null): number 
  * to reopen it and would strand the candidate in PENDING forever. When the
  * ordinary attempt is blocked, enqueue one fresh rediscovery job.
  *
- * The fallback key is deterministic per (channel, candidate attempt count,
- * observed evidence fingerprint) rather than timestamped: simultaneous
+ * The fallback key is deterministic per (channel, attempt, observed
+ * evidence fingerprint) rather than timestamped: simultaneous
  * rediscoveries of the same held candidate converge on one job row instead
  * of racing into duplicates, while genuinely new evidence (or a later held
- * round with a higher attempt count) earns a fresh verification. Callers
- * still check hasActiveAdmissionJob first.
+ * round at a higher attempt) earns a fresh verification. Evidence retries
+ * key on the candidate attempt count (row.attempts+1); provider-deferred
+ * retries — which never advance row.attempts — key on the in-flight job's
+ * durable attempt (jobAttempt+1, worker-threaded) so a rediscovery job
+ * deferring again cannot reproduce its own key. Callers still check
+ * hasActiveAdmissionJob first.
  */
 export async function enqueueAdmissionRediscoveryVerification(input: {
   candidate: AdmissionCandidateInput;
   row: Pick<AdmissionCandidateRow, 'channel_id' | 'status' | 'attempts' | 'next_check_at'>;
+  /**
+   * Durable attempt of the job currently being processed, when called from
+   * the verification worker. Provider deferrals do not advance the
+   * candidate attempt counter, so a PROVIDER_DEFERRED fallback keyed on
+   * row.attempts alone would reproduce the in-flight job's own rediscovery
+   * key and collide with it (queued.id === job.id). Provider-deferred
+   * retries therefore follow jobAttempt+1, mirroring
+   * nextAdmissionVerificationAttempt in the worker.
+   */
+  jobAttempt?: number;
   /** Test seam: defaults to the durable admission verification enqueue. */
   enqueue?: typeof enqueueAdmissionVerification;
 }): Promise<Awaited<ReturnType<typeof enqueueAdmissionVerification>> | undefined> {
   const { candidate, row } = input;
   const enqueue = input.enqueue || enqueueAdmissionVerification;
+  const attempt = row.status === 'PROVIDER_DEFERRED' && input.jobAttempt
+    ? Math.max(2, Number(input.jobAttempt) + 1)
+    : Math.max(2, Number(row.attempts || 0) + 1);
   const waiting = row.status === 'WAITING_EVIDENCE' || row.status === 'PROVIDER_DEFERRED';
   const nextCheckAt = row.next_check_at && Date.parse(row.next_check_at) > Date.now()
     ? row.next_check_at
@@ -232,13 +249,12 @@ export async function enqueueAdmissionRediscoveryVerification(input: {
   const scheduled = waiting && nextCheckAt
     ? {
       runAfter: nextCheckAt,
-      attempt: Math.max(2, Number(row.attempts || 0) + 1),
+      attempt,
       retryKind: row.status === 'PROVIDER_DEFERRED' ? 'provider' as const : 'evidence' as const,
     }
     : {};
   const queued = await enqueue({ candidate, ...scheduled });
   if (!queued?.reopen_blocked) return queued;
-  const attempt = Math.max(2, Number(row.attempts || 0) + 1);
   const observed = candidate.candidate;
   const evidenceDigest = createHash('sha256')
     .update(JSON.stringify({
@@ -266,6 +282,15 @@ export async function enqueueAdmissionVerification(input: {
   retryKind?: 'evidence' | 'provider';
   /** Explicit key for operator-initiated requeue work. */
   idempotencyKey?: string;
+  /** Keep an existing COMPLETED job with this key terminal (returned as-is
+   * with reopen_blocked) instead of reopening it to PENDING. Attempt-1
+   * enqueues always set this; stable-key handoffs (GLM admission successor)
+   * set it explicitly so a later stale retry cannot resurrect a finished
+   * verification. FAILED successors remain retryable. */
+  preventCompletedReopen?: boolean;
+  /** Held-lock client (e.g. GLM per-channel advisory lock): all touches run
+   * on it so no fresh pool checkout occurs inside the critical section. */
+  clientOverride?: any;
 }): Promise<Awaited<ReturnType<typeof enqueueJob>>> {
   const attempt = Math.max(1, input.attempt || 1);
   const retryKind = input.retryKind === 'provider' ? 'provider-retry' : 'retry';
@@ -292,7 +317,8 @@ export async function enqueueAdmissionVerification(input: {
     maxAttempts: 3,
     idempotencyKey: input.idempotencyKey || key,
     ...(input.runAfter ? { runAfter: input.runAfter } : {}),
-    ...(attempt === 1 ? { preventCompletedReopen: true } : {}),
+    ...(attempt === 1 || input.preventCompletedReopen ? { preventCompletedReopen: true } : {}),
+    ...(input.clientOverride ? { clientOverride: input.clientOverride } : {}),
   });
 }
 

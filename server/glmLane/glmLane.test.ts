@@ -483,3 +483,202 @@ test('invalidation recheck failure fails closed: reschedule, no record/handoff/c
   assert.equal(completes, 0);
   assert.deepEqual(rescheduled, ['GLM_INVALIDATION_RECHECK_FAILED']);
 });
+
+test('batch token usage is persisted once per flush via the batch ledger', async () => {
+  const { recordGlmBatchUsage } = await import('./worker.ts');
+  const inserts: Array<{ sql: string; params: any[] }> = [];
+  const fakeClient = {
+    query: async (sql: string, params?: any[]) => {
+      inserts.push({ sql, params: params || [] });
+      return { rows: [], rowCount: 1 };
+    },
+  };
+  await recordGlmBatchUsage({
+    batchKey: 'job-a,job-b',
+    modelVersion: 'glm-4.7-flash',
+    channelCount: 2,
+    promptTokens: 300,
+    completionTokens: 27,
+    latencyMs: 42,
+    attempts: 1,
+    outcome: 'SUCCESS',
+  }, fakeClient as any);
+  await recordGlmBatchUsage({
+    batchKey: 'job-a,job-b',
+    modelVersion: 'glm-4.7-flash',
+    channelCount: 2,
+    promptTokens: 300,
+    completionTokens: 27,
+    latencyMs: 42,
+    attempts: 1,
+    outcome: 'SUCCESS',
+  }, fakeClient as any);
+  assert.equal(inserts.length, 2);
+  assert.match(inserts[0].sql, /INSERT INTO glm_batch_calls/);
+  assert.match(inserts[0].sql, /ON CONFLICT \(batch_key\) DO NOTHING/);
+  assert.deepEqual(inserts[0].params.slice(0, 3), ['job-a,job-b', 'glm-4.7-flash', 2]);
+  // Per-channel rows still carry no token totals (no 50x inflation).
+  const jobs = [fakeJob('b1', 'UC_T1', '2026-12-14T00:00:00Z')];
+  const records: GlmResultRecord[] = [];
+  let batchWrites = 0;
+  const originalQuery = (globalThis as any).__glmBatchQuery;
+  void originalQuery;
+  await processGlmBatchJobs({
+    env: { GLM_API_KEY: 'test-key', GLM_CASCADE_ENABLED: 'true' } as NodeJS.ProcessEnv,
+    claimJobs: async () => jobs,
+    loadEvidence: async (channelId: string) => snapshot(channelId),
+    callGlm: async () => ({
+      ok: true,
+      verdicts: new Map<number, 'T' | 'N' | 'U'>([[0, 'T']]),
+      attempts: 1, failures: [], latencyMs: 42, promptTokens: 300, completionTokens: 27,
+    }),
+    record: async (record) => { records.push(record); return record.channelId; },
+    handoff: async () => 'h1',
+    complete: async () => { batchWrites += 1; },
+    nowMs: () => Date.parse('2026-12-14T00:01:00Z'),
+  });
+  assert.ok(records.every((record) => record.promptTokens === undefined && record.completionTokens === undefined));
+});
+
+test('admission-parked GLM jobs dual-wake: classification handoff plus VERIFY successor', async () => {
+  const { enqueueGlmHandoff } = await import('./worker.ts');
+  const admissionEnqueues: any[] = [];
+  const classificationEnqueues: any[] = [];
+  // Admission branch is selected by the payload marker carried on the job;
+  // batch processing threads it through GlmHandoffOptions.admissionHandoff.
+  const jobs = [fakeJob('aj1', 'UC_ADM', '2026-12-14T00:00:00Z')];
+  (jobs[0].payload as any).glmAdmissionHandoff = true;
+  const handoffOptionsSeen: any[] = [];
+  await processGlmBatchJobs({
+    env: { GLM_API_KEY: 'test-key', GLM_CASCADE_ENABLED: 'true' } as NodeJS.ProcessEnv,
+    claimJobs: async () => jobs,
+    loadEvidence: async (channelId: string) => snapshot(channelId),
+    callGlm: async () => ({
+      ok: true,
+      verdicts: new Map<number, 'T' | 'N' | 'U'>([[0, 'T']]),
+      attempts: 1, failures: [], latencyMs: 42, promptTokens: 300, completionTokens: 27,
+    }),
+    record: async (record) => record.channelId,
+    getLatestRow: async () => null,
+    handoff: async (_channelId: string, _jobId?: string, options?: any) => {
+      handoffOptionsSeen.push(options);
+      if (options?.admissionHandoff) admissionEnqueues.push(options);
+      else classificationEnqueues.push(options);
+      return 'h1';
+    },
+    enqueueAdmissionHandoff: async (_channelId: string, _glmJobId: string | undefined, _db: any, options?: any) => {
+      admissionEnqueues.push(options);
+      return 'verify-1';
+    },
+    complete: async () => undefined,
+    nowMs: () => Date.parse('2026-12-14T00:01:00Z'),
+  });
+  // Primary handoff is ALWAYS classification (admissionHandoff:false);
+  // the VERIFY wake-up is the explicit second enqueue, so a marked cascade
+  // job and an admission-parked job both wake classification AND admission.
+  assert.equal(classificationEnqueues.length, 1);
+  assert.equal(admissionEnqueues.length, 1, 'VERIFY successor must be enqueued through the admission seam');
+  assert.equal(admissionEnqueues[0].admissionHandoff, true);
+  assert.equal(handoffOptionsSeen[0].admissionHandoff, false);
+  assert.equal(typeof enqueueGlmHandoff, 'function');
+});
+
+test('admission-parked job on a not-yet-inserted channel still enqueues VERIFY and completes in one GLM call', async () => {
+  // Regression: newly discovered candidates have no `channels` row until
+  // admission succeeds, so the classification handoff throws
+  // GLM_HANDOFF_UNAVAILABLE channel-not-found. That must not gate (or
+  // repeatedly re-call GLM for) the VERIFY successor.
+  const jobs = [fakeJob('aj2', 'UC_NEW', '2026-12-14T00:00:00Z')];
+  (jobs[0].payload as any).glmAdmissionHandoff = true;
+  let glmCalls = 0;
+  let admissionHandoffs = 0;
+  let reschedules = 0;
+  let completions = 0;
+  await processGlmBatchJobs({
+    env: { GLM_API_KEY: 'test-key', GLM_CASCADE_ENABLED: 'true' } as NodeJS.ProcessEnv,
+    claimJobs: async () => jobs,
+    loadEvidence: async (channelId: string) => snapshot(channelId),
+    callGlm: async () => {
+      glmCalls += 1;
+      return {
+        ok: true,
+        verdicts: new Map<number, 'T' | 'N' | 'U'>([[0, 'T']]),
+        attempts: 1, failures: [], latencyMs: 42, promptTokens: 300, completionTokens: 27,
+      };
+    },
+    record: async (record) => record.channelId,
+    getLatestRow: async () => null,
+    handoff: async () => { throw new Error('GLM_HANDOFF_UNAVAILABLE: channel UC_NEW not found'); },
+    enqueueAdmissionHandoff: async () => { admissionHandoffs += 1; return 'verify-2'; },
+    complete: async () => { completions += 1; },
+    reschedule: async () => { reschedules += 1; return undefined; },
+    nowMs: () => Date.parse('2026-12-14T00:01:00Z'),
+  });
+  assert.equal(glmCalls, 1, 'exactly one provider call');
+  assert.equal(admissionHandoffs, 1, 'VERIFY successor enqueued despite missing channel row');
+  assert.equal(completions, 1, 'job completes on the same pass');
+  assert.equal(reschedules, 0, 'no hourly reschedule/re-call loop');
+});
+
+test('non-parked job on a missing channel still reschedules (tolerance is parked-only)', async () => {
+  const jobs = [fakeJob('aj3', 'UC_GONE', '2026-12-14T00:00:00Z')];
+  let reschedules = 0;
+  let completions = 0;
+  await processGlmBatchJobs({
+    env: { GLM_API_KEY: 'test-key', GLM_CASCADE_ENABLED: 'true' } as NodeJS.ProcessEnv,
+    claimJobs: async () => jobs,
+    loadEvidence: async (channelId: string) => snapshot(channelId),
+    callGlm: async () => ({
+      ok: true,
+      verdicts: new Map<number, 'T' | 'N' | 'U'>([[0, 'T']]),
+      attempts: 1, failures: [], latencyMs: 42, promptTokens: 300, completionTokens: 27,
+    }),
+    record: async (record) => record.channelId,
+    getLatestRow: async () => null,
+    handoff: async () => { throw new Error('GLM_HANDOFF_UNAVAILABLE: channel UC_GONE not found'); },
+    complete: async () => { completions += 1; },
+    reschedule: async () => { reschedules += 1; return undefined; },
+    nowMs: () => Date.parse('2026-12-14T00:01:00Z'),
+  });
+  assert.equal(reschedules, 1);
+  assert.equal(completions, 0);
+});
+
+test('handoff-failure reschedule merges counters via the lock client and passes undefined payload', async () => {
+  // Regression: returning null made rescheduleJob replace the durable
+  // payload with JSONB null (only undefined means "keep"), wiping the
+  // job payload including any post-claim admission marker.
+  const jobs = [fakeJob('mj1', 'UC_MERGE', '2026-12-14T00:00:00Z')];
+  const mergeQueries: Array<{ text: string; values: any[] }> = [];
+  const fakeClient = {
+    query: async (text: string, values: any[] = []) => {
+      mergeQueries.push({ text, values });
+      if (text.includes('marked FROM jobs')) return { rows: [{ marked: false }], rowCount: 1 };
+      return { rows: [], rowCount: 1 };
+    },
+  };
+  const rescheduleArgs: any[][] = [];
+  await processGlmBatchJobs({
+    env: { GLM_API_KEY: 'test-key', GLM_CASCADE_ENABLED: 'true' } as NodeJS.ProcessEnv,
+    claimJobs: async () => jobs,
+    loadEvidence: async (channelId: string) => snapshot(channelId),
+    callGlm: async () => ({
+      ok: true,
+      verdicts: new Map<number, 'T' | 'N' | 'U'>([[0, 'T']]),
+      attempts: 1, failures: [], latencyMs: 42, promptTokens: 300, completionTokens: 27,
+    }),
+    record: async (record) => record.channelId,
+    getLatestRow: async () => null,
+    acquireChannelLock: async () => ({ client: fakeClient, release: async () => undefined }),
+    freshInvalidatedIds: async () => new Set<string>(),
+    handoff: async () => { throw new Error('GLM_HANDOFF_UNAVAILABLE: successor not durable'); },
+    complete: async () => undefined,
+    reschedule: async (...args: any[]) => { rescheduleArgs.push(args); return undefined; },
+    nowMs: () => Date.parse('2026-12-14T00:01:00Z'),
+  });
+  assert.equal(rescheduleArgs.length, 1);
+  assert.equal(rescheduleArgs[0][3], undefined, 'reschedule payload arg must be undefined (keep durable payload), never null');
+  const merges = mergeQueries.filter(q => q.text.includes("COALESCE(payload,'{}'::jsonb) ||"));
+  assert.equal(merges.length, 1, 'counter merged into the durable row via UPDATE');
+  assert.match(String(merges[0].values[1]), /glmHandoffRetries/);
+});

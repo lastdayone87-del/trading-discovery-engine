@@ -27,7 +27,7 @@ import {
   unifiedProviderUnavailable,
 } from './policy';
 import { ADJUDICATOR_DEFERRAL_REASON } from '../evidenceEngine/adjudicatorRetryPolicy';
-import { callDecision2, parseDecision2Response, resetDecision2Cooldowns } from './decision2';
+import { callDecision2, parseDecision2Response, resetDecision2Cooldowns, decision2AllKeysCooling } from './decision2';
 import { evaluateUnifiedAdmission } from './evaluator';
 import { buildUnifiedEvaluationClassification, unifiedClassificationStatus } from './classification';
 import type {
@@ -1476,4 +1476,122 @@ test('classification routes transient provider failures to the bounded adjudicat
   });
   const synthesizedClassification = buildUnifiedEvaluationClassification(rawInput(), synthesized, {});
   assert.ok(synthesizedClassification.decision.decisionPolicy?.reasonCodes.includes(ADJUDICATOR_DEFERRAL_REASON));
+});
+
+// ── Sequential-routing resilience: Glyph shadow non-influence ──
+
+test('glyph shadow record is logged exactly once with Decision 2 context and does not change the second-opinion outcome', async () => {
+  const logged: string[] = [];
+  const originalLog = console.log;
+  console.log = (...args: any[]) => { logged.push(args.map(String).join(' ')); };
+  try {
+    const evaluation = await evaluateUnifiedAdmission({
+      channelId: CONTENT.channelId,
+      evidence: admissionEvidence(),
+      env: { FREEAI_API_KEY: 'test-freeai-key' },
+      deps: {
+        readEvaluation: async () => null,
+        writeEvaluation: async () => undefined,
+        callDecision2: async () => providerResult({ probability: 0.5, activityProbability: 0.8 }),
+        callGlyph: async () => ({
+          ok: true, source: 'GLYPH_CLUSTER', model: 'cheaperinference/glyph-cluster', provider: 'freeai',
+          probability: 0.99, activityProbability: 0.99,
+          categoryProbabilities: { generalNewsOrEntertainment: null, cryptoProjectOrTokenPromotion: null, makeMoneyOrGenericBusinessPromotion: null, personalFinanceWithoutInvestingEducation: null },
+          latencyMs: 10, inputTokens: 1, outputTokens: 1, raw: { label: 'trading' },
+        }),
+      },
+    });
+    // Decision 2 is uncertain (0.5) with strong glyph (0.99): under
+    // EXISTING second-opinion rules (floor 0.35 met, activity 0.8 met,
+    // category guards clear in providerResult) the outcome is ADMIT via
+    // GLYPH_CLUSTER — asserted so the shadow line cannot silently become
+    // a second decision path.
+    assert.equal(evaluation?.decision, 'ADMIT');
+    assert.equal(evaluation?.source, 'GLYPH_CLUSTER');
+    const shadowLines = logged.filter(line => line.includes('glyph_shadow_evaluation'));
+    assert.equal(shadowLines.length, 1, 'standalone shadow verdict must be logged exactly once');
+    const parsed = JSON.parse(shadowLines[0].slice(shadowLines[0].indexOf('{')));
+    assert.equal(parsed.event, 'glyph_shadow_evaluation');
+    assert.equal(parsed.probability, 0.99);
+    assert.equal(parsed.decision2Probability, 0.5);
+  } finally {
+    console.log = originalLog;
+  }
+});
+
+test('glyph is never called when Decision 2 cannot produce a result', async () => {
+  let glyphCalls = 0;
+  const evaluation = await evaluateUnifiedAdmission({
+    channelId: CONTENT.channelId,
+    evidence: admissionEvidence(),
+    env: { FREEAI_API_KEY: 'test-freeai-key' },
+    deps: {
+      readEvaluation: async () => null,
+      writeEvaluation: async () => undefined,
+      callDecision2: async () => ({ ok: false, source: 'GEMINI_DECISION_2', errorCode: 'DECISION2_ALL_KEYS_COOLING:60000', retryable: true, latencyMs: 1 }),
+      callGlyph: async () => { glyphCalls += 1; throw new Error('glyph must not be called without a Decision 2 result'); },
+    },
+  });
+  assert.equal(evaluation?.decision, 'UNCERTAIN');
+  assert.equal(glyphCalls, 0);
+  assert.ok(evaluation?.reasonCodes.includes('DECISION2_UNAVAILABLE'));
+});
+
+test('in-process Decision 2 cooldown is visible to the admission precheck predicate', async () => {
+  resetDecision2Cooldowns();
+  const coolingEnv = { GEMINI_API_KEY: 'cool-key' };
+  assert.equal(decision2AllKeysCooling(coolingEnv), false, 'fresh keys are not cooling');
+  let fetches = 0;
+  const outcome = await callDecision2({
+    text: 'evidence', channelId: CONTENT.channelId, checksum: 'abc123',
+    env: coolingEnv,
+    logger: { reserve: async () => 'call-cool', complete: async () => undefined },
+    fetchImpl: (async () => {
+      fetches += 1;
+      return new Response(JSON.stringify({ error: { message: 'rate limited' } }), {
+        status: 429, headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch,
+  });
+  assert.equal(outcome.ok, false);
+  assert.equal(fetches, 1);
+  assert.equal(decision2AllKeysCooling(coolingEnv), true, 'a 429 must park the key in-process');
+  // Route ids are positional (gemini-1): a second slot in the same env is
+  // not cooling, so the all-keys predicate is false.
+  assert.equal(decision2AllKeysCooling({ GEMINI_API_KEY: 'cool-key', GEMINI_API_KEY_2: 'fresh-key' }), false);
+  resetDecision2Cooldowns();
+  assert.equal(decision2AllKeysCooling(coolingEnv), false, 'reset clears cooldowns (test seam)');
+});
+
+test('unifiedDailyBudgetExhausted compares budget-charged usage against the configured cap', async () => {
+  const { unifiedDailyBudgetExhausted } = await import('./evaluator.ts');
+  assert.equal(await unifiedDailyBudgetExhausted({ UNIFIED_ADMISSION_DAILY_CALL_CAP: '10' } as NodeJS.ProcessEnv, async () => 9), false);
+  assert.equal(await unifiedDailyBudgetExhausted({ UNIFIED_ADMISSION_DAILY_CALL_CAP: '10' } as NodeJS.ProcessEnv, async () => 10), true);
+  assert.equal(await unifiedDailyBudgetExhausted({ ADMISSION_SEMANTIC_DAILY_CALL_CAP: '3' } as NodeJS.ProcessEnv, async () => 4), true);
+  assert.equal(await unifiedDailyBudgetExhausted({} as NodeJS.ProcessEnv, async () => 4999), false);
+  await assert.rejects(
+    unifiedDailyBudgetExhausted({} as NodeJS.ProcessEnv, async () => { throw new Error('db down'); }),
+    /db down/,
+  );
+});
+
+test('unifiedDecision2Unavailable matches only pure Decision 2 exhaustion outcomes', async () => {
+  const { unifiedDecision2Unavailable } = await import('./policy.ts');
+  assert.equal(unifiedDecision2Unavailable(null), false);
+  assert.equal(unifiedDecision2Unavailable({ decision: 'UNCERTAIN', reasonCodes: ['DECISION2_UNAVAILABLE', 'SEMANTIC_HOLD'] }), true);
+  // Primary budget exhaustion surfaces DECISION2_UNAVAILABLE alongside the
+  // budget token (evaluator retryable path), so the pair matches...
+  assert.equal(unifiedDecision2Unavailable({ decision: 'UNCERTAIN', reasonCodes: ['DECISION2_UNAVAILABLE', 'ADMISSION_SEMANTIC_BUDGET_EXHAUSTED'] }), true);
+  // ...but the budget token ALONE is a failed Glyph second opinion, which
+  // still carries a real Decision 2 verdict and must never count here.
+  assert.equal(unifiedDecision2Unavailable({ decision: 'UNCERTAIN', reasonCodes: ['ADMISSION_SEMANTIC_BUDGET_EXHAUSTED'] }), false);
+  assert.equal(unifiedDecision2Unavailable({ decision: 'UNCERTAIN', reasonCodes: ['DECISION2_ALL_KEYS_COOLING:45000'] }), true);
+  // A failed Glyph second opinion carries a real Decision 2 verdict: never nulled.
+  assert.equal(unifiedDecision2Unavailable({ decision: 'UNCERTAIN', reasonCodes: ['GLYPH_UNAVAILABLE:GLYPH_HTTP_503', 'SEMANTIC_HOLD'] }), false);
+  assert.equal(unifiedDecision2Unavailable({ decision: 'UNCERTAIN', reasonCodes: ['GLYPH_UNAVAILABLE:ADMISSION_SEMANTIC_BUDGET_EXHAUSTED'] }), false);
+  // Synthetic lookup-failure hold: not capacity exhaustion, excluded.
+  assert.equal(unifiedDecision2Unavailable({ decision: 'UNCERTAIN', reasonCodes: ['UNIFIED_REEVALUATION_UNAVAILABLE', 'DECISION2_UNAVAILABLE', 'SEMANTIC_HOLD'] }), false);
+  // Decided verdicts are never provider-unavailable, even with stray codes.
+  assert.equal(unifiedDecision2Unavailable({ decision: 'TRADING', reasonCodes: ['DECISION2_UNAVAILABLE'] }), false);
+  assert.equal(unifiedDecision2Unavailable({ decision: 'NON_TRADING', reasonCodes: [] }), false);
 });

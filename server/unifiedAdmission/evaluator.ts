@@ -106,6 +106,33 @@ function dailyCap(env: NodeJS.ProcessEnv): number {
   return Number.isFinite(configured) && configured > 0 ? Math.floor(configured) : 5000;
 }
 
+/**
+ * True when today's budget-charged unified model calls have reached the
+ * daily cap. Admission's Guardrail-1 precheck ORs this with the durable
+ * circuit and in-process key cooldowns: without it, a cap-exhausted lane
+ * (healthy circuit, keys not cooling) authorized a Decision 2 call that
+ * could only park as DECISION2_UNAVAILABLE, skipping the GLM tier.
+ * Read errors propagate so the caller can fail closed.
+ */
+export async function unifiedDailyBudgetExhausted(
+  env: NodeJS.ProcessEnv = process.env,
+  countUsed?: () => Promise<number>,
+): Promise<boolean> {
+  let used: number;
+  if (countUsed) {
+    used = await countUsed();
+  } else {
+    const db = await getDb();
+    const result = await db.query(
+      `SELECT COUNT(*)::int AS used FROM semantic_admission_model_calls
+        WHERE created_at >= date_trunc('day', now())
+          AND (request_metadata->>'budgetCharged') IS DISTINCT FROM 'false'`,
+    );
+    used = Number(result.rows[0]?.used || 0);
+  }
+  return used >= dailyCap(env);
+}
+
 async function reserveModelCall(input: {
   role: 'PRIMARY' | 'SECOND';
   provider: string;
@@ -355,6 +382,23 @@ async function evaluateUnifiedAdmissionInner(input: {
     const glyph = deps.callGlyph
       ? await deps.callGlyph({ text, channelId: input.channelId, checksum })
       : await callGlyph({ text, channelId: input.channelId, checksum, logger, env, now });
+    // Standalone shadow record (log-only, never influences the decision):
+    // captures what Glyph WOULD decide on its own so a future promotion
+    // can be evaluated on precision/recall/false-admissions. Authority is
+    // unchanged — second opinion only, under existing conditions.
+    if (!('errorCode' in glyph)) {
+      console.log(JSON.stringify({
+        event: 'glyph_shadow_evaluation',
+        channelId: input.channelId,
+        evidenceChecksum: checksum,
+        model: glyph.model,
+        probability: glyph.probability,
+        label: (glyph.raw as { label?: unknown } | undefined)?.label ?? null,
+        decision2Probability: primary.probability,
+        decision2Decision: policy.decision,
+        timestamp: new Date().toISOString(),
+      }));
+    }
     if ('errorCode' in glyph) {
       secondOpinion = applyGlyphSecondOpinion(primary, null, glyph.errorCode);
       // Persist the failure as its own reason code so Admission/Classification

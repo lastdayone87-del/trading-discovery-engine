@@ -217,6 +217,25 @@ export function unifiedProviderUnavailable(evaluation: { reasonCodes?: string[] 
     || code.startsWith('GLYPH_UNAVAILABLE:')));
 }
 
+/**
+ * Pure Decision 2 provider exhaustion: the evaluator rendered NO Decision 2
+ * verdict (all keys cooling, daily budget spent, or an equivalent retryable
+ * primary failure — each surfaces as DECISION2_UNAVAILABLE). Deliberately
+ * narrower than unifiedProviderUnavailable: a failed Glyph second opinion
+ * (including its budget token) still carries a real Decision 2 verdict and
+ * must never be discarded by classification fallbacks, and the synthetic
+ * UNIFIED_REEVALUATION_UNAVAILABLE hold (lookup/evaluation failure, not
+ * capacity) is likewise excluded.
+ */
+export function unifiedDecision2Unavailable(evaluation: { decision?: string; reasonCodes?: string[] } | null | undefined): boolean {
+  if (!evaluation || evaluation.decision !== 'UNCERTAIN') return false;
+  const codes = evaluation.reasonCodes || [];
+  if (codes.includes('UNIFIED_REEVALUATION_UNAVAILABLE')) return false;
+  return codes.some(code =>
+    code === 'DECISION2_UNAVAILABLE'
+    || code.startsWith('DECISION2_ALL_KEYS_COOLING'));
+}
+
 export function unifiedLaneEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   const raw = String(env.UNIFIED_ADMISSION_LANE_ENABLED ?? '').trim().toLowerCase();
   return raw !== 'off' && raw !== 'false' && raw !== '0';
