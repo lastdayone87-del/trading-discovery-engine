@@ -93,7 +93,7 @@ maybe('saturation sweep reads current sightings, excludes degraded runs, and wri
     }
   }
 
-  const readSetting = async (_key: string, fallback: string) => fallback;
+  const readSetting = async (key: string, fallback: string) => key === 'query_lifecycle_v2_enabled' ? 'true' : fallback;
   const result = await runQuerySaturationSweep({
     db: client,
     readSetting,

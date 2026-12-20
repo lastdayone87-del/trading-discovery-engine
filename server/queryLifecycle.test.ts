@@ -61,9 +61,14 @@ test('tier classification: never-run, exploring, reprobe, mature branches', () =
   }), 'MATURE_WEAK');
 });
 
+test('executed queries are never tiered NEVER_RUN again regardless of stored state', () => {
+  assert.equal(classifyLifecycleTier({ state: 'NEVER_RUN', timesExecuted: 9, arms: planned, decayedFreshPerRun: 2.0 }), 'MATURE_PRODUCTIVE');
+  assert.equal(classifyLifecycleTier({ state: 'NEVER_RUN', timesExecuted: 9, arms: [], decayedFreshPerRun: 0 }), 'EXPLORING');
+});
+
 test('reprobe outcomes: reactivate on any brand-new, double dormancy, retire at third failure', () => {
   assert.deepEqual(reprobeOutcome({ brandNewCreators: 1, reprobeCount: 0, dormancyCycles: 0 }), { action: 'REACTIVATE' });
-  assert.deepEqual(reprobeOutcome({ brandNewCreators: 0, reprobeCount: 0, dormancyCycles: 0 }), { action: 'EXTEND_DORMANCY', nextDormancyDays: 14 });
+  assert.deepEqual(reprobeOutcome({ brandNewCreators: 0, reprobeCount: 0, dormancyCycles: 1 }), { action: 'EXTEND_DORMANCY', nextDormancyDays: 28 });
   assert.deepEqual(reprobeOutcome({ brandNewCreators: 0, reprobeCount: 1, dormancyCycles: 1 }), { action: 'EXTEND_DORMANCY', nextDormancyDays: 28 });
   assert.deepEqual(reprobeOutcome({ brandNewCreators: 0, reprobeCount: 2, dormancyCycles: 2 }), { action: 'RETIRE' });
   assert.equal(dormancyDaysForCycle(0), 14);

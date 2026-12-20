@@ -3359,7 +3359,7 @@ export async function upsertQueryRecord(record:{query:string;country:string;coll
   }
   return rowToQuery(res.rows[0]);
 }
-export async function updateQueryExecutionStats(queryId:number,stats:{totalChannelsFound:number;uniqueChannelsFound:number;qualityChannelsFound:number;communityChannelsFound:number;avgQualityScore:number;performanceScore:number;newCollection?:'PROVEN'|'EXPERIMENTAL'|'REJECTED';}):Promise<void>{const db=await getDb(); await db.query(`UPDATE query_library SET times_executed=times_executed+1,last_executed=now(),total_channels_found=total_channels_found+$1,unique_channels_found=unique_channels_found+$2,quality_channels_found=quality_channels_found+$3,community_channels_found=community_channels_found+$4,avg_quality_score=ROUND(((avg_quality_score*times_executed)+$5)/(times_executed+1)),performance_score=$6,collection=CASE WHEN collection='REJECTED' AND (COALESCE(generation_metadata,'{}'::jsonb) ? 'queryHold' OR COALESCE(generation_metadata,'{}'::jsonb) ? 'extractedQueryPaused') THEN collection ELSE COALESCE($7,collection) END WHERE id=$8`,[stats.totalChannelsFound,stats.uniqueChannelsFound,stats.qualityChannelsFound,stats.communityChannelsFound,stats.avgQualityScore,stats.performanceScore,stats.newCollection||null,queryId]);}
+export async function updateQueryExecutionStats(queryId:number,stats:{totalChannelsFound:number;uniqueChannelsFound:number;qualityChannelsFound:number;communityChannelsFound:number;avgQualityScore:number;performanceScore:number;newCollection?:'PROVEN'|'EXPERIMENTAL'|'REJECTED';}):Promise<void>{const db=await getDb(); await db.query(`UPDATE query_library SET times_executed=times_executed+1,last_executed=now(),total_channels_found=total_channels_found+$1,unique_channels_found=unique_channels_found+$2,quality_channels_found=quality_channels_found+$3,community_channels_found=community_channels_found+$4,avg_quality_score=ROUND(((avg_quality_score*times_executed)+$5)/(times_executed+1)),performance_score=$6,lifecycle_state=CASE WHEN lifecycle_state='NEVER_RUN' THEN 'EXPLORING' ELSE lifecycle_state END,state_changed_at=CASE WHEN lifecycle_state='NEVER_RUN' THEN now() ELSE state_changed_at END,collection=CASE WHEN collection='REJECTED' AND (COALESCE(generation_metadata,'{}'::jsonb) ? 'queryHold' OR COALESCE(generation_metadata,'{}'::jsonb) ? 'extractedQueryPaused') THEN collection ELSE COALESCE($7,collection) END WHERE id=$8`,[stats.totalChannelsFound,stats.uniqueChannelsFound,stats.qualityChannelsFound,stats.communityChannelsFound,stats.avgQualityScore,stats.performanceScore,stats.newCollection||null,queryId]);}
 export async function setQueryCollection(queryId:number,collection:'PROVEN'|'EXPERIMENTAL'|'REJECTED'):Promise<void>{const db=await getDb(); await db.query('UPDATE query_library SET collection=$1 WHERE id=$2',[collection,queryId]);}
 /**
  * Quarantine a query after a post-retrieval consistency failure. The collection
@@ -5582,7 +5582,8 @@ export async function scheduleAutonomousQueryRuns(
       // and is present only for TREATMENT arms with an applied window, so
       // recorded propensity/arm state always matches executed retrieval.
       const orderingWindow = candidate.searchWindow
-        ?? (candidate.experiment ? resolveScheduledSearchWindow(candidate.experiment.ordering) : undefined);
+        ? { ...candidate.searchWindow, lifecycleReprobe: true }
+        : (candidate.experiment ? resolveScheduledSearchWindow(candidate.experiment.ordering) : undefined);
       if (orderingWindow) {
         // Persist the exact window used for this run. An orphan-resumed page
         // rebuilds its job payload from query_runs.metadata, so dropping the
@@ -5681,11 +5682,15 @@ export async function scheduleAutonomousQueryRuns(
       catch (error) { await failStep('query_run_job_linkage', error); }
       if (String(candidate.strategy || '').startsWith('LIFECYCLE_REPROBE')) {
         // Mark the in-flight reprobe so the sweep evaluates exactly this
-        // run's outcome and the selector does not re-dispatch it.
-        await client.query(
-          `UPDATE query_library SET lifecycle_state='REPROBE', last_reprobe_at=now(), state_changed_at=now() WHERE id=$1`,
-          [candidate.query.id],
-        ).catch(() => undefined);
+        // run's outcome and the selector does not re-dispatch it. Inside the
+        // scheduling transaction a swallowed error would abort the txn at
+        // the next statement anyway — fail the step explicitly instead.
+        try {
+          await client.query(
+            `UPDATE query_library SET lifecycle_state='REPROBE', last_reprobe_at=now(), state_changed_at=now() WHERE id=$1`,
+            [candidate.query.id],
+          );
+        } catch (error) { await failStep('lifecycle_reprobe_mark', error); }
       }
 
       try {
@@ -6494,7 +6499,7 @@ export async function completeQueryRun(runId: string, metrics: {
       };
       const marker = await client.query(`INSERT INTO query_run_accounting_attributions(query_run_id,query_id,attribution_version,performance_score,metrics) VALUES($1,$2,'query-run-accounting-v1',$3,$4) ON CONFLICT(query_run_id) DO NOTHING RETURNING query_run_id`, [runId, run.rows[0].query_id, metrics.performanceScore || 0, JSON.stringify(attributionMetrics)]);
       if (marker.rowCount) {
-        await client.query(`UPDATE query_library SET times_executed=times_executed+1,last_executed=now(),total_channels_found=total_channels_found+$1,unique_channels_found=unique_channels_found+$2,quality_channels_found=quality_channels_found+$3,community_channels_found=community_channels_found+$4,avg_quality_score=ROUND(((avg_quality_score*times_executed)+$5)/(times_executed+1)),performance_score=$6,collection=CASE WHEN collection='REJECTED' AND (COALESCE(generation_metadata,'{}'::jsonb) ? 'queryHold' OR COALESCE(generation_metadata,'{}'::jsonb) ? 'extractedQueryPaused') THEN collection ELSE COALESCE($7,collection) END WHERE id=$8`, [metrics.distinctResults, metrics.newChannels, metrics.qualityChannels, metrics.communitiesDiscovered, metrics.averageQualityScore || 0, metrics.performanceScore || 0, metrics.newCollection || null, run.rows[0].query_id]);
+        await client.query(`UPDATE query_library SET times_executed=times_executed+1,last_executed=now(),total_channels_found=total_channels_found+$1,unique_channels_found=unique_channels_found+$2,quality_channels_found=quality_channels_found+$3,community_channels_found=community_channels_found+$4,avg_quality_score=ROUND(((avg_quality_score*times_executed)+$5)/(times_executed+1)),performance_score=$6,lifecycle_state=CASE WHEN lifecycle_state='NEVER_RUN' THEN 'EXPLORING' ELSE lifecycle_state END,state_changed_at=CASE WHEN lifecycle_state='NEVER_RUN' THEN now() ELSE state_changed_at END,collection=CASE WHEN collection='REJECTED' AND (COALESCE(generation_metadata,'{}'::jsonb) ? 'queryHold' OR COALESCE(generation_metadata,'{}'::jsonb) ? 'extractedQueryPaused') THEN collection ELSE COALESCE($7,collection) END WHERE id=$8`, [metrics.distinctResults, metrics.newChannels, metrics.qualityChannels, metrics.communitiesDiscovered, metrics.averageQualityScore || 0, metrics.performanceScore || 0, metrics.newCollection || null, run.rows[0].query_id]);
         await client.query(`INSERT INTO query_execution_logs(query_run_id,query_id,query,country,executed_at,channels_discovered,unique_new_channels,quality_creators_discovered,communities_discovered,cycle_quality_score,logs) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(query_run_id) WHERE query_run_id IS NOT NULL DO NOTHING`, [runId, run.rows[0].query_id, row.query, row.country, iso(row.completed_at)!, metrics.distinctResults, metrics.newChannels, metrics.qualityChannels, metrics.communitiesDiscovered, metrics.performanceScore || 0, JSON.stringify([`Durable autonomous ${row.retrieval_lane} lane run ${runId} completed via linked query-run accounting.`])]);
         await attributeTerminologyPerformance(rowToQuery(row), attributionMetrics, metrics.quotaUsed, row.retrieval_lane, row.search_ordering, client);
       }

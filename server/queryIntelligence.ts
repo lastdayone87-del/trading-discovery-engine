@@ -66,7 +66,8 @@ import {
 import { coverageCellFor, portfolioBudget, buildHierarchy, selectHierarchicalUcb } from './queryQuality/selector';
 import { isQuerySelectable } from './queryQuality/lifecycle';
 import { preservedCollisionAction, preservedRowBlocksNormalScheduling, preservedRowFrontierExactMatch } from './frontierLineage';
-import { classifyLifecycleTier, coverageComplete, coverageDeficit, PRODUCTIVE_FRESH_PER_RUN_DEFAULT, type ArmEvidence, type LifecycleTier } from './queryLifecycle';
+import { classifyLifecycleTier, coverageComplete, coverageDeficit, ARM_MIN_RESULTS, ARM_MIN_RUNS, PRODUCTIVE_FRESH_PER_RUN_DEFAULT, type ArmEvidence, type LifecycleTier } from './queryLifecycle';
+import { classifyQueryShape, discoveryArmPlan } from './queryDiscoveryArms';
 import { shouldSkipTargetedGeneration } from './discoveryFallbackPolicy';
 import { getCountryMarketProfile } from './queryQuality/profiles';
 import type { DecayedArmCounts, SelectorCandidate, SelectorContext, SelectorDecision } from './queryQuality/types';
@@ -1635,12 +1636,20 @@ export async function selectNextQueryForCountry(
           MATURE_PRODUCTIVE: 'LIFECYCLE_MATURE_PRODUCTIVE',
           MATURE_WEAK: 'UCB_PORTFOLIO',
         } as const;
+        // Lifecycle picks never inherit QUOTA_FREE_REQUIRED from the legacy
+        // UCB decision: reprobes must stay official DATE+window, and mature
+        // productive picks schedule through normal lane routing. The legacy
+        // selector's quota-free exploration proof does not transfer.
+        const lifecycleDecision = {
+          ...pool.decision,
+          reasonCodes: pool.decision.reasonCodes.filter(rc => rc !== 'QUOTA_FREE_EXPLORATION'),
+        };
         return buildSelectionResult(
           tierRecord,
           pool,
           strategyByTier[tiered.tier],
           `Lifecycle tier ${tiered.tier} for ${country}`,
-          pool.decision,
+          lifecycleDecision,
           { tier: tiered.tier, reprobe: tiered.reprobe },
         );
       }
@@ -1692,8 +1701,21 @@ function pickLifecycleCandidate(
     // Preserved frontier-only rows may sit in the pool only via the exact
     // frontier-target whitelist; generic tier picks must never select them.
     if (preservedRowBlocksNormalScheduling(record.generation_metadata)) continue;
+    // A query with a reprobe already in flight (or awaiting outcome
+    // evaluation) must not be re-dispatched as a normal run.
+    if (record.lifecycle_state === 'REPROBE') continue;
     const arms = pool.armCoverage.get(candidate.queryId) || [];
-    const freshPerRun = candidate.counts.runs > 0 ? candidate.counts.confirmed / candidate.counts.runs : 0;
+    // Fresh yield from arm evidence (provider-inclusive, consistent
+    // numerator/denominator) when available; decayed counts exclude
+    // zero-quota InnerTube runs and mix decayed numerator with raw runs.
+    const armRuns = arms.reduce((sum, a) => sum + a.runs, 0);
+    const armFresh = arms.reduce((sum, a) => sum + (a.freshConfirmed || 0), 0);
+    const freshPerRun = armRuns > 0 ? armFresh / armRuns
+      : candidate.counts.runs > 0 ? candidate.counts.confirmed / candidate.counts.runs : 0;
+    const plannedArms = discoveryArmPlan(
+      classifyQueryShape(record.query, record.primary_term || '', record.intent || ''),
+      record.query,
+    ).map(a => ({ lane: a.lane, ordering: a.ordering }));
     const tier = classifyLifecycleTier({
       state: record.lifecycle_state,
       timesExecuted: Number(record.times_executed || 0),
@@ -1702,20 +1724,33 @@ function pickLifecycleCandidate(
       productiveFreshPerRun,
       dormancyExpired: record.next_eligible_at ? Date.parse(record.next_eligible_at) <= now : false,
       reprobeCount: Number(record.reprobe_count || 0),
+      plannedArms,
     });
-    enriched.push({ candidate, tier, deficit: coverageDeficit(arms), record });
+    enriched.push({ candidate, tier, deficit: coverageDeficit(arms, ARM_MIN_RUNS, ARM_MIN_RESULTS, plannedArms), record });
   }
   const neverRun = enriched.filter(e => e.tier === 'NEVER_RUN')
     .sort((a, b) => (Number(a.record.times_executed || 0) - Number(b.record.times_executed || 0)) || (a.candidate.queryId - b.candidate.queryId))[0];
   if (neverRun) return { candidate: neverRun.candidate, tier: 'NEVER_RUN' };
+  // Long-overdue reprobes (expired >7d ago) jump ahead of generic exploring
+  // so dormancy expiry cannot starve behind the exploration tier forever.
+  const reprobeTier = enriched.filter(e => e.tier === 'REPROBE')
+    .sort((a, b) => String(a.record.next_eligible_at || '').localeCompare(String(b.record.next_eligible_at || '')));
+  const overdueReprobe = reprobeTier.find(e => e.record.next_eligible_at
+    && now - Date.parse(e.record.next_eligible_at) > 7 * 86_400_000);
+  if (overdueReprobe) {
+    const base = overdueReprobe.record.last_executed || overdueReprobe.record.state_changed_at || new Date(now - 16 * 86_400_000).toISOString();
+    const baseMs = Date.parse(base);
+    const publishedAfter = new Date((Number.isFinite(baseMs) ? baseMs : now - 16 * 86_400_000) - 2 * 86_400_000).toISOString();
+    return { candidate: overdueReprobe.candidate, tier: 'REPROBE', reprobe: { publishedAfter } };
+  }
   const exploring = enriched.filter(e => e.tier === 'EXPLORING')
     .sort((a, b) => (b.deficit - a.deficit) || (b.candidate.counts.confirmed - a.candidate.counts.confirmed) || (a.candidate.queryId - b.candidate.queryId))[0];
   if (exploring) return { candidate: exploring.candidate, tier: 'EXPLORING' };
-  const reprobe = enriched.filter(e => e.tier === 'REPROBE')
-    .sort((a, b) => String(a.record.next_eligible_at || '').localeCompare(String(b.record.next_eligible_at || '')))[0];
+  const reprobe = reprobeTier[0];
   if (reprobe) {
     const base = reprobe.record.last_executed || reprobe.record.state_changed_at || new Date(now - 14 * 86_400_000).toISOString();
-    const publishedAfter = new Date(new Date(base).getTime() - 2 * 86_400_000).toISOString();
+    const baseMs = Date.parse(base);
+    const publishedAfter = new Date((Number.isFinite(baseMs) ? baseMs : now - 14 * 86_400_000) - 2 * 86_400_000).toISOString();
     return { candidate: reprobe.candidate, tier: 'REPROBE', reprobe: { publishedAfter } };
   }
   const productive = enriched.filter(e => e.tier === 'MATURE_PRODUCTIVE')
@@ -1846,7 +1881,6 @@ async function buildSelectorPool(
     const admissionInfo = revalidateQueryRecordAdmission(query, { now: options.nowIso, history: historyFor(query) });
     admissions.set(query.id, admissionInfo);
     if (query.novelty_cooldown_until && Date.parse(query.novelty_cooldown_until) > noveltyCooldownCutoff) continue;
-<<<<<<< HEAD
     // Preserved frontier-only lineage rows cannot schedule through the
     // normal selector (their lineage key is not materialized); selecting
     // them only burns scheduling attempts on a deterministic mismatch.
@@ -1864,9 +1898,7 @@ async function buildSelectorPool(
       });
       if (!frontierExactMatch) continue;
     }
-=======
     if (options.lifecycleEnabled && query.lifecycle_state === 'RETIRED_EXHAUSTED') continue;
->>>>>>> d4a06215 (feat(lifecycle): query lifecycle state machine + tiered selection (no shadow phase))
     if (!admissionInfo.eligible) continue;
     if (admissionInfo.admission.tier === 'SPECULATIVE') continue;
     // The execution authority is the last gate before quota spend. Applying it
@@ -2001,7 +2033,7 @@ async function buildSelectorPool(
   const armCoverage = new Map<number, ArmEvidence[]>();
   if (options.lifecycleEnabled && queries.length) {
     const armRows = await getDb().then(db => db.query(
-      `SELECT query_id, retrieval_lane, search_ordering, completed_runs, results_explored
+      `SELECT query_id, retrieval_lane, search_ordering, completed_runs, results_explored, fresh_confirmed
          FROM query_discovery_arms WHERE query_id = ANY($1::int[])`,
       [queries.map(q => q.id)],
     )).catch(() => ({ rows: [] as any[] }));
@@ -2013,6 +2045,7 @@ async function buildSelectorPool(
         ordering: String((row as any).search_ordering),
         runs: Number((row as any).completed_runs || 0),
         results: Number((row as any).results_explored || 0),
+        freshConfirmed: Number((row as any).fresh_confirmed || 0),
       });
       armCoverage.set(qid, list);
     }
@@ -2054,8 +2087,12 @@ function buildSelectionResult(
   // marker. Targeted/fallback shapes keep their own strategy label but still
   // spend reserved portfolio units when the selector chose a portfolio arm;
   // preserve the marker so the daily cap accounts for that spend.
-  const lifecycleExploration = lifecycle !== undefined && lifecycle.tier !== 'MATURE_PRODUCTIVE';
-  const portfolioMarker = (selector.strategy === 'UCB_PORTFOLIO' && strategy !== 'UCB_PORTFOLIO') || lifecycleExploration
+  // Lifecycle tiers deliberately do NOT carry the legacy 'Bounded portfolio: '
+  // marker: that marker feeds the 15% portfolio-floor cap in scheduling, which
+  // would reject lifecycle exploration picks wholesale once spent (and block
+  // reprobes, which must never be portfolio-capped). Lifecycle scheduling is
+  // governed by the daily quota tracker + tier priority, not the legacy floor.
+  const portfolioMarker = !lifecycle && selector.strategy === 'UCB_PORTFOLIO' && strategy !== 'UCB_PORTFOLIO'
     ? 'Bounded portfolio: '
     : '';
   return { queryRecord: selected,

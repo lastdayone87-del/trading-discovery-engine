@@ -23,6 +23,8 @@ export interface ArmEvidence {
   ordering: string;
   runs: number;
   results: number;
+  /** Cumulative fresh-confirmed creators recorded on this arm (provider-inclusive). */
+  freshConfirmed?: number;
 }
 
 /** Arms planned for every query. CHANNEL/DATE is not a planned arm (no prod evidence it exists). */
@@ -49,6 +51,23 @@ export function plannedArmsFor(arms: ArmEvidence[]): Array<{ lane: string; order
   return [...planned.values()];
 }
 
+/**
+ * Shape-aware planned arms: LONG_TAIL queries that are not channel-viable
+ * never plan a CHANNEL arm (discoveryArmPlan), so requiring CHANNEL
+ * coverage-complete for them would make dormancy unattainable forever.
+ * Callers with a shape-aware plan pass it explicitly; the default union
+ * above remains for legacy callers.
+ */
+export function shapePlannedArms(
+  planned: ReadonlyArray<{ lane: string; ordering: string }>,
+  present: ArmEvidence[],
+): Array<{ lane: string; ordering: string }> {
+  const merged = new Map<string, { lane: string; ordering: string }>();
+  for (const arm of planned) merged.set(armKey(arm.lane, arm.ordering), arm);
+  for (const arm of present) merged.set(armKey(arm.lane, arm.ordering), { lane: arm.lane, ordering: arm.ordering });
+  return [...merged.values()];
+}
+
 export function armCoverageComplete(
   arm: ArmEvidence | undefined,
   minRuns: number = ARM_MIN_RUNS,
@@ -62,11 +81,13 @@ export function coverageComplete(
   arms: ArmEvidence[],
   minRuns: number = ARM_MIN_RUNS,
   minResults: number = ARM_MIN_RESULTS,
+  plannedOverride?: ReadonlyArray<{ lane: string; ordering: string }>,
 ): boolean {
   if (!arms.length) return false;
   const byKey = new Map(arms.map(a => [armKey(a.lane, a.ordering), a]));
-  return plannedArmsFor(arms).every(planned =>
-    armCoverageComplete(byKey.get(armKey(planned.lane, planned.ordering)), minRuns, minResults));
+  const planned = plannedOverride ? shapePlannedArms(plannedOverride, arms) : plannedArmsFor(arms);
+  return planned.every(plannedArm =>
+    armCoverageComplete(byKey.get(armKey(plannedArm.lane, plannedArm.ordering)), minRuns, minResults));
 }
 
 /** 0 = fully covered; higher = more coverage debt. Used to order EXPLORING candidates. */
@@ -74,10 +95,12 @@ export function coverageDeficit(
   arms: ArmEvidence[],
   minRuns: number = ARM_MIN_RUNS,
   minResults: number = ARM_MIN_RESULTS,
+  plannedOverride?: ReadonlyArray<{ lane: string; ordering: string }>,
 ): number {
   const byKey = new Map(arms.map(a => [armKey(a.lane, a.ordering), a]));
   let deficit = 0;
-  for (const planned of plannedArmsFor(arms)) {
+  const plannedList = plannedOverride ? shapePlannedArms(plannedOverride, arms) : plannedArmsFor(arms);
+  for (const planned of plannedList) {
     const arm = byKey.get(armKey(planned.lane, planned.ordering));
     const runs = arm?.runs ?? 0;
     const results = arm?.results ?? 0;
@@ -97,15 +120,20 @@ export interface LifecycleTierInput {
   productiveFreshPerRun?: number;
   dormancyExpired?: boolean;
   reprobeCount?: number;
+  /** Shape-aware planned arms (discoveryArmPlan output) when available. */
+  plannedArms?: ReadonlyArray<{ lane: string; ordering: string }>;
 }
 
 export const PRODUCTIVE_FRESH_PER_RUN_DEFAULT = 0.25;
 
 export function classifyLifecycleTier(input: LifecycleTierInput): LifecycleTier {
   const state = String(input.state || 'EXPLORING');
-  const covered = coverageComplete(input.arms);
-  if (state === 'NEVER_RUN' || !(input.timesExecuted > 0)) return 'NEVER_RUN';
+  // NEVER_RUN is an execution fact, not a persisted label: a query that has
+  // executed (timesExecuted>0) is never tiered NEVER_RUN again, whatever its
+  // stored state says (the state column transitions on first completion).
+  if (!(input.timesExecuted > 0)) return 'NEVER_RUN';
   if (state === 'DORMANT' && input.dormancyExpired) return 'REPROBE';
+  const covered = coverageComplete(input.arms, ARM_MIN_RUNS, ARM_MIN_RESULTS, input.plannedArms);
   if (!covered) return 'EXPLORING';
   const threshold = Number.isFinite(input.productiveFreshPerRun)
     ? (input.productiveFreshPerRun as number)
@@ -131,7 +159,9 @@ export function reprobeOutcome(input: {
   if (input.brandNewCreators > 0) return { action: 'REACTIVATE' };
   const failures = Math.max(0, Math.trunc(input.reprobeCount) || 0) + 1;
   if (failures >= REPROBE_MAX_FAILURES) return { action: 'RETIRE' };
-  const cycles = Math.max(0, Math.trunc(input.dormancyCycles) || 0);
+  // Dormancy was already entered once (cycles ≥1 in the normal path), so the
+  // first failed reprobe extends to 28d, the second to 56d.
+  const cycles = Math.max(1, Math.trunc(input.dormancyCycles) || 0);
   return {
     action: 'EXTEND_DORMANCY',
     nextDormancyDays: REPROBE_BASE_DORMANCY_DAYS * 2 ** cycles,

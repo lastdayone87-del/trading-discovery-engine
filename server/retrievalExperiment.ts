@@ -85,11 +85,25 @@ export interface ExecutionSearchWindow {
  */
 export function resolveExecutionSearchWindow(input: unknown): ExecutionSearchWindow | null {
   if (!input || typeof input !== 'object') return null;
-  const recorded = input as { publishedAfter?: unknown; publishedBefore?: unknown; experimentId?: unknown };
+  const recorded = input as { publishedAfter?: unknown; publishedBefore?: unknown; experimentId?: unknown; lifecycleReprobe?: unknown };
   const bounds: SearchWindow = {};
   if (typeof recorded.publishedAfter === 'string') bounds.publishedAfter = recorded.publishedAfter;
   if (typeof recorded.publishedBefore === 'string') bounds.publishedBefore = recorded.publishedBefore;
   if (bounds.publishedAfter === undefined && bounds.publishedBefore === undefined) return null;
+  // Lifecycle reprobe windows are operational (not experiment) windows: they
+  // carry no experimentId, but are validated to the same bounds standard.
+  if (recorded.lifecycleReprobe === true) {
+    try {
+      const applied = buildWindowedSearchParams({}, bounds, 'lifecycle-reprobe');
+      if (!applied.windowApplied) return null;
+      const resolved: ExecutionSearchWindow = {};
+      if (typeof applied.params.publishedAfter === 'string') resolved.publishedAfter = applied.params.publishedAfter;
+      if (typeof applied.params.publishedBefore === 'string') resolved.publishedBefore = applied.params.publishedBefore;
+      return resolved.publishedAfter === undefined && resolved.publishedBefore === undefined ? null : resolved;
+    } catch {
+      return null;
+    }
+  }
   const experimentId = typeof recorded.experimentId === 'string' ? recorded.experimentId : '';
   try {
     const applied = buildWindowedSearchParams({}, bounds, experimentId);

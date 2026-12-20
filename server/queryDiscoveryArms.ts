@@ -269,6 +269,20 @@ export function armCooldownEligible(input: {
     && input.results >= Math.max(1, Math.trunc(input.minResults) || 1);
 }
 
+/** Legacy OR rule, used only while lifecycle v2 is disabled (kill-switch rollback). */
+export function armCooldownEligibleLegacy(input: {
+  status: DiscoveryArmStatus;
+  runs: number;
+  pages: number;
+  minRuns: number;
+  minPages: number;
+}): boolean {
+  if (input.status === 'EMPTY') return true;
+  if (input.status !== 'LOW_NOVELTY') return false;
+  return input.runs >= Math.max(1, Math.trunc(input.minRuns) || 1)
+    || input.pages >= Math.max(1, Math.trunc(input.minPages) || 1);
+}
+
 function statusForRun(input: {
   distinctResults: number;
   freshCandidates: number;
@@ -424,13 +438,22 @@ export async function recordQueryArmOutcome(runId: string, runner?: Runner, cool
   const boundedDays = Math.min(90, Math.max(1, Number.isFinite(days) ? Math.trunc(days) : 14));
   const minProbeRuns = Math.max(1, Number(await getAppSetting('query_arm_min_probe_runs', '2')) || 2);
   const minProbeResults = Math.max(1, Number(await getAppSetting('query_arm_min_probe_results', '200')) || 200);
-  const cooldown = armCooldownEligible({
-    status,
-    runs: Number(aggregate.runs || 0),
-    results: Number(aggregate.results || 0),
-    minRuns: minProbeRuns,
-    minResults: minProbeResults,
-  }) ? boundedDays : null;
+  const lifecycleV2 = (await getAppSetting('query_lifecycle_v2_enabled', 'false')) === 'true';
+  const cooldown = (lifecycleV2
+    ? armCooldownEligible({
+      status,
+      runs: Number(aggregate.runs || 0),
+      results: Number(aggregate.results || 0),
+      minRuns: minProbeRuns,
+      minResults: minProbeResults,
+    })
+    : armCooldownEligibleLegacy({
+      status,
+      runs: Number(aggregate.runs || 0),
+      pages: Number(aggregate.pages || 0),
+      minRuns: minProbeRuns,
+      minPages: Math.max(1, Number(await getAppSetting('query_arm_min_probe_pages', '5')) || 5),
+    })) ? boundedDays : null;
   await db.query(
     `INSERT INTO query_discovery_arms(
        query_id,retrieval_lane,search_ordering,status,probe_runs,completed_runs,

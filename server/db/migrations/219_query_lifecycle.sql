@@ -27,7 +27,9 @@ ALTER TABLE query_discovery_arm_runs
   ADD COLUMN IF NOT EXISTS results_explored BIGINT NOT NULL DEFAULT 0;
 
 -- Backfill per-arm counters from page observations (results are counted
--- from raw_result_count so evidence is provider-invariant).
+-- from raw_result_count so evidence is provider-invariant). Only runs the
+-- arm writer would count (novelty-observed) are included, matching the
+-- writer's aggregate semantics exactly — no inflated GREATEST-preserved values.
 UPDATE query_discovery_arms a
    SET results_explored = COALESCE((
          SELECT SUM(o.raw_result_count)
@@ -35,20 +37,26 @@ UPDATE query_discovery_arms a
            JOIN query_runs r ON r.id = o.query_run_id
           WHERE r.query_id = a.query_id
             AND r.retrieval_lane = a.retrieval_lane
-            AND r.search_ordering = a.search_ordering), 0),
+            AND r.search_ordering = a.search_ordering
+            AND EXISTS (SELECT 1 FROM autonomous_query_page_observations n
+                         WHERE n.query_run_id = r.id AND n.novelty IS NOT NULL)), 0),
        pages_explored = COALESCE((
          SELECT COUNT(*)
            FROM autonomous_query_page_observations o
            JOIN query_runs r ON r.id = o.query_run_id
           WHERE r.query_id = a.query_id
             AND r.retrieval_lane = a.retrieval_lane
-            AND r.search_ordering = a.search_ordering), 0);
+            AND r.search_ordering = a.search_ordering
+            AND EXISTS (SELECT 1 FROM autonomous_query_page_observations n
+                         WHERE n.query_run_id = r.id AND n.novelty IS NOT NULL)), 0);
 
 UPDATE query_discovery_arm_runs ar
    SET results_explored = COALESCE((
          SELECT SUM(o.raw_result_count)
            FROM autonomous_query_page_observations o
-          WHERE o.query_run_id = ar.query_run_id), 0);
+          WHERE o.query_run_id = ar.query_run_id), 0)
+ WHERE EXISTS (SELECT 1 FROM autonomous_query_page_observations n
+                WHERE n.query_run_id = ar.query_run_id AND n.novelty IS NOT NULL);
 
 -- Initial lifecycle states from existing durable evidence only.
 UPDATE query_library
@@ -62,4 +70,4 @@ UPDATE query_library
 
 INSERT INTO app_settings(setting_key, setting_value) VALUES
   ('query_lifecycle_v2_enabled', 'true')
-ON CONFLICT(setting_key) DO NOTHING;
+ON CONFLICT(setting_key) DO UPDATE SET setting_value = EXCLUDED.setting_value;
