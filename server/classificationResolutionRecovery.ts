@@ -330,7 +330,12 @@ export async function reconcileClassificationResolutionGaps(
     if (dailyEnqueueCap > 0) {
       const usedRes = await db.query(
         `SELECT count(*)::int AS n FROM operational_enrichment_recovery_events WHERE event_key LIKE '${CYCLE_PREFIX}%' AND policy_version='${CLASSIFICATION_RESOLUTION_RECOVERY_POLICY_VERSION}' AND created_at >= date_trunc('day', now())`,
-      ).catch(() => ({ rows: [] as any[] }));
+      ).catch(error => {
+        // Fail closed: an unreadable ledger must not silently reset today's
+        // usage to zero and uncap the sweep.
+        console.warn('[ClassificationResolution] daily enqueue cap count failed; treating cap as exhausted:', error instanceof Error ? error.message : String(error));
+        return { rows: [{ n: dailyEnqueueCap }] as any[] };
+      });
       const usedToday = Number(usedRes.rows?.[0]?.n || 0);
       const availableToday = dailyEnqueueCap - usedToday;
       if (availableToday < 1) dailyCapExhausted = true;
@@ -378,8 +383,8 @@ export async function reconcileClassificationResolutionGaps(
           ORDER BY job.updated_at DESC NULLS LAST,job.created_at DESC NULLS LAST,job.id DESC
           LIMIT 1
        ) latest ON true
-      WHERE (c.trading_status='UNCERTAIN' OR c.scan_status='ENRICHMENT_PENDING')
-        AND c.scan_status IN('ENRICHMENT_PENDING','FAILED','INTAKE_DEFERRED','PROVIDER_DEFERRED')
+      WHERE ((c.trading_status='UNCERTAIN' AND c.scan_status IN('ENRICHMENT_PENDING','FAILED','INTAKE_DEFERRED','PROVIDER_DEFERRED'))
+          OR (c.trading_status='TRADING_CONFIRMED' AND c.scan_status='ENRICHMENT_PENDING'))
         AND NOT (c.trading_status='TRADING_CONFIRMED' AND (
           EXISTS(SELECT 1 FROM operational_enrichment_recovery_events e
                   WHERE e.channel_id=c.channel_id AND e.event_key LIKE 'operational-enrichment-terminal:%')
