@@ -4,7 +4,7 @@ import {
   materializeAdmittedGeneratedQueriesForCountry,
   materializedGeneratedTargetDimensions,
 } from './generatedQueryMaterialization';
-import { laneAgnosticGeneratedLineage, lineageBaseDimensionsMatch } from './frontierLineage';
+import { laneAgnosticGeneratedLineage, lineageBaseDimensionsMatch, preservedRowBlocksNormalScheduling } from './frontierLineage';
 
 const dimensions = {
   country: 'Canada',
@@ -327,4 +327,27 @@ test('lane-agnostic generated lineage keeps base identity and allows another lan
   assert.equal(lineageBaseDimensionsMatch(target, recency), true);
   assert.equal(lineageBaseDimensionsMatch(target, { ...channel, country: 'France' }), false);
   assert.equal(lineageBaseDimensionsMatch(target, { ...channel, primaryTermFamily: 'other' }), false);
+});
+
+test('frontier DATE arm against RELEVANCE-keyed materialized lineage base-matches (Australia defect)', () => {
+  // Production shape: stored lineage key carries |video|relevance| while the
+  // frontier allocator proposes the same neighborhood as |video|date|.
+  // Lane-agnostic rows must execute that arm, not throw a lineage mismatch.
+  const stored = {
+    country: 'Australia', language: 'en', queryIntent: 'education',
+    primaryTermFamily: 'how to start trading on commsec', retrievalLane: 'VIDEO',
+    searchOrdering: 'RELEVANCE', instrumentOrTheme: null, sourceFamily: 'llm_native_query',
+  };
+  const frontierDateArm = { ...stored, searchOrdering: 'DATE' };
+  assert.equal(lineageBaseDimensionsMatch(stored, frontierDateArm), true);
+  assert.equal(laneAgnosticGeneratedLineage({ materialized: true, laneAgnostic: true }), true);
+});
+
+test('preserved frontier-only lineage rows block normal scheduling', () => {
+  const key = 'australia|none|general|gold|video|relevance|none|automated_query';
+  assert.equal(preservedRowBlocksNormalScheduling({ countryNativeAllocation: { targetNeighborhoodKey: key, materialized: false } }), true);
+  assert.equal(preservedRowBlocksNormalScheduling({ countryNativeAllocation: { targetNeighborhoodKey: key } }), true, 'missing materialized flag also blocks');
+  assert.equal(preservedRowBlocksNormalScheduling({ countryNativeAllocation: { targetNeighborhoodKey: key, materialized: true } }), false);
+  assert.equal(preservedRowBlocksNormalScheduling({}), false);
+  assert.equal(preservedRowBlocksNormalScheduling(null), false);
 });

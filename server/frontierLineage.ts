@@ -83,7 +83,9 @@ export function laneAgnosticGeneratedLineage(nativeLineage: Record<string, any> 
 /**
  * Generated lane-agnostic lineage keeps country/language/intent/term/source
  * identity but treats retrieval lane/order as an execution arm, not an
- * immutable allocation dimension. Frontier allocations still use the exact key.
+ * immutable allocation dimension. Base-match therefore applies to
+ * lane-agnostic rows under any allocation origin (including frontier);
+ * the exact-key check remains only for non-lane-agnostic lineage.
  */
 export function lineageBaseDimensionsMatch(
   target: DiscoveryNeighborhoodDimensions | null | undefined,

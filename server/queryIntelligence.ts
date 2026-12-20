@@ -65,7 +65,7 @@ import {
 } from './queryQuality/posterior';
 import { coverageCellFor, portfolioBudget, buildHierarchy, selectHierarchicalUcb } from './queryQuality/selector';
 import { isQuerySelectable } from './queryQuality/lifecycle';
-import { preservedCollisionAction } from './frontierLineage';
+import { preservedCollisionAction, preservedRowBlocksNormalScheduling } from './frontierLineage';
 import { shouldSkipTargetedGeneration } from './discoveryFallbackPolicy';
 import { getCountryMarketProfile } from './queryQuality/profiles';
 import type { DecayedArmCounts, SelectorCandidate, SelectorContext, SelectorDecision } from './queryQuality/types';
@@ -1755,6 +1755,10 @@ async function buildSelectorPool(
     const admissionInfo = revalidateQueryRecordAdmission(query, { now: options.nowIso, history: historyFor(query) });
     admissions.set(query.id, admissionInfo);
     if (query.novelty_cooldown_until && Date.parse(query.novelty_cooldown_until) > noveltyCooldownCutoff) continue;
+    // Preserved frontier-only lineage rows cannot schedule through the
+    // normal selector (their lineage key is not materialized); selecting
+    // them only burns scheduling attempts on a deterministic mismatch.
+    if (preservedRowBlocksNormalScheduling(query.generation_metadata)) continue;
     if (!admissionInfo.eligible) continue;
     if (admissionInfo.admission.tier === 'SPECULATIVE') continue;
     // The execution authority is the last gate before quota spend. Applying it

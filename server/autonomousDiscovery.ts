@@ -29,6 +29,7 @@ import { getAllocatedResearchQuery, markResearchActionQueued, rejectResearchActi
 import { sweepRelationshipCanarySeeds } from './relationshipCanarySeeds';
 import { materializeGeneratedQueryProposalsForCountry } from './discoveryProposalGenerators';
 import { materializeAdmittedGeneratedQueriesForCountry, materializedGeneratedTargetDimensions } from './generatedQueryMaterialization';
+import { lineageBaseDimensionsMatch } from './frontierLineage';
 import { discoveryDiversityKeys } from './discoveryDiversity';
 import { selectQueryArm } from './queryDiscoveryArms';
 import { runPersistentResearchCycle } from './persistentResearchController';
@@ -1043,10 +1044,24 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
       });
       const dormantUntilMs = selected.queryRecord.next_eligible_at ? new Date(selected.queryRecord.next_eligible_at).getTime() : NaN;
       const isDormantCandidate = Number.isFinite(dormantUntilMs) && dormantUntilMs > now.getTime();
-      if (cycleLineageExcludedRouteKeys.has(attemptRouteKey) || isDormantCandidate) {
+      // Frontier identity pre-check: when the frontier allocator authorized a
+      // neighborhood whose base identity differs from this query's stored
+      // materialized lineage, scheduling would deterministically throw
+      // FRONTIER_ALLOCATION_NEIGHBORHOOD_LINEAGE_MISMATCH inside dbCore.
+      // Skip here instead (releasing the decision) so the attempt budget
+      // goes to candidates that can actually execute — this was starving
+      // Australia, whose allocator repeatedly proposed a DATE neighborhood
+      // against RELEVANCE-keyed materialized queries.
+      const frontierNeighborhoodMismatch = frontierAllocationInfo?.authorized === true
+        && generatedTargetDimensions !== undefined
+        && frontierAllocationInfo.targetNeighborhoodDimensions !== undefined
+        && !lineageBaseDimensionsMatch(generatedTargetDimensions, frontierAllocationInfo.targetNeighborhoodDimensions);
+      if (cycleLineageExcludedRouteKeys.has(attemptRouteKey) || isDormantCandidate || frontierNeighborhoodMismatch) {
         if (frontierAllocationInfo?.authorized && frontierAllocationInfo.decision?.decisionId) {
           if (isDormantCandidate) {
             await releaseAllocationDecision(frontierAllocationInfo.decision.decisionId, 'Query dormant (next_eligible_at in future)');
+          } else if (frontierNeighborhoodMismatch) {
+            await releaseAllocationDecision(frontierAllocationInfo.decision.decisionId, 'Frontier neighborhood does not match selected query lineage');
           } else {
             const disposition = governedConceptProposal ? quarantineUnexecutableAllocation : releaseAllocationDecision;
             await disposition(frontierAllocationInfo.decision.decisionId, 'Cycle lineage exclusion');
@@ -1054,10 +1069,10 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
           frontierAllocationInfo.authorized = false;
         }
         if (research) {
-          await rejectResearchAction(research.actionId, isDormantCandidate ? 'Query dormant (next_eligible_at in future)' : 'Cycle lineage exclusion', research.reservationOwner)
+          await rejectResearchAction(research.actionId, isDormantCandidate ? 'Query dormant (next_eligible_at in future)' : frontierNeighborhoodMismatch ? 'Frontier neighborhood mismatch for selected query lineage' : 'Cycle lineage exclusion', research.reservationOwner)
             .catch(error => console.warn('[Autonomous Producer] Failed to settle lineage-excluded research action:', error));
         }
-        candidateDiagnostic = { ...candidateDiagnostic, disposition: 'SKIPPED', reasonCode: isDormantCandidate ? 'COOLDOWN_OR_ELIGIBILITY_SKIP' : 'CYCLE_LINEAGE_EXCLUSION', schedulingOutcome: 'NOT_REACHED' };
+        candidateDiagnostic = { ...candidateDiagnostic, disposition: 'SKIPPED', reasonCode: isDormantCandidate ? 'COOLDOWN_OR_ELIGIBILITY_SKIP' : frontierNeighborhoodMismatch ? 'FRONTIER_NEIGHBORHOOD_MISMATCH' : 'CYCLE_LINEAGE_EXCLUSION', schedulingOutcome: 'NOT_REACHED' };
         recordCandidateDiagnostic(candidateDiagnostic);
         continue;
       }
