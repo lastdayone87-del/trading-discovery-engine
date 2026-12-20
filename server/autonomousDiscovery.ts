@@ -1081,8 +1081,8 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
       // neighborhood whose base identity differs from this query's stored
       // materialized lineage, scheduling would deterministically throw
       // FRONTIER_ALLOCATION_NEIGHBORHOOD_LINEAGE_MISMATCH inside dbCore.
-      // Skip here instead (releasing the decision) so the attempt budget
-      // goes to candidates that can actually execute — this was starving
+      // Skip here instead (releasing the decision) so no doomed scheduling
+      // transaction is opened for this candidate — this was starving
       // Australia, whose allocator repeatedly proposed a DATE neighborhood
       // against RELEVANCE-keyed materialized queries.
       const frontierNeighborhoodMismatch = frontierNeighborhoodMismatchFor({
