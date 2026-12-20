@@ -376,10 +376,11 @@ export function evaluateContinuationV2(input: ContinuationV2Input): Continuation
   const evidenceExhausted = input.resultsSinceLastNew !== undefined
     && Math.max(0, input.resultsSinceLastNew) >= evidenceWindowResults
     && !productive;
-  if (evidenceExhausted) {
-    reasonCodes.push('LOW_NOVELTY');
-    if (lowValue) reasonCodes.push('ZERO_CONFIRMED_VALUE');
-    return finish(false, 'LOW_NOVELTY');
+  // Specific stops precede the generic evidence stop: wrong-country and
+  // combined duplicate+zero-new carry more actionable meaning than the
+  // generic low-novelty label, and must not be masked by it.
+  if (streaks.wrongCountry >= Math.max(1, input.maxWrongCountryPages)) {
+    return finish(false, 'WRONG_COUNTRY');
   }
   // Duplicate-heavy alone never stops pagination: it must combine with a
   // zero-brand-new evidence window. Below minimum depth, no yield-based
@@ -389,8 +390,10 @@ export function evaluateContinuationV2(input: ContinuationV2Input): Continuation
     && (input.resultsSinceLastNew === undefined || Math.max(0, input.resultsSinceLastNew) >= evidenceWindowResults)) {
     return finish(false, 'DUPLICATE_HEAVY');
   }
-  if (streaks.wrongCountry >= Math.max(1, input.maxWrongCountryPages)) {
-    return finish(false, 'WRONG_COUNTRY');
+  if (evidenceExhausted) {
+    reasonCodes.push('LOW_NOVELTY');
+    if (lowValue) reasonCodes.push('ZERO_CONFIRMED_VALUE');
+    return finish(false, 'LOW_NOVELTY');
   }
   if (!belowMinDepth && lowNovelty) {
     reasonCodes.push('LOW_NOVELTY');
