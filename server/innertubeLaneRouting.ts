@@ -96,20 +96,22 @@ export function innertubeGuardrailTripped(input: {
 }
 
 /**
- * Parse the innertube_relevance_share setting. Accepts a fraction (0–1) or
- * a percent-style value (1–100, matching sibling lane settings which are
- * percents); missing/empty/non-numeric values fall back to the default.
- * NOTE the discontinuity at exactly 1: it reads as fraction 100% (write
- * 0.01 for 1%). Operators must not write bare percents ≤1.
+ * Parse the innertube_relevance_share setting. PERCENT convention (0–100),
+ * matching sibling lane settings (discovery_*_percent): '85' → 0.85,
+ * '1' → 0.01, '100' → 1. Missing/empty values fall back to the default
+ * (100%). Malformed values fail CLOSED to official-only (0) with a warning
+ * naming the rejected value — never silently to full InnerTube routing.
  */
 export function parseInnertubeShare(raw: unknown): number {
   if (raw === null || raw === undefined) return INNERTUBE_RELEVANCE_SHARE_DEFAULT;
   const text = String(raw).trim();
   if (!text) return INNERTUBE_RELEVANCE_SHARE_DEFAULT;
   const value = Number(text);
-  if (!Number.isFinite(value)) return INNERTUBE_RELEVANCE_SHARE_DEFAULT;
-  if (value > 1 && value <= 100) return value / 100;
-  return Math.min(1, Math.max(0, value));
+  if (!Number.isFinite(value)) {
+    console.warn(JSON.stringify({ event: 'innertube_lane_share_invalid', rejectedValue: text, timestamp: new Date().toISOString() }));
+    return 0;
+  }
+  return Math.min(1, Math.max(0, value / 100));
 }
 
 /**

@@ -5067,7 +5067,13 @@ export async function scheduleAutonomousQueryRuns(
                        (SELECT provider_key, started_at, status, provider_requests_succeeded, provider_requests_failed, provider_rate_limited FROM query_runs WHERE query_id=$1 AND provider_key='youtube-search' AND started_at IS NOT NULL ORDER BY COALESCE(started_at, scheduled_at) DESC NULLS LAST LIMIT 1)
                      ) recent ORDER BY started_at DESC NULLS LAST`,
                     [candidate.query.id],
-                  ).catch(() => ({ rows: [] as any[] }));
+                  ).catch(error => {
+                    // A failed strike-history read must not silently become
+                    // "no strikes": degrade the whole lane decision.
+                    console.warn(`[LaneRouting] recent-runs read failed for query ${candidate.query.id}; lane decision degraded:`, error instanceof Error ? error.message : String(error));
+                    laneDegraded = true;
+                    return { rows: [] as any[] };
+                  });
                   const rows = (recentRes.rows || []) as any[];
                   const lastOfficialAt = rows
                     .filter(r => String(r.provider_key) === 'youtube-search')
@@ -5093,9 +5099,13 @@ export async function scheduleAutonomousQueryRuns(
                 const laneRow = allocationRows.find((row: any) => String(row.provider_key) === laneDecision.providerKey);
                 const laneIsCooling = coolingKeys.includes(laneDecision.providerKey);
                 const healthyAlternative = allocationRows.some((row: any) => String(row.provider_key) !== laneDecision.providerKey && !coolingKeys.includes(String(row.provider_key)));
+                // Cooling exclusion is a soft preference and never overrides a
+                // forced-official safety decision (guardrail/two-strike/DATE/
+                // window): those select the official row even while cooling.
+                const forcedOfficial = laneDecision.providerKey === 'youtube-search' && laneDecision.reason !== 'LANE_SHARE_OFFICIAL';
                 // Degraded context (lane reads failed): never apply the lane
                 // decision on defaulted inputs — keep the rotation pick.
-                if (!laneDegraded && laneRow && !(laneIsCooling && healthyAlternative)) picked = laneRow;
+                if (!laneDegraded && laneRow && (forcedOfficial || !(laneIsCooling && healthyAlternative))) picked = laneRow;
                 if (!laneDegraded && !laneRow && laneDecision.providerKey === 'youtube-search'
                   && (laneDecision.reason === 'GUARDRAIL_OFFICIAL' || laneDecision.reason === 'QUERY_FALLBACK_OFFICIAL' || laneDecision.reason === 'DATE_OR_WINDOW_OFFICIAL')) {
                   // Forced official but no official row is allocatable: skip

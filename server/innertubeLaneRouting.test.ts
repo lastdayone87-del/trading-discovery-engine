@@ -45,8 +45,18 @@ test('lane routing: quota-free-required stays InnerTube even when guardrail trip
 });
 
 test('lane routing: guardrail and per-query fallback force official for RELEVANCE', () => {
-  assert.equal(resolveLaneProviderKey({ ...base, ordering: 'RELEVANCE', guardrailTripped: true }).reason, 'GUARDRAIL_OFFICIAL');
-  assert.equal(resolveLaneProviderKey({ ...base, ordering: 'RELEVANCE', queryFallbackRequired: true }).reason, 'QUERY_FALLBACK_OFFICIAL');
+  assert.deepEqual(
+    resolveLaneProviderKey({ ...base, ordering: 'RELEVANCE', guardrailTripped: true }),
+    { providerKey: 'youtube-search', reason: 'GUARDRAIL_OFFICIAL' },
+  );
+  assert.deepEqual(
+    resolveLaneProviderKey({ ...base, ordering: 'RELEVANCE', queryFallbackRequired: true }),
+    { providerKey: 'youtube-search', reason: 'QUERY_FALLBACK_OFFICIAL' },
+  );
+  assert.deepEqual(
+    resolveLaneProviderKey({ ...base, ordering: 'RELEVANCE', hasSearchWindow: true }),
+    { providerKey: 'youtube-search', reason: 'DATE_OR_WINDOW_OFFICIAL' },
+  );
 });
 
 test('lane routing: share bucketing is deterministic and hits the configured share', () => {
@@ -87,14 +97,16 @@ test('per-query fallback: two consecutive provider failures strike; genuine empt
   assert.equal(innertubeQueryFallbackRequired([]), false);
 });
 
-test('share parsing: percent-style and fraction values, safe defaults', () => {
-  assert.equal(parseInnertubeShare('0.85'), 0.85);
+test('share parsing: percent convention, fail-closed malformed', () => {
   assert.equal(parseInnertubeShare('85'), 0.85, 'percent-style sibling convention');
+  assert.equal(parseInnertubeShare('1'), 0.01, 'bare 1 means 1% under the percent convention');
   assert.equal(parseInnertubeShare('100'), 1);
   assert.equal(parseInnertubeShare('0'), 0);
+  assert.equal(parseInnertubeShare('0.85'), 0.0085, 'sub-1 values are percents too (0.85%)');
   assert.equal(parseInnertubeShare(''), 1, 'empty falls back to default 1.00, not 0');
   assert.equal(parseInnertubeShare(undefined), 1);
-  assert.equal(parseInnertubeShare('50%'), 1, 'non-numeric falls back to default');
+  assert.equal(parseInnertubeShare('50%'), 0, 'malformed fails closed to official-only');
+  assert.equal(parseInnertubeShare('off'), 0, 'non-numeric fails closed');
 });
 
 test('lane context: DB failures are degraded, uncached, and retried next call', async () => {
