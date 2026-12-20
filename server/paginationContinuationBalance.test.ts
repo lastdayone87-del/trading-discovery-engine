@@ -84,7 +84,7 @@ test('resume re-evaluates a settled provisional page before continuing or finali
 test('arm cooldown requires enough probe evidence before a two-week lane penalty', () => {
   assert.match(arms, /export function armCooldownEligible/);
   assert.match(arms, /input\.runs >= Math\.max\(1, Math\.trunc\(input\.minRuns\)/);
-  assert.match(arms, /input\.pages >= Math\.max\(1, Math\.trunc\(input\.minPages\)/);
+  assert.match(arms, /input\.results >= Math\.max\(1, Math\.trunc\(input\.minResults\)/);
   assert.match(arms, /query_arm_min_probe_runs/);
-  assert.match(arms, /query_arm_min_probe_pages/);
+  assert.match(arms, /query_arm_min_probe_results/);
 });

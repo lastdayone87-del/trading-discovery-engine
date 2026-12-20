@@ -1,5 +1,6 @@
 import { getAppSetting, setAppSetting } from './db';
 import { evaluateQuerySaturation, type QuerySaturationPolicy } from './querySaturation';
+import { coverageComplete as lifecycleCoverageComplete, reprobeOutcome, type ArmEvidence } from './queryLifecycle';
 
 export interface QuerySaturationSweepResult {
   baselineFromCache?: boolean;
@@ -10,6 +11,9 @@ export interface QuerySaturationSweepResult {
   skippedExistingDormancy: number;
   policy: QuerySaturationPolicy;
   dormancyDays: number;
+  reprobeReactivated?: number;
+  reprobeExtended?: number;
+  reprobeRetired?: number;
 }
 
 interface BaselineCacheEntry {
@@ -278,7 +282,34 @@ export async function runQuerySaturationSweep(options: {
   const result: QuerySaturationSweepResult = {
     evaluated: 0, dormant: 0, active: 0, insufficient: 0,
     skippedExistingDormancy: 0, policy, dormancyDays, baselineFromCache: useBaselineCache,
+    reprobeReactivated: 0, reprobeExtended: 0, reprobeRetired: 0,
   };
+
+  // Lifecycle coverage gate: dormancy requires every planned arm explored
+  // (≥2 runs AND ≥200 results). Loaded once for the batch from the arm table.
+  const coverageByQuery = new Map<number, boolean>();
+  if (batch.length) {
+    const armRows = await db.query(
+      `SELECT query_id, retrieval_lane, search_ordering, completed_runs, results_explored
+         FROM query_discovery_arms WHERE query_id = ANY($1::int[])`,
+      [batch.map(r => r.query_id)],
+    ).catch(() => ({ rows: [] as any[] }));
+    const armsByQuery = new Map<number, ArmEvidence[]>();
+    for (const row of armRows.rows || []) {
+      const qid = Number((row as any).query_id);
+      const list = armsByQuery.get(qid) || [];
+      list.push({
+        lane: String((row as any).retrieval_lane),
+        ordering: String((row as any).search_ordering),
+        runs: Number((row as any).completed_runs || 0),
+        results: Number((row as any).results_explored || 0),
+      });
+      armsByQuery.set(qid, list);
+    }
+    for (const row of batch) {
+      coverageByQuery.set(Number(row.query_id), lifecycleCoverageComplete(armsByQuery.get(Number(row.query_id)) || []));
+    }
+  }
   for (const row of batch) {
     const baseline = countryBaseline.get(row.country) || global;
     const baselineFreshPerRun = baseline.runs > 0 ? baseline.fresh / baseline.runs : 0;
@@ -296,6 +327,7 @@ export async function runQuerySaturationSweep(options: {
       evaluatedRawResults: row.evaluated_raw_results,
       officialQuotaUnits: row.official_quota_units,
       baselineFreshPerRun,
+      coverageComplete: coverageByQuery.get(Number(row.query_id)) ?? false,
     }, policy);
     result.evaluated++;
     if (decision.state === 'INSUFFICIENT_EVIDENCE') {
@@ -309,6 +341,9 @@ export async function runQuerySaturationSweep(options: {
     const updated = await db.query(
       `UPDATE query_library
        SET next_eligible_at = $2::timestamptz,
+           lifecycle_state = 'DORMANT',
+           dormancy_cycles = dormancy_cycles + 1,
+           state_changed_at = now(),
            generation_metadata = COALESCE(generation_metadata,'{}'::jsonb) || jsonb_build_object(
              'saturation', $3::jsonb
            )
@@ -340,5 +375,85 @@ export async function runQuerySaturationSweep(options: {
     if (updated.rowCount) result.dormant++;
     else result.skippedExistingDormancy++;
   }
+  const reprobes = await evaluateLifecycleReprobes(db, now).catch(() => ({ reactivated: 0, extended: 0, retired: 0 }));
+  result.reprobeReactivated = reprobes.reactivated;
+  result.reprobeExtended = reprobes.extended;
+  result.reprobeRetired = reprobes.retired;
   return result;
+}
+
+/**
+ * Evaluate completed DATE-window reprobe runs for queries in REPROBE state.
+ * Brand-new creators reactivate exploration; zero yield doubles dormancy
+ * (14d → 28d → 56d) and the third failed reprobe retires the query.
+ * Bounded per sweep; runs still in flight are left for a later pass.
+ */
+export async function evaluateLifecycleReprobes(
+  db: any,
+  now: Date = new Date(),
+  limit: number = 500,
+): Promise<{ reactivated: number; extended: number; retired: number }> {
+  const counts = { reactivated: 0, extended: 0, retired: 0 };
+  const pending = (await db.query(
+    `SELECT id, reprobe_count, dormancy_cycles, last_reprobe_at
+       FROM query_library
+      WHERE lifecycle_state = 'REPROBE' AND last_reprobe_at IS NOT NULL
+      ORDER BY last_reprobe_at ASC
+      LIMIT $1`,
+    [Math.max(1, Math.min(2000, Math.trunc(limit) || 500))],
+  )).rows as Array<{ id: number; reprobe_count: number; dormancy_cycles: number; last_reprobe_at: string }>;
+  for (const row of pending) {
+    const runRes = await db.query(
+      `SELECT id FROM query_runs
+        WHERE query_id = $1
+          AND selection_strategy LIKE 'LIFECYCLE_REPROBE%'
+          AND status IN ('COMPLETED','FAILED')
+          AND started_at >= $2::timestamptz
+        ORDER BY started_at DESC LIMIT 1`,
+      [row.id, row.last_reprobe_at],
+    ).catch(() => ({ rows: [] as any[] }));
+    const runId = runRes.rows?.[0]?.id;
+    if (!runId) continue;
+    const freshRes = await db.query(
+      `SELECT count(*)::int AS n FROM channel_sightings
+        WHERE query_run_id = $1 AND persisted AND NOT was_known`,
+      [runId],
+    ).catch(() => ({ rows: [] as any[] }));
+    const brandNew = Number(freshRes.rows?.[0]?.n || 0);
+    const outcome = reprobeOutcome({
+      brandNewCreators: brandNew,
+      reprobeCount: Number(row.reprobe_count || 0),
+      dormancyCycles: Number(row.dormancy_cycles || 0),
+    });
+    if (outcome.action === 'REACTIVATE') {
+      const updated = await db.query(
+        `UPDATE query_library
+            SET lifecycle_state='EXPLORING', next_eligible_at=NULL, reprobe_count=0,
+                dormancy_cycles=0, state_changed_at=now()
+          WHERE id=$1 AND lifecycle_state='REPROBE'`,
+        [row.id],
+      );
+      if (updated.rowCount) counts.reactivated++;
+    } else if (outcome.action === 'RETIRE') {
+      const updated = await db.query(
+        `UPDATE query_library
+            SET lifecycle_state='RETIRED_EXHAUSTED', next_eligible_at=NULL,
+                reprobe_count=reprobe_count+1, state_changed_at=now()
+          WHERE id=$1 AND lifecycle_state='REPROBE'`,
+        [row.id],
+      );
+      if (updated.rowCount) counts.retired++;
+    } else {
+      const days = outcome.nextDormancyDays;
+      const updated = await db.query(
+        `UPDATE query_library
+            SET lifecycle_state='DORMANT', reprobe_count=reprobe_count+1,
+                next_eligible_at=$2::timestamptz, state_changed_at=now()
+          WHERE id=$1 AND lifecycle_state='REPROBE'`,
+        [row.id, new Date(now.getTime() + days * 86_400_000).toISOString()],
+      );
+      if (updated.rowCount) counts.extended++;
+    }
+  }
+  return counts;
 }

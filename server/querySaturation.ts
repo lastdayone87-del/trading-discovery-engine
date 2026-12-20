@@ -34,6 +34,8 @@ export interface QuerySaturationEvidence {
   officialQuotaUnits: number;
   /** Comparable country/global fresh creators per run used as the prior baseline. */
   baselineFreshPerRun: number;
+  /** Lifecycle coverage gate: every planned arm explored ≥2 runs and ≥200 results. False blocks dormancy. */
+  coverageComplete?: boolean;
 }
 
 export interface QuerySaturationPolicy {
@@ -140,6 +142,7 @@ export function evaluateQuerySaturation(
   };
 
   const reasons: string[] = [];
+  if (input.coverageComplete === false) reasons.push('INSUFFICIENT_COVERAGE');
   if (matureRuns < effectivePolicy.minimumMatureRuns) reasons.push('INSUFFICIENT_MATURE_RUNS');
   if (pendingShare > effectivePolicy.maximumPendingShare) reasons.push('CLASSIFICATION_PENDING_EXCEEDS_POLICY');
   if (reasons.length > 0) {

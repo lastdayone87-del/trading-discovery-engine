@@ -138,9 +138,12 @@ test('a fully probed shallow surface gets one bounded retry instead of a query-w
 });
 
 test('a shallow low-novelty arm is not cooled until it has enough probe evidence', () => {
-  assert.equal(armCooldownEligible({ status: 'LOW_NOVELTY', runs: 1, pages: 2, minRuns: 2, minPages: 5 }), false);
-  assert.equal(armCooldownEligible({ status: 'LOW_NOVELTY', runs: 2, pages: 2, minRuns: 2, minPages: 5 }), true);
-  assert.equal(armCooldownEligible({ status: 'LOW_NOVELTY', runs: 1, pages: 5, minRuns: 2, minPages: 5 }), true);
-  assert.equal(armCooldownEligible({ status: 'EMPTY', runs: 1, pages: 0, minRuns: 2, minPages: 5 }), true);
-  assert.equal(armCooldownEligible({ status: 'PRODUCTIVE', runs: 1, pages: 1, minRuns: 2, minPages: 5 }), false);
+  // Coverage gate: BOTH minima required (runs AND results). The old OR rule
+  // cooled arms after 2 shallow runs or 5 pages regardless of depth.
+  assert.equal(armCooldownEligible({ status: 'LOW_NOVELTY', runs: 1, results: 400, minRuns: 2, minResults: 200 }), false);
+  assert.equal(armCooldownEligible({ status: 'LOW_NOVELTY', runs: 2, results: 40, minRuns: 2, minResults: 200 }), false);
+  assert.equal(armCooldownEligible({ status: 'LOW_NOVELTY', runs: 2, results: 200, minRuns: 2, minResults: 200 }), true);
+  assert.equal(armCooldownEligible({ status: 'LOW_NOVELTY', runs: 3, results: 250, minRuns: 2, minResults: 200 }), true);
+  assert.equal(armCooldownEligible({ status: 'EMPTY', runs: 1, results: 0, minRuns: 2, minResults: 200 }), true);
+  assert.equal(armCooldownEligible({ status: 'PRODUCTIVE', runs: 1, results: 1, minRuns: 2, minResults: 200 }), false);
 });

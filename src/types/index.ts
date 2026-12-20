@@ -338,6 +338,13 @@ export interface QueryRecord {
   generation_metadata?: Record<string, unknown>;
   novelty_cooldown_until?: string | null;
   novelty_state?: string | null;
+  next_eligible_at?: string | null;
+  reserved_until?: string | null;
+  lifecycle_state?: string;
+  state_changed_at?: string;
+  reprobe_count?: number;
+  last_reprobe_at?: string | null;
+  dormancy_cycles?: number;
 }
 
 export interface QueryExecutionLog {

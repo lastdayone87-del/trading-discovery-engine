@@ -2774,7 +2774,7 @@ export async function incrementQuota(
 
 export async function getSchemaInfo(): Promise<{currentVersion:number;migrations:Array<{version:number;name:string;applied_at:string}>;channelCount:number}> { const db=await getDb(); const mig=await db.query('SELECT version,name,applied_at FROM schema_migrations ORDER BY version'); const cnt=await db.query('SELECT COUNT(*)::int count FROM channels'); return {currentVersion:mig.rows.at(-1)?.version||0,migrations:mig.rows.map(r=>({version:r.version,name:r.name,applied_at:iso(r.applied_at)!})),channelCount:cnt.rows[0].count}; }
 
-export function rowToQuery(r:any):QueryRecord{return {id:r.id,query:r.query,country:r.country,collection:r.collection,intent:r.intent,times_executed:r.times_executed||0,last_executed:iso(r.last_executed),total_channels_found:r.total_channels_found||0,unique_channels_found:r.unique_channels_found||0,quality_channels_found:r.quality_channels_found||0,community_channels_found:r.community_channels_found||0,avg_quality_score:r.avg_quality_score||0,performance_score:r.performance_score||0,created_at:iso(r.created_at)||new Date().toISOString(),status:r.status||'ACTIVE',knowledge_tiers:r.knowledge_tiers||[1],generation_mode:r.generation_mode||'LEGACY',generation_reason:r.generation_reason||'Legacy query',discovery_objective:r.discovery_objective||'Discover relevant trading creators.',primary_term:r.primary_term||undefined,generation_metadata:parseJson(r.generation_metadata,{}),reserved_until:iso(r.reserved_until),next_eligible_at:iso(r.next_eligible_at),novelty_cooldown_until:iso(r.novelty_cooldown_until),novelty_state:r.novelty_state||null} as QueryRecord;}
+export function rowToQuery(r:any):QueryRecord{return {id:r.id,query:r.query,country:r.country,collection:r.collection,intent:r.intent,times_executed:r.times_executed||0,last_executed:iso(r.last_executed),total_channels_found:r.total_channels_found||0,unique_channels_found:r.unique_channels_found||0,quality_channels_found:r.quality_channels_found||0,community_channels_found:r.community_channels_found||0,avg_quality_score:r.avg_quality_score||0,performance_score:r.performance_score||0,created_at:iso(r.created_at)||new Date().toISOString(),status:r.status||'ACTIVE',knowledge_tiers:r.knowledge_tiers||[1],generation_mode:r.generation_mode||'LEGACY',generation_reason:r.generation_reason||'Legacy query',discovery_objective:r.discovery_objective||'Discover relevant trading creators.',primary_term:r.primary_term||undefined,generation_metadata:parseJson(r.generation_metadata,{}),reserved_until:iso(r.reserved_until),next_eligible_at:iso(r.next_eligible_at),novelty_cooldown_until:iso(r.novelty_cooldown_until),novelty_state:r.novelty_state||null,lifecycle_state:r.lifecycle_state||'EXPLORING',state_changed_at:iso(r.state_changed_at),reprobe_count:Number(r.reprobe_count||0),last_reprobe_at:iso(r.last_reprobe_at),dormancy_cycles:Number(r.dormancy_cycles||0)} as QueryRecord;}
 export async function getAllQueries():Promise<QueryRecord[]>{const db=await getDb(); const res=await db.query('SELECT * FROM query_library ORDER BY performance_score DESC,times_executed DESC'); return res.rows.map(rowToQuery);}
 /** Bounded Query Library page for dashboard transport. */
 export async function getQueryLibraryPage(country?:string,collection?:string,limit=500,offset=0):Promise<QueryRecord[]>{const db=await getDb(); const bounded=Math.max(1,Math.min(1000,Math.trunc(limit))); const skipped=Math.max(0,Math.min(100000,Math.trunc(offset))); const res=await db.query(`SELECT * FROM query_library WHERE ($1::text IS NULL OR (LOWER(country)=LOWER($1) AND status='ACTIVE')) AND ($2::text IS NULL OR collection=$2) ORDER BY performance_score DESC,times_executed DESC,id DESC LIMIT $3 OFFSET $4`,[country||null,collection||null,bounded,skipped]); return res.rows.map(rowToQuery);}
@@ -4764,6 +4764,8 @@ export interface AutonomousQueryCandidate {
   /** Explicit novelty-arm lane/order. Frontier allocations keep target dimensions authoritative. */
   retrievalLane?: 'VIDEO' | 'CHANNEL';
   searchOrdering?: 'RELEVANCE' | 'DATE';
+  /** Lifecycle reprobe window (DATE lane, official provider only). */
+  searchWindow?: { publishedAfter: string; publishedBefore: string };
   provider?: ProviderAllocation;
   /**
    * Selection proved the official portfolio floor is exhausted and chose this
@@ -5579,7 +5581,8 @@ export async function scheduleAutonomousQueryRuns(
       // The job-payload window derives from the persisted ordering envelope
       // and is present only for TREATMENT arms with an applied window, so
       // recorded propensity/arm state always matches executed retrieval.
-      const orderingWindow = candidate.experiment ? resolveScheduledSearchWindow(candidate.experiment.ordering) : undefined;
+      const orderingWindow = candidate.searchWindow
+        ?? (candidate.experiment ? resolveScheduledSearchWindow(candidate.experiment.ordering) : undefined);
       if (orderingWindow) {
         // Persist the exact window used for this run. An orphan-resumed page
         // rebuilds its job payload from query_runs.metadata, so dropping the
@@ -5676,6 +5679,14 @@ export async function scheduleAutonomousQueryRuns(
       const jobId = job.rows[0].id;
       try { await client.query('UPDATE query_runs SET job_id=$2 WHERE id=$1', [runId, jobId]); }
       catch (error) { await failStep('query_run_job_linkage', error); }
+      if (String(candidate.strategy || '').startsWith('LIFECYCLE_REPROBE')) {
+        // Mark the in-flight reprobe so the sweep evaluates exactly this
+        // run's outcome and the selector does not re-dispatch it.
+        await client.query(
+          `UPDATE query_library SET lifecycle_state='REPROBE', last_reprobe_at=now(), state_changed_at=now() WHERE id=$1`,
+          [candidate.query.id],
+        ).catch(() => undefined);
+      }
 
       try {
         await appendDecisionWith(client,{eventKey:`query-run:${runId}:selected:v1`,subjectType:'QUERY_RUN',subjectId:runId,eventType:'QUERY_SELECTED',queryId:candidate.query.id,queryRunId:runId,jobId,country:candidate.query.country,retrievalLane,eventTime:new Date().toISOString(),payload:{query:candidate.query.query,selectionStrategy:candidate.strategy,selectionReason:candidate.reason,searchOrdering,quotaReserved:scheduledProviderUnits,provider:allocatedProvider,generationMode:candidate.query.generation_mode,...(candidate.allocationProvenance?{creatorIntelligenceAllocation:candidate.allocationProvenance}:{}),...experimentMetadata,...trialMetadata}});

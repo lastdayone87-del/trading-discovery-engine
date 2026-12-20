@@ -255,14 +255,18 @@ export async function selectQueryArm(
 export function armCooldownEligible(input: {
   status: DiscoveryArmStatus;
   runs: number;
-  pages: number;
+  /** Results explored on this arm (provider-invariant evidence measure). */
+  results: number;
   minRuns: number;
-  minPages: number;
+  minResults: number;
 }): boolean {
   if (input.status === 'EMPTY') return true;
   if (input.status !== 'LOW_NOVELTY') return false;
+  // Coverage gate: BOTH minima must be met. The previous OR rule cooled an
+  // arm after 2 shallow runs or 5 pages — an arm could be declared exhausted
+  // without ever exploring meaningful depth.
   return input.runs >= Math.max(1, Math.trunc(input.minRuns) || 1)
-    || input.pages >= Math.max(1, Math.trunc(input.minPages) || 1);
+    && input.results >= Math.max(1, Math.trunc(input.minResults) || 1);
 }
 
 function statusForRun(input: {
@@ -312,7 +316,9 @@ export async function recordQueryArmOutcome(runId: string, runner?: Runner, cool
             (SELECT COUNT(*) FROM classified WHERE NOT global_seen)::int AS fresh_candidates,
             (SELECT COUNT(*) FROM classified WHERE NOT global_seen AND confirmed)::int AS fresh_confirmed,
             (SELECT COUNT(*)::int FROM autonomous_query_page_observations p
-              WHERE p.query_run_id=run.id AND p.novelty IS NOT NULL) AS pages_with_novelty
+              WHERE p.query_run_id=run.id AND p.novelty IS NOT NULL) AS pages_with_novelty,
+            (SELECT COALESCE(SUM(p.raw_result_count),0)::int FROM autonomous_query_page_observations p
+              WHERE p.query_run_id=run.id) AS results_explored
        FROM run`,
     [runId],
   );
@@ -344,10 +350,11 @@ export async function recordQueryArmOutcome(runId: string, runner?: Runner, cool
   const freshConfirmed = Math.max(0, Number(row.fresh_confirmed || 0));
   const globalSeenCreators = Math.max(0, Number(row.global_seen_creators || 0));
   const quotaUnits = Math.max(0, Number(row.quota_used || 0));
+  const resultsExplored = Math.max(0, Number(row.results_explored || 0));
   const globalSeenShare = distinctResults > 0 ? globalSeenCreators / distinctResults : 0;
 
   const previous = (await db.query(
-    `SELECT fresh_candidates,fresh_confirmed,quota_units,distinct_creators,global_seen_creators,novelty_observed
+    `SELECT fresh_candidates,fresh_confirmed,quota_units,distinct_creators,global_seen_creators,results_explored,novelty_observed
        FROM query_discovery_arm_runs WHERE query_run_id=$1::uuid`,
     [runId],
   )).rows[0];
@@ -357,7 +364,8 @@ export async function recordQueryArmOutcome(runId: string, runner?: Runner, cool
     || Number(previous.fresh_confirmed) !== freshConfirmed
     || Number(previous.quota_units) !== quotaUnits
     || Number(previous.distinct_creators) !== distinctResults
-    || Number(previous.global_seen_creators) !== globalSeenCreators;
+    || Number(previous.global_seen_creators) !== globalSeenCreators
+    || Number(previous.results_explored) !== resultsExplored;
 
   // One contribution per run. Re-finalization and delayed classification
   // update the same row, so counters cannot double-count. The separate
@@ -366,18 +374,19 @@ export async function recordQueryArmOutcome(runId: string, runner?: Runner, cool
   await db.query(
     `INSERT INTO query_discovery_arm_runs(
        query_run_id,query_id,retrieval_lane,search_ordering,fresh_candidates,fresh_confirmed,
-       quota_units,distinct_creators,global_seen_creators,novelty_observed,recorded_at,last_checked_at
-     ) VALUES($1::uuid,$2,$3,$4,$5,$6,$7,$8,$9,true,now(),now())
+       quota_units,distinct_creators,global_seen_creators,results_explored,novelty_observed,recorded_at,last_checked_at
+     ) VALUES($1::uuid,$2,$3,$4,$5,$6,$7,$8,$9,$10,true,now(),now())
      ON CONFLICT(query_run_id) DO UPDATE SET
        last_checked_at=now(),
-       recorded_at=CASE WHEN $10::boolean THEN now() ELSE query_discovery_arm_runs.recorded_at END,
+       recorded_at=CASE WHEN $11::boolean THEN now() ELSE query_discovery_arm_runs.recorded_at END,
        fresh_candidates=EXCLUDED.fresh_candidates,
        fresh_confirmed=EXCLUDED.fresh_confirmed,
        quota_units=EXCLUDED.quota_units,
        distinct_creators=EXCLUDED.distinct_creators,
        global_seen_creators=EXCLUDED.global_seen_creators,
+       results_explored=EXCLUDED.results_explored,
        novelty_observed=true`,
-    [runId, queryId, lane, ordering, freshCandidates, freshConfirmed, quotaUnits, distinctResults, globalSeenCreators, contributionChanged],
+    [runId, queryId, lane, ordering, freshCandidates, freshConfirmed, quotaUnits, distinctResults, globalSeenCreators, resultsExplored, contributionChanged],
   );
 
   const aggregate = (await db.query(
@@ -385,6 +394,7 @@ export async function recordQueryArmOutcome(runId: string, runner?: Runner, cool
             COALESCE(SUM(r.fresh_candidates),0)::int AS fresh_candidates,
             COALESCE(SUM(r.fresh_confirmed),0)::int AS fresh_confirmed,
             COALESCE(SUM(r.quota_units),0)::int AS quota_units,
+            COALESCE(SUM(r.results_explored),0)::int AS results,
             COALESCE(SUM(qr.pages_completed),0)::int AS pages,
             MAX(COALESCE(qr.completed_at,qr.started_at,r.recorded_at)) AS last_run_at
        FROM query_discovery_arm_runs r
@@ -413,22 +423,22 @@ export async function recordQueryArmOutcome(runId: string, runner?: Runner, cool
   const days = cooldownDaysOverride ?? Number(await getAppSetting('query_novelty_cooldown_days', '14'));
   const boundedDays = Math.min(90, Math.max(1, Number.isFinite(days) ? Math.trunc(days) : 14));
   const minProbeRuns = Math.max(1, Number(await getAppSetting('query_arm_min_probe_runs', '2')) || 2);
-  const minProbePages = Math.max(1, Number(await getAppSetting('query_arm_min_probe_pages', '5')) || 5);
+  const minProbeResults = Math.max(1, Number(await getAppSetting('query_arm_min_probe_results', '200')) || 200);
   const cooldown = armCooldownEligible({
     status,
     runs: Number(aggregate.runs || 0),
-    pages: Number(aggregate.pages || 0),
+    results: Number(aggregate.results || 0),
     minRuns: minProbeRuns,
-    minPages: minProbePages,
+    minResults: minProbeResults,
   }) ? boundedDays : null;
   await db.query(
     `INSERT INTO query_discovery_arms(
        query_id,retrieval_lane,search_ordering,status,probe_runs,completed_runs,
        fresh_candidates,fresh_confirmed,quota_units,last_global_seen_share,last_fresh_share,
-       last_run_at,cooldown_until,last_reason,updated_at
+       last_run_at,cooldown_until,last_reason,updated_at,results_explored,pages_explored
      ) VALUES($1,$2,$3,$4,$5,$5,$6,$7,$8,$9,$10,$11,
        CASE WHEN $12::int IS NULL THEN NULL ELSE now()+($12::text || ' days')::interval END,
-       $13,now())
+       $13,now(),$15,$16)
      ON CONFLICT(query_id,retrieval_lane,search_ordering) DO UPDATE SET
        status=EXCLUDED.status,
        probe_runs=EXCLUDED.probe_runs,
@@ -436,6 +446,8 @@ export async function recordQueryArmOutcome(runId: string, runner?: Runner, cool
        fresh_candidates=EXCLUDED.fresh_candidates,
        fresh_confirmed=EXCLUDED.fresh_confirmed,
        quota_units=EXCLUDED.quota_units,
+       results_explored=GREATEST(query_discovery_arms.results_explored,EXCLUDED.results_explored),
+       pages_explored=GREATEST(query_discovery_arms.pages_explored,EXCLUDED.pages_explored),
        last_global_seen_share=EXCLUDED.last_global_seen_share,
        last_fresh_share=EXCLUDED.last_fresh_share,
        last_run_at=EXCLUDED.last_run_at,
@@ -453,6 +465,7 @@ export async function recordQueryArmOutcome(runId: string, runner?: Runner, cool
       Number(aggregate.fresh_candidates || 0), Number(aggregate.fresh_confirmed || 0),
       Number(aggregate.quota_units || 0), latestSeenShare, latestDistinct > 0 ? latestFresh / latestDistinct : 0,
       aggregate.last_run_at || new Date().toISOString(), cooldown, status, contributionChanged,
+      Number(aggregate.results || 0), Number(aggregate.pages || 0),
     ],
   );
   if (status === 'PRODUCTIVE') {

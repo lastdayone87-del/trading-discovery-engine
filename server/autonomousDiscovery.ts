@@ -696,8 +696,29 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
     const cycleLineageExcludedRouteKeys = new Set<string>();
     let attempts = 0;
 
+    // Country deficit ordering (lifecycle v2): order this cycle's attempts
+    // by shortfall against proportional daily floors (portfolio share of the
+    // daily run target, minimum 15/country) so under-served countries are
+    // attempted first. Falls back to plain rotation on any read failure.
+    let orderedCountries = countries;
+    if ((await getAppSetting('query_lifecycle_v2_enabled', 'false')) === 'true') {
+      try {
+        const db = await getDb();
+        const dailyTarget = Math.max(50, Number(await getAppSetting('query_lifecycle_daily_run_target', '900')) || 900);
+        const [portfolioRows, todayRows] = await Promise.all([
+          db.query(`SELECT country, count(*)::int AS n FROM query_library WHERE status='ACTIVE' GROUP BY 1`).catch(() => ({ rows: [] as any[] })),
+          db.query(`SELECT country, count(*)::int AS n FROM query_runs WHERE started_at >= date_trunc('day', now()) GROUP BY 1`).catch(() => ({ rows: [] as any[] })),
+        ]);
+        const portfolio = new Map((portfolioRows.rows || []).map((r: any) => [String(r.country), Number(r.n || 0)]));
+        const totalPortfolio = [...portfolio.values()].reduce((a, b) => a + b, 0) || 1;
+        const todayCounts = new Map((todayRows.rows || []).map((r: any) => [String(r.country), Number(r.n || 0)]));
+        const deficitFor = (c: string) => Math.max(15, Math.round(dailyTarget * ((portfolio.get(c) || 0) / totalPortfolio))) - (todayCounts.get(c) || 0);
+        orderedCountries = [...countries].sort((a, b) => deficitFor(b) - deficitFor(a));
+      } catch { orderedCountries = countries; }
+    }
+
     while (scheduled.length < capacity && attempts < capacity * Math.max(3, countries.length)) {
-      const legacyCountry = countries[(currentCountryIndex + attempts) % countries.length];
+      const legacyCountry = orderedCountries[(currentCountryIndex + attempts) % orderedCountries.length];
       attempts++;
       diagnostics.candidateAttempts++;
       candidateDiagnosticRecorded = false;
@@ -747,7 +768,7 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
         research = await getAllocatedResearchQuery(country);
       }
 
-      let selected: { queryRecord: any; selectionStrategy: any; reason: string; quotaFreeRequired?: boolean };
+      let selected: { queryRecord: any; selectionStrategy: any; reason: string; quotaFreeRequired?: boolean; reprobe?: { publishedAfter: string } };
       // Experiment envelope for the scheduled run, if an opt-in selection
       // experiment served this attempt. Null on every legacy path (targeted,
       // research, native, or no experiment requested).
@@ -1099,8 +1120,9 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
         quotaFreeRequired: selected.quotaFreeRequired === true,
         allocationOrigin: frontierAllocationInfo?.authorized ? 'FRONTIER_CANARY' : 'LEGACY',
         frontierDecisionId: frontierAllocationInfo?.authorized ? frontierAllocationInfo.decision?.decisionId : undefined,
-        retrievalLane: selectedArm?.lane,
-        searchOrdering: selectedArm?.ordering,
+        retrievalLane: selected.reprobe ? 'VIDEO' : selectedArm?.lane,
+        searchOrdering: selected.reprobe ? 'DATE' : selectedArm?.ordering,
+        ...(selected.reprobe ? { searchWindow: { publishedAfter: selected.reprobe.publishedAfter, publishedBefore: now.toISOString() } } : {}),
         targetNeighborhoodDimensions: routedTargetDimensions,
         allowShadowProvider: providerTarget?.allowShadowProvider,
         allocationProvenance: creatorAllocation ? {
