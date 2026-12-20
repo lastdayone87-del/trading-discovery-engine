@@ -55,6 +55,7 @@ import type { QueryAdmission } from './queryQuality/types';
 import type { NativeEvidenceStatus, SourceProvenanceFamily } from './countryNativeIntelligence';
 import { YOUTUBE_SEARCH_PROVIDER, providerSnapshot, providerSnapshotFromRegistryRow, isShadowBraveCanaryAllowed, isQuotaFreeSearchProviderRow, quotaFreeSearchProviderRows, rotateActiveProviderRow, applyDateOrderingProviderGuard, ledgerProviderToRegistryKey, providerCooldownObservationWindowSecs, type ProviderAllocation } from './providerAwareRetrieval';
 import { fingerprintYouTubeKey, projectYouTubeQuotaUsage } from './youtubeQuotaAttribution';
+import { resolveLaneProviderKey, innertubeGuardrailTripped, innertubeQueryFallbackRequired, logInnertubeGuardrailTrip, INNERTUBE_RELEVANCE_SHARE_DEFAULT } from './innertubeLaneRouting';
 import { sanitizeSchedulingError, type DiscoveryCandidateDiagnosticPatch } from './discoveryTelemetry';
 import { schedulingErrorDiagnostics } from './discoverySchedulingDiagnostics';
 import { classifyProviderCapacityFailure, classifyProviderRunOutcome, type ProviderRunOutcome } from './providerCapacityDiagnostics';
@@ -5026,7 +5027,42 @@ export async function scheduleAutonomousQueryRuns(
             if (allocationRows.length === 0) {
               throw new Error(baseRows.length === 0 ? 'QUOTA_FREE_PROVIDER_UNAVAILABLE' : 'QUERY_PROVIDER_QUARANTINED');
             }
-            const picked = rotateActiveProviderRow(allocationRows, `scheduled:${candidate.query.id}:${candidate.query.country}`, coolingKeys);
+            const rotationKey = `scheduled:${candidate.query.id}:${candidate.query.country}`;
+            let picked = rotateActiveProviderRow(allocationRows, rotationKey, coolingKeys);
+            if (!candidate.quotaFreeRequired) {
+              // Lane-based routing (metered InnerTube ramp): RELEVANCE work
+              // goes to InnerTube by the configured share; DATE/windowed
+              // work stays official; the hourly-transient guardrail and the
+              // per-query two-strike fallback force official. Advisory over
+              // the rotation pick — any lane-routing read failure keeps the
+              // rotation result instead of failing scheduling.
+              try {
+                const [shareRes, guardRes, recentRes] = await Promise.all([
+                  client.query(`SELECT setting_value FROM app_settings WHERE setting_key='innertube_relevance_share' LIMIT 1`).catch(() => ({ rows: [] as any[] })),
+                  client.query(`SELECT count(*)::int AS total, count(*) FILTER (WHERE status<>'SUCCESS')::int AS failures FROM provider_call_events WHERE provider='youtube-innertube' AND operation='search' AND occurred_at > now() - interval '1 hour'`).catch(() => ({ rows: [] as any[] })),
+                  client.query(`SELECT status, provider_requests_succeeded, provider_requests_failed FROM query_runs WHERE query_id=$1 AND provider_key='youtube-innertube' AND status IN ('COMPLETED','FAILED') ORDER BY started_at DESC LIMIT 2`, [candidate.query.id]).catch(() => ({ rows: [] as any[] })),
+                ]);
+                const shareSetting = Number((shareRes.rows?.[0] as any)?.setting_value);
+                const guardRow = (guardRes.rows?.[0] || {}) as any;
+                const guardTotal = Number(guardRow.total || 0);
+                const guardFailures = Number(guardRow.failures || 0);
+                const guardrailTripped = innertubeGuardrailTripped({ totalCalls: guardTotal, failureCalls: guardFailures });
+                if (guardrailTripped) {
+                  logInnertubeGuardrailTrip({ totalCalls: guardTotal, failureCalls: guardFailures, transientRate: guardTotal > 0 ? guardFailures / guardTotal : 0 });
+                }
+                const queryFallbackRequired = innertubeQueryFallbackRequired((recentRes.rows || []).map((r: any) => ({ status: r.status, providerRequestsSucceeded: r.provider_requests_succeeded, providerRequestsFailed: r.provider_requests_failed })));
+                const laneDecision = resolveLaneProviderKey({
+                  ordering: candidate.searchOrdering,
+                  hasSearchWindow: (candidate as any).experiment?.ordering?.windowApplied === true,
+                  innertubeShare: Number.isFinite(shareSetting) ? shareSetting : INNERTUBE_RELEVANCE_SHARE_DEFAULT,
+                  rotationKey,
+                  guardrailTripped,
+                  queryFallbackRequired,
+                });
+                const laneRow = allocationRows.find((row: any) => String(row.provider_key) === laneDecision.providerKey);
+                if (laneRow) picked = laneRow;
+              } catch { /* keep rotation pick */ }
+            }
             // Registry rows carry quota_domain (there is no cost_domain
             // column); providerSnapshotFromRegistryRow derives the allocation
             // costDomain from it and validates the snapshot, so a bad column
