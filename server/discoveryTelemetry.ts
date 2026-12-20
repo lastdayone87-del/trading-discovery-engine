@@ -73,6 +73,8 @@ export interface DiscoveryCandidateDiagnostic {
     innertubeShare: number;
     guardrailTripped: boolean;
     queryFallbackRequired: boolean;
+    degraded?: boolean;
+    orderingInput?: string | null;
     applied: boolean;
   };
   disposition: DiscoveryCandidateDisposition;

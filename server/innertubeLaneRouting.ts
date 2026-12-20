@@ -99,6 +99,8 @@ export function innertubeGuardrailTripped(input: {
  * Parse the innertube_relevance_share setting. Accepts a fraction (0–1) or
  * a percent-style value (1–100, matching sibling lane settings which are
  * percents); missing/empty/non-numeric values fall back to the default.
+ * NOTE the discontinuity at exactly 1: it reads as fraction 100% (write
+ * 0.01 for 1%). Operators must not write bare percents ≤1.
  */
 export function parseInnertubeShare(raw: unknown): number {
   if (raw === null || raw === undefined) return INNERTUBE_RELEVANCE_SHARE_DEFAULT;
@@ -137,6 +139,8 @@ export interface LaneRoutingContext {
   guardrailTripped: boolean;
   guardTotal: number;
   guardFailures: number;
+  /** True when either backing read failed; callers must not apply lane routing on a degraded context. */
+  degraded: boolean;
 }
 
 type LaneContextDb = { query: (sql: string, params?: unknown[]) => Promise<{ rows: any[] }> };
@@ -161,7 +165,9 @@ export async function loadLaneRoutingContext(db: LaneContextDb): Promise<LaneRou
     let failed = false;
     const [shareRes, guardRes] = await Promise.all([
       db.query(`SELECT setting_value FROM app_settings WHERE setting_key='innertube_relevance_share' LIMIT 1`).catch(() => { failed = true; return { rows: [] as any[] }; }),
-      db.query(`SELECT count(*)::int AS total, count(*) FILTER (WHERE status<>'SUCCESS')::int AS failures FROM provider_call_events WHERE provider='youtube-innertube' AND operation='search' AND occurred_at > now() - interval '1 hour'`).catch(() => { failed = true; return { rows: [] as any[] }; }),
+      // Numerator is TRANSIENT_ERROR only: RATE_LIMITED events are pressure
+      // signals handled by cooling exclusions, not transient failures.
+      db.query(`SELECT count(*)::int AS total, count(*) FILTER (WHERE status='TRANSIENT_ERROR')::int AS failures FROM provider_call_events WHERE provider='youtube-innertube' AND operation='search' AND occurred_at > now() - interval '1 hour'`).catch(() => { failed = true; return { rows: [] as any[] }; }),
     ]);
     const guardRow = (guardRes.rows?.[0] || {}) as any;
     const guardTotal = Number(guardRow.total || 0);
@@ -171,13 +177,17 @@ export async function loadLaneRoutingContext(db: LaneContextDb): Promise<LaneRou
       guardrailTripped: innertubeGuardrailTripped({ totalCalls: guardTotal, failureCalls: guardFailures }),
       guardTotal,
       guardFailures,
+      degraded: failed,
     };
+    if (failed) {
+      console.warn(JSON.stringify({ event: 'innertube_lane_context_degraded', timestamp: new Date(now).toISOString() }));
+    }
     // Never cache a failure-derived context: defaults (share 1.0, guardrail
     // open) cached for a minute would silently disable the guardrail.
     if (!failed) laneContextCache = { atMs: now, context };
     return context;
   } catch {
-    return { share: INNERTUBE_RELEVANCE_SHARE_DEFAULT, guardrailTripped: false, guardTotal: 0, guardFailures: 0 };
+    return { share: INNERTUBE_RELEVANCE_SHARE_DEFAULT, guardrailTripped: false, guardTotal: 0, guardFailures: 0, degraded: true };
   }
 }
 

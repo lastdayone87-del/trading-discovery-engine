@@ -35,11 +35,13 @@ test('lane routing: quota-free-required stays InnerTube even when guardrail trip
     'youtube-innertube',
     'quota-free candidates are pinned RELEVANCE downstream; resolver precedence matches',
   );
-  assert.equal(
-    resolveLaneProviderKey({ ...base, ordering: 'date' }).providerKey,
-    'youtube-search',
-    'ordering comparison is case-insensitive',
-  );
+  // Case-insensitive DATE: use a key that lands INSIDE the InnerTube bucket
+  // at this share, so only the ordering guard can explain the official pick.
+  const insideBucketKey = Array.from({ length: 1000 }, (_, i) => `scheduled:${i}:Canada`)
+    .find(k => stableRotationHash(k) % 1000 < 600)!;
+  const lowerDate = resolveLaneProviderKey({ ...base, ordering: 'date', rotationKey: insideBucketKey });
+  assert.equal(lowerDate.providerKey, 'youtube-search', 'ordering comparison is case-insensitive');
+  assert.equal(lowerDate.reason, 'DATE_OR_WINDOW_OFFICIAL');
 });
 
 test('lane routing: guardrail and per-query fallback force official for RELEVANCE', () => {
@@ -93,4 +95,22 @@ test('share parsing: percent-style and fraction values, safe defaults', () => {
   assert.equal(parseInnertubeShare(''), 1, 'empty falls back to default 1.00, not 0');
   assert.equal(parseInnertubeShare(undefined), 1);
   assert.equal(parseInnertubeShare('50%'), 1, 'non-numeric falls back to default');
+});
+
+test('lane context: DB failures are degraded, uncached, and retried next call', async () => {
+  const { loadLaneRoutingContext, resetLaneRoutingContextCacheForTests } = await import('./innertubeLaneRouting.ts');
+  resetLaneRoutingContextCacheForTests();
+  let calls = 0;
+  const failingDb = {
+    query: async () => { calls++; throw new Error('ledger down'); },
+  } as any;
+  const first = await loadLaneRoutingContext(failingDb);
+  assert.equal(first.degraded, true);
+  assert.equal(first.guardrailTripped, false);
+  const callsAfterFirst = calls;
+  // Not cached: a second load retries the queries instead of reusing defaults.
+  const second = await loadLaneRoutingContext(failingDb);
+  assert.equal(second.degraded, true);
+  assert.ok(calls > callsAfterFirst, 'degraded contexts must not be cached');
+  resetLaneRoutingContextCacheForTests();
 });

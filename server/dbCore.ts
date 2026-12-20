@@ -5050,9 +5050,11 @@ export async function scheduleAutonomousQueryRuns(
                 let guardrailTripped = false;
                 let queryFallbackRequired = false;
                 let innertubeShare = INNERTUBE_RELEVANCE_SHARE_DEFAULT;
+                let laneDegraded = false;
                 if (!predeterminedOfficial) {
                   const laneDb = await getDb();
                   const context = await loadLaneRoutingContext(laneDb);
+                  laneDegraded = context.degraded === true;
                   innertubeShare = context.share;
                   guardrailTripped = context.guardrailTripped;
                   if (guardrailTripped) {
@@ -5091,7 +5093,16 @@ export async function scheduleAutonomousQueryRuns(
                 const laneRow = allocationRows.find((row: any) => String(row.provider_key) === laneDecision.providerKey);
                 const laneIsCooling = coolingKeys.includes(laneDecision.providerKey);
                 const healthyAlternative = allocationRows.some((row: any) => String(row.provider_key) !== laneDecision.providerKey && !coolingKeys.includes(String(row.provider_key)));
-                if (laneRow && !(laneIsCooling && healthyAlternative)) picked = laneRow;
+                // Degraded context (lane reads failed): never apply the lane
+                // decision on defaulted inputs — keep the rotation pick.
+                if (!laneDegraded && laneRow && !(laneIsCooling && healthyAlternative)) picked = laneRow;
+                if (!laneDegraded && !laneRow && laneDecision.providerKey === 'youtube-search'
+                  && (laneDecision.reason === 'GUARDRAIL_OFFICIAL' || laneDecision.reason === 'QUERY_FALLBACK_OFFICIAL' || laneDecision.reason === 'DATE_OR_WINDOW_OFFICIAL')) {
+                  // Forced official but no official row is allocatable: skip
+                  // this candidate instead of letting the rotation pick run
+                  // InnerTube against a safety decision.
+                  throw new Error('LANE_FORCED_OFFICIAL_UNAVAILABLE');
+                }
                 setDiagnostic({
                   laneRouting: {
                     providerKey: laneDecision.providerKey,
@@ -5099,10 +5110,17 @@ export async function scheduleAutonomousQueryRuns(
                     innertubeShare,
                     guardrailTripped,
                     queryFallbackRequired,
+                    degraded: laneDegraded,
+                    orderingInput: orderingInput ?? null,
                     applied: picked === laneRow,
                   },
                 });
-              } catch { /* keep rotation pick */ }
+              } catch (laneError) {
+                // Forced-official-unavailable must escape to the outer catch
+                // (candidate skip), never degrade to the rotation pick.
+                if (String((laneError as Error)?.message || '') === 'LANE_FORCED_OFFICIAL_UNAVAILABLE') throw laneError;
+                /* keep rotation pick */
+              }
             }
             // Registry rows carry quota_domain (there is no cost_domain
             // column); providerSnapshotFromRegistryRow derives the allocation
@@ -5115,6 +5133,10 @@ export async function scheduleAutonomousQueryRuns(
         } catch (error) {
           if (String((error as Error)?.message || '') === 'QUERY_PROVIDER_QUARANTINED') {
             flushDiagnostic({ selectedQueryId: candidate.query.id, reservationOutcome: 'SKIPPED', reservationReasonCode: 'QUERY_PROVIDER_QUARANTINED', schedulingOutcome: 'NOT_REACHED', disposition: 'SKIPPED', reasonCode: 'COOLDOWN_OR_ELIGIBILITY_SKIP' });
+            continue;
+          }
+          if (String((error as Error)?.message || '') === 'LANE_FORCED_OFFICIAL_UNAVAILABLE') {
+            flushDiagnostic({ selectedQueryId: candidate.query.id, reservationOutcome: 'SKIPPED', reservationReasonCode: 'LANE_FORCED_OFFICIAL_UNAVAILABLE', schedulingOutcome: 'NOT_REACHED', disposition: 'SKIPPED', reasonCode: 'COOLDOWN_OR_ELIGIBILITY_SKIP' });
             continue;
           }
           // Normal allocation keeps its historical fail-open default to the
