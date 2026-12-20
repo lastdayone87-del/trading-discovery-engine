@@ -29,7 +29,8 @@ import { getAllocatedResearchQuery, markResearchActionQueued, rejectResearchActi
 import { sweepRelationshipCanarySeeds } from './relationshipCanarySeeds';
 import { materializeGeneratedQueryProposalsForCountry } from './discoveryProposalGenerators';
 import { materializeAdmittedGeneratedQueriesForCountry, materializedGeneratedTargetDimensions } from './generatedQueryMaterialization';
-import { lineageBaseDimensionsMatch } from './frontierLineage';
+import { laneAgnosticGeneratedLineage, lineageBaseDimensionsMatch } from './frontierLineage';
+import { createNeighborhoodKey } from './discoveryNeighborhood';
 import { discoveryDiversityKeys } from './discoveryDiversity';
 import { selectQueryArm } from './queryDiscoveryArms';
 import { runPersistentResearchCycle } from './persistentResearchController';
@@ -1052,10 +1053,20 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
       // goes to candidates that can actually execute — this was starving
       // Australia, whose allocator repeatedly proposed a DATE neighborhood
       // against RELEVANCE-keyed materialized queries.
-      const frontierNeighborhoodMismatch = frontierAllocationInfo?.authorized === true
-        && generatedTargetDimensions !== undefined
-        && frontierAllocationInfo.targetNeighborhoodDimensions !== undefined
-        && !lineageBaseDimensionsMatch(generatedTargetDimensions, frontierAllocationInfo.targetNeighborhoodDimensions);
+      const frontierNeighborhoodMismatch = (() => {
+        if (frontierAllocationInfo?.authorized !== true) return false;
+        if (generatedTargetDimensions === undefined || frontierAllocationInfo.targetNeighborhoodDimensions === undefined) return false;
+        const nativeLineage = (selected.queryRecord.generation_metadata as any)?.countryNativeAllocation;
+        if (laneAgnosticGeneratedLineage(nativeLineage)) {
+          return !lineageBaseDimensionsMatch(generatedTargetDimensions, frontierAllocationInfo.targetNeighborhoodDimensions);
+        }
+        // Non-lane-agnostic lineage enforces the exact key in dbCore; mirror
+        // that here so lane/order-only differences skip pre-scheduling
+        // instead of passing the pre-check and throwing in the transaction.
+        const storedKey = String(nativeLineage?.targetNeighborhoodKey || '');
+        return storedKey.length > 0
+          && createNeighborhoodKey(frontierAllocationInfo.targetNeighborhoodDimensions) !== storedKey;
+      })();
       if (cycleLineageExcludedRouteKeys.has(attemptRouteKey) || isDormantCandidate || frontierNeighborhoodMismatch) {
         if (frontierAllocationInfo?.authorized && frontierAllocationInfo.decision?.decisionId) {
           if (isDormantCandidate) {
