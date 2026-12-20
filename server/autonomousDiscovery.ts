@@ -673,15 +673,31 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
           if (supply.materialized > 0) {
             log(`Generated-query supply: ${supply.materialized} admitted proposal(s) entered the normal query library for ${generatedCountry}.`);
           }
-          const eligibleRes = await genDb.query(
-            `SELECT count(*)::int AS n FROM query_library
-              WHERE status='ACTIVE' AND LOWER(country)=LOWER($1)
+          // Eligible = actually schedulable supply: ACTIVE, not in the
+          // REJECTED collection, not lifecycle-retired, not preserved
+          // frontier-only lineage rows (unschedulable). On query failure,
+          // skip generation for this country this cycle (fail closed)
+          // instead of treating the pool as empty and generating everywhere.
+          let eligibleCount: number | null = null;
+          const eligibleSql = (withLifecycle: boolean) => `SELECT count(*)::int AS n FROM query_library
+              WHERE status='ACTIVE' AND collection<>'REJECTED' AND LOWER(country)=LOWER($1)
                 AND (next_eligible_at IS NULL OR next_eligible_at <= now())
-                AND (novelty_cooldown_until IS NULL OR novelty_cooldown_until <= now())`,
-            [generatedCountry],
-          ).catch(() => ({ rows: [] as any[] }));
-          const eligibleCount = Number(((eligibleRes.rows?.[0] as any)?.n) || 0);
-          if (eligibleCount < 150) {
+                AND (novelty_cooldown_until IS NULL OR novelty_cooldown_until <= now())
+                ${withLifecycle ? `AND COALESCE(lifecycle_state,'EXPLORING')<>'RETIRED_EXHAUSTED'` : ''}
+                AND NOT (COALESCE(generation_metadata->'countryNativeAllocation'->>'targetNeighborhoodKey','')<>''
+                         AND COALESCE(generation_metadata->'countryNativeAllocation'->>'materialized','')<>'true')`;
+          try {
+            const eligibleRes = await genDb.query(eligibleSql(true), [generatedCountry]);
+            eligibleCount = Number(((eligibleRes.rows?.[0] as any)?.n) || 0);
+          } catch {
+            try {
+              const eligibleRes = await genDb.query(eligibleSql(false), [generatedCountry]);
+              eligibleCount = Number(((eligibleRes.rows?.[0] as any)?.n) || 0);
+            } catch (error) {
+              console.warn(`[FrontierProposals] eligible-count query failed for ${generatedCountry}; skipping generation this cycle:`, error instanceof Error ? error.message : String(error));
+            }
+          }
+          if (eligibleCount !== null && eligibleCount < 150) {
             const result = await materializeGeneratedQueryProposalsForCountry(generatedCountry);
             if (result.persisted > 0) log(`Generated-query materialization: ${result.persisted} proposal(s) for ${generatedCountry}.`);
           }
