@@ -5054,6 +5054,7 @@ export async function scheduleAutonomousQueryRuns(
                 const predeterminedOfficial = String(orderingInput || '').toUpperCase() === 'DATE' || hasSearchWindow;
                 let guardrailTripped = false;
                 let queryFallbackRequired = false;
+                let strikeHistoryFailed = false;
                 let innertubeShare = INNERTUBE_RELEVANCE_SHARE_DEFAULT;
                 let laneDegraded = false;
                 if (!predeterminedOfficial) {
@@ -5074,9 +5075,13 @@ export async function scheduleAutonomousQueryRuns(
                     [candidate.query.id],
                   ).catch(error => {
                     // A failed strike-history read must not silently become
-                    // "no strikes": degrade the whole lane decision.
-                    console.warn(`[LaneRouting] recent-runs read failed for query ${candidate.query.id}; lane decision degraded:`, error instanceof Error ? error.message : String(error));
+                    // "no strikes": degrade the lane decision AND fail closed
+                    // to official (fallback-required below) — a rotation pick
+                    // could otherwise re-select InnerTube for a query whose
+                    // strike history is merely unreadable.
+                    console.warn(`[LaneRouting] recent-runs read failed for query ${candidate.query.id}; lane decision degraded, forcing official:`, error instanceof Error ? error.message : String(error));
                     laneDegraded = true;
+                    strikeHistoryFailed = true;
                     return { rows: [] as any[] };
                   });
                   const rows = (recentRes.rows || []) as any[];
@@ -5091,7 +5096,7 @@ export async function scheduleAutonomousQueryRuns(
                     providerRequestsSucceeded: r.provider_requests_succeeded,
                     providerRequestsFailed: r.provider_requests_failed,
                     providerRateLimited: r.provider_rate_limited,
-                  })));
+                  }))) || strikeHistoryFailed;
                 }
                 const laneDecision = resolveLaneProviderKey({
                   ordering: orderingInput,
