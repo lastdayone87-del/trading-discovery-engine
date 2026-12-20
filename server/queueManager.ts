@@ -5974,8 +5974,8 @@ export function operationalEnrichmentRecoveryKey(channelId:string):string{return
 export function buildOperationalEnrichmentRecoveryPayload(channel:Pick<ChannelRecord,'channel_id'|'channel_name'|'youtube_url'|'country'|'discovery_source'|'subscriber_count'|'channel_thumbnail_url'>,reasonCodes:string[]){
   return {channelId:channel.channel_id,targetCountry:channel.country,source:(channel.discovery_source||'recovery') as DiscoverySource,enrichmentStage:1,evidenceAction:'CHANNEL_RECENT_METADATA',candidate:{channelId:channel.channel_id,channelName:channel.channel_name,youtubeUrl:channel.youtube_url,locationTag:channel.country,description:'',videoTitles:[],channelLinks:[],subscriberCount:channel.subscriber_count,channelThumbnailUrl:channel.channel_thumbnail_url,enrichmentStage:0},recoveryReasonCodes:reasonCodes};
 }
-export async function enqueueOperationalEnrichmentRecoveryJob(channel:ChannelRecord,reasonCodes:string[],clientOverride?:any):Promise<boolean>{
-  const job=await enqueueJob('ENRICH_CHANNEL',buildOperationalEnrichmentRecoveryPayload(channel,reasonCodes),{idempotencyKey:operationalEnrichmentRecoveryKey(channel.channel_id),priority:OPERATIONAL_ENRICHMENT_RECOVERY_PRIORITY,maxAttempts:4,clientOverride});
+export async function enqueueOperationalEnrichmentRecoveryJob(channel:ChannelRecord,reasonCodes:string[],clientOverride?:any,runAfter?:string):Promise<boolean>{
+  const job=await enqueueJob('ENRICH_CHANNEL',buildOperationalEnrichmentRecoveryPayload(channel,reasonCodes),{idempotencyKey:operationalEnrichmentRecoveryKey(channel.channel_id),priority:OPERATIONAL_ENRICHMENT_RECOVERY_PRIORITY,maxAttempts:4,clientOverride,...(runAfter?{runAfter}:{})});
   if(job.reopen_blocked)return false;
   await (clientOverride||await getDb()).query(`UPDATE jobs SET first_transient_failure_at=NULL WHERE id=$1 AND status='PENDING'`,[job.id]);
   return true;
@@ -6377,7 +6377,7 @@ async function restoreConfirmedDecisionAfterFailedRecheck(
               trading_confidence_score=$2,
               trading_category=$3,
               trading_relevance_breakdown=$4,
-              scan_status=CASE WHEN scan_status IN ('NEEDS_REVIEW','FAILED','FAILED_PERMANENT') THEN 'ENRICHMENT_PENDING' ELSE scan_status END,
+              scan_status=CASE WHEN scan_status IN ('NEEDS_REVIEW','FAILED','FAILED_PERMANENT','PENDING') THEN 'ENRICHMENT_PENDING' ELSE scan_status END,
               last_checked=now(),
               updated_at=now(),
               inspection_trail=COALESCE(inspection_trail,'[]'::jsonb)||$5::jsonb
@@ -6400,12 +6400,23 @@ async function restoreConfirmedDecisionAfterFailedRecheck(
     );
     await client.query('COMMIT');
     if (!result.rowCount) return null;
-    const restored = await getChannelById(channelId);
+    // Post-commit: the restore is durable. Read/enqueue failures from here
+    // must not be reported as restore failures — log them distinctly and
+    // still return the restored row when readable.
+    let restored: Awaited<ReturnType<typeof getChannelById>> = null;
+    try {
+      restored = await getChannelById(channelId);
+    } catch (error) {
+      console.warn(`[Manual Recheck] confirmed restore committed but post-commit read failed for ${channelId}; recovery sweep will rediscover:`, error instanceof Error ? error.message : error);
+      return null;
+    }
     // The restore just parked this confirmed channel in ENRICHMENT_PENDING;
     // enqueue its enrichment pass directly instead of leaving it for the
-    // orphan-recovery sweep to rediscover later.
+    // orphan-recovery sweep to rediscover later. The enqueue is deferred
+    // briefly so a synchronous degraded-path inspection running on this
+    // channel right now cannot race the enrichment worker's writes.
     if (restored?.scan_status === 'ENRICHMENT_PENDING') {
-      const accepted = await enqueueOperationalEnrichmentRecoveryJob(restored, ['CONFIRMED_RESTORE_ENRICHMENT'])
+      const accepted = await enqueueOperationalEnrichmentRecoveryJob(restored, ['CONFIRMED_RESTORE_ENRICHMENT'], undefined, new Date(Date.now() + 5 * 60_000).toISOString())
         .then(value => (value ? true : false))
         .catch(error => {
           console.warn(`[Manual Recheck] confirmed-restore enrichment enqueue failed for ${channelId}; recovery sweep will retry:`, error instanceof Error ? error.message : error);

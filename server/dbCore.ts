@@ -5085,7 +5085,9 @@ export async function scheduleAutonomousQueryRuns(
       const laneAgnosticLineage = laneAgnosticGeneratedLineage(nativeLineage);
       if (nativeLineage.targetNeighborhoodKey && (!allocatedDimensions ||
           (laneAgnosticLineage
-            ? !lineageBaseDimensionsMatch(nativeLineage.targetNeighborhoodDimensions as DiscoveryNeighborhoodDimensions, allocatedDimensions)
+            ? (nativeLineage.targetNeighborhoodDimensions
+                ? !lineageBaseDimensionsMatch(nativeLineage.targetNeighborhoodDimensions as DiscoveryNeighborhoodDimensions, allocatedDimensions)
+                : createNeighborhoodKey(allocatedDimensions) !== nativeLineage.targetNeighborhoodKey)
             : createNeighborhoodKey(allocatedDimensions) !== nativeLineage.targetNeighborhoodKey))) {
         throw new Error('FRONTIER_ALLOCATION_NEIGHBORHOOD_LINEAGE_MISMATCH');
       }

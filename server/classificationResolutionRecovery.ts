@@ -298,8 +298,13 @@ export async function reconcileClassificationResolutionGaps(
   // advisory try-lock: the daily cap is check-then-enqueue, so concurrent
   // sweeps could otherwise double-spend the same allowance. Try-lock (not
   // blocking) — a contended caller skips this tick instead of queueing.
-  const db = options.db || await getDb();
+  // Injected DBs (tests/other callers) bypass the lock entirely: the sweep
+  // is single-flighted by the caller in those contexts, and fake clients
+  // without connect/lock semantics must not be misread as contention.
+  if (options.db) return reconcileClassificationResolutionGapsInner(options);
+  const db = await getDb();
   const lockClient = await db.connect();
+  let unlockFailed = false;
   try {
     const lockRes = await lockClient.query(`SELECT pg_try_advisory_lock(hashtext('classification-resolution-sweep')) AS locked`);
     if (!lockRes.rows?.[0]?.locked) {
@@ -312,10 +317,17 @@ export async function reconcileClassificationResolutionGaps(
     try {
       return await reconcileClassificationResolutionGapsInner({ ...options, db });
     } finally {
-      await lockClient.query(`SELECT pg_advisory_unlock(hashtext('classification-resolution-sweep'))`).catch(() => undefined);
+      try {
+        await lockClient.query(`SELECT pg_advisory_unlock(hashtext('classification-resolution-sweep'))`);
+      } catch {
+        unlockFailed = true;
+      }
     }
   } finally {
-    lockClient.release();
+    // A failed unlock leaves the session lock held on a pooled connection;
+    // destroy it instead of returning it to the pool poisoned.
+    if (unlockFailed) (lockClient as any).release(true);
+    else lockClient.release();
   }
 }
 
@@ -350,15 +362,18 @@ async function reconcileClassificationResolutionGapsInner(
   // limit alone is not a daily bound. Count today's cycles from THIS
   // sweep's durable ledger (policy-version scoped — the separate operational
   // enrichment sweep shares the event table) and shrink the batch to what
-  // remains. The deferred-only backfill path is exempt (it has its own
-  // lease + pending-buffer caps). When the cap is hit, enqueues pause but
-  // projections/reviews still process — the cap must not freeze them.
+  // remains. The deferred-only backfill path is exempt from the *check*
+  // via this call (it has its own lease + pending-buffer caps), but its
+  // enqueues write the same cycle ledger and therefore consume the same
+  // combined 300/day allowance — the budget is deliberately shared, not
+  // per-path. When the cap is hit, enqueues pause but projections/reviews
+  // still process — the cap must not freeze them.
   let dailyCapExhausted = false;
   if (!dryRun && !options.deferredOnly) {
     const dailyEnqueueCap = options.dailyEnqueueCap ?? CLASSIFICATION_RESOLUTION_DAILY_ENQUEUE_CAP;
     if (dailyEnqueueCap > 0) {
       const usedRes = await db.query(
-        `SELECT count(*)::int AS n FROM operational_enrichment_recovery_events WHERE event_key LIKE '${CYCLE_PREFIX}%' AND policy_version='${CLASSIFICATION_RESOLUTION_RECOVERY_POLICY_VERSION}' AND created_at >= date_trunc('day', now() AT TIME ZONE 'UTC')`,
+        `SELECT count(*)::int AS n FROM operational_enrichment_recovery_events WHERE event_key LIKE '${CYCLE_PREFIX}%' AND policy_version='${CLASSIFICATION_RESOLUTION_RECOVERY_POLICY_VERSION}' AND created_at >= (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')`,
       ).catch(error => {
         // Fail closed: an unreadable ledger must not silently reset today's
         // usage to zero and uncap the sweep.
@@ -508,8 +523,11 @@ async function reconcileClassificationResolutionGapsInner(
       }
       if (decision.action === 'ENQUEUE_RECOVERY' && dailyCapExhausted) {
         // Daily enqueue budget spent: projections/reviews still process this
-        // sweep, enqueues resume after the UTC day boundary.
+        // sweep, enqueues resume after the UTC day boundary. Record a
+        // backoff so this row rotates out of the head of the next batch
+        // instead of filling every remaining slot until midnight.
         skipped += 1;
+        await recordClassificationResolutionBackoff(db, item, ['DAILY_CAP_EXHAUSTED']);
         continue;
       }
       if (decision.action === 'EXHAUSTED_REVIEW') {
