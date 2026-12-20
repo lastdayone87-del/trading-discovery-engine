@@ -43,7 +43,9 @@ export interface ResolutionRecoveryDecision {
 }
 
 export function resolveResolutionRecoveryAction(input: ResolutionRecoveryDecisionInput): ResolutionRecoveryDecision {
-  if (input.tradingStatus !== 'UNCERTAIN') return { action: 'SKIP_TERMINAL', reasonCodes: ['NOT_UNCERTAIN'] };
+  if (input.tradingStatus !== 'UNCERTAIN' && input.tradingStatus !== 'TRADING_CONFIRMED') {
+    return { action: 'SKIP_TERMINAL', reasonCodes: ['NOT_UNCERTAIN_OR_CONFIRMED'] };
+  }
   if (input.hasActiveJob) return { action: 'SKIP_ACTIVE', reasonCodes: ['ACTIVE_JOB_OWNS_CHANNEL'] };
   const observedAt = input.lastChecked || input.createdAt || null;
   if (!input.includeLegacy && (!observedAt || new Date(observedAt).getTime() < new Date(input.cutoff).getTime())) {
@@ -53,6 +55,19 @@ export function resolveResolutionRecoveryAction(input: ResolutionRecoveryDecisio
   if (lastActivity) {
     const age = (input.now ?? Date.now()) - new Date(lastActivity).getTime();
     if (age < CLASSIFICATION_RESOLUTION_RECOVERY_COOLDOWN_MS) return { action: 'SKIP_COOLDOWN', reasonCodes: ['RECOVERY_COOLDOWN_ACTIVE'] };
+  }
+  if (input.tradingStatus === 'TRADING_CONFIRMED') {
+    // Confirmed channels stranded in ENRICHMENT_PENDING (e.g. restored after
+    // an incomplete recheck) still need their enrichment pass. They never
+    // route to review/permanent-failure projection — those stay UNCERTAIN-only.
+    if (input.terminalRecoveryMarker) return { action: 'SKIP_TERMINAL', reasonCodes: ['RECOVERY_BUDGET_TERMINAL_MARKER'] };
+    if (input.recoveryCycles >= CLASSIFICATION_RESOLUTION_RECOVERY_CYCLE_LIMIT) {
+      return { action: 'SKIP_TERMINAL', reasonCodes: ['RECOVERY_ATTEMPTS_EXHAUSTED'] };
+    }
+    if (input.scanStatus === 'ENRICHMENT_PENDING') {
+      return { action: 'ENQUEUE_RECOVERY', reasonCodes: ['ORPHAN_ENRICHMENT_PENDING_CONFIRMED'] };
+    }
+    return { action: 'SKIP_TERMINAL', reasonCodes: ['CONFIRMED_NOT_ENRICHMENT_PENDING'] };
   }
   if (input.terminalRecoveryMarker) return { action: 'EXHAUSTED_REVIEW', reasonCodes: ['RECOVERY_BUDGET_TERMINAL_MARKER'] };
   if (input.terminalFailureClass === 'PERMANENT_INPUT' || input.terminalFailureClass === 'POLICY_TERMINAL') {
@@ -98,6 +113,8 @@ export async function ensureClassificationResolutionCutoff(): Promise<string> {
   return new Date(inserted.rows[0].created_at).toISOString();
 }
 
+/** Daily cap on recovery enqueues from the classification-resolution sweep. */
+export const CLASSIFICATION_RESOLUTION_DAILY_ENQUEUE_CAP = 300;
 export const DEFERRED_ENRICHMENT_BACKFILL_LEASE_MS = 60_000;
 export const DEFERRED_ENRICHMENT_BACKFILL_INTERVAL_MS = 60_000;
 export const DEFERRED_ENRICHMENT_BACKFILL_LIMIT = 20;
@@ -185,6 +202,8 @@ export interface ClassificationResolutionRecoveryOptions {
   leaseWindowMs?: number;
   /** Queue buffer cap; 0 disables the gate in tests. */
   maxPending?: number;
+  /** Daily cap on recovery enqueues (durable ledger counted); 0 disables in tests. */
+  dailyEnqueueCap?: number;
   /** Independent lease slot for each worker; omitted uses 'shared'. */
   leaseSlot?: string;
   limit?: number;
@@ -291,6 +310,24 @@ export async function reconcileClassificationResolutionGaps(
       limit = Math.min(limit, available);
     }
   }
+  if (!dryRun) {
+    // Daily enqueue budget: the sweep runs every minute, so the per-sweep
+    // limit alone is not a daily bound. Count today's recovery cycles from
+    // the durable ledger (the same events the enqueue path writes) and cap
+    // the batch to what remains of today's allowance.
+    const dailyEnqueueCap = options.dailyEnqueueCap ?? CLASSIFICATION_RESOLUTION_DAILY_ENQUEUE_CAP;
+    if (dailyEnqueueCap > 0) {
+      const usedRes = await db.query(
+        `SELECT count(*)::int AS n FROM operational_enrichment_recovery_events WHERE event_key LIKE '${CYCLE_PREFIX}%' AND created_at >= date_trunc('day', now())`,
+      ).catch(() => ({ rows: [] as any[] }));
+      const usedToday = Number(usedRes.rows?.[0]?.n || 0);
+      const availableToday = dailyEnqueueCap - usedToday;
+      if (availableToday < 1) {
+        return { dryRun, cutoff, scanned: 0, enqueued: 0, exhaustedReviews: 0, permanentFailures: 0, skipped: usedToday, failures: 0, items: [] };
+      }
+      limit = Math.min(limit, availableToday);
+    }
+  }
   const result = await db.query(
     `SELECT c.channel_id,c.channel_name,c.trading_status,c.scan_status,c.last_checked,
             latest.id AS latest_job_id,latest.status AS latest_job_status,
@@ -332,7 +369,7 @@ export async function reconcileClassificationResolutionGaps(
           ORDER BY job.updated_at DESC NULLS LAST,job.created_at DESC NULLS LAST,job.id DESC
           LIMIT 1
        ) latest ON true
-      WHERE c.trading_status='UNCERTAIN'
+      WHERE c.trading_status IN('UNCERTAIN','TRADING_CONFIRMED')
         AND c.scan_status IN('ENRICHMENT_PENDING','FAILED','INTAKE_DEFERRED','PROVIDER_DEFERRED')
         AND (NOT $5::boolean OR c.scan_status IN('INTAKE_DEFERRED','PROVIDER_DEFERRED'))
         AND ($1::boolean OR COALESCE(c.last_checked,c.created_at) >= $2::timestamptz)

@@ -6399,7 +6399,16 @@ async function restoreConfirmedDecisionAfterFailedRecheck(
       ],
     );
     await client.query('COMMIT');
-    return result.rowCount ? await getChannelById(channelId) : null;
+    if (!result.rowCount) return null;
+    const restored = await getChannelById(channelId);
+    // The restore just parked this confirmed channel in ENRICHMENT_PENDING;
+    // enqueue its enrichment pass directly instead of leaving it for the
+    // orphan-recovery sweep to rediscover later.
+    if (restored?.scan_status === 'ENRICHMENT_PENDING') {
+      await enqueueOperationalEnrichmentRecoveryJob(restored, ['CONFIRMED_RESTORE_ENRICHMENT'])
+        .catch(error => console.warn(`[Manual Recheck] confirmed-restore enrichment enqueue failed for ${channelId}; recovery sweep will retry:`, error instanceof Error ? error.message : error));
+    }
+    return restored;
   } catch (error) {
     await client.query('ROLLBACK').catch(() => undefined);
     console.warn(`[Manual Recheck] Failed to restore confirmed decision for ${channelId}:`, error instanceof Error ? error.message : error);

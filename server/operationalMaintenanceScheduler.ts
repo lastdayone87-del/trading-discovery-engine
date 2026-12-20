@@ -472,7 +472,12 @@ function createDefaultDependencies(): OperationalMaintenanceDependencies {
     reconcileClassificationResolutionGaps: async () => {
       const result = await reconcileClassificationResolutionGaps({
         dryRun: !classificationResolutionRecoveryApplyEnabled(),
-        limit: 20,
+        // Orphan sweep: include legacy rows (pre-cutoff ENRICHMENT_PENDING
+        // orphans are exactly the backlog this exists to drain) and allow a
+        // full daily-cap batch per sweep; the daily ledger cap inside the
+        // sweep bounds total enqueues to 300/day.
+        includeLegacy: true,
+        limit: 300,
       });
       if (result.failures > 0) {
         throw new Error(`Classification resolution sweep had ${result.failures} row failure(s); enqueued=${result.enqueued}, exhaustedReviews=${result.exhaustedReviews}, permanentFailures=${result.permanentFailures}, skipped=${result.skipped}.`);
