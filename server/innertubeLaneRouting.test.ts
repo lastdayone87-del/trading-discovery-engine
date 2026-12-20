@@ -120,7 +120,7 @@ test('lane context: DB failures are degraded, uncached, and retried next call', 
   } as any;
   const first = await loadLaneRoutingContext(failingDb);
   assert.equal(first.degraded, true);
-  assert.equal(first.guardrailTripped, false);
+  assert.equal(first.guardrailTripped, true, 'ledger read failure fails closed (official), never silently open');
   const callsAfterFirst = calls;
   // Not cached: a second load retries the queries instead of reusing defaults.
   const second = await loadLaneRoutingContext(failingDb);

@@ -189,7 +189,9 @@ export async function loadLaneRoutingContext(db: LaneContextDb): Promise<LaneRou
     if (!failed) laneContextCache = { atMs: now, context };
     return context;
   } catch {
-    return { share: INNERTUBE_RELEVANCE_SHARE_DEFAULT, guardrailTripped: false, guardTotal: 0, guardFailures: 0, degraded: true };
+    // Fail closed: an unreadable ledger must trip the guardrail (official),
+    // never silently route RELEVANCE work to InnerTube at default share.
+    return { share: INNERTUBE_RELEVANCE_SHARE_DEFAULT, guardrailTripped: true, guardTotal: 0, guardFailures: 0, degraded: true };
   }
 }
 
