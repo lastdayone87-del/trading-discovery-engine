@@ -6424,6 +6424,16 @@ async function restoreConfirmedDecisionAfterFailedRecheck(
         });
       if (accepted === false) {
         console.warn(`[Manual Recheck] confirmed-restore enrichment enqueue not accepted (existing job owns ${channelId}); no duplicate enqueued.`);
+      } else if (accepted === true) {
+        // Ledger the restore enqueue for auditability. Distinct prefix on
+        // purpose: restore enqueues are operator-triggered (small volume)
+        // and are excluded from the sweep's 300/day cap and cycle counts,
+        // which key on 'operational-enrichment:%' cycle events.
+        await client.query(
+          `INSERT INTO operational_enrichment_recovery_events(event_key,channel_id,job_id,prior_scan_status,reason_codes,policy_version)
+           VALUES($1,$2,$3,'RESTORED_CONFIRMED',$4,'classification-resolution-recovery-v1') ON CONFLICT(event_key) DO NOTHING`,
+          [`operational-enrichment-restore:${channelId}:${Date.now()}`, channelId, 'none', JSON.stringify(['CONFIRMED_RESTORE_ENRICHMENT'])],
+        ).catch(error => console.warn(`[Manual Recheck] confirmed-restore ledger write failed for ${channelId}:`, error instanceof Error ? error.message : error));
       }
     }
     return restored;
