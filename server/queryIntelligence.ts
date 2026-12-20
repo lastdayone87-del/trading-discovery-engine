@@ -65,7 +65,7 @@ import {
 } from './queryQuality/posterior';
 import { coverageCellFor, portfolioBudget, buildHierarchy, selectHierarchicalUcb } from './queryQuality/selector';
 import { isQuerySelectable } from './queryQuality/lifecycle';
-import { preservedCollisionAction } from './frontierLineage';
+import { preservedCollisionAction, preservedRowBlocksNormalScheduling, preservedRowFrontierExactMatch } from './frontierLineage';
 import { shouldSkipTargetedGeneration } from './discoveryFallbackPolicy';
 import { getCountryMarketProfile } from './queryQuality/profiles';
 import type { DecayedArmCounts, SelectorCandidate, SelectorContext, SelectorDecision } from './queryQuality/types';
@@ -1458,7 +1458,7 @@ export async function selectNextQueryForCountry(
   const loadQueries = async (): Promise<QueryRecord[]> =>
     filterPausedExtractedQueryRows(await getQueriesByCountry(country), extractedQueryDiscoveryEnabled);
   const loadPool = async (queries: QueryRecord[]): Promise<SelectorPool> =>
-    buildSelectorPool(country, queries, { now, cooldownMinutes, maxPrimaryUses, nowIso, portfolioRatio, familyCap, sourceCap, scopePromotionBasis: options.scopePromotionBasis });
+    buildSelectorPool(country, queries, { now, cooldownMinutes, maxPrimaryUses, nowIso, portfolioRatio, familyCap, sourceCap, scopePromotionBasis: options.scopePromotionBasis, targetNeighborhoodDimensions: options.targetNeighborhoodDimensions });
 
   const replenishmentSettingKey = `query_intelligence_native_replenishment:${country}`;
   const lastReplenishmentAttempt = await getAppSetting(replenishmentSettingKey, '');
@@ -1612,7 +1612,15 @@ export async function selectNextQueryForCountry(
   }
 
   if (pool.candidates.length === 0) return null;
-  const decision = selectHierarchicalUcb(pool.candidates, pool.context);
+  // Generic fallthrough must never select preserved frontier-only rows: they
+  // were whitelisted into the pool only for exact frontier-target matches
+  // above, and an untargeted pick would fail deterministically in dbCore.
+  const genericCandidates = pool.candidates.filter(candidate => {
+    const record = pool.queriesById.get(candidate.queryId);
+    return !record || !preservedRowBlocksNormalScheduling(record.generation_metadata);
+  });
+  if (genericCandidates.length === 0) return null;
+  const decision = selectHierarchicalUcb(genericCandidates, pool.context);
   if (!decision.queryId) return null;
   const selected = pool.queriesById.get(decision.queryId);
   if (!selected) return null;
@@ -1672,6 +1680,7 @@ async function buildSelectorPool(
     familyCap: number;
     sourceCap: number;
     scopePromotionBasis?: 'PERSISTENT_SCOPE_SELECTION' | 'DIRECT_TARGET';
+    targetNeighborhoodDimensions?: DiscoveryNeighborhoodDimensions;
   },
 ): Promise<SelectorPool> {
   const recentCutoff = options.now.getTime() - options.cooldownMinutes * 60_000;
@@ -1755,6 +1764,23 @@ async function buildSelectorPool(
     const admissionInfo = revalidateQueryRecordAdmission(query, { now: options.nowIso, history: historyFor(query) });
     admissions.set(query.id, admissionInfo);
     if (query.novelty_cooldown_until && Date.parse(query.novelty_cooldown_until) > noveltyCooldownCutoff) continue;
+    // Preserved frontier-only lineage rows cannot schedule through the
+    // normal selector (their lineage key is not materialized); selecting
+    // them only burns scheduling attempts on a deterministic mismatch.
+    // Exception: a frontier-targeted selection whose target key exactly
+    // matches the stored key CAN execute them (frontier exact-key path),
+    // so whitelist that one case instead of excluding the row everywhere.
+    if (preservedRowBlocksNormalScheduling(query.generation_metadata)) {
+      const frontierExactMatch = preservedRowFrontierExactMatch({
+        generationMetadata: query.generation_metadata,
+        query: query.query,
+        primaryTerm: query.primary_term,
+        intent: query.intent,
+        country: query.country,
+        target: (options as any).targetNeighborhoodDimensions as DiscoveryNeighborhoodDimensions | undefined,
+      });
+      if (!frontierExactMatch) continue;
+    }
     if (!admissionInfo.eligible) continue;
     if (admissionInfo.admission.tier === 'SPECULATIVE') continue;
     // The execution authority is the last gate before quota spend. Applying it

@@ -4,7 +4,7 @@ import {
   materializeAdmittedGeneratedQueriesForCountry,
   materializedGeneratedTargetDimensions,
 } from './generatedQueryMaterialization';
-import { laneAgnosticGeneratedLineage, lineageBaseDimensionsMatch } from './frontierLineage';
+import { laneAgnosticGeneratedLineage, lineageBaseDimensionsMatch, preservedRowBlocksNormalScheduling, preservedRowFrontierExactMatch } from './frontierLineage';
 
 const dimensions = {
   country: 'Canada',
@@ -327,4 +327,111 @@ test('lane-agnostic generated lineage keeps base identity and allows another lan
   assert.equal(lineageBaseDimensionsMatch(target, recency), true);
   assert.equal(lineageBaseDimensionsMatch(target, { ...channel, country: 'France' }), false);
   assert.equal(lineageBaseDimensionsMatch(target, { ...channel, primaryTermFamily: 'other' }), false);
+});
+
+test('frontier DATE arm against RELEVANCE-keyed materialized lineage base-matches (Australia defect)', () => {
+  // Production shape: stored lineage key carries |video|relevance| while the
+  // frontier allocator proposes the same neighborhood as |video|date|.
+  // Lane-agnostic rows must execute that arm, not throw a lineage mismatch.
+  const stored = {
+    country: 'Australia', language: 'en', queryIntent: 'education',
+    primaryTermFamily: 'how to start trading on commsec', retrievalLane: 'VIDEO',
+    searchOrdering: 'RELEVANCE', instrumentOrTheme: null, sourceFamily: 'llm_native_query',
+  };
+  const frontierDateArm = { ...stored, searchOrdering: 'DATE' };
+  assert.equal(lineageBaseDimensionsMatch(stored, frontierDateArm), true);
+});
+
+test('frontierNeighborhoodMismatchFor mirrors dbCore lineage outcomes', async () => {
+  const { frontierNeighborhoodMismatchFor } = await import('./frontierLineage.ts');
+  const stored = {
+    country: 'Australia', language: 'en', queryIntent: 'education',
+    primaryTermFamily: 'how to start trading on commsec', retrievalLane: 'VIDEO',
+    searchOrdering: 'RELEVANCE', instrumentOrTheme: null, sourceFamily: 'llm_native_query',
+  };
+  const storedKey = 'australia|en|education|how to start trading on commsec|video|relevance|none|llm_native_query';
+  const laneAgnostic = { targetNeighborhoodKey: storedKey, materialized: true, laneAgnostic: true };
+  // Lane-agnostic DATE arm on the same base identity: executes (no mismatch).
+  assert.equal(frontierNeighborhoodMismatchFor({
+    authorized: true, generatedDimensions: stored,
+    frontierDimensions: { ...stored, searchOrdering: 'DATE' }, nativeLineage: laneAgnostic,
+  }), false);
+  // Lane-agnostic but different base identity: mismatch.
+  assert.equal(frontierNeighborhoodMismatchFor({
+    authorized: true, generatedDimensions: stored,
+    frontierDimensions: { ...stored, country: 'Canada' }, nativeLineage: laneAgnostic,
+  }), true);
+  // Keyed lane-agnostic lineage without stored dimensions: cannot base-match → mismatch.
+  assert.equal(frontierNeighborhoodMismatchFor({
+    authorized: true, frontierDimensions: { ...stored, searchOrdering: 'DATE' }, nativeLineage: laneAgnostic,
+  }), true);
+  // Non-lane-agnostic: exact key required — DATE arm mismatches, RELEVANCE arm passes.
+  const strict = { targetNeighborhoodKey: storedKey, materialized: true, laneAgnostic: false };
+  assert.equal(frontierNeighborhoodMismatchFor({
+    authorized: true, generatedDimensions: stored,
+    frontierDimensions: { ...stored, searchOrdering: 'DATE' }, nativeLineage: strict,
+  }), true);
+  assert.equal(frontierNeighborhoodMismatchFor({
+    authorized: true, generatedDimensions: stored,
+    frontierDimensions: stored, nativeLineage: strict,
+  }), false);
+  // No stored key / not authorized: never a mismatch.
+  assert.equal(frontierNeighborhoodMismatchFor({
+    authorized: true, generatedDimensions: stored, frontierDimensions: stored, nativeLineage: {},
+  }), false);
+  assert.equal(frontierNeighborhoodMismatchFor({
+    authorized: false, generatedDimensions: stored,
+    frontierDimensions: { ...stored, country: 'Canada' }, nativeLineage: laneAgnostic,
+  }), false);
+});
+
+test('preserved frontier-only lineage rows block normal scheduling', () => {
+  const key = 'australia|none|general|gold|video|relevance|none|automated_query';
+  assert.equal(preservedRowBlocksNormalScheduling({ countryNativeAllocation: { targetNeighborhoodKey: key, materialized: false } }), true);
+  assert.equal(preservedRowBlocksNormalScheduling({ countryNativeAllocation: { targetNeighborhoodKey: key } }), true, 'missing materialized flag also blocks');
+  assert.equal(preservedRowBlocksNormalScheduling({ countryNativeAllocation: { targetNeighborhoodKey: key, materialized: true } }), false);
+  assert.equal(preservedRowBlocksNormalScheduling({}), false);
+  assert.equal(preservedRowBlocksNormalScheduling(null), false);
+});
+
+test('Australia lineage fix wiring: lane-agnostic base-match, selector skip, frontier pre-check', async () => {
+  const { readFileSync } = await import('node:fs');
+  const dbCore = readFileSync(new URL('./dbCore.ts', import.meta.url), 'utf8');
+  const autonomous = readFileSync(new URL('./autonomousDiscovery.ts', import.meta.url), 'utf8');
+  const queryIntelligence = readFileSync(new URL('./queryIntelligence.ts', import.meta.url), 'utf8');
+  // (1) lane-agnostic base-match regardless of allocation origin — the
+  // FRONTIER_CANARY exclusion must stay gone.
+  assert.match(dbCore, /const laneAgnosticLineage = laneAgnosticGeneratedLineage\(nativeLineage\);/);
+  assert.doesNotMatch(dbCore, /allocationOrigin !== 'FRONTIER_CANARY'\s*&&\s*laneAgnosticGeneratedLineage/);
+  assert.doesNotMatch(dbCore, /laneAgnosticLineage\s*=[^;]*FRONTIER_CANARY/, 'origin guard must not reappear via the local alias');
+  // (2) selector skips preserved rows except exact frontier-target matches.
+  assert.match(queryIntelligence, /preservedRowBlocksNormalScheduling\(query\.generation_metadata\)/);
+  assert.match(queryIntelligence, /frontierExactMatch/);
+  // (3) pre-scheduling frontier identity check with lineage accounting.
+  assert.match(autonomous, /frontierNeighborhoodMismatch/);
+  assert.match(autonomous, /recordLineageFailureForQuery\(selected\.queryRecord\.id, cycleId, 'FRONTIER_NEIGHBORHOOD_MISMATCH'\)/);
+});
+
+test('preservedRowFrontierExactMatch requires stored-key AND matcher-rebuild equality', () => {
+  const target = {
+    country: 'Australia', language: 'en', queryIntent: 'strategy',
+    primaryTermFamily: 'ASIC max leverage forex limits', retrievalLane: 'VIDEO',
+    searchOrdering: 'RELEVANCE', instrumentOrTheme: null, sourceFamily: 'llm_native_query',
+  };
+  const exactRecord = {
+    query: 'ASIC max leverage forex limits', primaryTerm: 'ASIC max leverage forex limits',
+    intent: 'strategy', country: 'Australia',
+    generationMetadata: { countryNativeAllocation: { targetNeighborhoodKey: 'australia|en|strategy|asic max leverage forex limits|video|relevance|none|llm_native_query', materialized: false } },
+  };
+  assert.equal(preservedRowFrontierExactMatch({ ...exactRecord, target }), true);
+  // Language-null stored key (AU query 2527 shape) never exact-matches an 'en' target.
+  assert.equal(preservedRowFrontierExactMatch({
+    query: 'Gold', primaryTerm: 'Gold', intent: 'GENERAL', country: 'Australia',
+    generationMetadata: { countryNativeAllocation: { targetNeighborhoodKey: 'australia|none|general|gold|video|relevance|none|automated_query', materialized: false } },
+    target: { ...target, language: 'en', queryIntent: 'GENERAL', primaryTermFamily: 'Gold', sourceFamily: 'automated_query' },
+  }), false);
+  // Stored key matches target, but the matcher rebuild (record primary_term) diverges.
+  assert.equal(preservedRowFrontierExactMatch({ ...exactRecord, primaryTerm: 'asic leverage limits', target }), false);
+  // No target → never whitelisted.
+  assert.equal(preservedRowFrontierExactMatch({ ...exactRecord }), false);
 });

@@ -5075,8 +5075,14 @@ export async function scheduleAutonomousQueryRuns(
         nativeLineage,
         candidate.targetNeighborhoodDimensions,
       );
-      const laneAgnosticLineage = candidate.allocationOrigin !== 'FRONTIER_CANARY'
-        && laneAgnosticGeneratedLineage(nativeLineage);
+      // Lane-agnostic materialized lineage treats lane/order as execution
+      // arms, not immutable dimensions — base-match applies regardless of
+      // allocation origin. (Frontier runs previously took the exact-key
+      // path and threw FRONTIER_ALLOCATION_NEIGHBORHOOD_LINEAGE_MISMATCH
+      // whenever the allocator proposed a different arm (e.g. DATE) than
+      // the lineage's original RELEVANCE key, starving whole countries
+      // whose materialized portfolio was generated RELEVANCE-first.)
+      const laneAgnosticLineage = laneAgnosticGeneratedLineage(nativeLineage);
       if (nativeLineage.targetNeighborhoodKey && (!allocatedDimensions ||
           (laneAgnosticLineage
             ? !lineageBaseDimensionsMatch(nativeLineage.targetNeighborhoodDimensions as DiscoveryNeighborhoodDimensions, allocatedDimensions)
