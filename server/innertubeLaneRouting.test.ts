@@ -4,6 +4,7 @@ import {
   resolveLaneProviderKey,
   innertubeGuardrailTripped,
   innertubeQueryFallbackRequired,
+  parseInnertubeShare,
   stableRotationHash,
 } from './innertubeLaneRouting';
 
@@ -25,10 +26,20 @@ test('lane routing: DATE ordering and windowed searches stay official', () => {
   );
 });
 
-test('lane routing: quota-free-required stays InnerTube even when guardrail trips', () => {
+test('lane routing: quota-free-required stays InnerTube even when guardrail trips or ordering is DATE', () => {
   const decision = resolveLaneProviderKey({ ...base, quotaFreeRequired: true, guardrailTripped: true, queryFallbackRequired: true });
   assert.equal(decision.providerKey, 'youtube-innertube');
   assert.equal(decision.reason, 'QUOTA_FREE_REQUIRED');
+  assert.equal(
+    resolveLaneProviderKey({ ...base, quotaFreeRequired: true, ordering: 'DATE' }).providerKey,
+    'youtube-innertube',
+    'quota-free candidates are pinned RELEVANCE downstream; resolver precedence matches',
+  );
+  assert.equal(
+    resolveLaneProviderKey({ ...base, ordering: 'date' }).providerKey,
+    'youtube-search',
+    'ordering comparison is case-insensitive',
+  );
 });
 
 test('lane routing: guardrail and per-query fallback force official for RELEVANCE', () => {
@@ -60,12 +71,26 @@ test('guardrail: trips only above ceiling with minimum sample', () => {
 test('per-query fallback: two consecutive provider failures strike; genuine empties do not', () => {
   const failed = { status: 'FAILED', providerRequestsSucceeded: 0, providerRequestsFailed: 2 };
   const allTransient = { status: 'COMPLETED', providerRequestsSucceeded: 0, providerRequestsFailed: 3 };
+  const rlOnly = { status: 'COMPLETED', providerRequestsSucceeded: 0, providerRequestsFailed: 0, providerRateLimited: 3 };
   const genuineEmpty = { status: 'COMPLETED', providerRequestsSucceeded: 1, providerRequestsFailed: 0 };
   const good = { status: 'COMPLETED', providerRequestsSucceeded: 3, providerRequestsFailed: 0 };
+  const failedAfterSuccesses = { status: 'FAILED', providerRequestsSucceeded: 3, providerRequestsFailed: 1 };
   assert.equal(innertubeQueryFallbackRequired([failed, allTransient]), true);
+  assert.equal(innertubeQueryFallbackRequired([rlOnly, rlOnly]), true, 'rate-limited-only runs strike');
   assert.equal(innertubeQueryFallbackRequired([failed, genuineEmpty]), false, 'genuine zero-result search is not a strike');
   assert.equal(innertubeQueryFallbackRequired([genuineEmpty, genuineEmpty]), false, 'official quota is not burned retrying truthful empties');
+  assert.equal(innertubeQueryFallbackRequired([failedAfterSuccesses, failedAfterSuccesses]), false, 'FAILED after successful requests is not a provider strike');
   assert.equal(innertubeQueryFallbackRequired([allTransient, good]), false);
   assert.equal(innertubeQueryFallbackRequired([failed]), false, 'single strike never falls back');
   assert.equal(innertubeQueryFallbackRequired([]), false);
+});
+
+test('share parsing: percent-style and fraction values, safe defaults', () => {
+  assert.equal(parseInnertubeShare('0.85'), 0.85);
+  assert.equal(parseInnertubeShare('85'), 0.85, 'percent-style sibling convention');
+  assert.equal(parseInnertubeShare('100'), 1);
+  assert.equal(parseInnertubeShare('0'), 0);
+  assert.equal(parseInnertubeShare(''), 1, 'empty falls back to default 1.00, not 0');
+  assert.equal(parseInnertubeShare(undefined), 1);
+  assert.equal(parseInnertubeShare('50%'), 1, 'non-numeric falls back to default');
 });

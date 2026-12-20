@@ -55,7 +55,7 @@ import type { QueryAdmission } from './queryQuality/types';
 import type { NativeEvidenceStatus, SourceProvenanceFamily } from './countryNativeIntelligence';
 import { YOUTUBE_SEARCH_PROVIDER, providerSnapshot, providerSnapshotFromRegistryRow, isShadowBraveCanaryAllowed, isQuotaFreeSearchProviderRow, quotaFreeSearchProviderRows, rotateActiveProviderRow, applyDateOrderingProviderGuard, ledgerProviderToRegistryKey, providerCooldownObservationWindowSecs, type ProviderAllocation } from './providerAwareRetrieval';
 import { fingerprintYouTubeKey, projectYouTubeQuotaUsage } from './youtubeQuotaAttribution';
-import { resolveLaneProviderKey, innertubeGuardrailTripped, innertubeQueryFallbackRequired, logInnertubeGuardrailTrip, INNERTUBE_RELEVANCE_SHARE_DEFAULT } from './innertubeLaneRouting';
+import { resolveLaneProviderKey, innertubeQueryFallbackRequired, loadLaneRoutingContext, logInnertubeGuardrailTrip, INNERTUBE_RELEVANCE_SHARE_DEFAULT } from './innertubeLaneRouting';
 import { sanitizeSchedulingError, type DiscoveryCandidateDiagnosticPatch } from './discoveryTelemetry';
 import { schedulingErrorDiagnostics } from './discoverySchedulingDiagnostics';
 import { classifyProviderCapacityFailure, classifyProviderRunOutcome, type ProviderRunOutcome } from './providerCapacityDiagnostics';
@@ -5030,37 +5030,77 @@ export async function scheduleAutonomousQueryRuns(
             const rotationKey = `scheduled:${candidate.query.id}:${candidate.query.country}`;
             let picked = rotateActiveProviderRow(allocationRows, rotationKey, coolingKeys);
             if (!candidate.quotaFreeRequired) {
-              // Lane-based routing (metered InnerTube ramp): RELEVANCE work
-              // goes to InnerTube by the configured share; DATE/windowed
-              // work stays official; the hourly-transient guardrail and the
-              // per-query two-strike fallback force official. Advisory over
-              // the rotation pick — any lane-routing read failure keeps the
-              // rotation result instead of failing scheduling.
+              // Lane-based routing: RELEVANCE work goes to InnerTube by the
+              // configured share; DATE/windowed work stays official; the
+              // hourly-transient guardrail and the per-query two-strike
+              // fallback force official. Reads run on a pool connection
+              // (never the scheduling txn client) so a lane-read failure
+              // cannot abort the candidate transaction; any failure keeps
+              // the rotation pick. Cooling providers are never re-selected
+              // over a healthy alternative. Strikes only count InnerTube
+              // runs after the query's last official run (reset semantics).
               try {
-                const [shareRes, guardRes, recentRes] = await Promise.all([
-                  client.query(`SELECT setting_value FROM app_settings WHERE setting_key='innertube_relevance_share' LIMIT 1`).catch(() => ({ rows: [] as any[] })),
-                  client.query(`SELECT count(*)::int AS total, count(*) FILTER (WHERE status<>'SUCCESS')::int AS failures FROM provider_call_events WHERE provider='youtube-innertube' AND operation='search' AND occurred_at > now() - interval '1 hour'`).catch(() => ({ rows: [] as any[] })),
-                  client.query(`SELECT status, provider_requests_succeeded, provider_requests_failed FROM query_runs WHERE query_id=$1 AND provider_key='youtube-innertube' AND status IN ('COMPLETED','FAILED') ORDER BY started_at DESC LIMIT 2`, [candidate.query.id]).catch(() => ({ rows: [] as any[] })),
-                ]);
-                const shareSetting = Number((shareRes.rows?.[0] as any)?.setting_value);
-                const guardRow = (guardRes.rows?.[0] || {}) as any;
-                const guardTotal = Number(guardRow.total || 0);
-                const guardFailures = Number(guardRow.failures || 0);
-                const guardrailTripped = innertubeGuardrailTripped({ totalCalls: guardTotal, failureCalls: guardFailures });
-                if (guardrailTripped) {
-                  logInnertubeGuardrailTrip({ totalCalls: guardTotal, failureCalls: guardFailures, transientRate: guardTotal > 0 ? guardFailures / guardTotal : 0 });
+                const orderingInput = candidate.targetNeighborhoodDimensions?.searchOrdering || candidate.searchOrdering;
+                const { resolveScheduledSearchWindow } = await import('./querySelectionExperiments');
+                const laneWindow = candidate.experiment ? resolveScheduledSearchWindow(candidate.experiment.ordering) : undefined;
+                const hasSearchWindow = laneWindow !== undefined
+                  || ((candidate as any).experiment?.ordering?.arm === 'TREATMENT' && Boolean((candidate as any).experiment?.ordering?.experimentId));
+                const predeterminedOfficial = String(orderingInput || '').toUpperCase() === 'DATE' || hasSearchWindow;
+                let guardrailTripped = false;
+                let queryFallbackRequired = false;
+                let innertubeShare = INNERTUBE_RELEVANCE_SHARE_DEFAULT;
+                if (!predeterminedOfficial) {
+                  const laneDb = await getDb();
+                  const context = await loadLaneRoutingContext(laneDb);
+                  innertubeShare = context.share;
+                  guardrailTripped = context.guardrailTripped;
+                  if (guardrailTripped) {
+                    logInnertubeGuardrailTrip({ totalCalls: context.guardTotal, failureCalls: context.guardFailures, transientRate: context.guardTotal > 0 ? context.guardFailures / context.guardTotal : 0 });
+                  }
+                  const recentRes = await laneDb.query(
+                    `SELECT provider_key, started_at, status, provider_requests_succeeded, provider_requests_failed, provider_rate_limited FROM (
+                       (SELECT provider_key, started_at, status, provider_requests_succeeded, provider_requests_failed, provider_rate_limited FROM query_runs WHERE query_id=$1 AND provider_key='youtube-innertube' AND status IN ('COMPLETED','FAILED') ORDER BY started_at DESC LIMIT 2)
+                       UNION ALL
+                       (SELECT provider_key, started_at, status, provider_requests_succeeded, provider_requests_failed, provider_rate_limited FROM query_runs WHERE query_id=$1 AND provider_key='youtube-search' ORDER BY started_at DESC LIMIT 1)
+                     ) recent ORDER BY started_at DESC`,
+                    [candidate.query.id],
+                  ).catch(() => ({ rows: [] as any[] }));
+                  const rows = (recentRes.rows || []) as any[];
+                  const lastOfficialAt = rows
+                    .filter(r => String(r.provider_key) === 'youtube-search')
+                    .map(r => new Date(r.started_at).getTime())
+                    .sort((a, b) => b - a)[0] ?? null;
+                  const innertubeRecent = rows.filter(r => String(r.provider_key) === 'youtube-innertube'
+                    && (lastOfficialAt === null || new Date(r.started_at).getTime() > lastOfficialAt));
+                  queryFallbackRequired = innertubeQueryFallbackRequired(innertubeRecent.map(r => ({
+                    status: r.status,
+                    providerRequestsSucceeded: r.provider_requests_succeeded,
+                    providerRequestsFailed: r.provider_requests_failed,
+                    providerRateLimited: r.provider_rate_limited,
+                  })));
                 }
-                const queryFallbackRequired = innertubeQueryFallbackRequired((recentRes.rows || []).map((r: any) => ({ status: r.status, providerRequestsSucceeded: r.provider_requests_succeeded, providerRequestsFailed: r.provider_requests_failed })));
                 const laneDecision = resolveLaneProviderKey({
-                  ordering: candidate.searchOrdering,
-                  hasSearchWindow: (candidate as any).experiment?.ordering?.windowApplied === true,
-                  innertubeShare: Number.isFinite(shareSetting) ? shareSetting : INNERTUBE_RELEVANCE_SHARE_DEFAULT,
+                  ordering: orderingInput,
+                  hasSearchWindow,
+                  innertubeShare,
                   rotationKey,
                   guardrailTripped,
                   queryFallbackRequired,
                 });
                 const laneRow = allocationRows.find((row: any) => String(row.provider_key) === laneDecision.providerKey);
-                if (laneRow) picked = laneRow;
+                const laneIsCooling = coolingKeys.includes(laneDecision.providerKey);
+                const healthyAlternative = allocationRows.some((row: any) => String(row.provider_key) !== laneDecision.providerKey && !coolingKeys.includes(String(row.provider_key)));
+                if (laneRow && !(laneIsCooling && healthyAlternative)) picked = laneRow;
+                (setDiagnostic as any)({
+                  laneRouting: {
+                    providerKey: laneDecision.providerKey,
+                    reason: laneDecision.reason,
+                    innertubeShare,
+                    guardrailTripped,
+                    queryFallbackRequired,
+                    applied: picked === laneRow,
+                  },
+                });
               } catch { /* keep rotation pick */ }
             }
             // Registry rows carry quota_domain (there is no cost_domain

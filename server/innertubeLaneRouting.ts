@@ -54,11 +54,14 @@ export function resolveLaneProviderKey(input: {
   guardrailTripped: boolean;
   queryFallbackRequired: boolean;
 }): LaneProviderDecision {
-  if (input.ordering === 'DATE' || input.hasSearchWindow) {
-    return { providerKey: OFFICIAL_PROVIDER_KEY, reason: 'DATE_OR_WINDOW_OFFICIAL' };
-  }
+  // Quota-free-required first: those candidates are pinned to RELEVANCE
+  // downstream and fail closed if they cannot be served quota-free, so the
+  // DATE/window guard must not divert them to the official provider.
   if (input.quotaFreeRequired) {
     return { providerKey: INNERTUBE_PROVIDER_KEY, reason: 'QUOTA_FREE_REQUIRED' };
+  }
+  if (String(input.ordering || '').toUpperCase() === 'DATE' || input.hasSearchWindow) {
+    return { providerKey: OFFICIAL_PROVIDER_KEY, reason: 'DATE_OR_WINDOW_OFFICIAL' };
   }
   if (input.guardrailTripped) {
     return { providerKey: OFFICIAL_PROVIDER_KEY, reason: 'GUARDRAIL_OFFICIAL' };
@@ -93,22 +96,91 @@ export function innertubeGuardrailTripped(input: {
 }
 
 /**
+ * Parse the innertube_relevance_share setting. Accepts a fraction (0–1) or
+ * a percent-style value (1–100, matching sibling lane settings which are
+ * percents); missing/empty/non-numeric values fall back to the default.
+ */
+export function parseInnertubeShare(raw: unknown): number {
+  if (raw === null || raw === undefined) return INNERTUBE_RELEVANCE_SHARE_DEFAULT;
+  const text = String(raw).trim();
+  if (!text) return INNERTUBE_RELEVANCE_SHARE_DEFAULT;
+  const value = Number(text);
+  if (!Number.isFinite(value)) return INNERTUBE_RELEVANCE_SHARE_DEFAULT;
+  if (value > 1 && value <= 100) return value / 100;
+  return Math.min(1, Math.max(0, value));
+}
+
+/**
  * Two-strike per-query fallback: only *provider/transient failures* count
- * as strikes — a FAILED run, or a run where every provider request failed
- * (no successful request at all). A completed run whose requests succeeded
- * but returned zero results is a genuine empty search, NOT a strike:
- * retrying it on the official API would burn quota re-asking a question
- * InnerTube already answered truthfully. Two consecutive strikes route
- * the query's next run to the official API.
+ * as strikes — a run with zero successful provider requests that failed,
+ * was rate-limited, or errored. A run with any successful request (even a
+ * genuine zero-result empty, or a FAILED finalization after successes) is
+ * not a strike: retrying it on the official API would burn quota
+ * re-asking a question InnerTube already answered. Callers must scope the
+ * window to InnerTube runs after the query's last official run, so an
+ * intervening official run resets the strikes (no permanent exile).
  */
 export function innertubeQueryFallbackRequired(
-  recentRuns: Array<{ status?: string | null; providerRequestsSucceeded?: number | null; providerRequestsFailed?: number | null }>,
+  recentRuns: Array<{ status?: string | null; providerRequestsSucceeded?: number | null; providerRequestsFailed?: number | null; providerRateLimited?: number | null }>,
 ): boolean {
   if (recentRuns.length < 2) return false;
-  const strike = (run: { status?: string | null; providerRequestsSucceeded?: number | null; providerRequestsFailed?: number | null }) =>
-    run.status === 'FAILED'
-    || (Number(run.providerRequestsFailed) > 0 && !(Number(run.providerRequestsSucceeded) > 0));
+  const strike = (run: { status?: string | null; providerRequestsSucceeded?: number | null; providerRequestsFailed?: number | null; providerRateLimited?: number | null }) =>
+    !(Number(run.providerRequestsSucceeded) > 0)
+    && (run.status === 'FAILED'
+      || Number(run.providerRequestsFailed) > 0
+      || Number(run.providerRateLimited) > 0);
   return strike(recentRuns[0]) && strike(recentRuns[1]);
+}
+
+export interface LaneRoutingContext {
+  share: number;
+  guardrailTripped: boolean;
+  guardTotal: number;
+  guardFailures: number;
+}
+
+type LaneContextDb = { query: (sql: string, params?: unknown[]) => Promise<{ rows: any[] }> };
+
+let laneContextCache: { atMs: number; context: LaneRoutingContext } | null = null;
+const LANE_CONTEXT_TTL_MS = 60_000;
+
+/**
+ * Load the shared lane-routing context (share setting + hourly guardrail
+ * evaluation) with a 60s process-local cache, so per-candidate scheduling
+ * does not re-run the ledger aggregate for every candidate. Failures are
+ * not cached and degrade to defaults (share default, guardrail open);
+ * callers invoke this on a pool connection, never inside the scheduling
+ * transaction, so a read failure cannot poison the candidate transaction.
+ */
+export async function loadLaneRoutingContext(db: LaneContextDb): Promise<LaneRoutingContext> {
+  const now = Date.now();
+  if (laneContextCache && now - laneContextCache.atMs < LANE_CONTEXT_TTL_MS) {
+    return laneContextCache.context;
+  }
+  try {
+    const [shareRes, guardRes] = await Promise.all([
+      db.query(`SELECT setting_value FROM app_settings WHERE setting_key='innertube_relevance_share' LIMIT 1`).catch(() => ({ rows: [] as any[] })),
+      db.query(`SELECT count(*)::int AS total, count(*) FILTER (WHERE status<>'SUCCESS')::int AS failures FROM provider_call_events WHERE provider='youtube-innertube' AND operation='search' AND occurred_at > now() - interval '1 hour'`).catch(() => ({ rows: [] as any[] })),
+    ]);
+    const guardRow = (guardRes.rows?.[0] || {}) as any;
+    const guardTotal = Number(guardRow.total || 0);
+    const guardFailures = Number(guardRow.failures || 0);
+    const context: LaneRoutingContext = {
+      share: parseInnertubeShare((shareRes.rows?.[0] as any)?.setting_value),
+      guardrailTripped: innertubeGuardrailTripped({ totalCalls: guardTotal, failureCalls: guardFailures }),
+      guardTotal,
+      guardFailures,
+    };
+    laneContextCache = { atMs: now, context };
+    return context;
+  } catch {
+    return { share: INNERTUBE_RELEVANCE_SHARE_DEFAULT, guardrailTripped: false, guardTotal: 0, guardFailures: 0 };
+  }
+}
+
+/** Test seam: drop the cached lane context. */
+export function resetLaneRoutingContextCacheForTests(): void {
+  laneContextCache = null;
 }
 
 let lastGuardrailLogAtMs = 0;
