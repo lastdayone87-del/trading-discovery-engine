@@ -6405,8 +6405,14 @@ async function restoreConfirmedDecisionAfterFailedRecheck(
     // enqueue its enrichment pass directly instead of leaving it for the
     // orphan-recovery sweep to rediscover later.
     if (restored?.scan_status === 'ENRICHMENT_PENDING') {
-      await enqueueOperationalEnrichmentRecoveryJob(restored, ['CONFIRMED_RESTORE_ENRICHMENT'])
-        .catch(error => console.warn(`[Manual Recheck] confirmed-restore enrichment enqueue failed for ${channelId}; recovery sweep will retry:`, error instanceof Error ? error.message : error));
+      const accepted = await enqueueOperationalEnrichmentRecoveryJob(restored, ['CONFIRMED_RESTORE_ENRICHMENT'])
+        .catch(error => {
+          console.warn(`[Manual Recheck] confirmed-restore enrichment enqueue failed for ${channelId}; recovery sweep will retry:`, error instanceof Error ? error.message : error);
+          return false;
+        });
+      if (!accepted) {
+        console.warn(`[Manual Recheck] confirmed-restore enrichment enqueue not accepted (existing job owns ${channelId}); no duplicate enqueued.`);
+      }
     }
     return restored;
   } catch (error) {

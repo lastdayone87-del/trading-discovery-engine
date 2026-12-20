@@ -44,6 +44,16 @@ test('rows before the forward-recovery cutoff are reported but not mutated', () 
   assert.equal(resolveResolutionRecoveryAction({ ...base, lastRecoveryAt: '2026-11-10T12:00:00.000Z' }).action, 'SKIP_COOLDOWN');
 });
 
+test('legacy inclusion is scoped: FAILED rows stay cutoff-protected even with includeLegacy', () => {
+  const legacyFailed = { ...base, scanStatus: 'FAILED', latestJobStatus: 'FAILED', lastChecked: '2026-01-01T00:00:00.000Z' };
+  assert.equal(resolveResolutionRecoveryAction({ ...legacyFailed, includeLegacy: true }).action, 'SKIP_LEGACY', 'legacy FAILED rows must not mass-project or review on first apply');
+  assert.equal(resolveResolutionRecoveryAction({ ...legacyFailed, includeLegacy: true, terminalFailureClass: 'PERMANENT_INPUT' }).action, 'SKIP_LEGACY');
+  const legacyDeferred = { ...base, scanStatus: 'PROVIDER_DEFERRED', lastChecked: '2026-01-01T00:00:00.000Z' };
+  assert.equal(resolveResolutionRecoveryAction({ ...legacyDeferred, includeLegacy: true }).action, 'ENQUEUE_RECOVERY', 'deferred legacy rows keep their existing bypass');
+  const legacyConfirmedPending = { ...base, tradingStatus: 'TRADING_CONFIRMED', lastChecked: '2026-01-01T00:00:00.000Z' };
+  assert.equal(resolveResolutionRecoveryAction({ ...legacyConfirmedPending, includeLegacy: true }).action, 'ENQUEUE_RECOVERY');
+});
+
 test('a permanent terminal failure is projected without retry or review', () => {
   assert.equal(resolveResolutionRecoveryAction({ ...base, terminalFailureClass: 'PERMANENT_INPUT' }).action, 'PROJECT_PERMANENT_FAILURE');
   assert.equal(resolveResolutionRecoveryAction({ ...base, terminalFailureClass: 'POLICY_TERMINAL' }).action, 'PROJECT_PERMANENT_FAILURE');

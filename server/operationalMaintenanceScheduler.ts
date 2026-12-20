@@ -473,9 +473,10 @@ function createDefaultDependencies(): OperationalMaintenanceDependencies {
       const result = await reconcileClassificationResolutionGaps({
         dryRun: !classificationResolutionRecoveryApplyEnabled(),
         // Orphan sweep: include legacy rows (pre-cutoff ENRICHMENT_PENDING
-        // orphans are exactly the backlog this exists to drain) and allow a
-        // full daily-cap batch per sweep; the daily ledger cap inside the
-        // sweep bounds total enqueues to 300/day.
+        // orphans are exactly the backlog this exists to drain; legacy
+        // FAILED rows stay cutoff-protected inside the decision function).
+        // Per-sweep batch is clamped to 200 inside the sweep; the durable
+        // daily ledger cap bounds total enqueues to 300/day across sweeps.
         includeLegacy: true,
         limit: 300,
       });

@@ -48,7 +48,14 @@ export function resolveResolutionRecoveryAction(input: ResolutionRecoveryDecisio
   }
   if (input.hasActiveJob) return { action: 'SKIP_ACTIVE', reasonCodes: ['ACTIVE_JOB_OWNS_CHANNEL'] };
   const observedAt = input.lastChecked || input.createdAt || null;
-  if (!input.includeLegacy && (!observedAt || new Date(observedAt).getTime() < new Date(input.cutoff).getTime())) {
+  // Legacy inclusion is scoped: only ENRICHMENT_PENDING orphans and deferred
+  // evidence rows may bypass the cutoff. Legacy FAILED rows stay protected
+  // from mass permanent-failure projection / review materialization, which
+  // were the blast-radius the cutoff exists to prevent.
+  const legacyBypassEligible = input.scanStatus === 'ENRICHMENT_PENDING'
+    || input.scanStatus === 'INTAKE_DEFERRED'
+    || input.scanStatus === 'PROVIDER_DEFERRED';
+  if ((!input.includeLegacy || !legacyBypassEligible) && (!observedAt || new Date(observedAt).getTime() < new Date(input.cutoff).getTime())) {
     return { action: 'SKIP_LEGACY', reasonCodes: ['BEFORE_RECOVERY_CUTOFF'] };
   }
   const lastActivity = input.lastRecoveryAt || input.lastChecked;
@@ -310,22 +317,24 @@ export async function reconcileClassificationResolutionGaps(
       limit = Math.min(limit, available);
     }
   }
-  if (!dryRun) {
-    // Daily enqueue budget: the sweep runs every minute, so the per-sweep
-    // limit alone is not a daily bound. Count today's recovery cycles from
-    // the durable ledger (the same events the enqueue path writes) and cap
-    // the batch to what remains of today's allowance.
+  // Daily enqueue budget: the sweep runs every minute, so the per-sweep
+  // limit alone is not a daily bound. Count today's cycles from THIS
+  // sweep's durable ledger (policy-version scoped — the separate operational
+  // enrichment sweep shares the event table) and shrink the batch to what
+  // remains. The deferred-only backfill path is exempt (it has its own
+  // lease + pending-buffer caps). When the cap is hit, enqueues pause but
+  // projections/reviews still process — the cap must not freeze them.
+  let dailyCapExhausted = false;
+  if (!dryRun && !options.deferredOnly) {
     const dailyEnqueueCap = options.dailyEnqueueCap ?? CLASSIFICATION_RESOLUTION_DAILY_ENQUEUE_CAP;
     if (dailyEnqueueCap > 0) {
       const usedRes = await db.query(
-        `SELECT count(*)::int AS n FROM operational_enrichment_recovery_events WHERE event_key LIKE '${CYCLE_PREFIX}%' AND created_at >= date_trunc('day', now())`,
+        `SELECT count(*)::int AS n FROM operational_enrichment_recovery_events WHERE event_key LIKE '${CYCLE_PREFIX}%' AND policy_version='${CLASSIFICATION_RESOLUTION_RECOVERY_POLICY_VERSION}' AND created_at >= date_trunc('day', now())`,
       ).catch(() => ({ rows: [] as any[] }));
       const usedToday = Number(usedRes.rows?.[0]?.n || 0);
       const availableToday = dailyEnqueueCap - usedToday;
-      if (availableToday < 1) {
-        return { dryRun, cutoff, scanned: 0, enqueued: 0, exhaustedReviews: 0, permanentFailures: 0, skipped: usedToday, failures: 0, items: [] };
-      }
-      limit = Math.min(limit, availableToday);
+      if (availableToday < 1) dailyCapExhausted = true;
+      else limit = Math.min(limit, availableToday);
     }
   }
   const result = await db.query(
@@ -369,8 +378,14 @@ export async function reconcileClassificationResolutionGaps(
           ORDER BY job.updated_at DESC NULLS LAST,job.created_at DESC NULLS LAST,job.id DESC
           LIMIT 1
        ) latest ON true
-      WHERE c.trading_status IN('UNCERTAIN','TRADING_CONFIRMED')
+      WHERE (c.trading_status='UNCERTAIN' OR c.scan_status='ENRICHMENT_PENDING')
         AND c.scan_status IN('ENRICHMENT_PENDING','FAILED','INTAKE_DEFERRED','PROVIDER_DEFERRED')
+        AND NOT (c.trading_status='TRADING_CONFIRMED' AND (
+          EXISTS(SELECT 1 FROM operational_enrichment_recovery_events e
+                  WHERE e.channel_id=c.channel_id AND e.event_key LIKE 'operational-enrichment-terminal:%')
+          OR (SELECT count(*) FROM operational_enrichment_recovery_events e
+                WHERE e.channel_id=c.channel_id AND e.event_key LIKE '${CYCLE_PREFIX}%') >= ${CLASSIFICATION_RESOLUTION_RECOVERY_CYCLE_LIMIT}
+        ))
         AND (NOT $5::boolean OR c.scan_status IN('INTAKE_DEFERRED','PROVIDER_DEFERRED'))
         AND ($1::boolean OR COALESCE(c.last_checked,c.created_at) >= $2::timestamptz)
         AND COALESCE(c.country_status,'') <> 'REJECTED'
@@ -456,7 +471,14 @@ export async function reconcileClassificationResolutionGaps(
         else skipped += 1;
         continue;
       }
+      if (decision.action === 'ENQUEUE_RECOVERY' && dailyCapExhausted) {
+        // Daily enqueue budget spent: projections/reviews still process this
+        // sweep, enqueues resume after the UTC day boundary.
+        skipped += 1;
+        continue;
+      }
       if (decision.action === 'EXHAUSTED_REVIEW') {
+        if (item.tradingStatus !== 'UNCERTAIN') { skipped += 1; continue; }
         const review = await materializeReview({
           channelId: item.channelId,
           reasonCode: decision.reasonCodes[0] || 'ENRICHMENT_EXHAUSTED',
