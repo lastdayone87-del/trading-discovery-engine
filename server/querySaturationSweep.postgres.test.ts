@@ -83,7 +83,9 @@ maybe('saturation sweep reads current sightings, excludes degraded runs, and wri
 
   // Coverage-complete arm evidence (≥2 runs AND ≥200 results on every planned
   // arm) for the queries expected to clear the lifecycle coverage gate.
-  // Queries 101/102 intentionally have none: they stay insufficient.
+  // Queries 101/102 have no arm rows either, but they are insufficient for
+  // their own pending/degraded reasons — the coverage gate is not what
+  // keeps them out. Query 105 below isolates the coverage gate itself.
   for (const qid of [103, 104]) {
     for (const [lane, ordering] of [['VIDEO', 'RELEVANCE'], ['CHANNEL', 'RELEVANCE'], ['VIDEO', 'DATE']] as const) {
       await client.query(
@@ -91,6 +93,13 @@ maybe('saturation sweep reads current sightings, excludes degraded runs, and wri
         [qid, lane, ordering],
       );
     }
+  }
+
+  // Query 105: clean exhausted runs like 104 but NO arm evidence — the
+  // lifecycle coverage gate alone must keep it insufficient (not dormant).
+  await client.query(insertLibrary, [105]);
+  for (let i = 0; i < 8; i++) {
+    await client.query(insertRun, [1050 + i, 105, 29, 10, { providerRequestsFailed: 0, providerRateLimited: 0 }]);
   }
 
   const readSetting = async (key: string, fallback: string) => key === 'query_lifecycle_v2_enabled' ? 'true' : fallback;
@@ -101,7 +110,7 @@ maybe('saturation sweep reads current sightings, excludes degraded runs, and wri
     dormancyDays: 14,
   });
 
-  assert.equal(result.insufficient, 2, 'pending-current and degraded-only queries are insufficient');
+  assert.equal(result.insufficient, 3, 'pending-current, degraded-only, and coverage-incomplete queries are insufficient');
   assert.equal(result.active, 1, 'fresh creators keep their query active');
   assert.equal(result.dormant, 1, 'only the clean exhausted query becomes dormant');
 
@@ -111,7 +120,7 @@ maybe('saturation sweep reads current sightings, excludes degraded runs, and wri
   assert.equal(dormant.lifecycle_state, 'DORMANT', 'dormancy writes lifecycle state');
   assert.equal(dormant.dormancy_cycles, 1);
 
-  for (const id of [101, 102, 103]) {
+  for (const id of [101, 102, 103, 105]) {
     const row = (await client.query(`SELECT next_eligible_at FROM query_library WHERE id=$1`, [id])).rows[0];
     assert.equal(row.next_eligible_at, null);
   }

@@ -81,7 +81,10 @@ export interface ExecutionSearchWindow {
 /**
  * Resolves a recorded job-payload search window for execution. Re-validates
  * through buildWindowedSearchParams (fail-closed): malformed or experiment-
- * less windows resolve to null and the fetch proceeds unwindowed. Pure.
+ * less windows resolve to null and the fetch proceeds unwindowed — with one
+ * exception: lifecycle reprobe windows (`lifecycleReprobe: true`, no
+ * experimentId) validate against the same bounds standard and apply.
+ * Pure.
  */
 export function resolveExecutionSearchWindow(input: unknown): ExecutionSearchWindow | null {
   if (!input || typeof input !== 'object') return null;

@@ -250,7 +250,8 @@ export async function selectQueryArm(
 /**
  * A single shallow low-novelty run is not enough evidence to cool an entire
  * lane for two weeks. Empty remains authoritative immediately; LOW_NOVELTY
- * needs either the configured number of probes or enough completed pages.
+ * needs BOTH the configured probe runs and the configured results explored
+ * (armCooldownEligibleLegacy preserves the old OR/pages rule for rollback).
  */
 export function armCooldownEligible(input: {
   status: DiscoveryArmStatus;
@@ -347,12 +348,15 @@ export async function recordQueryArmOutcome(runId: string, runner?: Runner, cool
   // still be marked checked so reconciliation rotates past it instead of
   // selecting the same unmeasured runs forever.
   if (pagesWithNovelty === 0) {
+    // Novelty-unmeasured pages still explored results: persist the count so
+    // result-based coverage evidence is not lost when novelty computation
+    // failed for this run's pages.
     await db.query(
       `INSERT INTO query_discovery_arm_runs(
-         query_run_id,query_id,retrieval_lane,search_ordering,novelty_observed,recorded_at,last_checked_at
-       ) VALUES($1::uuid,$2,$3,$4,false,now(),now())
-       ON CONFLICT(query_run_id) DO UPDATE SET last_checked_at=now()`,
-      [runId, queryId, lane, ordering],
+         query_run_id,query_id,retrieval_lane,search_ordering,results_explored,novelty_observed,recorded_at,last_checked_at
+       ) VALUES($1::uuid,$2,$3,$4,$5,false,now(),now())
+       ON CONFLICT(query_run_id) DO UPDATE SET last_checked_at=now(), results_explored=EXCLUDED.results_explored`,
+      [runId, queryId, lane, ordering, Math.max(0, Number(row.results_explored || 0))],
     );
     return;
   }
@@ -408,7 +412,8 @@ export async function recordQueryArmOutcome(runId: string, runner?: Runner, cool
             COALESCE(SUM(r.fresh_candidates),0)::int AS fresh_candidates,
             COALESCE(SUM(r.fresh_confirmed),0)::int AS fresh_confirmed,
             COALESCE(SUM(r.quota_units),0)::int AS quota_units,
-            COALESCE(SUM(r.results_explored),0)::int AS results,
+            COALESCE((SELECT SUM(r2.results_explored) FROM query_discovery_arm_runs r2
+                       WHERE r2.query_id=$1 AND r2.retrieval_lane=$2 AND r2.search_ordering=$3),0)::int AS results,
             COALESCE(SUM(qr.pages_completed),0)::int AS pages,
             MAX(COALESCE(qr.completed_at,qr.started_at,r.recorded_at)) AS last_run_at
        FROM query_discovery_arm_runs r
@@ -469,8 +474,8 @@ export async function recordQueryArmOutcome(runId: string, runner?: Runner, cool
        fresh_candidates=EXCLUDED.fresh_candidates,
        fresh_confirmed=EXCLUDED.fresh_confirmed,
        quota_units=EXCLUDED.quota_units,
-       results_explored=GREATEST(query_discovery_arms.results_explored,EXCLUDED.results_explored),
-       pages_explored=GREATEST(query_discovery_arms.pages_explored,EXCLUDED.pages_explored),
+       results_explored=EXCLUDED.results_explored,
+       pages_explored=EXCLUDED.pages_explored,
        last_global_seen_share=EXCLUDED.last_global_seen_share,
        last_fresh_share=EXCLUDED.last_fresh_share,
        last_run_at=EXCLUDED.last_run_at,

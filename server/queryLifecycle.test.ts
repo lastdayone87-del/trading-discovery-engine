@@ -33,6 +33,10 @@ test('extra arm evidence (CHANNEL/DATE) joins the planned set', () => {
   const withExtra = [...planned, fullArm('CHANNEL', 'DATE')];
   assert.equal(coverageComplete(withExtra), true);
   assert.equal(coverageComplete(withExtra.slice(0, 3)), true, 'default planned set is the three prod arms');
+  // A shallow extra arm that IS present in evidence joins the requirement:
+  // coverage must fail until that arm also completes.
+  const shallowExtra = [...planned, { lane: 'CHANNEL', ordering: 'DATE', runs: 1, results: 20 }];
+  assert.equal(coverageComplete(shallowExtra), false, 'present-but-shallow extra arm blocks completeness');
 });
 
 test('coverage deficit orders exploring candidates by missing evidence', () => {
@@ -68,6 +72,7 @@ test('executed queries are never tiered NEVER_RUN again regardless of stored sta
 
 test('reprobe outcomes: reactivate on any brand-new, double dormancy, retire at third failure', () => {
   assert.deepEqual(reprobeOutcome({ brandNewCreators: 1, reprobeCount: 0, dormancyCycles: 0 }), { action: 'REACTIVATE' });
+  assert.deepEqual(reprobeOutcome({ brandNewCreators: 0, reprobeCount: 0, dormancyCycles: 0 }), { action: 'EXTEND_DORMANCY', nextDormancyDays: 28 }, 'cycles clamp to ≥1: first extension is 28d');
   assert.deepEqual(reprobeOutcome({ brandNewCreators: 0, reprobeCount: 0, dormancyCycles: 1 }), { action: 'EXTEND_DORMANCY', nextDormancyDays: 28 });
   assert.deepEqual(reprobeOutcome({ brandNewCreators: 0, reprobeCount: 1, dormancyCycles: 1 }), { action: 'EXTEND_DORMANCY', nextDormancyDays: 28 });
   assert.deepEqual(reprobeOutcome({ brandNewCreators: 0, reprobeCount: 2, dormancyCycles: 2 }), { action: 'RETIRE' });

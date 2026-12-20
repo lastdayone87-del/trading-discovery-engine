@@ -63,7 +63,7 @@ import {
   empiricalPrior,
   promotionQualityScore,
 } from './queryQuality/posterior';
-import { coverageCellFor, portfolioBudget, buildHierarchy, selectHierarchicalUcb } from './queryQuality/selector';
+import { coverageCellFor, portfolioBudget, buildHierarchy, capReason, selectHierarchicalUcb } from './queryQuality/selector';
 import { isQuerySelectable } from './queryQuality/lifecycle';
 import { preservedCollisionAction, preservedRowBlocksNormalScheduling, preservedRowFrontierExactMatch } from './frontierLineage';
 import { classifyLifecycleTier, coverageComplete, coverageDeficit, ARM_MIN_RESULTS, ARM_MIN_RUNS, PRODUCTIVE_FRESH_PER_RUN_DEFAULT, type ArmEvidence, type LifecycleTier } from './queryLifecycle';
@@ -1667,12 +1667,34 @@ export async function selectNextQueryForCountry(
   if (!decision.queryId) return null;
   const selected = pool.queriesById.get(decision.queryId);
   if (!selected) return null;
+  // Tag MATURE_WEAK fallthrough selections so lifecycle-enabled runs keep
+  // per-tier attribution even when the legacy UCB path made the pick.
+  let weakLifecycle: { tier: LifecycleTier } | undefined;
+  if (lifecycleEnabled) {
+    const selArms = pool.armCoverage.get(selected.id) || [];
+    const selArmRuns = selArms.reduce((s, a) => s + a.runs, 0);
+    const selArmFresh = selArms.reduce((s, a) => s + (a.freshConfirmed || 0), 0);
+    const selPlanned = discoveryArmPlan(
+      classifyQueryShape(selected.query, selected.primary_term || '', selected.intent || ''),
+      selected.query,
+    ).map(a => ({ lane: a.lane, ordering: a.ordering }));
+    const selTier = classifyLifecycleTier({
+      state: selected.lifecycle_state,
+      timesExecuted: Number(selected.times_executed || 0),
+      arms: selArms,
+      decayedFreshPerRun: selArmRuns > 0 ? selArmFresh / selArmRuns : 0,
+      productiveFreshPerRun,
+      plannedArms: selPlanned,
+    });
+    if (selTier === 'MATURE_WEAK') weakLifecycle = { tier: 'MATURE_WEAK' };
+  }
   return buildSelectionResult(
     selected,
     pool,
     decision.strategy === 'UCB_PORTFOLIO' ? 'UCB_PORTFOLIO' : 'UCB_EXPLOITATION',
     decision.reason,
     decision,
+    weakLifecycle,
   );
 }
 
@@ -1701,6 +1723,9 @@ function pickLifecycleCandidate(
     // Preserved frontier-only rows may sit in the pool only via the exact
     // frontier-target whitelist; generic tier picks must never select them.
     if (preservedRowBlocksNormalScheduling(record.generation_metadata)) continue;
+    // Diversity share caps apply to lifecycle picks exactly as to UCB picks:
+    // a capped family/source must not jump the queue via tier priority.
+    if (capReason(candidate, pool.context)) continue;
     // A query with a reprobe already in flight (or awaiting outcome
     // evaluation) must not be re-dispatched as a normal run.
     if (record.lifecycle_state === 'REPROBE') continue;
@@ -1898,7 +1923,7 @@ async function buildSelectorPool(
       });
       if (!frontierExactMatch) continue;
     }
-    if (options.lifecycleEnabled && query.lifecycle_state === 'RETIRED_EXHAUSTED') continue;
+    if (query.lifecycle_state === 'RETIRED_EXHAUSTED') continue;
     if (!admissionInfo.eligible) continue;
     if (admissionInfo.admission.tier === 'SPECULATIVE') continue;
     // The execution authority is the last gate before quota spend. Applying it
@@ -2036,7 +2061,10 @@ async function buildSelectorPool(
       `SELECT query_id, retrieval_lane, search_ordering, completed_runs, results_explored, fresh_confirmed
          FROM query_discovery_arms WHERE query_id = ANY($1::int[])`,
       [queries.map(q => q.id)],
-    )).catch(() => ({ rows: [] as any[] }));
+    )).catch(error => {
+      console.warn('[Lifecycle] arm-coverage load failed; candidates degrade to EXPLORING tier:', error instanceof Error ? error.message : String(error));
+      return { rows: [] as any[] };
+    });
     for (const row of armRows.rows || []) {
       const qid = Number((row as any).query_id);
       const list = armCoverage.get(qid) || [];

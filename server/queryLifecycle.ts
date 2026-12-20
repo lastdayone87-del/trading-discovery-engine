@@ -62,10 +62,13 @@ export function shapePlannedArms(
   planned: ReadonlyArray<{ lane: string; ordering: string }>,
   present: ArmEvidence[],
 ): Array<{ lane: string; ordering: string }> {
-  const merged = new Map<string, { lane: string; ordering: string }>();
-  for (const arm of planned) merged.set(armKey(arm.lane, arm.ordering), arm);
-  for (const arm of present) merged.set(armKey(arm.lane, arm.ordering), { lane: arm.lane, ordering: arm.ordering });
-  return [...merged.values()];
+  // An explicit shape-aware plan is authoritative: arms the plan never
+  // schedules (e.g. CHANNEL for non-channel-viable LONG_TAIL queries) must
+  // not re-enter the requirement via stray legacy arm rows, or coverage
+  // becomes permanently unattainable for that cohort.
+  if (planned.length > 0) return [...planned];
+  void present;
+  return plannedArmsFor(present);
 }
 
 export function armCoverageComplete(
@@ -164,7 +167,7 @@ export function reprobeOutcome(input: {
   const cycles = Math.max(1, Math.trunc(input.dormancyCycles) || 0);
   return {
     action: 'EXTEND_DORMANCY',
-    nextDormancyDays: REPROBE_BASE_DORMANCY_DAYS * 2 ** cycles,
+    nextDormancyDays: dormancyDaysForCycle(cycles),
   };
 }
 

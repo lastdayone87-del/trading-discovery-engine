@@ -81,7 +81,7 @@ function shareOf(share: Record<string, number>, key: string): number {
   return share[key] || 0;
 }
 
-function capReason(candidate: SelectorCandidate, context: SelectorContext): string | null {
+export function capReason(candidate: SelectorCandidate, context: SelectorContext): string | null {
   // A share exactly at its cap is at the limit, not over it. This matters for
   // balanced pools: two equally sized families are both exactly 1/2, which
   // must remain selectable when the effective cap is 1/2.

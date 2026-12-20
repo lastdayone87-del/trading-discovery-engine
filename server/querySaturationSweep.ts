@@ -288,13 +288,10 @@ export async function runQuerySaturationSweep(options: {
 
   // Lifecycle v2 kill-switch: when disabled the sweep behaves exactly as
   // before (no coverage gate, no lifecycle writes, no reprobe evaluation).
+  // Reprobe outcomes are evaluated AFTER the dormancy batch (below) so a
+  // reactivated query cannot be re-dormanted by stale batch evidence in
+  // the same sweep.
   const lifecycleEnabled = (await readSetting('query_lifecycle_v2_enabled', 'false')) === 'true';
-  if (lifecycleEnabled) {
-    const reprobes = await evaluateLifecycleReprobes(db, now).catch(() => ({ reactivated: 0, extended: 0, retired: 0 }));
-    result.reprobeReactivated = reprobes.reactivated;
-    result.reprobeExtended = reprobes.extended;
-    result.reprobeRetired = reprobes.retired;
-  }
 
   // Lifecycle coverage gate: dormancy requires every planned arm explored
   // (≥2 runs AND ≥200 results, shape-aware planned set). Loaded once for
@@ -352,7 +349,7 @@ export async function runQuerySaturationSweep(options: {
       evaluatedRawResults: row.evaluated_raw_results,
       officialQuotaUnits: row.official_quota_units,
       baselineFreshPerRun,
-      coverageComplete: lifecycleEnabled ? (coverageByQuery.get(Number(row.query_id)) ?? false) : undefined,
+      coverageComplete: lifecycleEnabled ? (coverageByQuery.get(Number(row.query_id)) ?? false) : true,
     }, policy);
     result.evaluated++;
     if (decision.state === 'INSUFFICIENT_EVIDENCE') {
@@ -375,7 +372,7 @@ export async function runQuerySaturationSweep(options: {
        WHERE id=$1
          AND status='ACTIVE'
          AND collection IN ('EXPERIMENTAL','PROVEN')
-         AND lifecycle_state NOT IN ('RETIRED_EXHAUSTED','REPROBE')
+         AND (NOT $4::boolean OR lifecycle_state NOT IN ('RETIRED_EXHAUSTED','REPROBE'))
          -- Never renew a future dormancy on every sweep; only write when the
          -- query is currently eligible for re-evaluation.
          AND (next_eligible_at IS NULL OR next_eligible_at <= now())
@@ -401,6 +398,15 @@ export async function runQuerySaturationSweep(options: {
     );
     if (updated.rowCount) result.dormant++;
     else result.skippedExistingDormancy++;
+  }
+  if (lifecycleEnabled) {
+    const reprobes = await evaluateLifecycleReprobes(db, now).catch(error => {
+      console.warn('[Lifecycle] reprobe evaluation failed:', error instanceof Error ? error.message : String(error));
+      return { reactivated: 0, extended: 0, retired: 0 };
+    });
+    result.reprobeReactivated = reprobes.reactivated;
+    result.reprobeExtended = reprobes.extended;
+    result.reprobeRetired = reprobes.retired;
   }
   return result;
 }
@@ -431,6 +437,22 @@ export async function evaluateLifecycleReprobes(
   ).catch(() => ({ rows: [] as any[] }))).rows as Array<{ id: number; reprobe_count: number; dormancy_cycles: number; last_reprobe_at: string | null }>;
   for (const row of pending) {
     const lastReprobeAt = row.last_reprobe_at;
+    // Never judge a reprobe while any of its segments is still in flight:
+    // summing only terminal segments would discard the in-flight segment's
+    // sightings when it lands.
+    const inFlightRes = await db.query(
+      `SELECT count(*)::int AS n FROM query_runs
+        WHERE query_id = $1
+          AND selection_strategy LIKE 'LIFECYCLE_REPROBE%'
+          AND status IN ('SCHEDULED','RUNNING','RETRYING')
+          AND COALESCE(started_at, scheduled_at) >= $2::timestamptz`,
+      [row.id, lastReprobeAt],
+    ).catch(error => {
+      console.warn(`[Lifecycle] reprobe in-flight check failed for query ${row.id}:`, error instanceof Error ? error.message : String(error));
+      return null;
+    });
+    if (!inFlightRes) continue;
+    if (Number(inFlightRes.rows?.[0]?.n || 0) > 0) continue;
     const runRes = await db.query(
       `SELECT id, status, provider_requests_failed, provider_rate_limited,
               COALESCE(performance_details->>'providerRunOutcome','') AS provider_outcome
@@ -441,7 +463,10 @@ export async function evaluateLifecycleReprobes(
           AND COALESCE(started_at, scheduled_at) >= $2::timestamptz
         ORDER BY COALESCE(started_at, scheduled_at) DESC`,
       [row.id, lastReprobeAt],
-    ).catch(() => null);
+    ).catch(error => {
+      console.warn(`[Lifecycle] reprobe run lookup failed for query ${row.id}:`, error instanceof Error ? error.message : String(error));
+      return null;
+    });
     if (!runRes) continue;
     const runs = (runRes.rows || []) as Array<any>;
     if (!runs.length) {
@@ -473,9 +498,13 @@ export async function evaluateLifecycleReprobes(
     }
     const freshRes = await db.query(
       `SELECT count(*)::int AS n FROM channel_sightings
-        WHERE query_run_id = ANY($1::uuid[]) AND persisted AND NOT was_known`,
+        WHERE query_run_id = ANY($1::uuid[]) AND persisted AND NOT was_known
+          AND funnel_outcome='TRADING_CONFIRMED' AND country_outcome IN ('CONFIRMED','LIKELY')`,
       [runs.map((r: any) => r.id)],
-    ).catch(() => null);
+    ).catch(error => {
+      console.warn(`[Lifecycle] reprobe sightings count failed for query ${row.id}:`, error instanceof Error ? error.message : String(error));
+      return null;
+    });
     if (!freshRes) continue;
     const brandNew = Number(freshRes.rows?.[0]?.n || 0);
     const outcome = reprobeOutcome({

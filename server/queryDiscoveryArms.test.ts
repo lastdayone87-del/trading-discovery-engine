@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   armCooldownEligible,
+  armCooldownEligibleLegacy,
   chooseArmFromStates,
   classifyQueryShape,
   discoveryArmPlan,
@@ -146,4 +147,12 @@ test('a shallow low-novelty arm is not cooled until it has enough probe evidence
   assert.equal(armCooldownEligible({ status: 'LOW_NOVELTY', runs: 3, results: 250, minRuns: 2, minResults: 200 }), true);
   assert.equal(armCooldownEligible({ status: 'EMPTY', runs: 1, results: 0, minRuns: 2, minResults: 200 }), true);
   assert.equal(armCooldownEligible({ status: 'PRODUCTIVE', runs: 1, results: 1, minRuns: 2, minResults: 200 }), false);
+});
+
+test('legacy arm cooldown rule (kill-switch rollback) cools on runs OR pages alone', () => {
+  assert.equal(armCooldownEligibleLegacy({ status: 'LOW_NOVELTY', runs: 2, pages: 1, minRuns: 2, minPages: 5 }), true, 'runs alone cooled under the legacy OR rule');
+  assert.equal(armCooldownEligibleLegacy({ status: 'LOW_NOVELTY', runs: 1, pages: 9, minRuns: 2, minPages: 5 }), true, 'pages alone cooled under the legacy OR rule');
+  assert.equal(armCooldownEligibleLegacy({ status: 'LOW_NOVELTY', runs: 1, pages: 2, minRuns: 2, minPages: 5 }), false);
+  assert.equal(armCooldownEligibleLegacy({ status: 'EMPTY', runs: 0, pages: 0, minRuns: 2, minPages: 5 }), true);
+  assert.equal(armCooldownEligibleLegacy({ status: 'PRODUCTIVE', runs: 9, pages: 9, minRuns: 2, minPages: 5 }), false);
 });
