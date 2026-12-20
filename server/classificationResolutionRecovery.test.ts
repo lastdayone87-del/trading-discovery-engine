@@ -23,15 +23,35 @@ test('an active job always owns the channel', () => {
 });
 
 test('terminal semantic decisions are never reopened', () => {
-  assert.equal(resolveResolutionRecoveryAction({ ...base, tradingStatus: 'TRADING_CONFIRMED' }).action, 'SKIP_TERMINAL');
   assert.equal(resolveResolutionRecoveryAction({ ...base, tradingStatus: 'NON_TRADING' }).action, 'SKIP_TERMINAL');
   assert.equal(resolveResolutionRecoveryAction({ ...base, tradingStatus: 'HUMAN_REJECTED' }).action, 'SKIP_TERMINAL');
+});
+
+test('confirmed orphans in ENRICHMENT_PENDING get a recovery pass; other confirmed states skip', () => {
+  const confirmed = resolveResolutionRecoveryAction({ ...base, tradingStatus: 'TRADING_CONFIRMED' });
+  assert.equal(confirmed.action, 'ENQUEUE_RECOVERY');
+  assert.deepEqual(confirmed.reasonCodes, ['ORPHAN_ENRICHMENT_PENDING_CONFIRMED']);
+  assert.equal(resolveResolutionRecoveryAction({ ...base, tradingStatus: 'TRADING_CONFIRMED', scanStatus: 'COMPLETED' }).action, 'SKIP_TERMINAL');
+  assert.equal(resolveResolutionRecoveryAction({ ...base, tradingStatus: 'TRADING_CONFIRMED', terminalRecoveryMarker: true }).action, 'SKIP_TERMINAL');
+  assert.equal(resolveResolutionRecoveryAction({ ...base, tradingStatus: 'TRADING_CONFIRMED', recoveryCycles: CLASSIFICATION_RESOLUTION_RECOVERY_CYCLE_LIMIT }).action, 'SKIP_TERMINAL');
+  // Confirmed rows never route to review/permanent-failure projection.
+  assert.equal(resolveResolutionRecoveryAction({ ...base, tradingStatus: 'TRADING_CONFIRMED', terminalFailureClass: 'PERMANENT_INPUT' }).action, 'ENQUEUE_RECOVERY');
 });
 
 test('rows before the forward-recovery cutoff are reported but not mutated', () => {
   assert.equal(resolveResolutionRecoveryAction({ ...base, lastChecked: '2026-01-01T00:00:00.000Z' }).action, 'SKIP_LEGACY');
   assert.equal(resolveResolutionRecoveryAction({ ...base, lastChecked: '2026-01-01T00:00:00.000Z', includeLegacy: true }).action, 'ENQUEUE_RECOVERY');
   assert.equal(resolveResolutionRecoveryAction({ ...base, lastRecoveryAt: '2026-11-10T12:00:00.000Z' }).action, 'SKIP_COOLDOWN');
+});
+
+test('legacy inclusion is scoped: FAILED rows stay cutoff-protected even with includeLegacy', () => {
+  const legacyFailed = { ...base, scanStatus: 'FAILED', latestJobStatus: 'FAILED', lastChecked: '2026-01-01T00:00:00.000Z' };
+  assert.equal(resolveResolutionRecoveryAction({ ...legacyFailed, includeLegacy: true }).action, 'SKIP_LEGACY', 'legacy FAILED rows must not mass-project or review on first apply');
+  assert.equal(resolveResolutionRecoveryAction({ ...legacyFailed, includeLegacy: true, terminalFailureClass: 'PERMANENT_INPUT' }).action, 'SKIP_LEGACY');
+  const legacyDeferred = { ...base, scanStatus: 'PROVIDER_DEFERRED', lastChecked: '2026-01-01T00:00:00.000Z' };
+  assert.equal(resolveResolutionRecoveryAction({ ...legacyDeferred, includeLegacy: true }).action, 'ENQUEUE_RECOVERY', 'deferred legacy rows keep their existing bypass');
+  const legacyConfirmedPending = { ...base, tradingStatus: 'TRADING_CONFIRMED', lastChecked: '2026-01-01T00:00:00.000Z' };
+  assert.equal(resolveResolutionRecoveryAction({ ...legacyConfirmedPending, includeLegacy: true }).action, 'ENQUEUE_RECOVERY');
 });
 
 test('a permanent terminal failure is projected without retry or review', () => {

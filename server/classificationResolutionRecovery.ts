@@ -43,16 +43,38 @@ export interface ResolutionRecoveryDecision {
 }
 
 export function resolveResolutionRecoveryAction(input: ResolutionRecoveryDecisionInput): ResolutionRecoveryDecision {
-  if (input.tradingStatus !== 'UNCERTAIN') return { action: 'SKIP_TERMINAL', reasonCodes: ['NOT_UNCERTAIN'] };
+  if (input.tradingStatus !== 'UNCERTAIN' && input.tradingStatus !== 'TRADING_CONFIRMED') {
+    return { action: 'SKIP_TERMINAL', reasonCodes: ['NOT_UNCERTAIN_OR_CONFIRMED'] };
+  }
   if (input.hasActiveJob) return { action: 'SKIP_ACTIVE', reasonCodes: ['ACTIVE_JOB_OWNS_CHANNEL'] };
   const observedAt = input.lastChecked || input.createdAt || null;
-  if (!input.includeLegacy && (!observedAt || new Date(observedAt).getTime() < new Date(input.cutoff).getTime())) {
+  // Legacy inclusion is scoped: only ENRICHMENT_PENDING orphans and deferred
+  // evidence rows may bypass the cutoff. Legacy FAILED rows stay protected
+  // from mass permanent-failure projection / review materialization, which
+  // were the blast-radius the cutoff exists to prevent.
+  const legacyBypassEligible = input.scanStatus === 'ENRICHMENT_PENDING'
+    || input.scanStatus === 'INTAKE_DEFERRED'
+    || input.scanStatus === 'PROVIDER_DEFERRED';
+  if ((!input.includeLegacy || !legacyBypassEligible) && (!observedAt || new Date(observedAt).getTime() < new Date(input.cutoff).getTime())) {
     return { action: 'SKIP_LEGACY', reasonCodes: ['BEFORE_RECOVERY_CUTOFF'] };
   }
   const lastActivity = input.lastRecoveryAt || input.lastChecked;
   if (lastActivity) {
     const age = (input.now ?? Date.now()) - new Date(lastActivity).getTime();
     if (age < CLASSIFICATION_RESOLUTION_RECOVERY_COOLDOWN_MS) return { action: 'SKIP_COOLDOWN', reasonCodes: ['RECOVERY_COOLDOWN_ACTIVE'] };
+  }
+  if (input.tradingStatus === 'TRADING_CONFIRMED') {
+    // Confirmed channels stranded in ENRICHMENT_PENDING (e.g. restored after
+    // an incomplete recheck) still need their enrichment pass. They never
+    // route to review/permanent-failure projection — those stay UNCERTAIN-only.
+    if (input.terminalRecoveryMarker) return { action: 'SKIP_TERMINAL', reasonCodes: ['RECOVERY_BUDGET_TERMINAL_MARKER'] };
+    if (input.recoveryCycles >= CLASSIFICATION_RESOLUTION_RECOVERY_CYCLE_LIMIT) {
+      return { action: 'SKIP_TERMINAL', reasonCodes: ['RECOVERY_ATTEMPTS_EXHAUSTED'] };
+    }
+    if (input.scanStatus === 'ENRICHMENT_PENDING') {
+      return { action: 'ENQUEUE_RECOVERY', reasonCodes: ['ORPHAN_ENRICHMENT_PENDING_CONFIRMED'] };
+    }
+    return { action: 'SKIP_TERMINAL', reasonCodes: ['CONFIRMED_NOT_ENRICHMENT_PENDING'] };
   }
   if (input.terminalRecoveryMarker) return { action: 'EXHAUSTED_REVIEW', reasonCodes: ['RECOVERY_BUDGET_TERMINAL_MARKER'] };
   if (input.terminalFailureClass === 'PERMANENT_INPUT' || input.terminalFailureClass === 'POLICY_TERMINAL') {
@@ -98,6 +120,8 @@ export async function ensureClassificationResolutionCutoff(): Promise<string> {
   return new Date(inserted.rows[0].created_at).toISOString();
 }
 
+/** Daily cap on recovery enqueues from the classification-resolution sweep. */
+export const CLASSIFICATION_RESOLUTION_DAILY_ENQUEUE_CAP = 300;
 export const DEFERRED_ENRICHMENT_BACKFILL_LEASE_MS = 60_000;
 export const DEFERRED_ENRICHMENT_BACKFILL_INTERVAL_MS = 60_000;
 export const DEFERRED_ENRICHMENT_BACKFILL_LIMIT = 20;
@@ -185,6 +209,8 @@ export interface ClassificationResolutionRecoveryOptions {
   leaseWindowMs?: number;
   /** Queue buffer cap; 0 disables the gate in tests. */
   maxPending?: number;
+  /** Daily cap on recovery enqueues (durable ledger counted); 0 disables in tests. */
+  dailyEnqueueCap?: number;
   /** Independent lease slot for each worker; omitted uses 'shared'. */
   leaseSlot?: string;
   limit?: number;
@@ -267,6 +293,47 @@ export async function recordClassificationResolutionBackoff(
 export async function reconcileClassificationResolutionGaps(
   options: ClassificationResolutionRecoveryOptions = {},
 ): Promise<ClassificationResolutionRecoveryResult> {
+  if (options.dryRun !== false) return reconcileClassificationResolutionGapsInner(options);
+  // Serialize apply-mode sweeps across processes/workers with a session
+  // advisory try-lock: the daily cap is check-then-enqueue, so concurrent
+  // sweeps could otherwise double-spend the same allowance. Try-lock (not
+  // blocking) — a contended caller skips this tick instead of queueing.
+  // Injected DBs (tests/other callers) bypass the lock entirely: the sweep
+  // is single-flighted by the caller in those contexts, and fake clients
+  // without connect/lock semantics must not be misread as contention.
+  if (options.db) return reconcileClassificationResolutionGapsInner(options);
+  const db = await getDb();
+  const lockClient = await db.connect();
+  let unlockFailed = false;
+  try {
+    const lockRes = await lockClient.query(`SELECT pg_try_advisory_lock(hashtext('classification-resolution-sweep')) AS locked`);
+    if (!lockRes.rows?.[0]?.locked) {
+      return {
+        dryRun: false,
+        cutoff: (await readClassificationResolutionCutoff().catch(() => null)) || new Date().toISOString(),
+        scanned: 0, enqueued: 0, exhaustedReviews: 0, permanentFailures: 0, skipped: 1, failures: 0, items: [],
+      };
+    }
+    try {
+      return await reconcileClassificationResolutionGapsInner({ ...options, db });
+    } finally {
+      try {
+        await lockClient.query(`SELECT pg_advisory_unlock(hashtext('classification-resolution-sweep'))`);
+      } catch {
+        unlockFailed = true;
+      }
+    }
+  } finally {
+    // A failed unlock leaves the session lock held on a pooled connection;
+    // destroy it instead of returning it to the pool poisoned.
+    if (unlockFailed) (lockClient as any).release(true);
+    else lockClient.release();
+  }
+}
+
+async function reconcileClassificationResolutionGapsInner(
+  options: ClassificationResolutionRecoveryOptions = {},
+): Promise<ClassificationResolutionRecoveryResult> {
   const db = options.db || await getDb();
   const materializeReview = options.materializeExhaustedReview || materializeExhaustedReview;
   const enqueueRecovery = options.enqueueOperationalEnrichmentRecoveryJob || enqueueOperationalEnrichmentRecoveryJob;
@@ -289,6 +356,34 @@ export async function reconcileClassificationResolutionGaps(
       // by at most one batch each; the buffer is a soft capacity target, not a
       // correctness boundary.
       limit = Math.min(limit, available);
+    }
+  }
+  // Daily enqueue budget: the sweep runs every minute, so the per-sweep
+  // limit alone is not a daily bound. Count today's cycles from THIS
+  // sweep's durable ledger (policy-version scoped — the separate operational
+  // enrichment sweep shares the event table) and shrink the batch to what
+  // remains. The deferred-only backfill path is exempt from the *check*
+  // via this call (it has its own lease + pending-buffer caps), but its
+  // enqueues write the same cycle ledger and therefore consume the same
+  // combined 300/day allowance — the budget is deliberately shared, not
+  // per-path. When the cap is hit, enqueues pause but projections/reviews
+  // still process — the cap must not freeze them.
+  let dailyCapExhausted = false;
+  if (!dryRun && !options.deferredOnly) {
+    const dailyEnqueueCap = options.dailyEnqueueCap ?? CLASSIFICATION_RESOLUTION_DAILY_ENQUEUE_CAP;
+    if (dailyEnqueueCap > 0) {
+      const usedRes = await db.query(
+        `SELECT count(*)::int AS n FROM operational_enrichment_recovery_events WHERE event_key LIKE '${CYCLE_PREFIX}%' AND policy_version='${CLASSIFICATION_RESOLUTION_RECOVERY_POLICY_VERSION}' AND created_at >= (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')`,
+      ).catch(error => {
+        // Fail closed: an unreadable ledger must not silently reset today's
+        // usage to zero and uncap the sweep.
+        console.warn('[ClassificationResolution] daily enqueue cap count failed; treating cap as exhausted:', error instanceof Error ? error.message : String(error));
+        return { rows: [{ n: dailyEnqueueCap }] as any[] };
+      });
+      const usedToday = Number(usedRes.rows?.[0]?.n || 0);
+      const availableToday = dailyEnqueueCap - usedToday;
+      if (availableToday < 1) dailyCapExhausted = true;
+      else limit = Math.min(limit, availableToday);
     }
   }
   const result = await db.query(
@@ -332,10 +427,17 @@ export async function reconcileClassificationResolutionGaps(
           ORDER BY job.updated_at DESC NULLS LAST,job.created_at DESC NULLS LAST,job.id DESC
           LIMIT 1
        ) latest ON true
-      WHERE c.trading_status='UNCERTAIN'
-        AND c.scan_status IN('ENRICHMENT_PENDING','FAILED','INTAKE_DEFERRED','PROVIDER_DEFERRED')
+      WHERE ((c.trading_status='UNCERTAIN' AND c.scan_status IN('ENRICHMENT_PENDING','FAILED','INTAKE_DEFERRED','PROVIDER_DEFERRED'))
+          OR (c.trading_status='TRADING_CONFIRMED' AND c.scan_status='ENRICHMENT_PENDING'))
+        AND NOT (c.trading_status='TRADING_CONFIRMED' AND (
+          EXISTS(SELECT 1 FROM operational_enrichment_recovery_events e
+                  WHERE e.channel_id=c.channel_id AND e.event_key LIKE 'operational-enrichment-terminal:%')
+          OR (SELECT count(*) FROM operational_enrichment_recovery_events e
+                WHERE e.channel_id=c.channel_id AND e.event_key LIKE '${CYCLE_PREFIX}%') >= ${CLASSIFICATION_RESOLUTION_RECOVERY_CYCLE_LIMIT}
+        ))
         AND (NOT $5::boolean OR c.scan_status IN('INTAKE_DEFERRED','PROVIDER_DEFERRED'))
-        AND ($1::boolean OR COALESCE(c.last_checked,c.created_at) >= $2::timestamptz)
+        AND ((($1::boolean AND c.scan_status IN('ENRICHMENT_PENDING','INTAKE_DEFERRED','PROVIDER_DEFERRED'))
+              OR COALESCE(c.last_checked,c.created_at) >= $2::timestamptz))
         AND COALESCE(c.country_status,'') <> 'REJECTED'
         AND NOT EXISTS(
           SELECT 1 FROM operational_enrichment_recovery_events recent_failure
@@ -419,7 +521,17 @@ export async function reconcileClassificationResolutionGaps(
         else skipped += 1;
         continue;
       }
+      if (decision.action === 'ENQUEUE_RECOVERY' && dailyCapExhausted) {
+        // Daily enqueue budget spent: projections/reviews still process this
+        // sweep, enqueues resume after the UTC day boundary. Record a
+        // backoff so this row rotates out of the head of the next batch
+        // instead of filling every remaining slot until midnight.
+        skipped += 1;
+        await recordClassificationResolutionBackoff(db, item, ['DAILY_CAP_EXHAUSTED']);
+        continue;
+      }
       if (decision.action === 'EXHAUSTED_REVIEW') {
+        if (item.tradingStatus !== 'UNCERTAIN') { skipped += 1; continue; }
         const review = await materializeReview({
           channelId: item.channelId,
           reasonCode: decision.reasonCodes[0] || 'ENRICHMENT_EXHAUSTED',
@@ -494,6 +606,13 @@ export async function reconcileClassificationResolutionGaps(
         client.release();
       }
       if (!accepted) {
+        if (item.tradingStatus !== 'UNCERTAIN') {
+          // Confirmed orphans never materialize human reviews (the review
+          // path is UNCERTAIN-only); a blocked enqueue is a plain skip here.
+          skipped += 1;
+          await recordClassificationResolutionBackoff(db, item, ['RECOVERY_ENQUEUE_BLOCKED_CONFIRMED']);
+          continue;
+        }
         const review = await materializeReview({
           channelId: item.channelId,
           reasonCode: 'RECOVERY_ENQUEUE_BLOCKED',
