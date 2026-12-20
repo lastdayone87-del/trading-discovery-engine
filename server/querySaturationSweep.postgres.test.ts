@@ -21,7 +21,13 @@ maybe('saturation sweep reads current sightings, excludes degraded runs, and wri
   await client.query(`
     CREATE TEMP TABLE query_library (
       id int primary key, status text, collection text,
-      next_eligible_at timestamptz, generation_metadata jsonb
+      next_eligible_at timestamptz, generation_metadata jsonb,
+      lifecycle_state text default 'EXPLORING', dormancy_cycles int default 0,
+      state_changed_at timestamptz default now(), reprobe_count int default 0, last_reprobe_at timestamptz
+    );
+    CREATE TEMP TABLE query_discovery_arms (
+      query_id int, retrieval_lane text, search_ordering text,
+      completed_runs int, results_explored bigint
     );
     CREATE TEMP TABLE query_runs (
       id int primary key, query_id int, country text, status text,
@@ -75,6 +81,18 @@ maybe('saturation sweep reads current sightings, excludes degraded runs, and wri
     await client.query(insertRun, [1040 + i, 104, 29, 10, { providerRequestsFailed: 0, providerRateLimited: 0 }]);
   }
 
+  // Coverage-complete arm evidence (≥2 runs AND ≥200 results on every planned
+  // arm) for the queries expected to clear the lifecycle coverage gate.
+  // Queries 101/102 intentionally have none: they stay insufficient.
+  for (const qid of [103, 104]) {
+    for (const [lane, ordering] of [['VIDEO', 'RELEVANCE'], ['CHANNEL', 'RELEVANCE'], ['VIDEO', 'DATE']] as const) {
+      await client.query(
+        `INSERT INTO query_discovery_arms VALUES($1,$2,$3,2,200)`,
+        [qid, lane, ordering],
+      );
+    }
+  }
+
   const readSetting = async (_key: string, fallback: string) => fallback;
   const result = await runQuerySaturationSweep({
     db: client,
@@ -87,9 +105,11 @@ maybe('saturation sweep reads current sightings, excludes degraded runs, and wri
   assert.equal(result.active, 1, 'fresh creators keep their query active');
   assert.equal(result.dormant, 1, 'only the clean exhausted query becomes dormant');
 
-  const dormant = (await client.query(`SELECT next_eligible_at, generation_metadata FROM query_library WHERE id=104`)).rows[0];
+  const dormant = (await client.query(`SELECT next_eligible_at, generation_metadata, lifecycle_state, dormancy_cycles FROM query_library WHERE id=104`)).rows[0];
   assert.ok(dormant.next_eligible_at);
   assert.equal(dormant.generation_metadata.saturation.state, 'DORMANT');
+  assert.equal(dormant.lifecycle_state, 'DORMANT', 'dormancy writes lifecycle state');
+  assert.equal(dormant.dormancy_cycles, 1);
 
   for (const id of [101, 102, 103]) {
     const row = (await client.query(`SELECT next_eligible_at FROM query_library WHERE id=$1`, [id])).rows[0];
