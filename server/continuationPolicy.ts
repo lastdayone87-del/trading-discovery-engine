@@ -115,7 +115,11 @@ export function countTrailingLowYieldPages(
 export type ContinuationReasonCodeV2 = ContinuationReasonCode
   | 'CONTINUE_GRACE' | 'PROVIDER_EXHAUSTED' | 'RUN_BUDGET_EXHAUSTED'
   | 'MARGINAL_VALUE_LOW' | 'QUOTA_DEFERRED' | 'TIME_BUDGET_EXHAUSTED'
-  | 'RESUME_UNAVAILABLE' | 'LOW_NOVELTY' | 'LOW_NOVELTY_PROBE';
+  | 'RESUME_UNAVAILABLE' | 'LOW_NOVELTY' | 'LOW_NOVELTY_PROBE' | 'MIN_DEPTH_RESULTS';
+
+/** Result-denominated evidence thresholds (provider-invariant: official pages carry 50 results, InnerTube 20). */
+export const MIN_DEPTH_RESULTS = 100;
+export const EVIDENCE_WINDOW_RESULTS = 100;
 
 export type ContinuationResumeMode = 'TOKEN' | 'REWALK' | 'OFFSET' | 'NONE';
 
@@ -167,6 +171,20 @@ export interface ContinuationV2Input {
   freshCreatorCandidates?: number;
   /** Freshly persisted/confirmed creators on this page. */
   freshConfirmedCreators?: number;
+  /**
+   * Cumulative raw results explored in this run including the current page.
+   * When present, low-value/duplicate/low-novelty stops are suppressed until
+   * the minimum-depth evidence threshold (100 results) is reached.
+   */
+  cumulativeResults?: number;
+  /**
+   * Consecutive results explored since the last page that produced a new
+   * creator (0 when the current page produced one). The evidence stop fires
+   * at ≥100; duplicate-heavy stops require it too (duplicates alone never stop).
+   */
+  resultsSinceLastNew?: number;
+  minDepthResults?: number;
+  evidenceWindowResults?: number;
 }
 
 export interface ContinuationStreaks {
@@ -350,17 +368,35 @@ export function evaluateContinuationV2(input: ContinuationV2Input): Continuation
   // (e.g. duplicate-heavy also has zero confirmed value). The most specific
   // actionable reason must win so operators see why the run stopped: duplicate
   // and wrong-country stops take precedence over the generic low-value stop.
-  if (streaks.duplicateHeavy >= Math.max(1, input.maxDuplicateHeavyPages)) {
+  // Result-denominated evidence gates (provider-invariant). Undefined inputs
+  // preserve legacy page-streak behavior for older callers/tests.
+  const minDepthResults = Math.max(1, Math.trunc(input.minDepthResults ?? MIN_DEPTH_RESULTS) || MIN_DEPTH_RESULTS);
+  const evidenceWindowResults = Math.max(1, Math.trunc(input.evidenceWindowResults ?? EVIDENCE_WINDOW_RESULTS) || EVIDENCE_WINDOW_RESULTS);
+  const belowMinDepth = input.cumulativeResults !== undefined && Math.max(0, input.cumulativeResults) < minDepthResults;
+  const evidenceExhausted = input.resultsSinceLastNew !== undefined
+    && Math.max(0, input.resultsSinceLastNew) >= evidenceWindowResults
+    && !productive;
+  if (evidenceExhausted) {
+    reasonCodes.push('LOW_NOVELTY');
+    if (lowValue) reasonCodes.push('ZERO_CONFIRMED_VALUE');
+    return finish(false, 'LOW_NOVELTY');
+  }
+  // Duplicate-heavy alone never stops pagination: it must combine with a
+  // zero-brand-new evidence window. Below minimum depth, no yield-based
+  // stop fires at all — the run explores its minimum evidence first.
+  if (!belowMinDepth
+    && streaks.duplicateHeavy >= Math.max(1, input.maxDuplicateHeavyPages)
+    && (input.resultsSinceLastNew === undefined || Math.max(0, input.resultsSinceLastNew) >= evidenceWindowResults)) {
     return finish(false, 'DUPLICATE_HEAVY');
   }
   if (streaks.wrongCountry >= Math.max(1, input.maxWrongCountryPages)) {
     return finish(false, 'WRONG_COUNTRY');
   }
-  if (lowNovelty) {
+  if (!belowMinDepth && lowNovelty) {
     reasonCodes.push('LOW_NOVELTY');
     return finish(false, input.pageNumber === 1 ? 'LOW_NOVELTY_PROBE' : 'LOW_NOVELTY');
   }
-  if (streaks.lowValue >= Math.max(1, input.maxLowValuePages)) {
+  if (!belowMinDepth && streaks.lowValue >= Math.max(1, input.maxLowValuePages)) {
     reasonCodes.push('MARGINAL_VALUE_LOW');
     reasonCodes.push('CONSECUTIVE_LOW_YIELD');
     return finish(false, 'MARGINAL_VALUE_LOW');
@@ -383,6 +419,13 @@ export function evaluateContinuationV2(input: ContinuationV2Input): Continuation
     return finish(true, 'CONTINUE_EXPLORATION', {
       explorationPagesRemaining: Math.max(0, input.explorationPagesRemaining - 1),
     });
+  }
+
+  // Below the minimum-depth evidence threshold, keep exploring: yield-based
+  // stops are suppressed until the run has seen enough results to judge.
+  if (belowMinDepth) {
+    reasonCodes.push('MIN_DEPTH_RESULTS');
+    return finish(true, 'MIN_DEPTH_RESULTS');
   }
 
   // First low-value page below the consecutive limit: one grace page. The

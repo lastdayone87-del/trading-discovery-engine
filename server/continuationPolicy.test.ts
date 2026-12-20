@@ -233,3 +233,57 @@ test('a single unconfirmed new creator does not keep a 95%-overlap page running'
   assert.equal(decision.shouldContinue, false);
   assert.equal(decision.primaryReason, 'LOW_NOVELTY');
 });
+
+test('result-based minimum depth suppresses yield stops below 100 results', () => {
+  const decision = evaluateContinuationV2({
+    ...noveltyBase,
+    globalSeenShare: 0.9,
+    freshCreatorCandidates: 0,
+    cumulativeResults: 50,
+    resultsSinceLastNew: 50,
+  });
+  assert.equal(decision.shouldContinue, true);
+  assert.equal(decision.primaryReason, 'MIN_DEPTH_RESULTS');
+});
+
+test('evidence stop fires after 100 consecutive results without a new creator', () => {
+  const decision = evaluateContinuationV2({
+    ...noveltyBase,
+    pageNumber: 6,
+    cumulativeResults: 300,
+    resultsSinceLastNew: 100,
+  });
+  assert.equal(decision.shouldContinue, false);
+  assert.equal(decision.primaryReason, 'LOW_NOVELTY');
+});
+
+test('duplicate-heavy alone never stops pagination; combined with zero-new window it does', () => {
+  const dupOnly = evaluateContinuationV2({
+    ...noveltyBase,
+    pageNumber: 3,
+    duplicateRatio: 0.95,
+    priorDuplicateHeavyStreak: 1,
+    cumulativeResults: 200,
+    resultsSinceLastNew: 40,
+  });
+  assert.equal(dupOnly.shouldContinue, true, 'duplicate streak without evidence window must not stop');
+  const combined = evaluateContinuationV2({
+    ...noveltyBase,
+    pageNumber: 4,
+    duplicateRatio: 0.95,
+    priorDuplicateHeavyStreak: 1,
+    cumulativeResults: 260,
+    resultsSinceLastNew: 100,
+  });
+  assert.equal(combined.shouldContinue, false, 'duplicate-heavy + 100 results without new creators stops');
+});
+
+test('legacy callers without result inputs keep page-streak behavior', () => {
+  const decision = evaluateContinuationV2({
+    ...noveltyBase,
+    globalSeenShare: 0.9,
+    freshCreatorCandidates: 0,
+  });
+  assert.equal(decision.shouldContinue, false);
+  assert.equal(decision.primaryReason, 'LOW_NOVELTY_PROBE');
+});

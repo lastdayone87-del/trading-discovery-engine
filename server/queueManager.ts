@@ -3343,6 +3343,27 @@ export async function processNextSearchJob(
         : runQuotaBudgetUnits > 0 && consumedAfterPage + pageCostUnits <= runQuotaBudgetUnits;
       const runBudgetExhausted = pageCostUnits > 0
         && (runQuotaBudgetUnits <= 0 || consumedAfterPage + pageCostUnits > runQuotaBudgetUnits);
+      // Result-denominated evidence inputs: cumulative results explored this
+      // run and results since the last page that produced a new creator.
+      const evidenceRes = await (await getDb()).query(
+        `WITH prior AS (
+           SELECT page_number, raw_result_count, marginal_new_creators
+             FROM autonomous_query_page_observations
+            WHERE query_run_id=$1 AND page_number<$2
+         )
+         SELECT COALESCE(SUM(raw_result_count),0)::int AS prior_results,
+                COALESCE(SUM(raw_result_count) FILTER (
+                  WHERE page_number > COALESCE((SELECT MAX(page_number) FROM prior WHERE marginal_new_creators>0),0)
+                ),0)::int AS prior_since_last_new
+           FROM prior`,
+        [queryRunId, pageNumber],
+      ).catch(() => ({ rows: [] as any[] }));
+      const evidenceRow = (evidenceRes.rows?.[0] || {}) as any;
+      const currentRawResults = Math.max(0, Number(searchPage?.rawResultCount ?? extracted.length) || 0);
+      const cumulativeResults = Number(evidenceRow.prior_results || 0) + currentRawResults;
+      const resultsSinceLastNew = Number(marginal.marginalNewCreators || 0) > 0
+        ? 0
+        : Number(evidenceRow.prior_since_last_new || 0) + currentRawResults;
       const decisionV2 = evaluateContinuationV2({
         pageNumber,
         effectiveMaxPages,
@@ -3377,6 +3398,8 @@ export async function processNextSearchJob(
         globalSeenShare: novelty?.globalSeenShare,
         freshCreatorCandidates: novelty?.freshCandidates,
         freshConfirmedCreators: novelty?.freshConfirmed,
+        cumulativeResults,
+        resultsSinceLastNew,
       });
       const legacyDecision = v2Enabled ? null : evaluateContinuation({
         pageNumber, maxPages: Math.min(effectiveMaxPages, treatmentCapPages ?? effectiveMaxPages, trialCapPages ?? effectiveMaxPages),
