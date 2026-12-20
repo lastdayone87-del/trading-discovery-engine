@@ -5109,8 +5109,13 @@ export async function scheduleAutonomousQueryRuns(
                 // discretionary lane decision on defaulted inputs — keep the
                 // rotation pick. Forced-official safety decisions still apply
                 // (a degraded guardrail read fails closed to official).
-                if (laneRow && (forcedOfficial || (!laneDegraded && !(laneIsCooling && healthyAlternative)))) picked = laneRow;
-                if (!laneDegraded && !laneRow && laneDecision.providerKey === 'youtube-search'
+                let laneApplied = false;
+                if (laneRow && (forcedOfficial || (!laneDegraded && !(laneIsCooling && healthyAlternative)))) { picked = laneRow; laneApplied = true; }
+                // Fail closed even on degraded reads: a forced-official
+                // decision with no official row allocatable must skip the
+                // candidate, never fall back to a rotation pick that may be
+                // InnerTube (a degraded guardrail read trips the guardrail).
+                if (!laneRow && laneDecision.providerKey === 'youtube-search'
                   && (laneDecision.reason === 'GUARDRAIL_OFFICIAL' || laneDecision.reason === 'QUERY_FALLBACK_OFFICIAL' || laneDecision.reason === 'DATE_OR_WINDOW_OFFICIAL')) {
                   // Forced official but no official row is allocatable: skip
                   // this candidate instead of letting the rotation pick run
@@ -5126,7 +5131,7 @@ export async function scheduleAutonomousQueryRuns(
                     queryFallbackRequired,
                     degraded: laneDegraded,
                     orderingInput: orderingInput ?? null,
-                    applied: !laneDegraded && picked === laneRow,
+                    applied: laneApplied,
                   },
                 });
               } catch (laneError) {

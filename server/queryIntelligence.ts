@@ -1460,7 +1460,8 @@ export async function selectNextQueryForCountry(
   // portfolio ratio. Keeping the name visible documents the policy migration
   // for audit consumers while no random exploration remains in serving.
   const lifecycleEnabled = (await getAppSetting('query_lifecycle_v2_enabled', 'false')) === 'true';
-  const rawProductiveFreshPerRun = Number(await getAppSetting('query_lifecycle_productive_fresh_per_run', String(PRODUCTIVE_FRESH_PER_RUN_DEFAULT)));
+  const rawProductiveSetting = String(await getAppSetting('query_lifecycle_productive_fresh_per_run', String(PRODUCTIVE_FRESH_PER_RUN_DEFAULT)) ?? '').trim();
+  const rawProductiveFreshPerRun = rawProductiveSetting === '' ? NaN : Number(rawProductiveSetting);
   // Finite check, not ||: a configured 0 disables the cutoff (every covered
   // query tiers MATURE_PRODUCTIVE) and must not fall through to the default.
   const productiveFreshPerRun = Number.isFinite(rawProductiveFreshPerRun) ? Math.max(0, rawProductiveFreshPerRun) : PRODUCTIVE_FRESH_PER_RUN_DEFAULT;

@@ -72,8 +72,12 @@ test('lane routing: share bucketing is deterministic and hits the configured sha
   const sampleKeys = Array.from({ length: 200 }, (_, i) => `scheduled:${i}:Canada`);
   for (const key of sampleKeys) {
     const at60 = resolveLaneProviderKey({ ...base, ordering: 'RELEVANCE', innertubeShare: 0.6, rotationKey: key }).providerKey;
+    const at85 = resolveLaneProviderKey({ ...base, ordering: 'RELEVANCE', innertubeShare: 0.85, rotationKey: key }).providerKey;
     if (at60 === 'youtube-innertube') {
-      assert.equal(resolveLaneProviderKey({ ...base, ordering: 'RELEVANCE', innertubeShare: 1.0, rotationKey: key }).providerKey, 'youtube-innertube', `key ${key} must stay InnerTube as share grows`);
+      assert.equal(at85, 'youtube-innertube', `key ${key} must stay InnerTube at the intermediate 0.85 step`);
+    }
+    if (at85 === 'youtube-innertube') {
+      assert.equal(resolveLaneProviderKey({ ...base, ordering: 'RELEVANCE', innertubeShare: 0.95, rotationKey: key }).providerKey, 'youtube-innertube', `key ${key} must stay InnerTube at 0.95`);
     }
   }
   assert.equal(
@@ -135,5 +139,20 @@ test('lane context: DB failures are degraded, uncached, and retried next call', 
   const second = await loadLaneRoutingContext(failingDb);
   assert.equal(second.degraded, true);
   assert.ok(calls > callsAfterFirst, 'degraded contexts must not be cached');
+  resetLaneRoutingContextCacheForTests();
+});
+
+test('lane context: share-row failure degrades without claiming a guardrail trip', async () => {
+  const { loadLaneRoutingContext, resetLaneRoutingContextCacheForTests } = await import('./innertubeLaneRouting.ts');
+  resetLaneRoutingContextCacheForTests();
+  const shareFailDb = {
+    query: async (sql: string) => {
+      if (sql.includes('app_settings')) throw new Error('settings down');
+      return { rows: [{ total: 20, failures: 0 }] };
+    },
+  } as any;
+  const ctx = await loadLaneRoutingContext(shareFailDb);
+  assert.equal(ctx.degraded, true, 'share-read failure degrades the context');
+  assert.equal(ctx.guardrailTripped, false, 'share-read failure must not masquerade as a 0/0 transient-error trip');
   resetLaneRoutingContextCacheForTests();
 });

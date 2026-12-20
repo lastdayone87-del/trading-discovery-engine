@@ -101,9 +101,11 @@ test('lifecycle reprobe windows apply without experiment metadata, same bounds s
     resolveExecutionSearchWindow({ publishedAfter: '2026-02-01T00:00:00Z', publishedBefore: '2026-01-01T00:00:00Z', lifecycleReprobe: true }),
     null
   );
-  // Reprobe flag wins over a recorded experimentId (operational window).
+  // Reprobe flag wins over a recorded experimentId: with a non-string
+  // experimentId the experiment path would resolve null (no usable id),
+  // while the reprobe path applies the valid bounds.
   assert.deepEqual(
-    resolveExecutionSearchWindow({ publishedAfter: '2026-01-01', publishedBefore: '2026-02-01T00:00:00Z', experimentId: 'exp-1', lifecycleReprobe: true }),
-    null
+    resolveExecutionSearchWindow({ publishedAfter: '2026-01-01T00:00:00Z', experimentId: 42, lifecycleReprobe: true }),
+    { publishedAfter: '2026-01-01T00:00:00Z' }
   );
 });

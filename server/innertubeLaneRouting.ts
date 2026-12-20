@@ -154,9 +154,11 @@ const LANE_CONTEXT_TTL_MS = 60_000;
  * Load the shared lane-routing context (share setting + hourly guardrail
  * evaluation) with a 60s process-local cache, so per-candidate scheduling
  * does not re-run the ledger aggregate for every candidate. Failures are
- * not cached and degrade to defaults (share default, guardrail open);
- * callers invoke this on a pool connection, never inside the scheduling
- * transaction, so a read failure cannot poison the candidate transaction.
+ * not cached and fail closed: a ledger-read failure trips the guardrail
+ * (official), a share-read failure degrades the context without claiming a
+ * guardrail trip (see loadLaneRoutingContext body); callers invoke this on
+ * a pool connection, never inside the scheduling transaction, so a read
+ * failure cannot poison the candidate transaction.
  */
 export async function loadLaneRoutingContext(db: LaneContextDb): Promise<LaneRoutingContext> {
   const now = Date.now();
@@ -164,21 +166,24 @@ export async function loadLaneRoutingContext(db: LaneContextDb): Promise<LaneRou
     return laneContextCache.context;
   }
   try {
-    let failed = false;
+    let shareFailed = false;
+    let guardFailed = false;
     const [shareRes, guardRes] = await Promise.all([
-      db.query(`SELECT setting_value FROM app_settings WHERE setting_key='innertube_relevance_share' LIMIT 1`).catch(() => { failed = true; return { rows: [] as any[] }; }),
+      db.query(`SELECT setting_value FROM app_settings WHERE setting_key='innertube_relevance_share' LIMIT 1`).catch(() => { shareFailed = true; return { rows: [] as any[] }; }),
       // Numerator is TRANSIENT_ERROR only: RATE_LIMITED events are pressure
       // signals handled by cooling exclusions, not transient failures.
-      db.query(`SELECT count(*)::int AS total, count(*) FILTER (WHERE status='TRANSIENT_ERROR')::int AS failures FROM provider_call_events WHERE provider='youtube-innertube' AND operation='search' AND occurred_at > now() - interval '1 hour'`).catch(() => { failed = true; return { rows: [] as any[] }; }),
+      db.query(`SELECT count(*)::int AS total, count(*) FILTER (WHERE status='TRANSIENT_ERROR')::int AS failures FROM provider_call_events WHERE provider='youtube-innertube' AND operation='search' AND occurred_at > now() - interval '1 hour'`).catch(() => { guardFailed = true; return { rows: [] as any[] }; }),
     ]);
+    const failed = shareFailed || guardFailed;
     const guardRow = (guardRes.rows?.[0] || {}) as any;
     const guardTotal = Number(guardRow.total || 0);
     const guardFailures = Number(guardRow.failures || 0);
     const context: LaneRoutingContext = {
       share: parseInnertubeShare((shareRes.rows?.[0] as any)?.setting_value),
-      // Fail closed on read failure: never route RELEVANCE work to InnerTube
-      // on defaulted inputs while the ledger is unreadable.
-      guardrailTripped: failed || innertubeGuardrailTripped({ totalCalls: guardTotal, failureCalls: guardFailures }),
+      // Fail closed on LEDGER-read failure only: an unreadable share row
+      // degrades the context (discretionary picks suppressed by callers)
+      // without masquerading as a 0/0 transient-error guardrail trip.
+      guardrailTripped: guardFailed || innertubeGuardrailTripped({ totalCalls: guardTotal, failureCalls: guardFailures }),
       guardTotal,
       guardFailures,
       degraded: failed,
@@ -186,8 +191,8 @@ export async function loadLaneRoutingContext(db: LaneContextDb): Promise<LaneRou
     if (failed) {
       console.warn(JSON.stringify({ event: 'innertube_lane_context_degraded', timestamp: new Date(now).toISOString() }));
     }
-    // Never cache a failure-derived context: defaults (share 1.0, guardrail
-    // open) cached for a minute would silently disable the guardrail.
+    // Never cache a failure-derived context: defaulted share/guardrail
+    // values cached for a minute would misroute RELEVANCE work.
     if (!failed) laneContextCache = { atMs: now, context };
     return context;
   } catch {

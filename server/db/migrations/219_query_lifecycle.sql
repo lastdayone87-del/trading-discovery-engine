@@ -8,7 +8,9 @@
 -- against historical data in the accompanying PR).
 --
 -- Backfill is deliberately conservative: never-run queries are NEVER_RUN,
--- queries inside an existing novelty/next-eligible dormancy are DORMANT,
+-- queries with saturation-proven dormancy (generation_metadata saturation
+-- state='DORMANT') are DORMANT — unrelated legacy next_eligible_at /
+-- novelty cooldowns are NOT lifecycle dormancy and backfill EXPLORING —
 -- everything else starts EXPLORING. MATURE_* assignment happens through
 -- the saturation sweep once coverage evidence exists, never by fiat here.
 

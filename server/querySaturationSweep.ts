@@ -372,10 +372,14 @@ export async function runQuerySaturationSweep(options: {
        WHERE id=$1
          AND status='ACTIVE'
          AND collection IN ('EXPERIMENTAL','PROVEN')
-         -- Lifecycle DORMANT rows are managed by reprobe dispatch/evaluation,
-         -- never renewed here: renewing a due DORMANT row would push its
-         -- reprobe out by another full dormancy period on every sweep.
-         AND (NOT $4::boolean OR lifecycle_state NOT IN ('RETIRED_EXHAUSTED','REPROBE','DORMANT'))
+         -- Lifecycle DORMANT rows with a deadline are managed by reprobe
+         -- dispatch/evaluation, never renewed here: renewing a due DORMANT
+         -- row would push its reprobe out by another full dormancy period
+         -- on every sweep. Stranded DORMANT rows (deadline cleared by a
+         -- completion after an EXPLORING-tier dispatch) have no reprobe
+         -- pending and must remain sweepable so they can re-dormant.
+         AND (NOT $4::boolean OR (lifecycle_state NOT IN ('RETIRED_EXHAUSTED','REPROBE')
+              AND (lifecycle_state <> 'DORMANT' OR next_eligible_at IS NULL)))
          -- Never renew a future dormancy on every sweep; only write when the
          -- query is currently eligible for re-evaluation.
          AND (next_eligible_at IS NULL OR next_eligible_at <= now())

@@ -3050,7 +3050,12 @@ export async function processNextSearchJob(
         const preferredLanguage = preferredLanguageFromQueryMetadata(queryMetadata);
         const retrievalStartMs = Date.now();
         try {
-          searchPage=await executeAllocatedRetrievalPage({provider:allocatedProvider,query,country,vocabulary:vocab,queryRunId,requestId:providerRequestBaseId,jobId:job.id,preferredLanguage,lane:retrievalLane,cursor:quotaFallbackApplied ? null : pageToken,ordering:searchOrdering,searchWindow:resolveExecutionSearchWindow(searchWindow),reserveAdditionalUnits:async additionalUnits=>{
+          const resolvedSearchWindow=resolveExecutionSearchWindow(searchWindow);
+          // A lifecycle reprobe window that fails validation must fail the
+          // page (run FAILED → evaluator defers, never judges) rather than
+          // silently run the DATE reprobe unwindowed over all-time results.
+          if(!resolvedSearchWindow&&(searchWindow as {lifecycleReprobe?:unknown}|null)?.lifecycleReprobe===true)throw new Error('LIFECYCLE_REPROBE_WINDOW_INVALID');
+          searchPage=await executeAllocatedRetrievalPage({provider:allocatedProvider,query,country,vocabulary:vocab,queryRunId,requestId:providerRequestBaseId,jobId:job.id,preferredLanguage,lane:retrievalLane,cursor:quotaFallbackApplied ? null : pageToken,ordering:searchOrdering,searchWindow:resolvedSearchWindow,reserveAdditionalUnits:async additionalUnits=>{
             if(braveProvider||quotaFreeInnertubeProvider) return;
             const topUpStartMs = Date.now();
             const budget=getDailyYouTubeQuotaBudget();
