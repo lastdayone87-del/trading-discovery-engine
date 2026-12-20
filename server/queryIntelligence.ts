@@ -1792,7 +1792,8 @@ function tierForRecord(
   return { tier, plannedArms };
 }
 
-function pickLifecycleCandidate(
+/** Test seam: pure pool-in/pick-out (no DB) for tier/cap-relaxation tests. */
+export function pickLifecycleCandidate(
   pool: SelectorPool,
   productiveFreshPerRun: number,
 ): { candidate: SelectorCandidate; tier: LifecycleTier; reprobe?: { publishedAfter: string } } | null {
