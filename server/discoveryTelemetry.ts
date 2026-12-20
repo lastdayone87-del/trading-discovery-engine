@@ -66,6 +66,17 @@ export interface DiscoveryCandidateDiagnostic {
   schedulingOutcome?: 'SCHEDULED' | 'FAILED' | 'NOT_REACHED';
   schedulingOperation?: string;
   sanitizedErrorClass?: string;
+  /** Lane-routing decision for this candidate (InnerTube ramp). */
+  laneRouting?: {
+    providerKey: string;
+    reason: string;
+    innertubeShare: number;
+    guardrailTripped: boolean;
+    queryFallbackRequired: boolean;
+    degraded?: boolean;
+    orderingInput?: string | null;
+    applied: boolean;
+  };
   disposition: DiscoveryCandidateDisposition;
   reasonCode: DiscoveryCandidateReasonCode;
 }

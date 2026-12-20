@@ -55,6 +55,7 @@ import type { QueryAdmission } from './queryQuality/types';
 import type { NativeEvidenceStatus, SourceProvenanceFamily } from './countryNativeIntelligence';
 import { YOUTUBE_SEARCH_PROVIDER, providerSnapshot, providerSnapshotFromRegistryRow, isShadowBraveCanaryAllowed, isQuotaFreeSearchProviderRow, quotaFreeSearchProviderRows, rotateActiveProviderRow, applyDateOrderingProviderGuard, ledgerProviderToRegistryKey, providerCooldownObservationWindowSecs, type ProviderAllocation } from './providerAwareRetrieval';
 import { fingerprintYouTubeKey, projectYouTubeQuotaUsage } from './youtubeQuotaAttribution';
+import { resolveLaneProviderKey, innertubeQueryFallbackRequired, loadLaneRoutingContext, logInnertubeGuardrailTrip, INNERTUBE_RELEVANCE_SHARE_DEFAULT } from './innertubeLaneRouting';
 import { sanitizeSchedulingError, type DiscoveryCandidateDiagnosticPatch } from './discoveryTelemetry';
 import { schedulingErrorDiagnostics } from './discoverySchedulingDiagnostics';
 import { classifyProviderCapacityFailure, classifyProviderRunOutcome, type ProviderRunOutcome } from './providerCapacityDiagnostics';
@@ -5026,7 +5027,111 @@ export async function scheduleAutonomousQueryRuns(
             if (allocationRows.length === 0) {
               throw new Error(baseRows.length === 0 ? 'QUOTA_FREE_PROVIDER_UNAVAILABLE' : 'QUERY_PROVIDER_QUARANTINED');
             }
-            const picked = rotateActiveProviderRow(allocationRows, `scheduled:${candidate.query.id}:${candidate.query.country}`, coolingKeys);
+            const rotationKey = `scheduled:${candidate.query.id}:${candidate.query.country}`;
+            let picked = rotateActiveProviderRow(allocationRows, rotationKey, coolingKeys);
+            if (!candidate.quotaFreeRequired) {
+              // Lane-based routing: RELEVANCE work goes to InnerTube by the
+              // configured share; DATE/windowed work stays official; the
+              // hourly-transient guardrail and the per-query two-strike
+              // fallback force official. Reads run on a pool connection
+              // (never the scheduling txn client) so a lane-read failure
+              // cannot abort the candidate transaction; any failure keeps
+              // the rotation pick. Cooling providers are never re-selected
+              // over a healthy alternative. Strikes only count InnerTube
+              // runs after the query's last official run (reset semantics).
+              try {
+                const orderingInput = candidate.targetNeighborhoodDimensions?.searchOrdering || candidate.searchOrdering;
+                const { resolveScheduledSearchWindow } = await import('./querySelectionExperiments');
+                const laneWindow = candidate.experiment ? resolveScheduledSearchWindow(candidate.experiment.ordering) : undefined;
+                const hasSearchWindow = laneWindow !== undefined
+                  || (candidate as any).searchWindow !== undefined
+                  || ((candidate as any).experiment?.ordering?.arm === 'TREATMENT' && Boolean((candidate as any).experiment?.ordering?.experimentId));
+                const predeterminedOfficial = String(orderingInput || '').toUpperCase() === 'DATE' || hasSearchWindow;
+                let guardrailTripped = false;
+                let queryFallbackRequired = false;
+                let innertubeShare = INNERTUBE_RELEVANCE_SHARE_DEFAULT;
+                let laneDegraded = false;
+                if (!predeterminedOfficial) {
+                  const laneDb = await getDb();
+                  const context = await loadLaneRoutingContext(laneDb);
+                  laneDegraded = context.degraded === true;
+                  innertubeShare = context.share;
+                  guardrailTripped = context.guardrailTripped;
+                  if (guardrailTripped) {
+                    logInnertubeGuardrailTrip({ totalCalls: context.guardTotal, failureCalls: context.guardFailures, transientRate: context.guardTotal > 0 ? context.guardFailures / context.guardTotal : 0 });
+                  }
+                  const recentRes = await laneDb.query(
+                    `SELECT provider_key, started_at, status, provider_requests_succeeded, provider_requests_failed, provider_rate_limited FROM (
+                       (SELECT provider_key, started_at, status, provider_requests_succeeded, provider_requests_failed, provider_rate_limited FROM query_runs WHERE query_id=$1 AND provider_key='youtube-innertube' AND status IN ('COMPLETED','FAILED') AND started_at IS NOT NULL ORDER BY COALESCE(started_at, scheduled_at) DESC NULLS LAST LIMIT 2)
+                       UNION ALL
+                       (SELECT provider_key, started_at, status, provider_requests_succeeded, provider_requests_failed, provider_rate_limited FROM query_runs WHERE query_id=$1 AND provider_key='youtube-search' AND started_at IS NOT NULL ORDER BY COALESCE(started_at, scheduled_at) DESC NULLS LAST LIMIT 1)
+                     ) recent ORDER BY started_at DESC NULLS LAST`,
+                    [candidate.query.id],
+                  ).catch(error => {
+                    // A failed strike-history read must not silently become
+                    // "no strikes": degrade the whole lane decision.
+                    console.warn(`[LaneRouting] recent-runs read failed for query ${candidate.query.id}; lane decision degraded:`, error instanceof Error ? error.message : String(error));
+                    laneDegraded = true;
+                    return { rows: [] as any[] };
+                  });
+                  const rows = (recentRes.rows || []) as any[];
+                  const lastOfficialAt = rows
+                    .filter(r => String(r.provider_key) === 'youtube-search')
+                    .map(r => new Date(r.started_at).getTime())
+                    .sort((a, b) => b - a)[0] ?? null;
+                  const innertubeRecent = rows.filter(r => String(r.provider_key) === 'youtube-innertube'
+                    && (lastOfficialAt === null || new Date(r.started_at).getTime() > lastOfficialAt));
+                  queryFallbackRequired = innertubeQueryFallbackRequired(innertubeRecent.map(r => ({
+                    status: r.status,
+                    providerRequestsSucceeded: r.provider_requests_succeeded,
+                    providerRequestsFailed: r.provider_requests_failed,
+                    providerRateLimited: r.provider_rate_limited,
+                  })));
+                }
+                const laneDecision = resolveLaneProviderKey({
+                  ordering: orderingInput,
+                  hasSearchWindow,
+                  innertubeShare,
+                  rotationKey,
+                  guardrailTripped,
+                  queryFallbackRequired,
+                });
+                const laneRow = allocationRows.find((row: any) => String(row.provider_key) === laneDecision.providerKey);
+                const laneIsCooling = coolingKeys.includes(laneDecision.providerKey);
+                const healthyAlternative = allocationRows.some((row: any) => String(row.provider_key) !== laneDecision.providerKey && !coolingKeys.includes(String(row.provider_key)));
+                // Cooling exclusion is a soft preference and never overrides a
+                // forced-official safety decision (guardrail/two-strike/DATE/
+                // window): those select the official row even while cooling.
+                const forcedOfficial = laneDecision.providerKey === 'youtube-search' && laneDecision.reason !== 'LANE_SHARE_OFFICIAL';
+                // Degraded context (lane reads failed): never apply the lane
+                // decision on defaulted inputs — keep the rotation pick.
+                if (!laneDegraded && laneRow && (forcedOfficial || !(laneIsCooling && healthyAlternative))) picked = laneRow;
+                if (!laneDegraded && !laneRow && laneDecision.providerKey === 'youtube-search'
+                  && (laneDecision.reason === 'GUARDRAIL_OFFICIAL' || laneDecision.reason === 'QUERY_FALLBACK_OFFICIAL' || laneDecision.reason === 'DATE_OR_WINDOW_OFFICIAL')) {
+                  // Forced official but no official row is allocatable: skip
+                  // this candidate instead of letting the rotation pick run
+                  // InnerTube against a safety decision.
+                  throw new Error('LANE_FORCED_OFFICIAL_UNAVAILABLE');
+                }
+                setDiagnostic({
+                  laneRouting: {
+                    providerKey: laneDecision.providerKey,
+                    reason: laneDecision.reason,
+                    innertubeShare,
+                    guardrailTripped,
+                    queryFallbackRequired,
+                    degraded: laneDegraded,
+                    orderingInput: orderingInput ?? null,
+                    applied: !laneDegraded && picked === laneRow,
+                  },
+                });
+              } catch (laneError) {
+                // Forced-official-unavailable must escape to the outer catch
+                // (candidate skip), never degrade to the rotation pick.
+                if (String((laneError as Error)?.message || '') === 'LANE_FORCED_OFFICIAL_UNAVAILABLE') throw laneError;
+                /* keep rotation pick */
+              }
+            }
             // Registry rows carry quota_domain (there is no cost_domain
             // column); providerSnapshotFromRegistryRow derives the allocation
             // costDomain from it and validates the snapshot, so a bad column
@@ -5038,6 +5143,10 @@ export async function scheduleAutonomousQueryRuns(
         } catch (error) {
           if (String((error as Error)?.message || '') === 'QUERY_PROVIDER_QUARANTINED') {
             flushDiagnostic({ selectedQueryId: candidate.query.id, reservationOutcome: 'SKIPPED', reservationReasonCode: 'QUERY_PROVIDER_QUARANTINED', schedulingOutcome: 'NOT_REACHED', disposition: 'SKIPPED', reasonCode: 'COOLDOWN_OR_ELIGIBILITY_SKIP' });
+            continue;
+          }
+          if (String((error as Error)?.message || '') === 'LANE_FORCED_OFFICIAL_UNAVAILABLE') {
+            flushDiagnostic({ selectedQueryId: candidate.query.id, reservationOutcome: 'SKIPPED', reservationReasonCode: 'LANE_FORCED_OFFICIAL_UNAVAILABLE', schedulingOutcome: 'NOT_REACHED', disposition: 'SKIPPED', reasonCode: 'COOLDOWN_OR_ELIGIBILITY_SKIP' });
             continue;
           }
           // Normal allocation keeps its historical fail-open default to the
