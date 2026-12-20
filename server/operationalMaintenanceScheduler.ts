@@ -478,7 +478,7 @@ function createDefaultDependencies(): OperationalMaintenanceDependencies {
         // Per-sweep batch is clamped to 200 inside the sweep; the durable
         // daily ledger cap bounds total enqueues to 300/day across sweeps.
         includeLegacy: true,
-        limit: 300,
+        limit: 200,
       });
       if (result.failures > 0) {
         throw new Error(`Classification resolution sweep had ${result.failures} row failure(s); enqueued=${result.enqueued}, exhaustedReviews=${result.exhaustedReviews}, permanentFailures=${result.permanentFailures}, skipped=${result.skipped}.`);

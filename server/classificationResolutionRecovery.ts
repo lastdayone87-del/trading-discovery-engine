@@ -293,6 +293,35 @@ export async function recordClassificationResolutionBackoff(
 export async function reconcileClassificationResolutionGaps(
   options: ClassificationResolutionRecoveryOptions = {},
 ): Promise<ClassificationResolutionRecoveryResult> {
+  if (options.dryRun !== false) return reconcileClassificationResolutionGapsInner(options);
+  // Serialize apply-mode sweeps across processes/workers with a session
+  // advisory try-lock: the daily cap is check-then-enqueue, so concurrent
+  // sweeps could otherwise double-spend the same allowance. Try-lock (not
+  // blocking) — a contended caller skips this tick instead of queueing.
+  const db = options.db || await getDb();
+  const lockClient = await db.connect();
+  try {
+    const lockRes = await lockClient.query(`SELECT pg_try_advisory_lock(hashtext('classification-resolution-sweep')) AS locked`);
+    if (!lockRes.rows?.[0]?.locked) {
+      return {
+        dryRun: false,
+        cutoff: (await readClassificationResolutionCutoff().catch(() => null)) || new Date().toISOString(),
+        scanned: 0, enqueued: 0, exhaustedReviews: 0, permanentFailures: 0, skipped: 1, failures: 0, items: [],
+      };
+    }
+    try {
+      return await reconcileClassificationResolutionGapsInner({ ...options, db });
+    } finally {
+      await lockClient.query(`SELECT pg_advisory_unlock(hashtext('classification-resolution-sweep'))`).catch(() => undefined);
+    }
+  } finally {
+    lockClient.release();
+  }
+}
+
+async function reconcileClassificationResolutionGapsInner(
+  options: ClassificationResolutionRecoveryOptions = {},
+): Promise<ClassificationResolutionRecoveryResult> {
   const db = options.db || await getDb();
   const materializeReview = options.materializeExhaustedReview || materializeExhaustedReview;
   const enqueueRecovery = options.enqueueOperationalEnrichmentRecoveryJob || enqueueOperationalEnrichmentRecoveryJob;
@@ -329,7 +358,7 @@ export async function reconcileClassificationResolutionGaps(
     const dailyEnqueueCap = options.dailyEnqueueCap ?? CLASSIFICATION_RESOLUTION_DAILY_ENQUEUE_CAP;
     if (dailyEnqueueCap > 0) {
       const usedRes = await db.query(
-        `SELECT count(*)::int AS n FROM operational_enrichment_recovery_events WHERE event_key LIKE '${CYCLE_PREFIX}%' AND policy_version='${CLASSIFICATION_RESOLUTION_RECOVERY_POLICY_VERSION}' AND created_at >= date_trunc('day', now())`,
+        `SELECT count(*)::int AS n FROM operational_enrichment_recovery_events WHERE event_key LIKE '${CYCLE_PREFIX}%' AND policy_version='${CLASSIFICATION_RESOLUTION_RECOVERY_POLICY_VERSION}' AND created_at >= date_trunc('day', now() AT TIME ZONE 'UTC')`,
       ).catch(error => {
         // Fail closed: an unreadable ledger must not silently reset today's
         // usage to zero and uncap the sweep.
@@ -392,7 +421,8 @@ export async function reconcileClassificationResolutionGaps(
                 WHERE e.channel_id=c.channel_id AND e.event_key LIKE '${CYCLE_PREFIX}%') >= ${CLASSIFICATION_RESOLUTION_RECOVERY_CYCLE_LIMIT}
         ))
         AND (NOT $5::boolean OR c.scan_status IN('INTAKE_DEFERRED','PROVIDER_DEFERRED'))
-        AND ($1::boolean OR COALESCE(c.last_checked,c.created_at) >= $2::timestamptz)
+        AND ((($1::boolean AND c.scan_status IN('ENRICHMENT_PENDING','INTAKE_DEFERRED','PROVIDER_DEFERRED'))
+              OR COALESCE(c.last_checked,c.created_at) >= $2::timestamptz))
         AND COALESCE(c.country_status,'') <> 'REJECTED'
         AND NOT EXISTS(
           SELECT 1 FROM operational_enrichment_recovery_events recent_failure
@@ -558,6 +588,13 @@ export async function reconcileClassificationResolutionGaps(
         client.release();
       }
       if (!accepted) {
+        if (item.tradingStatus !== 'UNCERTAIN') {
+          // Confirmed orphans never materialize human reviews (the review
+          // path is UNCERTAIN-only); a blocked enqueue is a plain skip here.
+          skipped += 1;
+          await recordClassificationResolutionBackoff(db, item, ['RECOVERY_ENQUEUE_BLOCKED_CONFIRMED']);
+          continue;
+        }
         const review = await materializeReview({
           channelId: item.channelId,
           reasonCode: 'RECOVERY_ENQUEUE_BLOCKED',

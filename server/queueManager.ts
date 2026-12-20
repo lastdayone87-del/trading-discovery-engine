@@ -2518,7 +2518,7 @@ export async function processNextSearchJob(
       // REJECTED rows are terminal for every pipeline (isTerminalState) and
       // are additionally guarded explicitly here (P2) so a future terminal
       // state change can never let an excluded creator spend enrichment quota.
-      if (!channel || channel.country_status === 'REJECTED' || channel.scan_status === 'INTAKE_DEFERRED' || isTerminalState(channel) || channel.trading_status !== 'UNCERTAIN') {
+      if (!channel || channel.country_status === 'REJECTED' || channel.scan_status === 'INTAKE_DEFERRED' || isTerminalState(channel) || (channel.trading_status !== 'UNCERTAIN' && !(channel.trading_status === 'TRADING_CONFIRMED' && channel.scan_status === 'ENRICHMENT_PENDING'))) {
         // Retry repair: a retried ENRICH job replays vocabulary extraction so a
         // save that failed after its observation committed cannot strand rows
         // behind this early completion (same bars as the ingestion helper).
@@ -6377,7 +6377,7 @@ async function restoreConfirmedDecisionAfterFailedRecheck(
               trading_confidence_score=$2,
               trading_category=$3,
               trading_relevance_breakdown=$4,
-              scan_status=CASE WHEN scan_status='NEEDS_REVIEW' THEN 'ENRICHMENT_PENDING' ELSE scan_status END,
+              scan_status=CASE WHEN scan_status IN ('NEEDS_REVIEW','FAILED','FAILED_PERMANENT') THEN 'ENRICHMENT_PENDING' ELSE scan_status END,
               last_checked=now(),
               updated_at=now(),
               inspection_trail=COALESCE(inspection_trail,'[]'::jsonb)||$5::jsonb
@@ -6406,11 +6406,12 @@ async function restoreConfirmedDecisionAfterFailedRecheck(
     // orphan-recovery sweep to rediscover later.
     if (restored?.scan_status === 'ENRICHMENT_PENDING') {
       const accepted = await enqueueOperationalEnrichmentRecoveryJob(restored, ['CONFIRMED_RESTORE_ENRICHMENT'])
+        .then(value => (value ? true : false))
         .catch(error => {
           console.warn(`[Manual Recheck] confirmed-restore enrichment enqueue failed for ${channelId}; recovery sweep will retry:`, error instanceof Error ? error.message : error);
-          return false;
+          return undefined;
         });
-      if (!accepted) {
+      if (accepted === false) {
         console.warn(`[Manual Recheck] confirmed-restore enrichment enqueue not accepted (existing job owns ${channelId}); no duplicate enqueued.`);
       }
     }
