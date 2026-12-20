@@ -350,10 +350,15 @@ test('native replenishment runs below the eligible floor, not only when the pool
     now,
   }), true, 'two permanently eligible queries are below the floor');
   assert.equal(shouldGenerateNativeQueries({
-    active: 10,
+    active: 149,
     lastAttemptAt: '2026-11-01T12:00:00.000Z',
     now,
-  }), false, 'a healthy eligible inventory does not need replenishment');
+  }), true, 'below the 150 eligible floor replenishment runs');
+  assert.equal(shouldGenerateNativeQueries({
+    active: 150,
+    lastAttemptAt: '2026-11-01T12:00:00.000Z',
+    now,
+  }), false, 'a healthy eligible inventory at the floor does not need replenishment');
   assert.equal(shouldGenerateNativeQueries({
     active: 1,
     lastAttemptAt: '2026-11-08T09:00:00.000Z',

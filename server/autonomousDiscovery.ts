@@ -654,31 +654,41 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
       }
       return setAppSetting('country_native_materialization_cursor', String(nativeFairnessCursor + 25));
     }).catch(error => console.warn('[FrontierProposals] Adaptive proposal generation warning:', error));
-    // New LLM/Autocomplete proposals run once per cycle for one country in the
-    // background. They are proposal-only and cannot block the scheduler.
+    // Generated-query throughput: every cycle, admit materialized proposals
+    // for ALL scope countries (≤25/country), and generate new LLM/autocomplete
+    // proposals for countries whose eligible pool is below the replenishment
+    // floor (150). Background-only; never blocks the scheduler cycle.
     try {
-      const generatedCursor = Math.max(0, Number(await getAppSetting('generated_query_country_cursor', '0')) || 0);
-      const generatedCountry = countries[generatedCursor % countries.length];
-      if (generatedCountry) {
-        void materializeGeneratedQueryProposalsForCountry(generatedCountry)
-          .then(async result => {
+      const genDb = await getDb();
+      for (const generatedCountry of countries) {
+        void (async () => {
+          const promotionBasis = resolveScopePromotionForScope(scope, generatedCountry, targetCountry);
+          const supply = await materializeAdmittedGeneratedQueriesForCountry(generatedCountry, {
+            limit: 25,
+            // A one-shot direct-target basis applies only to the explicitly
+            // requested allocation, never to every pending proposal in the
+            // background bulk materialization batch.
+            scopePromotionBasis: promotionBasis === 'DIRECT_TARGET' ? undefined : promotionBasis,
+          });
+          if (supply.materialized > 0) {
+            log(`Generated-query supply: ${supply.materialized} admitted proposal(s) entered the normal query library for ${generatedCountry}.`);
+          }
+          const eligibleRes = await genDb.query(
+            `SELECT count(*)::int AS n FROM query_library
+              WHERE status='ACTIVE' AND LOWER(country)=LOWER($1)
+                AND (next_eligible_at IS NULL OR next_eligible_at <= now())
+                AND (novelty_cooldown_until IS NULL OR novelty_cooldown_until <= now())`,
+            [generatedCountry],
+          ).catch(() => ({ rows: [] as any[] }));
+          const eligibleCount = Number(((eligibleRes.rows?.[0] as any)?.n) || 0);
+          if (eligibleCount < 150) {
+            const result = await materializeGeneratedQueryProposalsForCountry(generatedCountry);
             if (result.persisted > 0) log(`Generated-query materialization: ${result.persisted} proposal(s) for ${generatedCountry}.`);
-            const promotionBasis = resolveScopePromotionForScope(scope, generatedCountry, targetCountry);
-            const supply = await materializeAdmittedGeneratedQueriesForCountry(generatedCountry, {
-              // A one-shot direct-target basis applies only to the explicitly
-              // requested allocation, never to every pending proposal in the
-              // background bulk materialization batch.
-              scopePromotionBasis: promotionBasis === 'DIRECT_TARGET' ? undefined : promotionBasis,
-            });
-            if (supply.materialized > 0) {
-              log(`Generated-query supply: ${supply.materialized} admitted proposal(s) entered the normal query library for ${generatedCountry}.`);
-            }
-          })
-          .catch(error => console.warn('[FrontierProposals] Generated-query materialization warning:', error));
-        await setAppSetting('generated_query_country_cursor', String(generatedCursor + 1)).catch(() => undefined);
+          }
+        })().catch(error => console.warn('[FrontierProposals] Generated-query materialization warning:', error));
       }
     } catch (error) {
-      console.warn('[FrontierProposals] Generated-query cursor warning:', error);
+      console.warn('[FrontierProposals] Generated-query materialization warning:', error);
     }
 
     const osintEnabled = await getAppSetting('external_osint_materialization_enabled', 'false') === 'true';
