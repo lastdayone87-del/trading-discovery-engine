@@ -4,7 +4,7 @@ import {
   materializeAdmittedGeneratedQueriesForCountry,
   materializedGeneratedTargetDimensions,
 } from './generatedQueryMaterialization';
-import { laneAgnosticGeneratedLineage, lineageBaseDimensionsMatch, preservedRowBlocksNormalScheduling } from './frontierLineage';
+import { laneAgnosticGeneratedLineage, lineageBaseDimensionsMatch, preservedRowBlocksNormalScheduling, preservedRowFrontierExactMatch } from './frontierLineage';
 
 const dimensions = {
   country: 'Canada',
@@ -361,10 +361,35 @@ test('Australia lineage fix wiring: lane-agnostic base-match, selector skip, fro
   // FRONTIER_CANARY exclusion must stay gone.
   assert.match(dbCore, /const laneAgnosticLineage = laneAgnosticGeneratedLineage\(nativeLineage\);/);
   assert.doesNotMatch(dbCore, /allocationOrigin !== 'FRONTIER_CANARY'\s*&&\s*laneAgnosticGeneratedLineage/);
+  assert.doesNotMatch(dbCore, /laneAgnosticLineage\s*=[^;]*FRONTIER_CANARY/, 'origin guard must not reappear via the local alias');
   // (2) selector skips preserved rows except exact frontier-target matches.
   assert.match(queryIntelligence, /preservedRowBlocksNormalScheduling\(query\.generation_metadata\)/);
   assert.match(queryIntelligence, /frontierExactMatch/);
   // (3) pre-scheduling frontier identity check with lineage accounting.
   assert.match(autonomous, /frontierNeighborhoodMismatch/);
   assert.match(autonomous, /recordLineageFailureForQuery\(selected\.queryRecord\.id, cycleId, 'FRONTIER_NEIGHBORHOOD_MISMATCH'\)/);
+});
+
+test('preservedRowFrontierExactMatch requires stored-key AND matcher-rebuild equality', () => {
+  const target = {
+    country: 'Australia', language: 'en', queryIntent: 'strategy',
+    primaryTermFamily: 'ASIC max leverage forex limits', retrievalLane: 'VIDEO',
+    searchOrdering: 'RELEVANCE', instrumentOrTheme: null, sourceFamily: 'llm_native_query',
+  };
+  const exactRecord = {
+    query: 'ASIC max leverage forex limits', primaryTerm: 'ASIC max leverage forex limits',
+    intent: 'strategy', country: 'Australia',
+    generationMetadata: { countryNativeAllocation: { targetNeighborhoodKey: 'australia|en|strategy|asic max leverage forex limits|video|relevance|none|llm_native_query', materialized: false } },
+  };
+  assert.equal(preservedRowFrontierExactMatch({ ...exactRecord, target }), true);
+  // Language-null stored key (AU query 2527 shape) never exact-matches an 'en' target.
+  assert.equal(preservedRowFrontierExactMatch({
+    query: 'Gold', primaryTerm: 'Gold', intent: 'GENERAL', country: 'Australia',
+    generationMetadata: { countryNativeAllocation: { targetNeighborhoodKey: 'australia|none|general|gold|video|relevance|none|automated_query', materialized: false } },
+    target: { ...target, language: 'en', queryIntent: 'GENERAL', primaryTermFamily: 'Gold', sourceFamily: 'automated_query' },
+  }), false);
+  // Stored key matches target, but the matcher rebuild (record primary_term) diverges.
+  assert.equal(preservedRowFrontierExactMatch({ ...exactRecord, primaryTerm: 'asic leverage limits', target }), false);
+  // No target → never whitelisted.
+  assert.equal(preservedRowFrontierExactMatch({ ...exactRecord }), false);
 });

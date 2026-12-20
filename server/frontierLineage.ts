@@ -1,4 +1,4 @@
-import type { DiscoveryNeighborhoodDimensions } from './discoveryNeighborhood';
+import { createNeighborhoodKey, type DiscoveryNeighborhoodDimensions } from './discoveryNeighborhood';
 
 /**
  * Frontier and materialized-generated allocations carry immutable target
@@ -81,11 +81,10 @@ export function laneAgnosticGeneratedLineage(nativeLineage: Record<string, any> 
 }
 
 /**
- * Generated lane-agnostic lineage keeps country/language/intent/term/source
- * identity but treats retrieval lane/order as an execution arm, not an
- * immutable allocation dimension. Base-match therefore applies to
- * lane-agnostic rows under any allocation origin (including frontier);
- * the exact-key check remains only for non-lane-agnostic lineage.
+ * Compares base identity fields only (country/language/intent/term/
+ * instrument/source); lane and ordering are NOT compared. Dispatch is the
+ * caller's job: lane-agnostic lineage uses this under any allocation
+ * origin, while non-lane-agnostic lineage uses the exact neighborhood key.
  */
 export function lineageBaseDimensionsMatch(
   target: DiscoveryNeighborhoodDimensions | null | undefined,
@@ -102,4 +101,39 @@ export function lineageBaseDimensionsMatch(
     && normalize(target.primaryTermFamily) === normalize(actual.primaryTermFamily)
     && normalize(target.instrumentOrTheme) === normalize(actual.instrumentOrTheme)
     && normalize(target.sourceFamily) === normalize(actual.sourceFamily);
+}
+
+/**
+ * Whitelist test for preserved frontier-only rows in selector pools: true
+ * only when this row can actually execute under the given frontier target —
+ * the stored lineage key exactly equals the target key AND the targeted
+ * matcher rebuild (record fields substituted into target dimensions, as in
+ * selectNextQueryForCountry) also selects this row. Both halves matter:
+ * stored-key equality alone admits rows the matcher would never pick, which
+ * then leak into generic selection and fail deterministically in dbCore.
+ */
+export function preservedRowFrontierExactMatch(input: {
+  generationMetadata?: Record<string, any> | null;
+  query?: string;
+  primaryTerm?: string;
+  intent?: string;
+  country?: string;
+  target?: DiscoveryNeighborhoodDimensions | null;
+}): boolean {
+  const lineage = (input.generationMetadata as any)?.countryNativeAllocation;
+  const storedKey = String(lineage?.targetNeighborhoodKey || '');
+  const target = input.target;
+  if (!target || !storedKey) return false;
+  if (createNeighborhoodKey(target) !== storedKey) return false;
+  const matcherDimensions: DiscoveryNeighborhoodDimensions = {
+    country: target.country || input.country || '',
+    language: target.language,
+    queryIntent: input.intent || target.queryIntent,
+    primaryTermFamily: input.primaryTerm || input.query || '',
+    retrievalLane: target.retrievalLane,
+    searchOrdering: target.searchOrdering,
+    instrumentOrTheme: target.instrumentOrTheme,
+    sourceFamily: target.sourceFamily,
+  };
+  return createNeighborhoodKey(matcherDimensions) === createNeighborhoodKey(target);
 }

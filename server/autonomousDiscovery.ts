@@ -1089,10 +1089,13 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
         if (frontierNeighborhoodMismatch) {
           // Same accounting as other deterministic lineage failures: exclude
           // this route for the rest of the cycle and count it toward the
-          // cross-cycle dormancy threshold.
+          // cross-cycle dormancy threshold. Dormant skips and already-excluded
+          // routes are not mismatches by this candidate — don't double-count.
           cycleLineageExcludedRouteKeys.add(attemptRouteKey);
-          await recordLineageFailureForQuery(selected.queryRecord.id, cycleId, 'FRONTIER_NEIGHBORHOOD_MISMATCH')
-            .catch(error => console.warn('[Autonomous Producer] lineage failure accounting failed:', error instanceof Error ? error.message : error));
+          if (!isDormantCandidate) {
+            await recordLineageFailureForQuery(selected.queryRecord.id, cycleId, 'FRONTIER_NEIGHBORHOOD_MISMATCH')
+              .catch(error => console.warn('[Autonomous Producer] lineage failure accounting failed:', error instanceof Error ? error.message : error));
+          }
         }
         continue;
       }

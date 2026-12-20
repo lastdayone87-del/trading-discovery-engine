@@ -65,7 +65,7 @@ import {
 } from './queryQuality/posterior';
 import { coverageCellFor, portfolioBudget, buildHierarchy, selectHierarchicalUcb } from './queryQuality/selector';
 import { isQuerySelectable } from './queryQuality/lifecycle';
-import { preservedCollisionAction, preservedRowBlocksNormalScheduling } from './frontierLineage';
+import { preservedCollisionAction, preservedRowBlocksNormalScheduling, preservedRowFrontierExactMatch } from './frontierLineage';
 import { shouldSkipTargetedGeneration } from './discoveryFallbackPolicy';
 import { getCountryMarketProfile } from './queryQuality/profiles';
 import type { DecayedArmCounts, SelectorCandidate, SelectorContext, SelectorDecision } from './queryQuality/types';
@@ -1612,7 +1612,15 @@ export async function selectNextQueryForCountry(
   }
 
   if (pool.candidates.length === 0) return null;
-  const decision = selectHierarchicalUcb(pool.candidates, pool.context);
+  // Generic fallthrough must never select preserved frontier-only rows: they
+  // were whitelisted into the pool only for exact frontier-target matches
+  // above, and an untargeted pick would fail deterministically in dbCore.
+  const genericCandidates = pool.candidates.filter(candidate => {
+    const record = pool.queriesById.get(candidate.queryId);
+    return !record || !preservedRowBlocksNormalScheduling(record.generation_metadata);
+  });
+  if (genericCandidates.length === 0) return null;
+  const decision = selectHierarchicalUcb(genericCandidates, pool.context);
   if (!decision.queryId) return null;
   const selected = pool.queriesById.get(decision.queryId);
   if (!selected) return null;
@@ -1763,9 +1771,14 @@ async function buildSelectorPool(
     // matches the stored key CAN execute them (frontier exact-key path),
     // so whitelist that one case instead of excluding the row everywhere.
     if (preservedRowBlocksNormalScheduling(query.generation_metadata)) {
-      const storedKey = (query.generation_metadata as any)?.countryNativeAllocation?.targetNeighborhoodKey;
-      const target = (options as any).targetNeighborhoodDimensions as DiscoveryNeighborhoodDimensions | undefined;
-      const frontierExactMatch = !!target && !!storedKey && createNeighborhoodKey(target) === storedKey;
+      const frontierExactMatch = preservedRowFrontierExactMatch({
+        generationMetadata: query.generation_metadata,
+        query: query.query,
+        primaryTerm: query.primary_term,
+        intent: query.intent,
+        country: query.country,
+        target: (options as any).targetNeighborhoodDimensions as DiscoveryNeighborhoodDimensions | undefined,
+      });
       if (!frontierExactMatch) continue;
     }
     if (!admissionInfo.eligible) continue;
