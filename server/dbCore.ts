@@ -5105,9 +5105,11 @@ export async function scheduleAutonomousQueryRuns(
                 // forced-official safety decision (guardrail/two-strike/DATE/
                 // window): those select the official row even while cooling.
                 const forcedOfficial = laneDecision.providerKey === 'youtube-search' && laneDecision.reason !== 'LANE_SHARE_OFFICIAL';
-                // Degraded context (lane reads failed): never apply the lane
-                // decision on defaulted inputs — keep the rotation pick.
-                if (!laneDegraded && laneRow && (forcedOfficial || !(laneIsCooling && healthyAlternative))) picked = laneRow;
+                // Degraded context (lane reads failed): never apply a
+                // discretionary lane decision on defaulted inputs — keep the
+                // rotation pick. Forced-official safety decisions still apply
+                // (a degraded guardrail read fails closed to official).
+                if (laneRow && (forcedOfficial || (!laneDegraded && !(laneIsCooling && healthyAlternative)))) picked = laneRow;
                 if (!laneDegraded && !laneRow && laneDecision.providerKey === 'youtube-search'
                   && (laneDecision.reason === 'GUARDRAIL_OFFICIAL' || laneDecision.reason === 'QUERY_FALLBACK_OFFICIAL' || laneDecision.reason === 'DATE_OR_WINDOW_OFFICIAL')) {
                   // Forced official but no official row is allocatable: skip
