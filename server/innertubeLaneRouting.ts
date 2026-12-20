@@ -107,11 +107,11 @@ export function parseInnertubeShare(raw: unknown): number {
   const text = String(raw).trim();
   if (!text) return INNERTUBE_RELEVANCE_SHARE_DEFAULT;
   const value = Number(text);
-  if (!Number.isFinite(value)) {
+  if (!Number.isFinite(value) || value < 0 || value > 100) {
     console.warn(JSON.stringify({ event: 'innertube_lane_share_invalid', rejectedValue: text, timestamp: new Date().toISOString() }));
     return 0;
   }
-  return Math.min(1, Math.max(0, value / 100));
+  return value / 100;
 }
 
 /**

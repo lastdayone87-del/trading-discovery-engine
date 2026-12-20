@@ -5122,7 +5122,7 @@ export async function scheduleAutonomousQueryRuns(
                     queryFallbackRequired,
                     degraded: laneDegraded,
                     orderingInput: orderingInput ?? null,
-                    applied: picked === laneRow,
+                    applied: !laneDegraded && picked === laneRow,
                   },
                 });
               } catch (laneError) {

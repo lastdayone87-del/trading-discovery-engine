@@ -107,6 +107,8 @@ test('share parsing: percent convention, fail-closed malformed', () => {
   assert.equal(parseInnertubeShare(undefined), 1);
   assert.equal(parseInnertubeShare('50%'), 0, 'malformed fails closed to official-only');
   assert.equal(parseInnertubeShare('off'), 0, 'non-numeric fails closed');
+  assert.equal(parseInnertubeShare('150'), 0, 'out-of-range fails closed, never silently 100%');
+  assert.equal(parseInnertubeShare('-5'), 0, 'negative fails closed');
 });
 
 test('lane context: DB failures are degraded, uncached, and retried next call', async () => {
