@@ -340,7 +340,49 @@ test('frontier DATE arm against RELEVANCE-keyed materialized lineage base-matche
   };
   const frontierDateArm = { ...stored, searchOrdering: 'DATE' };
   assert.equal(lineageBaseDimensionsMatch(stored, frontierDateArm), true);
-  assert.equal(laneAgnosticGeneratedLineage({ materialized: true, laneAgnostic: true }), true);
+});
+
+test('frontierNeighborhoodMismatchFor mirrors dbCore lineage outcomes', async () => {
+  const { frontierNeighborhoodMismatchFor } = await import('./frontierLineage.ts');
+  const stored = {
+    country: 'Australia', language: 'en', queryIntent: 'education',
+    primaryTermFamily: 'how to start trading on commsec', retrievalLane: 'VIDEO',
+    searchOrdering: 'RELEVANCE', instrumentOrTheme: null, sourceFamily: 'llm_native_query',
+  };
+  const storedKey = 'australia|en|education|how to start trading on commsec|video|relevance|none|llm_native_query';
+  const laneAgnostic = { targetNeighborhoodKey: storedKey, materialized: true, laneAgnostic: true };
+  // Lane-agnostic DATE arm on the same base identity: executes (no mismatch).
+  assert.equal(frontierNeighborhoodMismatchFor({
+    authorized: true, generatedDimensions: stored,
+    frontierDimensions: { ...stored, searchOrdering: 'DATE' }, nativeLineage: laneAgnostic,
+  }), false);
+  // Lane-agnostic but different base identity: mismatch.
+  assert.equal(frontierNeighborhoodMismatchFor({
+    authorized: true, generatedDimensions: stored,
+    frontierDimensions: { ...stored, country: 'Canada' }, nativeLineage: laneAgnostic,
+  }), true);
+  // Keyed lane-agnostic lineage without stored dimensions: cannot base-match → mismatch.
+  assert.equal(frontierNeighborhoodMismatchFor({
+    authorized: true, frontierDimensions: { ...stored, searchOrdering: 'DATE' }, nativeLineage: laneAgnostic,
+  }), true);
+  // Non-lane-agnostic: exact key required — DATE arm mismatches, RELEVANCE arm passes.
+  const strict = { targetNeighborhoodKey: storedKey, materialized: true, laneAgnostic: false };
+  assert.equal(frontierNeighborhoodMismatchFor({
+    authorized: true, generatedDimensions: stored,
+    frontierDimensions: { ...stored, searchOrdering: 'DATE' }, nativeLineage: strict,
+  }), true);
+  assert.equal(frontierNeighborhoodMismatchFor({
+    authorized: true, generatedDimensions: stored,
+    frontierDimensions: stored, nativeLineage: strict,
+  }), false);
+  // No stored key / not authorized: never a mismatch.
+  assert.equal(frontierNeighborhoodMismatchFor({
+    authorized: true, generatedDimensions: stored, frontierDimensions: stored, nativeLineage: {},
+  }), false);
+  assert.equal(frontierNeighborhoodMismatchFor({
+    authorized: false, generatedDimensions: stored,
+    frontierDimensions: { ...stored, country: 'Canada' }, nativeLineage: laneAgnostic,
+  }), false);
 });
 
 test('preserved frontier-only lineage rows block normal scheduling', () => {

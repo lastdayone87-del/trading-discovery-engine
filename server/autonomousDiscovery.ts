@@ -29,7 +29,7 @@ import { getAllocatedResearchQuery, markResearchActionQueued, rejectResearchActi
 import { sweepRelationshipCanarySeeds } from './relationshipCanarySeeds';
 import { materializeGeneratedQueryProposalsForCountry } from './discoveryProposalGenerators';
 import { materializeAdmittedGeneratedQueriesForCountry, materializedGeneratedTargetDimensions } from './generatedQueryMaterialization';
-import { laneAgnosticGeneratedLineage, lineageBaseDimensionsMatch } from './frontierLineage';
+import { frontierNeighborhoodMismatchFor, laneAgnosticGeneratedLineage, lineageBaseDimensionsMatch } from './frontierLineage';
 import { createNeighborhoodKey } from './discoveryNeighborhood';
 import { discoveryDiversityKeys } from './discoveryDiversity';
 import { selectQueryArm } from './queryDiscoveryArms';
@@ -1053,21 +1053,14 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
       // goes to candidates that can actually execute — this was starving
       // Australia, whose allocator repeatedly proposed a DATE neighborhood
       // against RELEVANCE-keyed materialized queries.
-      const frontierNeighborhoodMismatch = (() => {
-        if (frontierAllocationInfo?.authorized !== true) return false;
-        if (generatedTargetDimensions === undefined || frontierAllocationInfo.targetNeighborhoodDimensions === undefined) return false;
-        const nativeLineage = (selected.queryRecord.generation_metadata as any)?.countryNativeAllocation;
-        if (laneAgnosticGeneratedLineage(nativeLineage)) {
-          return !lineageBaseDimensionsMatch(generatedTargetDimensions, frontierAllocationInfo.targetNeighborhoodDimensions);
-        }
-        // Non-lane-agnostic lineage enforces the exact key in dbCore; mirror
-        // that here so lane/order-only differences skip pre-scheduling
-        // instead of passing the pre-check and throwing in the transaction.
-        const storedKey = String(nativeLineage?.targetNeighborhoodKey || '');
-        return storedKey.length > 0
-          && createNeighborhoodKey(frontierAllocationInfo.targetNeighborhoodDimensions) !== storedKey;
-      })();
-      if (cycleLineageExcludedRouteKeys.has(attemptRouteKey) || isDormantCandidate || frontierNeighborhoodMismatch) {
+      const frontierNeighborhoodMismatch = frontierNeighborhoodMismatchFor({
+        authorized: frontierAllocationInfo?.authorized === true,
+        generatedDimensions: generatedTargetDimensions,
+        frontierDimensions: frontierAllocationInfo?.targetNeighborhoodDimensions,
+        nativeLineage: (selected.queryRecord.generation_metadata as any)?.countryNativeAllocation,
+      });
+      const wasCycleLineageExcluded = cycleLineageExcludedRouteKeys.has(attemptRouteKey);
+      if (wasCycleLineageExcluded || isDormantCandidate || frontierNeighborhoodMismatch) {
         if (frontierAllocationInfo?.authorized && frontierAllocationInfo.decision?.decisionId) {
           if (isDormantCandidate) {
             await releaseAllocationDecision(frontierAllocationInfo.decision.decisionId, 'Query dormant (next_eligible_at in future)');
@@ -1092,7 +1085,7 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
           // cross-cycle dormancy threshold. Dormant skips and already-excluded
           // routes are not mismatches by this candidate — don't double-count.
           cycleLineageExcludedRouteKeys.add(attemptRouteKey);
-          if (!isDormantCandidate) {
+          if (!isDormantCandidate && !wasCycleLineageExcluded) {
             await recordLineageFailureForQuery(selected.queryRecord.id, cycleId, 'FRONTIER_NEIGHBORHOOD_MISMATCH')
               .catch(error => console.warn('[Autonomous Producer] lineage failure accounting failed:', error instanceof Error ? error.message : error));
           }

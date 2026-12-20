@@ -137,3 +137,31 @@ export function preservedRowFrontierExactMatch(input: {
   };
   return createNeighborhoodKey(matcherDimensions) === createNeighborhoodKey(target);
 }
+
+/**
+ * Pure pre-scheduling identity predicate mirroring dbCore's lineage check:
+ * true when this frontier-authorized candidate would deterministically
+ * throw FRONTIER_ALLOCATION_NEIGHBORHOOD_LINEAGE_MISMATCH in dbCore.
+ * Lane-agnostic lineage base-matches (absent stored dimensions cannot
+ * base-match, so a keyed lineage without stored dims counts as mismatch);
+ * other lineage compares the full neighborhood key. No stored key → never
+ * a mismatch (dbCore's gate keys off the same condition).
+ */
+export function frontierNeighborhoodMismatchFor(input: {
+  authorized: boolean;
+  generatedDimensions?: DiscoveryNeighborhoodDimensions | null;
+  frontierDimensions?: DiscoveryNeighborhoodDimensions | null;
+  nativeLineage?: Record<string, any> | null;
+}): boolean {
+  if (!input.authorized) return false;
+  const frontierDims = input.frontierDimensions;
+  if (!frontierDims) return false;
+  const nativeLineage = input.nativeLineage;
+  const storedKey = String(nativeLineage?.targetNeighborhoodKey || '');
+  if (!storedKey) return false;
+  if (laneAgnosticGeneratedLineage(nativeLineage)) {
+    if (!input.generatedDimensions) return true;
+    return !lineageBaseDimensionsMatch(input.generatedDimensions, frontierDims);
+  }
+  return createNeighborhoodKey(frontierDims) !== storedKey;
+}
