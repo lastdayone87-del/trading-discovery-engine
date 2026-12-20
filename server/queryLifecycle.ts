@@ -135,8 +135,11 @@ export function classifyLifecycleTier(input: LifecycleTierInput): LifecycleTier 
   // executed (timesExecuted>0) is never tiered NEVER_RUN again, whatever its
   // stored state says (the state column transitions on first completion).
   if (!(input.timesExecuted > 0)) return 'NEVER_RUN';
-  if (state === 'DORMANT' && input.dormancyExpired) return 'REPROBE';
   const covered = coverageComplete(input.arms, ARM_MIN_RUNS, ARM_MIN_RESULTS, input.plannedArms);
+  // Reprobe is a post-coverage lifecycle step: a dormant query that has not
+  // completed exploration returns to EXPLORING, never enters the
+  // reprobe→retire sequence without satisfying the coverage gate.
+  if (state === 'DORMANT' && input.dormancyExpired && covered) return 'REPROBE';
   if (!covered) return 'EXPLORING';
   const threshold = Number.isFinite(input.productiveFreshPerRun)
     ? (input.productiveFreshPerRun as number)
@@ -151,8 +154,13 @@ export type ReprobeOutcome =
 
 /**
  * Reprobe outcome after a DATE-window check: any brand-new creator
- * reactivates exploration; a zero-yield reprobe doubles dormancy
- * (14d → 28d → 56d) and the third failure retires the query.
+ * reactivates the query (stored state returns to EXPLORING, but tiering is
+ * evidence-derived — retained covered arm evidence tiers it MATURE_*
+ * directly, it does not re-enter the EXPLORING tier); a zero-yield reprobe
+ * doubles dormancy (14d → 28d → 56d, capped) and the third failure retires
+ * the query. Extension length derives from the failed-reprobe count, NOT
+ * dormancyCycles: saturation sweeps also increment cycles on re-dormancy,
+ * which would otherwise inflate later reprobe intervals past 56d.
  */
 export function reprobeOutcome(input: {
   brandNewCreators: number;
@@ -162,12 +170,12 @@ export function reprobeOutcome(input: {
   if (input.brandNewCreators > 0) return { action: 'REACTIVATE' };
   const failures = Math.max(0, Math.trunc(input.reprobeCount) || 0) + 1;
   if (failures >= REPROBE_MAX_FAILURES) return { action: 'RETIRE' };
-  // Dormancy was already entered once (cycles ≥1 in the normal path), so the
-  // first failed reprobe extends to 28d, the second to 56d.
-  const cycles = Math.max(1, Math.trunc(input.dormancyCycles) || 0);
+  void input.dormancyCycles;
+  // First failed reprobe extends 14d base dormancy to 28d, second to 56d
+  // (capped): exponent comes from the failed-reprobe count only.
   return {
     action: 'EXTEND_DORMANCY',
-    nextDormancyDays: dormancyDaysForCycle(cycles),
+    nextDormancyDays: Math.min(REPROBE_BASE_DORMANCY_DAYS * 4, REPROBE_BASE_DORMANCY_DAYS * 2 ** failures),
   };
 }
 

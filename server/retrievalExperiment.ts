@@ -4,9 +4,12 @@
  *  - windowed search params (publishedAfter/Before slicing) as opt-in treatment
  *  - hash-based ordering experiment arm assignment with propensity
  * Serving path is UNCHANGED: callers must explicitly opt into treatment with
- * experiment metadata (experimentId, caps). All numeric values here are
- * B (experiment design params) or E (temporary pilot values), never A.
- * UCB1 remains the control; Thompson/contextual challengers arrive in P4.
+ * experiment metadata (experimentId, caps) — sole exception: lifecycle
+ * reprobe windows (operational, validated to the same bounds standard via
+ * an internal stand-in id that is never surfaced as an experiment).
+ * All numeric values here are B (experiment design params) or E (temporary
+ * pilot values), never A. UCB1 remains the control; Thompson/contextual
+ * challengers arrive in P4.
  */
 import { createHash } from 'node:crypto';
 
@@ -39,7 +42,9 @@ function requireRfc3339(value: string, code: string): void {
  * experimentId) returns base params unchanged with windowApplied:false.
  * Treatment requires at least one valid RFC3339 bound AND an experimentId
  * so replay can attribute the extra page cost. Invalid window throws
- * (fail-closed, no fetch).
+ * (fail-closed, no fetch). Lifecycle reprobe resolution passes the internal
+ * stand-in id 'lifecycle-reprobe' through this same contract; that id is
+ * never returned to callers (ExecutionSearchWindow carries bounds only).
  */
 export function buildWindowedSearchParams(
   base: Record<string, string | number>,
@@ -93,21 +98,12 @@ export function resolveExecutionSearchWindow(input: unknown): ExecutionSearchWin
   if (typeof recorded.publishedAfter === 'string') bounds.publishedAfter = recorded.publishedAfter;
   if (typeof recorded.publishedBefore === 'string') bounds.publishedBefore = recorded.publishedBefore;
   if (bounds.publishedAfter === undefined && bounds.publishedBefore === undefined) return null;
-  // Lifecycle reprobe windows are operational (not experiment) windows: they
-  // carry no experimentId, but are validated to the same bounds standard.
-  if (recorded.lifecycleReprobe === true) {
-    try {
-      const applied = buildWindowedSearchParams({}, bounds, 'lifecycle-reprobe');
-      if (!applied.windowApplied) return null;
-      const resolved: ExecutionSearchWindow = {};
-      if (typeof applied.params.publishedAfter === 'string') resolved.publishedAfter = applied.params.publishedAfter;
-      if (typeof applied.params.publishedBefore === 'string') resolved.publishedBefore = applied.params.publishedBefore;
-      return resolved.publishedAfter === undefined && resolved.publishedBefore === undefined ? null : resolved;
-    } catch {
-      return null;
-    }
-  }
-  const experimentId = typeof recorded.experimentId === 'string' ? recorded.experimentId : '';
+  // One resolution path for both window kinds: lifecycle reprobe windows are
+  // operational (not experiment) windows, so they validate through the same
+  // bounds contract under the internal stand-in id (never surfaced).
+  const experimentId = recorded.lifecycleReprobe === true
+    ? 'lifecycle-reprobe'
+    : (typeof recorded.experimentId === 'string' ? recorded.experimentId : '');
   try {
     const applied = buildWindowedSearchParams({}, bounds, experimentId);
     if (!applied.windowApplied) return null;

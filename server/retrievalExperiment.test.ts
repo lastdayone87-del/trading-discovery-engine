@@ -84,3 +84,26 @@ test('execution window resolves recorded bounds and rejects everything else', ()
     null
   );
 });
+
+test('lifecycle reprobe windows apply without experiment metadata, same bounds standard', () => {
+  assert.deepEqual(
+    resolveExecutionSearchWindow({ publishedAfter: '2026-01-01T00:00:00Z', lifecycleReprobe: true }),
+    { publishedAfter: '2026-01-01T00:00:00Z' }
+  );
+  assert.deepEqual(
+    resolveExecutionSearchWindow({ publishedAfter: '2026-01-01T00:00:00Z', publishedBefore: '2026-02-01T00:00:00Z', lifecycleReprobe: true }),
+    { publishedAfter: '2026-01-01T00:00:00Z', publishedBefore: '2026-02-01T00:00:00Z' }
+  );
+  // Date-only bounds are rejected (full RFC3339 required), as for experiments.
+  assert.equal(resolveExecutionSearchWindow({ publishedAfter: '2026-01-01', lifecycleReprobe: true }), null);
+  // Empty range is rejected.
+  assert.equal(
+    resolveExecutionSearchWindow({ publishedAfter: '2026-02-01T00:00:00Z', publishedBefore: '2026-01-01T00:00:00Z', lifecycleReprobe: true }),
+    null
+  );
+  // Reprobe flag wins over a recorded experimentId (operational window).
+  assert.deepEqual(
+    resolveExecutionSearchWindow({ publishedAfter: '2026-01-01', publishedBefore: '2026-02-01T00:00:00Z', experimentId: 'exp-1', lifecycleReprobe: true }),
+    null
+  );
+});

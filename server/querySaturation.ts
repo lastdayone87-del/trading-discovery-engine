@@ -34,8 +34,9 @@ export interface QuerySaturationEvidence {
   officialQuotaUnits: number;
   /** Comparable country/global fresh creators per run used as the prior baseline. */
   baselineFreshPerRun: number;
-  /** Lifecycle coverage gate: every planned arm explored ≥2 runs and ≥200 results. False blocks dormancy. */
-  coverageComplete?: boolean;
+  /** Lifecycle coverage gate: every planned arm explored ≥2 runs and ≥200 results. False blocks dormancy.
+   * Required: every caller must state coverage explicitly (fail-closed). */
+  coverageComplete: boolean;
 }
 
 export interface QuerySaturationPolicy {

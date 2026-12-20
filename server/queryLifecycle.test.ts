@@ -39,6 +39,19 @@ test('extra arm evidence (CHANNEL/DATE) joins the planned set', () => {
   assert.equal(coverageComplete(shallowExtra), false, 'present-but-shallow extra arm blocks completeness');
 });
 
+test('shape-aware planned override is authoritative over a stray 0-run arm', () => {
+  const override = [{ lane: 'VIDEO', ordering: 'RELEVANCE' }, { lane: 'VIDEO', ordering: 'DATE' }];
+  const evidence = [fullArm('VIDEO', 'RELEVANCE'), fullArm('VIDEO', 'DATE'), { lane: 'CHANNEL', ordering: 'RELEVANCE', runs: 0, results: 0 }];
+  assert.equal(coverageComplete(evidence, 2, 200, override), true, 'present-but-unplanned arm cannot block coverage');
+  // Dormant + expired but NOT coverage-complete → EXPLORING, never REPROBE.
+  assert.equal(classifyLifecycleTier({
+    state: 'DORMANT', timesExecuted: 9, arms: evidence.slice(0, 1), decayedFreshPerRun: 0, dormancyExpired: true, plannedArms: override,
+  }), 'EXPLORING');
+  assert.equal(classifyLifecycleTier({
+    state: 'DORMANT', timesExecuted: 9, arms: evidence, decayedFreshPerRun: 0, dormancyExpired: true, plannedArms: override,
+  }), 'REPROBE');
+});
+
 test('coverage deficit orders exploring candidates by missing evidence', () => {
   const untouched: ArmEvidence[] = [];
   const half = [{ lane: 'VIDEO', ordering: 'RELEVANCE', runs: 2, results: 200 }];
@@ -72,9 +85,12 @@ test('executed queries are never tiered NEVER_RUN again regardless of stored sta
 
 test('reprobe outcomes: reactivate on any brand-new, double dormancy, retire at third failure', () => {
   assert.deepEqual(reprobeOutcome({ brandNewCreators: 1, reprobeCount: 0, dormancyCycles: 0 }), { action: 'REACTIVATE' });
-  assert.deepEqual(reprobeOutcome({ brandNewCreators: 0, reprobeCount: 0, dormancyCycles: 0 }), { action: 'EXTEND_DORMANCY', nextDormancyDays: 28 }, 'cycles clamp to ≥1: first extension is 28d');
-  assert.deepEqual(reprobeOutcome({ brandNewCreators: 0, reprobeCount: 0, dormancyCycles: 1 }), { action: 'EXTEND_DORMANCY', nextDormancyDays: 28 });
-  assert.deepEqual(reprobeOutcome({ brandNewCreators: 0, reprobeCount: 1, dormancyCycles: 1 }), { action: 'EXTEND_DORMANCY', nextDormancyDays: 28 });
+  // Extension derives from the failed-reprobe count (28d → 56d, capped),
+  // never from dormancyCycles (saturation re-dormancy also increments it).
+  assert.deepEqual(reprobeOutcome({ brandNewCreators: 0, reprobeCount: 0, dormancyCycles: 0 }), { action: 'EXTEND_DORMANCY', nextDormancyDays: 28 }, 'first failure extends to 28d regardless of cycles');
+  assert.deepEqual(reprobeOutcome({ brandNewCreators: 0, reprobeCount: 0, dormancyCycles: 7 }), { action: 'EXTEND_DORMANCY', nextDormancyDays: 28 });
+  assert.deepEqual(reprobeOutcome({ brandNewCreators: 0, reprobeCount: 1, dormancyCycles: 2 }), { action: 'EXTEND_DORMANCY', nextDormancyDays: 56 }, 'second failure extends to 56d');
+  assert.deepEqual(reprobeOutcome({ brandNewCreators: 0, reprobeCount: 1, dormancyCycles: 99 }), { action: 'EXTEND_DORMANCY', nextDormancyDays: 56 }, 'extension is capped at 56d');
   assert.deepEqual(reprobeOutcome({ brandNewCreators: 0, reprobeCount: 2, dormancyCycles: 2 }), { action: 'RETIRE' });
   assert.equal(dormancyDaysForCycle(0), 14);
   assert.equal(dormancyDaysForCycle(1), 28);

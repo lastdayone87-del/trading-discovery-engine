@@ -372,7 +372,10 @@ export async function runQuerySaturationSweep(options: {
        WHERE id=$1
          AND status='ACTIVE'
          AND collection IN ('EXPERIMENTAL','PROVEN')
-         AND (NOT $4::boolean OR lifecycle_state NOT IN ('RETIRED_EXHAUSTED','REPROBE'))
+         -- Lifecycle DORMANT rows are managed by reprobe dispatch/evaluation,
+         -- never renewed here: renewing a due DORMANT row would push its
+         -- reprobe out by another full dormancy period on every sweep.
+         AND (NOT $4::boolean OR lifecycle_state NOT IN ('RETIRED_EXHAUSTED','REPROBE','DORMANT'))
          -- Never renew a future dormancy on every sweep; only write when the
          -- query is currently eligible for re-evaluation.
          AND (next_eligible_at IS NULL OR next_eligible_at <= now())
@@ -419,7 +422,9 @@ export async function runQuerySaturationSweep(options: {
  * ALL reprobe runs/segments since last_reprobe_at. Stale REPROBE rows
  * (no reprobe run found for 7d+) recover to DORMANT. Bounded per sweep;
  * runs still in flight are left for a later pass. All outcome updates
- * are guarded on the observed last_reprobe_at snapshot.
+ * are guarded on the observed last_reprobe_at snapshot, selected as text
+ * (::text) so microsecond precision survives the round trip — a JS Date
+ * snapshot would truncate to milliseconds and match zero rows.
  */
 export async function evaluateLifecycleReprobes(
   db: any,
@@ -428,7 +433,7 @@ export async function evaluateLifecycleReprobes(
 ): Promise<{ reactivated: number; extended: number; retired: number }> {
   const counts = { reactivated: 0, extended: 0, retired: 0 };
   const pending = (await db.query(
-    `SELECT id, reprobe_count, dormancy_cycles, last_reprobe_at
+    `SELECT id, reprobe_count, dormancy_cycles, last_reprobe_at::text AS last_reprobe_at
        FROM query_library
       WHERE lifecycle_state = 'REPROBE'
       ORDER BY last_reprobe_at ASC NULLS FIRST

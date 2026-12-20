@@ -21,6 +21,7 @@ maybe('saturation sweep reads current sightings, excludes degraded runs, and wri
   await client.query(`
     CREATE TEMP TABLE query_library (
       id int primary key, status text, collection text,
+      query text, primary_term text, intent text,
       next_eligible_at timestamptz, generation_metadata jsonb,
       lifecycle_state text default 'EXPLORING', dormancy_cycles int default 0,
       state_changed_at timestamptz default now(), reprobe_count int default 0, last_reprobe_at timestamptz
@@ -41,8 +42,8 @@ maybe('saturation sweep reads current sightings, excludes degraded runs, and wri
     CREATE TEMP TABLE channels (channel_id text primary key, quality_score int);
   `);
 
-  const insertLibrary = `INSERT INTO query_library(id,status,collection,next_eligible_at,generation_metadata)
-    VALUES($1,'ACTIVE','EXPERIMENTAL',NULL,'{}'::jsonb)`;
+  const insertLibrary = `INSERT INTO query_library(id,status,collection,query,primary_term,intent,next_eligible_at,generation_metadata)
+    VALUES($1,'ACTIVE','EXPERIMENTAL','day trading stocks for beginners','stocks','LEARN',NULL,'{}'::jsonb)`;
   const insertRun = `INSERT INTO query_runs(
     id,query_id,country,status,completed_at,distinct_results,known_channels,
     duplicate_results,quota_used,raw_results,performance_details

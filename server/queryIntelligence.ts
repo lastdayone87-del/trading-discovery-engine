@@ -1460,7 +1460,10 @@ export async function selectNextQueryForCountry(
   // portfolio ratio. Keeping the name visible documents the policy migration
   // for audit consumers while no random exploration remains in serving.
   const lifecycleEnabled = (await getAppSetting('query_lifecycle_v2_enabled', 'false')) === 'true';
-  const productiveFreshPerRun = Math.max(0, Number(await getAppSetting('query_lifecycle_productive_fresh_per_run', String(PRODUCTIVE_FRESH_PER_RUN_DEFAULT))) || PRODUCTIVE_FRESH_PER_RUN_DEFAULT);
+  const rawProductiveFreshPerRun = Number(await getAppSetting('query_lifecycle_productive_fresh_per_run', String(PRODUCTIVE_FRESH_PER_RUN_DEFAULT)));
+  // Finite check, not ||: a configured 0 disables the cutoff (every covered
+  // query tiers MATURE_PRODUCTIVE) and must not fall through to the default.
+  const productiveFreshPerRun = Number.isFinite(rawProductiveFreshPerRun) ? Math.max(0, rawProductiveFreshPerRun) : PRODUCTIVE_FRESH_PER_RUN_DEFAULT;
   const configuredPortfolioRatio = boundedPortfolioRatio(await getAppSetting('query_intelligence_portfolio_ratio', process.env.QUERY_INTELLIGENCE_PORTFOLIO_RATIO || '0.15'));
   const portfolioRatio = portfolioBudget(1, configuredPortfolioRatio).ratio;
   const familyCap = Math.min(1, Math.max(0.1, Number(await getAppSetting('query_intelligence_family_share_cap', process.env.QUERY_INTELLIGENCE_FAMILY_SHARE_CAP || '0.45')) || 0.45));
@@ -1640,10 +1643,21 @@ export async function selectNextQueryForCountry(
         // UCB decision: reprobes must stay official DATE+window, and mature
         // productive picks schedule through normal lane routing. The legacy
         // selector's quota-free exploration proof does not transfer.
-        const lifecycleDecision = {
-          ...pool.decision,
-          reasonCodes: pool.decision.reasonCodes.filter(rc => rc !== 'QUOTA_FREE_EXPLORATION'),
-        };
+        // The decision must also be attributed to the tier-selected query,
+        // not the global UCB winner: score the tier candidate alone; if it
+        // is capped out of a single-candidate decision, carry an explicitly
+        // scoreless decision (index null → no ucb_score stamped).
+        const singleDecision = selectHierarchicalUcb([tiered.candidate], pool.context);
+        const lifecycleDecision: SelectorDecision = singleDecision.queryId === tiered.candidate.queryId
+          ? { ...singleDecision, reasonCodes: singleDecision.reasonCodes.filter(rc => rc !== 'QUOTA_FREE_EXPLORATION') }
+          : {
+            ...pool.decision,
+            query: tiered.candidate.query,
+            queryId: tiered.candidate.queryId,
+            index: null,
+            posterior: null,
+            reasonCodes: pool.decision.reasonCodes.filter(rc => rc !== 'QUOTA_FREE_EXPLORATION'),
+          };
         return buildSelectionResult(
           tierRecord,
           pool,
@@ -1660,7 +1674,14 @@ export async function selectNextQueryForCountry(
   // above, and an untargeted pick would fail deterministically in dbCore.
   const genericCandidates = pool.candidates.filter(candidate => {
     const record = pool.queriesById.get(candidate.queryId);
-    return !record || !preservedRowBlocksNormalScheduling(record.generation_metadata);
+    if (!record) return true;
+    if (preservedRowBlocksNormalScheduling(record.generation_metadata)) return false;
+    // REPROBE-state rows are awaiting sweep outcome evaluation; the generic
+    // fallthrough must not dispatch them as normal runs either (same guard
+    // as pickLifecycleCandidate). Gated on lifecycleEnabled: with v2 off the
+    // legacy selector owns them (the evaluator is not running to clear them).
+    if (lifecycleEnabled && record.lifecycle_state === 'REPROBE') return false;
+    return true;
   });
   if (genericCandidates.length === 0) return null;
   const decision = selectHierarchicalUcb(genericCandidates, pool.context);
@@ -1671,21 +1692,8 @@ export async function selectNextQueryForCountry(
   // per-tier attribution even when the legacy UCB path made the pick.
   let weakLifecycle: { tier: LifecycleTier } | undefined;
   if (lifecycleEnabled) {
-    const selArms = pool.armCoverage.get(selected.id) || [];
-    const selArmRuns = selArms.reduce((s, a) => s + a.runs, 0);
-    const selArmFresh = selArms.reduce((s, a) => s + (a.freshConfirmed || 0), 0);
-    const selPlanned = discoveryArmPlan(
-      classifyQueryShape(selected.query, selected.primary_term || '', selected.intent || ''),
-      selected.query,
-    ).map(a => ({ lane: a.lane, ordering: a.ordering }));
-    const selTier = classifyLifecycleTier({
-      state: selected.lifecycle_state,
-      timesExecuted: Number(selected.times_executed || 0),
-      arms: selArms,
-      decayedFreshPerRun: selArmRuns > 0 ? selArmFresh / selArmRuns : 0,
-      productiveFreshPerRun,
-      plannedArms: selPlanned,
-    });
+    const selCandidate = pool.candidates.find(c => c.queryId === selected.id);
+    const selTier = tierForRecord(selected, selCandidate, pool.armCoverage.get(selected.id) || [], productiveFreshPerRun, Date.now()).tier;
     if (selTier === 'MATURE_WEAK') weakLifecycle = { tier: 'MATURE_WEAK' };
   }
   return buildSelectionResult(
@@ -1710,6 +1718,49 @@ interface SelectorPool {
   armCoverage: Map<number, ArmEvidence[]>;
 }
 
+/** Shape-aware planned arms for a record (shared by tier pick + fallthrough tagging). */
+function plannedArmsForRecord(record: QueryRecord): Array<{ lane: string; ordering: string }> {
+  return discoveryArmPlan(
+    classifyQueryShape(record.query, record.primary_term || '', record.intent || ''),
+    record.query,
+  ).map(a => ({ lane: a.lane, ordering: a.ordering }));
+}
+
+/**
+ * Fresh yield per run for tier classification. Primary signal is the
+ * candidate's decayed selector counts (recent yield — old successes must
+ * not keep a query MATURE_PRODUCTIVE after yield collapses); lifetime arm
+ * sums are the fallback when the candidate carries no executed runs.
+ */
+function freshPerRunFor(candidate: SelectorCandidate | undefined, arms: ArmEvidence[]): number {
+  if (candidate && candidate.counts.runs > 0) return candidate.counts.confirmed / candidate.counts.runs;
+  const armRuns = arms.reduce((sum, a) => sum + a.runs, 0);
+  const armFresh = arms.reduce((sum, a) => sum + (a.freshConfirmed || 0), 0);
+  return armRuns > 0 ? armFresh / armRuns : 0;
+}
+
+/** Single tier-classification path shared by tier picks and MATURE_WEAK fallthrough tagging. */
+function tierForRecord(
+  record: QueryRecord,
+  candidate: SelectorCandidate | undefined,
+  arms: ArmEvidence[],
+  productiveFreshPerRun: number,
+  now: number,
+): { tier: LifecycleTier; plannedArms: Array<{ lane: string; ordering: string }> } {
+  const plannedArms = plannedArmsForRecord(record);
+  const tier = classifyLifecycleTier({
+    state: record.lifecycle_state,
+    timesExecuted: Number(record.times_executed || 0),
+    arms,
+    decayedFreshPerRun: freshPerRunFor(candidate, arms),
+    productiveFreshPerRun,
+    dormancyExpired: record.next_eligible_at ? Date.parse(record.next_eligible_at) <= now : false,
+    reprobeCount: Number(record.reprobe_count || 0),
+    plannedArms,
+  });
+  return { tier, plannedArms };
+}
+
 function pickLifecycleCandidate(
   pool: SelectorPool,
   productiveFreshPerRun: number,
@@ -1730,27 +1781,7 @@ function pickLifecycleCandidate(
     // evaluation) must not be re-dispatched as a normal run.
     if (record.lifecycle_state === 'REPROBE') continue;
     const arms = pool.armCoverage.get(candidate.queryId) || [];
-    // Fresh yield from arm evidence (provider-inclusive, consistent
-    // numerator/denominator) when available; decayed counts exclude
-    // zero-quota InnerTube runs and mix decayed numerator with raw runs.
-    const armRuns = arms.reduce((sum, a) => sum + a.runs, 0);
-    const armFresh = arms.reduce((sum, a) => sum + (a.freshConfirmed || 0), 0);
-    const freshPerRun = armRuns > 0 ? armFresh / armRuns
-      : candidate.counts.runs > 0 ? candidate.counts.confirmed / candidate.counts.runs : 0;
-    const plannedArms = discoveryArmPlan(
-      classifyQueryShape(record.query, record.primary_term || '', record.intent || ''),
-      record.query,
-    ).map(a => ({ lane: a.lane, ordering: a.ordering }));
-    const tier = classifyLifecycleTier({
-      state: record.lifecycle_state,
-      timesExecuted: Number(record.times_executed || 0),
-      arms,
-      decayedFreshPerRun: freshPerRun,
-      productiveFreshPerRun,
-      dormancyExpired: record.next_eligible_at ? Date.parse(record.next_eligible_at) <= now : false,
-      reprobeCount: Number(record.reprobe_count || 0),
-      plannedArms,
-    });
+    const { tier, plannedArms } = tierForRecord(record, candidate, arms, productiveFreshPerRun, now);
     enriched.push({ candidate, tier, deficit: coverageDeficit(arms, ARM_MIN_RUNS, ARM_MIN_RESULTS, plannedArms), record });
   }
   const neverRun = enriched.filter(e => e.tier === 'NEVER_RUN')
@@ -1768,8 +1799,12 @@ function pickLifecycleCandidate(
     const publishedAfter = new Date((Number.isFinite(baseMs) ? baseMs : now - 16 * 86_400_000) - 2 * 86_400_000).toISOString();
     return { candidate: overdueReprobe.candidate, tier: 'REPROBE', reprobe: { publishedAfter } };
   }
+  // Deficit-first finishes exploration; the least-recently-executed
+  // tiebreak rotates equal-deficit queries instead of a fixed queryId order.
   const exploring = enriched.filter(e => e.tier === 'EXPLORING')
-    .sort((a, b) => (b.deficit - a.deficit) || (b.candidate.counts.confirmed - a.candidate.counts.confirmed) || (a.candidate.queryId - b.candidate.queryId))[0];
+    .sort((a, b) => (b.deficit - a.deficit)
+      || ((Date.parse(a.record.last_executed || a.record.state_changed_at || '') || 0) - (Date.parse(b.record.last_executed || b.record.state_changed_at || '') || 0))
+      || (b.candidate.counts.confirmed - a.candidate.counts.confirmed) || (a.candidate.queryId - b.candidate.queryId))[0];
   if (exploring) return { candidate: exploring.candidate, tier: 'EXPLORING' };
   const reprobe = reprobeTier[0];
   if (reprobe) {
@@ -2098,7 +2133,9 @@ function buildSelectionResult(
   lifecycle?: { tier: LifecycleTier; reprobe?: { publishedAfter: string } },
 ): QuerySelectionResult | null {
   const admissionInfo = pool.admissions.get(selected.id);
-  const ucb = decision?.index ?? pool.decision.index;
+  // An explicitly scoreless decision (index null, e.g. capped lifecycle
+  // picks) must not inherit the pool winner's score.
+  const ucb = decision ? decision.index : pool.decision.index;
   if (ucb != null) selected = { ...selected, ucb_score: Number(ucb.toFixed(4)) };
   if (!selected) return null;
   // Execution revalidates the persisted admission without this selector's

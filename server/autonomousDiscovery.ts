@@ -706,9 +706,16 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
       try {
         const db = await getDb();
         const dailyTarget = Math.max(50, Number(await getAppSetting('query_lifecycle_daily_run_target', '900')) || 900);
+        // No per-query catch: a failed read must NOT activate ordering on
+        // empty/incomplete counts — it rejects into the catch below, which
+        // logs and falls back to plain rotation. RETIRED_EXHAUSTED rows are
+        // unschedulable inventory and must not inflate a country's share.
+        // The day boundary is re-wrapped AT TIME ZONE 'UTC' so it is UTC
+        // midnight on any session TimeZone (same idiom as the enrichment
+        // recovery daily ledger).
         const [portfolioRows, todayRows] = await Promise.all([
-          db.query(`SELECT LOWER(country) AS country, count(*)::int AS n FROM query_library WHERE status='ACTIVE' AND collection<>'REJECTED' GROUP BY 1`).catch(() => ({ rows: [] as any[] })),
-          db.query(`SELECT LOWER(country) AS country, count(*)::int AS n FROM query_runs WHERE COALESCE(started_at, scheduled_at) >= date_trunc('day', now() AT TIME ZONE 'UTC') GROUP BY 1`).catch(() => ({ rows: [] as any[] })),
+          db.query(`SELECT LOWER(country) AS country, count(*)::int AS n FROM query_library WHERE status='ACTIVE' AND collection<>'REJECTED' AND lifecycle_state<>'RETIRED_EXHAUSTED' GROUP BY 1`),
+          db.query(`SELECT LOWER(country) AS country, count(*)::int AS n FROM query_runs WHERE COALESCE(started_at, scheduled_at) >= (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') GROUP BY 1`),
         ]);
         const portfolio = new Map((portfolioRows.rows || []).map((r: any) => [String(r.country).toLowerCase(), Number(r.n || 0)]));
         const totalPortfolio = [...portfolio.values()].reduce((a, b) => a + b, 0) || 1;
@@ -716,7 +723,10 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
         const deficitFor = (c: string) => Math.max(15, Math.round(dailyTarget * ((portfolio.get(c.toLowerCase()) || 0) / totalPortfolio))) - (todayCounts.get(c.toLowerCase()) || 0);
         orderedCountries = [...countries].sort((a, b) => deficitFor(b) - deficitFor(a));
         deficitOrderingActive = true;
-      } catch { orderedCountries = countries; }
+      } catch (error) {
+        console.warn('[Lifecycle] country deficit ordering failed; falling back to plain rotation:', error instanceof Error ? error.message : String(error));
+        orderedCountries = countries;
+      }
     }
 
     while (scheduled.length < capacity && attempts < capacity * Math.max(3, countries.length)) {

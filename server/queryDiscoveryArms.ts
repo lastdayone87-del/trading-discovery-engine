@@ -358,6 +358,19 @@ export async function recordQueryArmOutcome(runId: string, runner?: Runner, cool
        ON CONFLICT(query_run_id) DO UPDATE SET last_checked_at=now(), results_explored=EXCLUDED.results_explored`,
       [runId, queryId, lane, ordering, Math.max(0, Number(row.results_explored || 0))],
     );
+    // Refresh only the summary's results counter (coverage evidence lives
+    // there): novelty-derived status/runs stay untouched — a full aggregate
+    // refresh here would fabricate an EMPTY arm + cooldown from zero
+    // novelty evidence. No summary row yet (no measured run) → no-op.
+    await db.query(
+      `UPDATE query_discovery_arms
+          SET results_explored = COALESCE((
+                SELECT SUM(r2.results_explored) FROM query_discovery_arm_runs r2
+                 WHERE r2.query_id=$1 AND r2.retrieval_lane=$2 AND r2.search_ordering=$3), 0),
+              updated_at = now()
+        WHERE query_id=$1 AND retrieval_lane=$2 AND search_ordering=$3`,
+      [queryId, lane, ordering],
+    );
     return;
   }
 

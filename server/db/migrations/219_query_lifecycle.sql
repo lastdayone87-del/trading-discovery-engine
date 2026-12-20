@@ -58,15 +58,22 @@ UPDATE query_discovery_arms a
             AND ar.novelty_observed = true), 0);
 
 -- Initial lifecycle states from existing durable evidence only.
+-- DORMANT requires saturation provenance (generation_metadata saturation
+-- state): a future next_eligible_at alone is also set by unrelated legacy
+-- cooldowns, and marking those DORMANT would route them into the
+-- reprobe→retire path on expiry instead of normal scheduling.
 UPDATE query_library
    SET lifecycle_state = CASE
          WHEN times_executed = 0 THEN 'NEVER_RUN'
-         WHEN novelty_cooldown_until > now() OR next_eligible_at > now() THEN 'DORMANT'
+         WHEN generation_metadata->'saturation'->>'state' = 'DORMANT' THEN 'DORMANT'
          ELSE 'EXPLORING'
        END,
        state_changed_at = now()
  WHERE status = 'ACTIVE';
 
+-- Enable lifecycle v2 on first deploy only: DO NOTHING preserves a later
+-- operator-set 'false' (kill-switch) across migration re-runs. Rollback
+-- lever remains the setting itself; there is no shadow phase by design.
 INSERT INTO app_settings(setting_key, setting_value) VALUES
   ('query_lifecycle_v2_enabled', 'true')
-ON CONFLICT(setting_key) DO UPDATE SET setting_value = EXCLUDED.setting_value;
+ON CONFLICT(setting_key) DO NOTHING;

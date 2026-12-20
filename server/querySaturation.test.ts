@@ -13,6 +13,7 @@ const base: QuerySaturationEvidence = {
   evaluatedRawResults: 120,
   officialQuotaUnits: 1000,
   baselineFreshPerRun: 0.35,
+  coverageComplete: true,
 };
 
 test('productive mature query remains ACTIVE', () => {
@@ -34,6 +35,21 @@ test('mature low-yield high-known query becomes DORMANT', () => {
   assert.equal(decision.state, 'DORMANT');
   assert.ok(decision.reasons.includes('FRESH_CREATOR_YIELD_LCB_BELOW_BASELINE'));
   assert.ok(decision.reasons.includes('KNOWN_CREATOR_SHARE_HIGH'));
+});
+
+test('lifecycle coverage gate blocks dormancy until planned arms complete', () => {
+  const dormantShaped: QuerySaturationEvidence = {
+    ...base,
+    freshRelevantCreators: 0,
+    freshQualityCreators: 0,
+    knownChannels: 95,
+    duplicateResults: 50,
+    evaluatedRawResults: 150,
+  };
+  assert.equal(evaluateQuerySaturation({ ...dormantShaped, coverageComplete: true }).state, 'DORMANT');
+  const blocked = evaluateQuerySaturation({ ...dormantShaped, coverageComplete: false });
+  assert.equal(blocked.state, 'INSUFFICIENT_EVIDENCE');
+  assert.ok(blocked.reasons.includes('INSUFFICIENT_COVERAGE'));
 });
 
 test('pending classification prevents a failure verdict', () => {
