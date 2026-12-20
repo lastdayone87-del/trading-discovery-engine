@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
   resolveLaneProviderKey,
   innertubeGuardrailTripped,
@@ -155,4 +156,15 @@ test('lane context: share-row failure degrades without claiming a guardrail trip
   assert.equal(ctx.degraded, true, 'share-read failure degrades the context');
   assert.equal(ctx.guardrailTripped, false, 'share-read failure must not masquerade as a 0/0 transient-error trip');
   resetLaneRoutingContextCacheForTests();
+});
+
+test('dbCore wiring: unreadable strike history fails closed to official', () => {
+  // Scheduler-level behavioral coverage for the inline lane block would need
+  // a full scheduling-transaction harness; pin the fail-closed wiring in the
+  // repo's established source-pin style (see candidateScoring.test.ts).
+  const dbCore = readFileSync(new URL('./dbCore.ts', import.meta.url), 'utf8');
+  assert.match(dbCore, /strikeHistoryFailed = true/, 'recent-runs read failure must be recorded');
+  assert.match(dbCore, /\|\| strikeHistoryFailed/, 'unreadable strike history must force fallback-required (official)');
+  assert.doesNotMatch(dbCore, /!laneDegraded\s*&&\s*!laneRow/, 'forced-official-without-row skip must apply even when degraded');
+  assert.match(dbCore, /LANE_FORCED_OFFICIAL_UNAVAILABLE/, 'missing-official fail-closed skip remains wired');
 });

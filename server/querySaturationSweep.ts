@@ -420,9 +420,11 @@ export async function runQuerySaturationSweep(options: {
 
 /**
  * Evaluate DATE-window reprobe runs for queries in REPROBE state.
- * Only provider-clean completed runs judge the outcome (FAILED or
- * provider-dirty runs defer one day without counting toward retirement —
- * outages must not retire healthy queries). Sightings are summed across
+ * Persisted brand-new creators reactivate regardless of provider dirtiness
+ * (deferring would lose them to was_known on retry); only provider-clean
+ * zero-yield runs count toward extension/retirement (FAILED or
+ * provider-dirty zero-yield runs defer one day — outages must not retire
+ * healthy queries). Sightings are summed across
  * ALL reprobe runs/segments since last_reprobe_at. Stale REPROBE rows
  * (no reprobe run found for 7d+) recover to DORMANT. Bounded per sweep;
  * runs still in flight are left for a later pass. All outcome updates
@@ -495,16 +497,6 @@ export async function evaluateLifecycleReprobes(
       && !(Number(r.provider_requests_failed) > 0)
       && !(Number(r.provider_rate_limited) > 0)
       && (String(r.provider_outcome || '') === '' || String(r.provider_outcome).startsWith('SUCCESS')));
-    if (!clean) {
-      // Provider-dirty attempt: retry the reprobe tomorrow; never retire on it.
-      await db.query(
-        `UPDATE query_library
-            SET lifecycle_state='DORMANT', next_eligible_at=now()+interval '1 day', state_changed_at=now()
-          WHERE id=$1 AND lifecycle_state='REPROBE' AND last_reprobe_at=$2::timestamptz`,
-        [row.id, lastReprobeAt],
-      ).catch(() => undefined);
-      continue;
-    }
     const freshRes = await db.query(
       `SELECT count(*)::int AS n FROM channel_sightings
         WHERE query_run_id = ANY($1::uuid[]) AND persisted AND NOT was_known
@@ -516,12 +508,11 @@ export async function evaluateLifecycleReprobes(
     });
     if (!freshRes) continue;
     const brandNew = Number(freshRes.rows?.[0]?.n || 0);
-    const outcome = reprobeOutcome({
-      brandNewCreators: brandNew,
-      reprobeCount: Number(row.reprobe_count || 0),
-      dormancyCycles: Number(row.dormancy_cycles || 0),
-    });
-    if (outcome.action === 'REACTIVATE') {
+    if (brandNew > 0) {
+      // Persisted, funnel-confirmed brand-new creators reactivate even when
+      // the reprobe run was provider-dirty: deferring would re-observe those
+      // channels as known (was_known) on retry and falsely record a
+      // zero-yield failure toward extension/retirement.
       const updated = await db.query(
         `UPDATE query_library
             SET lifecycle_state='EXPLORING', next_eligible_at=NULL, reprobe_count=0,
@@ -530,7 +521,27 @@ export async function evaluateLifecycleReprobes(
         [row.id, lastReprobeAt],
       );
       if (updated.rowCount) counts.reactivated++;
-    } else if (outcome.action === 'RETIRE') {
+      continue;
+    }
+    if (!clean) {
+      // Provider-dirty attempt with zero brand-new yield: retry the reprobe
+      // tomorrow; never retire on it (outages must not retire healthy queries).
+      await db.query(
+        `UPDATE query_library
+            SET lifecycle_state='DORMANT', next_eligible_at=now()+interval '1 day', state_changed_at=now()
+          WHERE id=$1 AND lifecycle_state='REPROBE' AND last_reprobe_at=$2::timestamptz`,
+        [row.id, lastReprobeAt],
+      ).catch(() => undefined);
+      continue;
+    }
+    const outcome = reprobeOutcome({
+      brandNewCreators: brandNew,
+      reprobeCount: Number(row.reprobe_count || 0),
+      dormancyCycles: Number(row.dormancy_cycles || 0),
+    });
+    // brandNew===0 here (positive yield reactivated above), so the outcome
+    // is EXTEND_DORMANCY or RETIRE only.
+    if (outcome.action === 'RETIRE') {
       const updated = await db.query(
         `UPDATE query_library
             SET lifecycle_state='RETIRED_EXHAUSTED', next_eligible_at=NULL,
@@ -539,7 +550,7 @@ export async function evaluateLifecycleReprobes(
         [row.id, lastReprobeAt],
       );
       if (updated.rowCount) counts.retired++;
-    } else {
+    } else if (outcome.action === 'EXTEND_DORMANCY') {
       const days = outcome.nextDormancyDays;
       const updated = await db.query(
         `UPDATE query_library
