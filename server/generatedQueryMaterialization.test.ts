@@ -351,3 +351,20 @@ test('preserved frontier-only lineage rows block normal scheduling', () => {
   assert.equal(preservedRowBlocksNormalScheduling({}), false);
   assert.equal(preservedRowBlocksNormalScheduling(null), false);
 });
+
+test('Australia lineage fix wiring: lane-agnostic base-match, selector skip, frontier pre-check', async () => {
+  const { readFileSync } = await import('node:fs');
+  const dbCore = readFileSync(new URL('./dbCore.ts', import.meta.url), 'utf8');
+  const autonomous = readFileSync(new URL('./autonomousDiscovery.ts', import.meta.url), 'utf8');
+  const queryIntelligence = readFileSync(new URL('./queryIntelligence.ts', import.meta.url), 'utf8');
+  // (1) lane-agnostic base-match regardless of allocation origin — the
+  // FRONTIER_CANARY exclusion must stay gone.
+  assert.match(dbCore, /const laneAgnosticLineage = laneAgnosticGeneratedLineage\(nativeLineage\);/);
+  assert.doesNotMatch(dbCore, /allocationOrigin !== 'FRONTIER_CANARY'\s*&&\s*laneAgnosticGeneratedLineage/);
+  // (2) selector skips preserved rows except exact frontier-target matches.
+  assert.match(queryIntelligence, /preservedRowBlocksNormalScheduling\(query\.generation_metadata\)/);
+  assert.match(queryIntelligence, /frontierExactMatch/);
+  // (3) pre-scheduling frontier identity check with lineage accounting.
+  assert.match(autonomous, /frontierNeighborhoodMismatch/);
+  assert.match(autonomous, /recordLineageFailureForQuery\(selected\.queryRecord\.id, cycleId, 'FRONTIER_NEIGHBORHOOD_MISMATCH'\)/);
+});

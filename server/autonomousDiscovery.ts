@@ -1061,7 +1061,8 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
           if (isDormantCandidate) {
             await releaseAllocationDecision(frontierAllocationInfo.decision.decisionId, 'Query dormant (next_eligible_at in future)');
           } else if (frontierNeighborhoodMismatch) {
-            await releaseAllocationDecision(frontierAllocationInfo.decision.decisionId, 'Frontier neighborhood does not match selected query lineage');
+            const disposition = governedConceptProposal ? quarantineUnexecutableAllocation : releaseAllocationDecision;
+            await disposition(frontierAllocationInfo.decision.decisionId, 'Frontier neighborhood does not match selected query lineage');
           } else {
             const disposition = governedConceptProposal ? quarantineUnexecutableAllocation : releaseAllocationDecision;
             await disposition(frontierAllocationInfo.decision.decisionId, 'Cycle lineage exclusion');
@@ -1074,6 +1075,14 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
         }
         candidateDiagnostic = { ...candidateDiagnostic, disposition: 'SKIPPED', reasonCode: isDormantCandidate ? 'COOLDOWN_OR_ELIGIBILITY_SKIP' : frontierNeighborhoodMismatch ? 'FRONTIER_NEIGHBORHOOD_MISMATCH' : 'CYCLE_LINEAGE_EXCLUSION', schedulingOutcome: 'NOT_REACHED' };
         recordCandidateDiagnostic(candidateDiagnostic);
+        if (frontierNeighborhoodMismatch) {
+          // Same accounting as other deterministic lineage failures: exclude
+          // this route for the rest of the cycle and count it toward the
+          // cross-cycle dormancy threshold.
+          cycleLineageExcludedRouteKeys.add(attemptRouteKey);
+          await recordLineageFailureForQuery(selected.queryRecord.id, cycleId, 'FRONTIER_NEIGHBORHOOD_MISMATCH')
+            .catch(error => console.warn('[Autonomous Producer] lineage failure accounting failed:', error instanceof Error ? error.message : error));
+        }
         continue;
       }
       const created = await scheduleAutonomousQueryRuns([{

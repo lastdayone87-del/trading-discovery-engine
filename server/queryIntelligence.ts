@@ -1458,7 +1458,7 @@ export async function selectNextQueryForCountry(
   const loadQueries = async (): Promise<QueryRecord[]> =>
     filterPausedExtractedQueryRows(await getQueriesByCountry(country), extractedQueryDiscoveryEnabled);
   const loadPool = async (queries: QueryRecord[]): Promise<SelectorPool> =>
-    buildSelectorPool(country, queries, { now, cooldownMinutes, maxPrimaryUses, nowIso, portfolioRatio, familyCap, sourceCap, scopePromotionBasis: options.scopePromotionBasis });
+    buildSelectorPool(country, queries, { now, cooldownMinutes, maxPrimaryUses, nowIso, portfolioRatio, familyCap, sourceCap, scopePromotionBasis: options.scopePromotionBasis, targetNeighborhoodDimensions: options.targetNeighborhoodDimensions });
 
   const replenishmentSettingKey = `query_intelligence_native_replenishment:${country}`;
   const lastReplenishmentAttempt = await getAppSetting(replenishmentSettingKey, '');
@@ -1672,6 +1672,7 @@ async function buildSelectorPool(
     familyCap: number;
     sourceCap: number;
     scopePromotionBasis?: 'PERSISTENT_SCOPE_SELECTION' | 'DIRECT_TARGET';
+    targetNeighborhoodDimensions?: DiscoveryNeighborhoodDimensions;
   },
 ): Promise<SelectorPool> {
   const recentCutoff = options.now.getTime() - options.cooldownMinutes * 60_000;
@@ -1758,7 +1759,15 @@ async function buildSelectorPool(
     // Preserved frontier-only lineage rows cannot schedule through the
     // normal selector (their lineage key is not materialized); selecting
     // them only burns scheduling attempts on a deterministic mismatch.
-    if (preservedRowBlocksNormalScheduling(query.generation_metadata)) continue;
+    // Exception: a frontier-targeted selection whose target key exactly
+    // matches the stored key CAN execute them (frontier exact-key path),
+    // so whitelist that one case instead of excluding the row everywhere.
+    if (preservedRowBlocksNormalScheduling(query.generation_metadata)) {
+      const storedKey = (query.generation_metadata as any)?.countryNativeAllocation?.targetNeighborhoodKey;
+      const target = (options as any).targetNeighborhoodDimensions as DiscoveryNeighborhoodDimensions | undefined;
+      const frontierExactMatch = !!target && !!storedKey && createNeighborhoodKey(target) === storedKey;
+      if (!frontierExactMatch) continue;
+    }
     if (!admissionInfo.eligible) continue;
     if (admissionInfo.admission.tier === 'SPECULATIVE') continue;
     // The execution authority is the last gate before quota spend. Applying it
