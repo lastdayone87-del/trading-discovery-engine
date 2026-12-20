@@ -5037,8 +5037,11 @@ export async function scheduleAutonomousQueryRuns(
               // hourly-transient guardrail and the per-query two-strike
               // fallback force official. Reads run on a pool connection
               // (never the scheduling txn client) so a lane-read failure
-              // cannot abort the candidate transaction; any failure keeps
-              // the rotation pick. Cooling providers are never re-selected
+              // cannot abort the candidate transaction; failures keep the
+              // rotation pick EXCEPT a forced-official decision with no
+              // official row allocatable, which skips the candidate
+              // (LANE_FORCED_OFFICIAL_UNAVAILABLE) even on degraded reads.
+              // Cooling providers are never re-selected
               // over a healthy alternative. Strikes only count InnerTube
               // runs after the query's last official run (reset semantics).
               try {
