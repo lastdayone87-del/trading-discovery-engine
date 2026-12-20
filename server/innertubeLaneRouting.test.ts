@@ -67,6 +67,15 @@ test('lane routing: share bucketing is deterministic and hits the configured sha
   }
   // Sticky per query: same key always lands in the same bucket.
   assert.equal(stableRotationHash('scheduled:42:Germany'), stableRotationHash('scheduled:42:Germany'));
+  // Monotone boundary: a key routed to InnerTube at a lower share stays
+  // routed to InnerTube at every higher share (stage ramps only add keys).
+  const sampleKeys = Array.from({ length: 200 }, (_, i) => `scheduled:${i}:Canada`);
+  for (const key of sampleKeys) {
+    const at60 = resolveLaneProviderKey({ ...base, ordering: 'RELEVANCE', innertubeShare: 0.6, rotationKey: key }).providerKey;
+    if (at60 === 'youtube-innertube') {
+      assert.equal(resolveLaneProviderKey({ ...base, ordering: 'RELEVANCE', innertubeShare: 1.0, rotationKey: key }).providerKey, 'youtube-innertube', `key ${key} must stay InnerTube as share grows`);
+    }
+  }
   assert.equal(
     resolveLaneProviderKey({ ...base, ordering: 'RELEVANCE' }).providerKey,
     resolveLaneProviderKey({ ...base, ordering: 'RELEVANCE' }).providerKey,
