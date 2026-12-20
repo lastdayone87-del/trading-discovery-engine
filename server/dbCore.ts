@@ -5044,6 +5044,7 @@ export async function scheduleAutonomousQueryRuns(
                 const { resolveScheduledSearchWindow } = await import('./querySelectionExperiments');
                 const laneWindow = candidate.experiment ? resolveScheduledSearchWindow(candidate.experiment.ordering) : undefined;
                 const hasSearchWindow = laneWindow !== undefined
+                  || (candidate as any).searchWindow !== undefined
                   || ((candidate as any).experiment?.ordering?.arm === 'TREATMENT' && Boolean((candidate as any).experiment?.ordering?.experimentId));
                 const predeterminedOfficial = String(orderingInput || '').toUpperCase() === 'DATE' || hasSearchWindow;
                 let guardrailTripped = false;
@@ -5059,10 +5060,10 @@ export async function scheduleAutonomousQueryRuns(
                   }
                   const recentRes = await laneDb.query(
                     `SELECT provider_key, started_at, status, provider_requests_succeeded, provider_requests_failed, provider_rate_limited FROM (
-                       (SELECT provider_key, started_at, status, provider_requests_succeeded, provider_requests_failed, provider_rate_limited FROM query_runs WHERE query_id=$1 AND provider_key='youtube-innertube' AND status IN ('COMPLETED','FAILED') ORDER BY started_at DESC LIMIT 2)
+                       (SELECT provider_key, started_at, status, provider_requests_succeeded, provider_requests_failed, provider_rate_limited FROM query_runs WHERE query_id=$1 AND provider_key='youtube-innertube' AND status IN ('COMPLETED','FAILED') AND started_at IS NOT NULL ORDER BY COALESCE(started_at, scheduled_at) DESC NULLS LAST LIMIT 2)
                        UNION ALL
-                       (SELECT provider_key, started_at, status, provider_requests_succeeded, provider_requests_failed, provider_rate_limited FROM query_runs WHERE query_id=$1 AND provider_key='youtube-search' ORDER BY started_at DESC LIMIT 1)
-                     ) recent ORDER BY started_at DESC`,
+                       (SELECT provider_key, started_at, status, provider_requests_succeeded, provider_requests_failed, provider_rate_limited FROM query_runs WHERE query_id=$1 AND provider_key='youtube-search' AND started_at IS NOT NULL ORDER BY COALESCE(started_at, scheduled_at) DESC NULLS LAST LIMIT 1)
+                     ) recent ORDER BY started_at DESC NULLS LAST`,
                     [candidate.query.id],
                   ).catch(() => ({ rows: [] as any[] }));
                   const rows = (recentRes.rows || []) as any[];
@@ -5091,7 +5092,7 @@ export async function scheduleAutonomousQueryRuns(
                 const laneIsCooling = coolingKeys.includes(laneDecision.providerKey);
                 const healthyAlternative = allocationRows.some((row: any) => String(row.provider_key) !== laneDecision.providerKey && !coolingKeys.includes(String(row.provider_key)));
                 if (laneRow && !(laneIsCooling && healthyAlternative)) picked = laneRow;
-                (setDiagnostic as any)({
+                setDiagnostic({
                   laneRouting: {
                     providerKey: laneDecision.providerKey,
                     reason: laneDecision.reason,

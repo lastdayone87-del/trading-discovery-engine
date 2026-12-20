@@ -158,9 +158,10 @@ export async function loadLaneRoutingContext(db: LaneContextDb): Promise<LaneRou
     return laneContextCache.context;
   }
   try {
+    let failed = false;
     const [shareRes, guardRes] = await Promise.all([
-      db.query(`SELECT setting_value FROM app_settings WHERE setting_key='innertube_relevance_share' LIMIT 1`).catch(() => ({ rows: [] as any[] })),
-      db.query(`SELECT count(*)::int AS total, count(*) FILTER (WHERE status<>'SUCCESS')::int AS failures FROM provider_call_events WHERE provider='youtube-innertube' AND operation='search' AND occurred_at > now() - interval '1 hour'`).catch(() => ({ rows: [] as any[] })),
+      db.query(`SELECT setting_value FROM app_settings WHERE setting_key='innertube_relevance_share' LIMIT 1`).catch(() => { failed = true; return { rows: [] as any[] }; }),
+      db.query(`SELECT count(*)::int AS total, count(*) FILTER (WHERE status<>'SUCCESS')::int AS failures FROM provider_call_events WHERE provider='youtube-innertube' AND operation='search' AND occurred_at > now() - interval '1 hour'`).catch(() => { failed = true; return { rows: [] as any[] }; }),
     ]);
     const guardRow = (guardRes.rows?.[0] || {}) as any;
     const guardTotal = Number(guardRow.total || 0);
@@ -171,7 +172,9 @@ export async function loadLaneRoutingContext(db: LaneContextDb): Promise<LaneRou
       guardTotal,
       guardFailures,
     };
-    laneContextCache = { atMs: now, context };
+    // Never cache a failure-derived context: defaults (share 1.0, guardrail
+    // open) cached for a minute would silently disable the guardrail.
+    if (!failed) laneContextCache = { atMs: now, context };
     return context;
   } catch {
     return { share: INNERTUBE_RELEVANCE_SHARE_DEFAULT, guardrailTripped: false, guardTotal: 0, guardFailures: 0 };
