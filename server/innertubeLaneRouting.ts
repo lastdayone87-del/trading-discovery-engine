@@ -176,7 +176,9 @@ export async function loadLaneRoutingContext(db: LaneContextDb): Promise<LaneRou
     const guardFailures = Number(guardRow.failures || 0);
     const context: LaneRoutingContext = {
       share: parseInnertubeShare((shareRes.rows?.[0] as any)?.setting_value),
-      guardrailTripped: innertubeGuardrailTripped({ totalCalls: guardTotal, failureCalls: guardFailures }),
+      // Fail closed on read failure: never route RELEVANCE work to InnerTube
+      // on defaulted inputs while the ledger is unreadable.
+      guardrailTripped: failed || innertubeGuardrailTripped({ totalCalls: guardTotal, failureCalls: guardFailures }),
       guardTotal,
       guardFailures,
       degraded: failed,
