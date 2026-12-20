@@ -1830,10 +1830,13 @@ function pickLifecycleCandidate(
     }
     return out;
   };
+  // Staged relaxation mirroring selectHierarchicalUcb: floored caps, then
+  // family-only, then source-only, then both — so an empty floored pool
+  // does not bypass the diversity limit that one-sided relaxation preserves.
   let enriched = buildEnriched(flooredFamilyCap, flooredSourceCap);
-  if (enriched.length === 0 && baseEntries.length > 0) {
-    enriched = buildEnriched(Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY);
-  }
+  if (enriched.length === 0 && baseEntries.length > 0) enriched = buildEnriched(Number.POSITIVE_INFINITY, flooredSourceCap);
+  if (enriched.length === 0 && baseEntries.length > 0) enriched = buildEnriched(flooredFamilyCap, Number.POSITIVE_INFINITY);
+  if (enriched.length === 0 && baseEntries.length > 0) enriched = buildEnriched(Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY);
   const neverRun = enriched.filter(e => e.tier === 'NEVER_RUN')
     .sort((a, b) => (Number(a.record.times_executed || 0) - Number(b.record.times_executed || 0)) || (a.candidate.queryId - b.candidate.queryId))[0];
   if (neverRun) return { candidate: neverRun.candidate, tier: 'NEVER_RUN' };

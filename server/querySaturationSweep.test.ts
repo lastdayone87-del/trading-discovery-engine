@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { runQuerySaturationSweep } from './querySaturationSweep';
+import { runQuerySaturationSweep, evaluateLifecycleReprobes } from './querySaturationSweep';
 
 const row = {
   query_id: 101,
@@ -216,4 +216,71 @@ test('sweep passes classified-only known share to the evaluator', async () => {
   assert.equal(result.active, 1);
   assert.equal(result.dormant, 0);
   assert.equal(updates.length, 0);
+});
+
+function reprobeDb(opts: {
+  reprobeCount: number;
+  runs: Array<Record<string, unknown>>;
+  brandNew: number;
+  inFlight?: number;
+}) {
+  const updates: Array<{ sql: string; params: unknown[] }> = [];
+  const db = {
+    query: async (sql: string, params: unknown[] = []) => {
+      if (sql.includes('UPDATE query_library')) { updates.push({ sql, params }); return { rows: [], rowCount: 1 }; }
+      if (sql.includes("lifecycle_state = 'REPROBE'")) {
+        return { rows: [{ id: 7, reprobe_count: opts.reprobeCount, dormancy_cycles: 1, last_reprobe_at: '2026-11-20T00:00:00.000Z' }] };
+      }
+      if (sql.includes('channel_sightings')) return { rows: [{ n: opts.brandNew }] };
+      if (sql.includes('selection_strategy LIKE')) {
+        return sql.includes("'SCHEDULED'") ? { rows: [{ n: opts.inFlight || 0 }] } : { rows: opts.runs };
+      }
+      return { rows: [] };
+    },
+  } as any;
+  return { db, updates };
+}
+
+const dirtyRun = { id: 'run-dirty', status: 'COMPLETED', provider_requests_failed: 2, provider_rate_limited: 0, provider_outcome: '' };
+const cleanRun = { id: 'run-clean', status: 'COMPLETED', provider_requests_failed: 0, provider_rate_limited: 0, provider_outcome: 'SUCCESS' };
+
+test('reprobe evaluator: provider-dirty run with brand-new yield reactivates', async () => {
+  const { db, updates } = reprobeDb({ reprobeCount: 0, runs: [dirtyRun], brandNew: 3 });
+  const counts = await evaluateLifecycleReprobes(db, new Date('2026-11-21T00:00:00.000Z'));
+  assert.equal(counts.reactivated, 1);
+  assert.equal(updates.length, 1);
+  assert.match(updates[0].sql, /lifecycle_state='EXPLORING'/);
+});
+
+test('reprobe evaluator: provider-dirty zero-yield defers one day without counting a failure', async () => {
+  const { db, updates } = reprobeDb({ reprobeCount: 0, runs: [dirtyRun], brandNew: 0 });
+  const counts = await evaluateLifecycleReprobes(db, new Date('2026-11-21T00:00:00.000Z'));
+  assert.deepEqual(counts, { reactivated: 0, extended: 0, retired: 0 });
+  assert.equal(updates.length, 1);
+  assert.match(updates[0].sql, /lifecycle_state='DORMANT'/);
+  assert.match(updates[0].sql, /interval '1 day'/);
+});
+
+test('reprobe evaluator: clean zero-yield first failure extends dormancy 28d', async () => {
+  const { db, updates } = reprobeDb({ reprobeCount: 0, runs: [cleanRun], brandNew: 0 });
+  const now = new Date('2026-11-21T00:00:00.000Z');
+  const counts = await evaluateLifecycleReprobes(db, now);
+  assert.equal(counts.extended, 1);
+  assert.equal(updates.length, 1);
+  assert.match(updates[0].sql, /reprobe_count=reprobe_count\+1/);
+  assert.equal(String(updates[0].params[1]), new Date(now.getTime() + 28 * 86_400_000).toISOString());
+});
+
+test('reprobe evaluator: clean zero-yield third failure retires', async () => {
+  const { db, updates } = reprobeDb({ reprobeCount: 2, runs: [cleanRun], brandNew: 0 });
+  const counts = await evaluateLifecycleReprobes(db, new Date('2026-11-21T00:00:00.000Z'));
+  assert.equal(counts.retired, 1);
+  assert.match(updates[0].sql, /RETIRED_EXHAUSTED/);
+});
+
+test('reprobe evaluator: in-flight reprobe segment defers judgment entirely', async () => {
+  const { db, updates } = reprobeDb({ reprobeCount: 0, runs: [cleanRun], brandNew: 5, inFlight: 1 });
+  const counts = await evaluateLifecycleReprobes(db, new Date('2026-11-21T00:00:00.000Z'));
+  assert.deepEqual(counts, { reactivated: 0, extended: 0, retired: 0 });
+  assert.equal(updates.length, 0, 'no outcome update while a segment is in flight');
 });
