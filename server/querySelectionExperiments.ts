@@ -790,6 +790,10 @@ export function reservableFilter(query: QueryRecord, now: Date): boolean {
     // evaluation (legit reprobe dispatch owns the control/tiered path).
     query.lifecycle_state !== 'RETIRED_EXHAUSTED' &&
     query.lifecycle_state !== 'REPROBE' &&
+    // DORMANT rows (incl. expired-due reprobes) belong to the lifecycle
+    // selector: treatment dispatch would run them as normal arms without
+    // the reprobe DATE window the evaluator judges.
+    query.lifecycle_state !== 'DORMANT' &&
     (!reservedUntil || new Date(reservedUntil) <= now) &&
     (!nextEligibleAt || new Date(nextEligibleAt) <= now)
   );

@@ -382,12 +382,17 @@ export async function runQuerySaturationSweep(options: {
               AND (lifecycle_state <> 'DORMANT' OR next_eligible_at IS NULL)))
          -- Recently reactivated rows (state_changed_at = reactivation time,
          -- reprobe_count reset, last_reprobe_at retained) must not be
-         -- re-dormanted by the pre-reprobe cohort: within 48h every mature
-         -- run is necessarily pre-reactivation (post-reactivation runs are
-         -- still immature), so dormancy writes wait for mature post-
-         -- reactivation evidence (the 48h maturity window aligns exactly).
+         -- re-dormanted by the pre-reprobe cohort: dormancy writes wait
+         -- until at least $5 mature runs completed at/after reactivation
+         -- exist, so the decision rests on post-reactivation evidence
+         -- rather than expiring on a fixed clock while the cohort still
+         -- contains only pre-reprobe history.
          AND (NOT $4::boolean OR NOT (lifecycle_state='EXPLORING' AND last_reprobe_at IS NOT NULL
-              AND reprobe_count=0 AND state_changed_at > now()-interval '48 hours'))
+              AND reprobe_count=0
+              AND (SELECT count(*) FROM query_runs qr2
+                    WHERE qr2.query_id=query_library.id AND qr2.status='COMPLETED'
+                      AND qr2.completed_at >= state_changed_at
+                      AND qr2.completed_at < now()-interval '48 hours') < $5::int))
          -- Never renew a future dormancy on every sweep; only write when the
          -- query is currently eligible for re-evaluation.
          AND (next_eligible_at IS NULL OR next_eligible_at <= now())
@@ -409,6 +414,7 @@ export async function runQuerySaturationSweep(options: {
           dormancyDays,
         }),
         lifecycleEnabled,
+        policy.minimumMatureRuns,
       ],
     );
     if (updated.rowCount) result.dormant++;
@@ -433,8 +439,9 @@ export async function runQuerySaturationSweep(options: {
  * zero-yield runs count toward extension/retirement (FAILED or
  * provider-dirty zero-yield runs defer one day — outages must not retire
  * healthy queries). Judgment also defers while reprobe sightings remain
- * CLASSIFICATION_PENDING and the newest reprobe run is <48h old (pending
- * creators are not yet brand-new evidence). Sightings are summed across
+ * CLASSIFICATION_PENDING (bounded hold to 7d from the newest reprobe run,
+ * then non-failure +1d deferral — pending is never judged zero yield).
+ * Sightings are summed across
  * ALL reprobe runs/segments since last_reprobe_at. Stale REPROBE rows
  * (no reprobe run found for 7d+) recover to DORMANT. Bounded per sweep;
  * runs still in flight are left for a later pass. All outcome updates
@@ -507,10 +514,11 @@ export async function evaluateLifecycleReprobes(
     // Classification-pending sightings are not yet brand-new evidence:
     // judging now would read a productive reprobe as zero-yield (async
     // classification resolves funnel outcomes after run completion, the
-    // same hazard the dormancy cohort's 48h maturity + pending gate
-    // guards). Defer while the newest reprobe run is <48h old and any of
-    // its sightings are still pending; after 48h judge on resolved
-    // evidence (mirrors cohort maturity).
+    // same hazard the dormancy cohort's pending gate guards). Bounded
+    // hold: defer judgment while pending remains and the newest reprobe
+    // run is <7d old (the stale-recovery bound). Past the bound, pending
+    // still defers — as a non-failure (+1d, uncounted) via
+    // pendingDeferNonFailure below — never as judged zero yield.
     const pendingRes = await db.query(
       `SELECT count(*)::int AS n FROM channel_sightings
         WHERE query_run_id = ANY($1::uuid[]) AND funnel_outcome='CLASSIFICATION_PENDING'`,
@@ -520,9 +528,11 @@ export async function evaluateLifecycleReprobes(
       return null;
     });
     if (!pendingRes) continue;
+    let pendingDeferNonFailure = false;
     if (Number(pendingRes.rows?.[0]?.n || 0) > 0) {
       const newestRunAt = Math.max(...runs.map((r: any) => new Date(r.ran_at || 0).getTime()));
-      if (now.getTime() - newestRunAt < 48 * 3_600_000) continue;
+      if (now.getTime() - newestRunAt < 7 * 86_400_000) continue;
+      pendingDeferNonFailure = true;
     }
     const clean = runs.every((r: any) => String(r.status) === 'COMPLETED'
       && !(Number(r.provider_requests_failed) > 0)
@@ -554,9 +564,11 @@ export async function evaluateLifecycleReprobes(
       if (updated.rowCount) counts.reactivated++;
       continue;
     }
-    if (!clean) {
-      // Provider-dirty attempt with zero brand-new yield: retry the reprobe
-      // tomorrow; never retire on it (outages must not retire healthy queries).
+    if (!clean || pendingDeferNonFailure) {
+      // Provider-dirty attempt (or past-bound pending classifications) with
+      // zero proven brand-new yield: retry the reprobe tomorrow; never
+      // count it toward extension/retirement (outages and unresolved
+      // classifications must not retire healthy queries).
       await db.query(
         `UPDATE query_library
             SET lifecycle_state='DORMANT', next_eligible_at=now()+interval '1 day', state_changed_at=now()

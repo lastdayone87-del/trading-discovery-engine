@@ -87,7 +87,7 @@ maybe('saturation sweep reads current sightings, excludes degraded runs, and wri
   // Queries 101/102 have no arm rows either, but they are insufficient for
   // their own pending/degraded reasons — the coverage gate is not what
   // keeps them out. Query 105 below isolates the coverage gate itself.
-  for (const qid of [103, 104, 106]) {
+  for (const qid of [103, 104, 106, 107]) {
     for (const [lane, ordering] of [['VIDEO', 'RELEVANCE'], ['CHANNEL', 'RELEVANCE'], ['VIDEO', 'DATE']] as const) {
       await client.query(
         `INSERT INTO query_discovery_arms VALUES($1,$2,$3,2,200)`,
@@ -116,6 +116,18 @@ maybe('saturation sweep reads current sightings, excludes degraded runs, and wri
       WHERE id=106`,
   );
 
+  // Query 107: reactivated 10d ago with 8 mature post-reactivation runs —
+  // sufficient post-reactivation evidence exists, so dormancy is allowed.
+  await client.query(insertLibrary, [107]);
+  for (let i = 0; i < 8; i++) {
+    await client.query(insertRun, [1070 + i, 107, 29, 10, { providerRequestsFailed: 0, providerRateLimited: 0 }]);
+  }
+  await client.query(
+    `UPDATE query_library SET lifecycle_state='EXPLORING', reprobe_count=0, dormancy_cycles=0,
+            last_reprobe_at=now()-interval '10 days', state_changed_at=now()-interval '10 days'
+      WHERE id=107`,
+  );
+
   const readSetting = async (key: string, fallback: string) => key === 'query_lifecycle_v2_enabled' ? 'true' : fallback;
   const result = await runQuerySaturationSweep({
     db: client,
@@ -126,7 +138,7 @@ maybe('saturation sweep reads current sightings, excludes degraded runs, and wri
 
   assert.equal(result.insufficient, 3, 'pending-current, degraded-only, and coverage-incomplete queries are insufficient');
   assert.equal(result.active, 1, 'fresh creators keep their query active');
-  assert.equal(result.dormant, 1, 'only the clean exhausted query becomes dormant');
+  assert.equal(result.dormant, 2, 'clean exhausted query and evidence-backed reactivated query become dormant');
 
   const dormant = (await client.query(`SELECT next_eligible_at, generation_metadata, lifecycle_state, dormancy_cycles FROM query_library WHERE id=104`)).rows[0];
   assert.ok(dormant.next_eligible_at);
@@ -142,6 +154,10 @@ maybe('saturation sweep reads current sightings, excludes degraded runs, and wri
   const reactivated = (await client.query(`SELECT next_eligible_at, lifecycle_state FROM query_library WHERE id=106`)).rows[0];
   assert.equal(reactivated.next_eligible_at, null, 'recently reactivated query is not re-dormanted on pre-reactivation evidence');
   assert.equal(reactivated.lifecycle_state, 'EXPLORING');
+
+  const reactivatedWithEvidence = (await client.query(`SELECT next_eligible_at, lifecycle_state FROM query_library WHERE id=107`)).rows[0];
+  assert.ok(reactivatedWithEvidence.next_eligible_at, 'reactivated query with sufficient mature post-reactivation runs may re-dormant');
+  assert.equal(reactivatedWithEvidence.lifecycle_state, 'DORMANT');
 });
 
 maybe('reprobe evaluator snapshot guard survives microsecond round trip', async t => {

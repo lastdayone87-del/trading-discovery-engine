@@ -287,12 +287,21 @@ test('reprobe evaluator: classification-pending sightings defer judgment while r
   assert.equal(updates.length, 0, 'pending yield must not be judged zero (nor reactivated prematurely) within 48h');
 });
 
-test('reprobe evaluator: pending sightings older than 48h judge on resolved evidence', async () => {
-  const oldClean = { ...cleanRun, ran_at: '2026-11-17T00:00:00.000Z' };
-  const { db, updates } = reprobeDb({ reprobeCount: 0, runs: [oldClean], brandNew: 0, pending: 2 });
+test('reprobe evaluator: pending sightings within the 7d bounded hold still defer past 48h', async () => {
+  const fourDayClean = { ...cleanRun, ran_at: '2026-11-17T00:00:00.000Z' };
+  const { db, updates } = reprobeDb({ reprobeCount: 0, runs: [fourDayClean], brandNew: 0, pending: 2 });
   const counts = await evaluateLifecycleReprobes(db, new Date('2026-11-21T00:00:00.000Z'));
-  assert.equal(counts.extended, 1, 'past the 48h maturity window the zero resolved yield extends dormancy');
+  assert.deepEqual(counts, { reactivated: 0, extended: 0, retired: 0 });
+  assert.equal(updates.length, 0, 'pending evidence is never judged zero yield inside the bounded hold');
+});
+
+test('reprobe evaluator: pending past the 7d bound defers as non-failure, never extends or retires', async () => {
+  const eightDayClean = { ...cleanRun, ran_at: '2026-11-12T00:00:00.000Z' };
+  const { db, updates } = reprobeDb({ reprobeCount: 2, runs: [eightDayClean], brandNew: 0, pending: 2 });
+  const counts = await evaluateLifecycleReprobes(db, new Date('2026-11-21T00:00:00.000Z'));
+  assert.deepEqual(counts, { reactivated: 0, extended: 0, retired: 0 }, 'past-bound pending must not count toward retirement even at reprobe_count=2');
   assert.equal(updates.length, 1);
+  assert.match(updates[0].sql, /interval '1 day'/);
 });
 
 test('reprobe evaluator: in-flight reprobe segment defers judgment entirely', async () => {

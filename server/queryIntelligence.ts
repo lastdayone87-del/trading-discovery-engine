@@ -1530,6 +1530,27 @@ export async function selectNextQueryForCountry(
     }
   }
 
+  // Frontier-targeted picks must preserve lifecycle reprobe semantics: an
+  // expired-DORMANT coverage-complete row tiers REPROBE and must dispatch
+  // as a labeled, windowed reprobe — never as an unwindowed targeted run
+  // the evaluator would ignore.
+  const buildTargetedResult = (
+    record: QueryRecord,
+    selPool: SelectorPool,
+    candidate: SelectorCandidate | undefined,
+    decision: SelectorDecision,
+    baseReason: string,
+  ) => {
+    if (lifecycleEnabled) {
+      const tier = tierForRecord(record, candidate, selPool.armCoverage.get(record.id) || [], productiveFreshPerRun, Date.now()).tier;
+      if (tier === 'REPROBE') {
+        const stripped = { ...decision, reasonCodes: decision.reasonCodes.filter(rc => rc !== 'QUOTA_FREE_EXPLORATION') };
+        return buildSelectionResult(record, selPool, 'LIFECYCLE_REPROBE', `Lifecycle tier REPROBE for ${country} (frontier-targeted)`, stripped, { tier: 'REPROBE', reprobe: { publishedAfter: reprobePublishedAfterFor(record, Date.now()) } });
+      }
+    }
+    return buildSelectionResult(record, selPool, 'NEIGHBORHOOD_TARGETED', baseReason, decision);
+  };
+
   if (options.targetNeighborhoodDimensions) {
     const target = options.targetNeighborhoodDimensions;
     const targetKey = createNeighborhoodKey(target);
@@ -1553,7 +1574,8 @@ export async function selectNextQueryForCountry(
       const targeted = selectHierarchicalUcb(matches, pool.context);
       const selected = targeted.queryId ? pool.queriesById.get(targeted.queryId) : null;
       if (selected) {
-        return buildSelectionResult(selected, pool, 'NEIGHBORHOOD_TARGETED', `Frontier neighborhood canonical selection for target key "${targetKey}": ${targeted.reason}`, targeted);
+        const targetedCandidate = targeted.queryId ? matches.find(m => m.queryId === targeted.queryId) : undefined;
+        return buildTargetedResult(selected, pool, targetedCandidate, targeted, `Frontier neighborhood canonical selection for target key "${targetKey}": ${targeted.reason}`);
       }
       targetedFailureCodes = targeted.reasonCodes;
       // Matches can exist while every candidate is cooling down, admission-
@@ -1586,7 +1608,7 @@ export async function selectNextQueryForCountry(
           if (candidate) {
             const decision = selectHierarchicalUcb([candidate], refreshed.context);
             if (decision.queryId) {
-              return buildSelectionResult(matchingGenerated, refreshed, 'NEIGHBORHOOD_TARGETED', `Generated candidate matching targeted frontier neighborhood key "${targetKey}": ${matchingGenerated.query}.`, decision);
+              return buildTargetedResult(matchingGenerated, refreshed, candidate, decision, `Generated candidate matching targeted frontier neighborhood key "${targetKey}": ${matchingGenerated.query}.`);
             }
           }
         }
@@ -1615,7 +1637,7 @@ export async function selectNextQueryForCountry(
           if (candidate) {
             const decision = selectHierarchicalUcb([candidate], refreshed.context);
             if (decision.queryId) {
-              return buildSelectionResult(selected, refreshed, 'NEIGHBORHOOD_TARGETED', `Constructed governed fallback for targeted frontier neighborhood key "${targetKey}".`, decision);
+              return buildTargetedResult(selected, refreshed, candidate, decision, `Constructed governed fallback for targeted frontier neighborhood key "${targetKey}".`);
             }
           }
         }
