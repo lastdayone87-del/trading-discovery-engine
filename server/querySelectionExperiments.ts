@@ -785,6 +785,15 @@ export function reservableFilter(query: QueryRecord, now: Date): boolean {
   const nextEligibleAt = (query as QueryRecord & { next_eligible_at?: string | null }).next_eligible_at;
   return (
     query.collection !== 'REJECTED' &&
+    // Lifecycle terminal/in-flight rows are never treatment candidates:
+    // RETIRED_EXHAUSTED is unschedulable and REPROBE awaits sweep outcome
+    // evaluation (legit reprobe dispatch owns the control/tiered path).
+    query.lifecycle_state !== 'RETIRED_EXHAUSTED' &&
+    query.lifecycle_state !== 'REPROBE' &&
+    // DORMANT rows (incl. expired-due reprobes) belong to the lifecycle
+    // selector: treatment dispatch would run them as normal arms without
+    // the reprobe DATE window the evaluator judges.
+    query.lifecycle_state !== 'DORMANT' &&
     (!reservedUntil || new Date(reservedUntil) <= now) &&
     (!nextEligibleAt || new Date(nextEligibleAt) <= now)
   );
@@ -850,6 +859,11 @@ export async function selectExperimentalQueryForCountry(
       selectionStrategy: base.selectionStrategy,
       reason: base.reason,
       quotaFreeRequired: base.quotaFreeRequired,
+      // Lifecycle attribution must survive the wrapper: dropping the
+      // reprobe window would schedule an unwindowed run that the preserved
+      // LIFECYCLE_REPROBE strategy still marks/judges as a reprobe.
+      lifecycleTier: base.lifecycleTier,
+      reprobe: base.reprobe,
     };
   };
   if (!selection || !eligibility.eligible) {
@@ -899,10 +913,7 @@ export async function selectExperimentalQueryForCountry(
     const base = await delegateLegacy();
     if (!base) return null;
     return {
-      queryRecord: base.queryRecord,
-      selectionStrategy: base.selectionStrategy,
-      reason: base.reason,
-      quotaFreeRequired: base.quotaFreeRequired,
+      ...base,
       experiment: buildSelectionExperimentObservation({
         ...envelopeBase,
         reason: 'Control arm: serving selector unchanged.',
@@ -939,10 +950,7 @@ export async function selectExperimentalQueryForCountry(
     const base = await delegateLegacy();
     if (!base) return null;
     return {
-      queryRecord: base.queryRecord,
-      selectionStrategy: base.selectionStrategy,
-      reason: base.reason,
-      quotaFreeRequired: base.quotaFreeRequired,
+      ...base,
       experiment: buildSelectionExperimentObservation({
         ...envelopeBase,
         reason: 'Requested treatment arm but the eligible pool was empty; served control fallback.',

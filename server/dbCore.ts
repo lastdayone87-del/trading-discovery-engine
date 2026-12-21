@@ -2774,7 +2774,7 @@ export async function incrementQuota(
 
 export async function getSchemaInfo(): Promise<{currentVersion:number;migrations:Array<{version:number;name:string;applied_at:string}>;channelCount:number}> { const db=await getDb(); const mig=await db.query('SELECT version,name,applied_at FROM schema_migrations ORDER BY version'); const cnt=await db.query('SELECT COUNT(*)::int count FROM channels'); return {currentVersion:mig.rows.at(-1)?.version||0,migrations:mig.rows.map(r=>({version:r.version,name:r.name,applied_at:iso(r.applied_at)!})),channelCount:cnt.rows[0].count}; }
 
-export function rowToQuery(r:any):QueryRecord{return {id:r.id,query:r.query,country:r.country,collection:r.collection,intent:r.intent,times_executed:r.times_executed||0,last_executed:iso(r.last_executed),total_channels_found:r.total_channels_found||0,unique_channels_found:r.unique_channels_found||0,quality_channels_found:r.quality_channels_found||0,community_channels_found:r.community_channels_found||0,avg_quality_score:r.avg_quality_score||0,performance_score:r.performance_score||0,created_at:iso(r.created_at)||new Date().toISOString(),status:r.status||'ACTIVE',knowledge_tiers:r.knowledge_tiers||[1],generation_mode:r.generation_mode||'LEGACY',generation_reason:r.generation_reason||'Legacy query',discovery_objective:r.discovery_objective||'Discover relevant trading creators.',primary_term:r.primary_term||undefined,generation_metadata:parseJson(r.generation_metadata,{}),reserved_until:iso(r.reserved_until),next_eligible_at:iso(r.next_eligible_at),novelty_cooldown_until:iso(r.novelty_cooldown_until),novelty_state:r.novelty_state||null} as QueryRecord;}
+export function rowToQuery(r:any):QueryRecord{return {id:r.id,query:r.query,country:r.country,collection:r.collection,intent:r.intent,times_executed:r.times_executed||0,last_executed:iso(r.last_executed),total_channels_found:r.total_channels_found||0,unique_channels_found:r.unique_channels_found||0,quality_channels_found:r.quality_channels_found||0,community_channels_found:r.community_channels_found||0,avg_quality_score:r.avg_quality_score||0,performance_score:r.performance_score||0,created_at:iso(r.created_at)||new Date().toISOString(),status:r.status||'ACTIVE',knowledge_tiers:r.knowledge_tiers||[1],generation_mode:r.generation_mode||'LEGACY',generation_reason:r.generation_reason||'Legacy query',discovery_objective:r.discovery_objective||'Discover relevant trading creators.',primary_term:r.primary_term||undefined,generation_metadata:parseJson(r.generation_metadata,{}),reserved_until:iso(r.reserved_until),next_eligible_at:iso(r.next_eligible_at),novelty_cooldown_until:iso(r.novelty_cooldown_until),novelty_state:r.novelty_state||null,lifecycle_state:r.lifecycle_state||'EXPLORING',state_changed_at:iso(r.state_changed_at),reprobe_count:Number(r.reprobe_count||0),last_reprobe_at:iso(r.last_reprobe_at),dormancy_cycles:Number(r.dormancy_cycles||0)} as QueryRecord;}
 export async function getAllQueries():Promise<QueryRecord[]>{const db=await getDb(); const res=await db.query('SELECT * FROM query_library ORDER BY performance_score DESC,times_executed DESC'); return res.rows.map(rowToQuery);}
 /** Bounded Query Library page for dashboard transport. */
 export async function getQueryLibraryPage(country?:string,collection?:string,limit=500,offset=0):Promise<QueryRecord[]>{const db=await getDb(); const bounded=Math.max(1,Math.min(1000,Math.trunc(limit))); const skipped=Math.max(0,Math.min(100000,Math.trunc(offset))); const res=await db.query(`SELECT * FROM query_library WHERE ($1::text IS NULL OR (LOWER(country)=LOWER($1) AND status='ACTIVE')) AND ($2::text IS NULL OR collection=$2) ORDER BY performance_score DESC,times_executed DESC,id DESC LIMIT $3 OFFSET $4`,[country||null,collection||null,bounded,skipped]); return res.rows.map(rowToQuery);}
@@ -3359,7 +3359,7 @@ export async function upsertQueryRecord(record:{query:string;country:string;coll
   }
   return rowToQuery(res.rows[0]);
 }
-export async function updateQueryExecutionStats(queryId:number,stats:{totalChannelsFound:number;uniqueChannelsFound:number;qualityChannelsFound:number;communityChannelsFound:number;avgQualityScore:number;performanceScore:number;newCollection?:'PROVEN'|'EXPERIMENTAL'|'REJECTED';}):Promise<void>{const db=await getDb(); await db.query(`UPDATE query_library SET times_executed=times_executed+1,last_executed=now(),total_channels_found=total_channels_found+$1,unique_channels_found=unique_channels_found+$2,quality_channels_found=quality_channels_found+$3,community_channels_found=community_channels_found+$4,avg_quality_score=ROUND(((avg_quality_score*times_executed)+$5)/(times_executed+1)),performance_score=$6,collection=CASE WHEN collection='REJECTED' AND (COALESCE(generation_metadata,'{}'::jsonb) ? 'queryHold' OR COALESCE(generation_metadata,'{}'::jsonb) ? 'extractedQueryPaused') THEN collection ELSE COALESCE($7,collection) END WHERE id=$8`,[stats.totalChannelsFound,stats.uniqueChannelsFound,stats.qualityChannelsFound,stats.communityChannelsFound,stats.avgQualityScore,stats.performanceScore,stats.newCollection||null,queryId]);}
+export async function updateQueryExecutionStats(queryId:number,stats:{totalChannelsFound:number;uniqueChannelsFound:number;qualityChannelsFound:number;communityChannelsFound:number;avgQualityScore:number;performanceScore:number;newCollection?:'PROVEN'|'EXPERIMENTAL'|'REJECTED';}):Promise<void>{const db=await getDb(); await db.query(`UPDATE query_library SET times_executed=times_executed+1,last_executed=now(),total_channels_found=total_channels_found+$1,unique_channels_found=unique_channels_found+$2,quality_channels_found=quality_channels_found+$3,community_channels_found=community_channels_found+$4,avg_quality_score=ROUND(((avg_quality_score*times_executed)+$5)/(times_executed+1)),performance_score=$6,lifecycle_state=CASE WHEN lifecycle_state='NEVER_RUN' THEN 'EXPLORING' ELSE lifecycle_state END,state_changed_at=CASE WHEN lifecycle_state='NEVER_RUN' THEN now() ELSE state_changed_at END,collection=CASE WHEN collection='REJECTED' AND (COALESCE(generation_metadata,'{}'::jsonb) ? 'queryHold' OR COALESCE(generation_metadata,'{}'::jsonb) ? 'extractedQueryPaused') THEN collection ELSE COALESCE($7,collection) END WHERE id=$8`,[stats.totalChannelsFound,stats.uniqueChannelsFound,stats.qualityChannelsFound,stats.communityChannelsFound,stats.avgQualityScore,stats.performanceScore,stats.newCollection||null,queryId]);}
 export async function setQueryCollection(queryId:number,collection:'PROVEN'|'EXPERIMENTAL'|'REJECTED'):Promise<void>{const db=await getDb(); await db.query('UPDATE query_library SET collection=$1 WHERE id=$2',[collection,queryId]);}
 /**
  * Quarantine a query after a post-retrieval consistency failure. The collection
@@ -4764,6 +4764,8 @@ export interface AutonomousQueryCandidate {
   /** Explicit novelty-arm lane/order. Frontier allocations keep target dimensions authoritative. */
   retrievalLane?: 'VIDEO' | 'CHANNEL';
   searchOrdering?: 'RELEVANCE' | 'DATE';
+  /** Lifecycle reprobe window (DATE lane, official provider only). */
+  searchWindow?: { publishedAfter: string; publishedBefore: string };
   provider?: ProviderAllocation;
   /**
    * Selection proved the official portfolio floor is exhausted and chose this
@@ -5035,8 +5037,11 @@ export async function scheduleAutonomousQueryRuns(
               // hourly-transient guardrail and the per-query two-strike
               // fallback force official. Reads run on a pool connection
               // (never the scheduling txn client) so a lane-read failure
-              // cannot abort the candidate transaction; any failure keeps
-              // the rotation pick. Cooling providers are never re-selected
+              // cannot abort the candidate transaction; failures keep the
+              // rotation pick EXCEPT a forced-official decision with no
+              // official row allocatable, which skips the candidate
+              // (LANE_FORCED_OFFICIAL_UNAVAILABLE) even on degraded reads.
+              // Cooling providers are never re-selected
               // over a healthy alternative. Strikes only count InnerTube
               // runs after the query's last official run (reset semantics).
               try {
@@ -5049,6 +5054,7 @@ export async function scheduleAutonomousQueryRuns(
                 const predeterminedOfficial = String(orderingInput || '').toUpperCase() === 'DATE' || hasSearchWindow;
                 let guardrailTripped = false;
                 let queryFallbackRequired = false;
+                let strikeHistoryFailed = false;
                 let innertubeShare = INNERTUBE_RELEVANCE_SHARE_DEFAULT;
                 let laneDegraded = false;
                 if (!predeterminedOfficial) {
@@ -5069,9 +5075,13 @@ export async function scheduleAutonomousQueryRuns(
                     [candidate.query.id],
                   ).catch(error => {
                     // A failed strike-history read must not silently become
-                    // "no strikes": degrade the whole lane decision.
-                    console.warn(`[LaneRouting] recent-runs read failed for query ${candidate.query.id}; lane decision degraded:`, error instanceof Error ? error.message : String(error));
+                    // "no strikes": degrade the lane decision AND fail closed
+                    // to official (fallback-required below) — a rotation pick
+                    // could otherwise re-select InnerTube for a query whose
+                    // strike history is merely unreadable.
+                    console.warn(`[LaneRouting] recent-runs read failed for query ${candidate.query.id}; lane decision degraded, forcing official:`, error instanceof Error ? error.message : String(error));
                     laneDegraded = true;
+                    strikeHistoryFailed = true;
                     return { rows: [] as any[] };
                   });
                   const rows = (recentRes.rows || []) as any[];
@@ -5086,7 +5096,7 @@ export async function scheduleAutonomousQueryRuns(
                     providerRequestsSucceeded: r.provider_requests_succeeded,
                     providerRequestsFailed: r.provider_requests_failed,
                     providerRateLimited: r.provider_rate_limited,
-                  })));
+                  }))) || strikeHistoryFailed;
                 }
                 const laneDecision = resolveLaneProviderKey({
                   ordering: orderingInput,
@@ -5103,10 +5113,17 @@ export async function scheduleAutonomousQueryRuns(
                 // forced-official safety decision (guardrail/two-strike/DATE/
                 // window): those select the official row even while cooling.
                 const forcedOfficial = laneDecision.providerKey === 'youtube-search' && laneDecision.reason !== 'LANE_SHARE_OFFICIAL';
-                // Degraded context (lane reads failed): never apply the lane
-                // decision on defaulted inputs — keep the rotation pick.
-                if (!laneDegraded && laneRow && (forcedOfficial || !(laneIsCooling && healthyAlternative))) picked = laneRow;
-                if (!laneDegraded && !laneRow && laneDecision.providerKey === 'youtube-search'
+                // Degraded context (lane reads failed): never apply a
+                // discretionary lane decision on defaulted inputs — keep the
+                // rotation pick. Forced-official safety decisions still apply
+                // (a degraded guardrail read fails closed to official).
+                let laneApplied = false;
+                if (laneRow && (forcedOfficial || (!laneDegraded && !(laneIsCooling && healthyAlternative)))) { picked = laneRow; laneApplied = true; }
+                // Fail closed even on degraded reads: a forced-official
+                // decision with no official row allocatable must skip the
+                // candidate, never fall back to a rotation pick that may be
+                // InnerTube (a degraded guardrail read trips the guardrail).
+                if (!laneRow && laneDecision.providerKey === 'youtube-search'
                   && (laneDecision.reason === 'GUARDRAIL_OFFICIAL' || laneDecision.reason === 'QUERY_FALLBACK_OFFICIAL' || laneDecision.reason === 'DATE_OR_WINDOW_OFFICIAL')) {
                   // Forced official but no official row is allocatable: skip
                   // this candidate instead of letting the rotation pick run
@@ -5122,7 +5139,7 @@ export async function scheduleAutonomousQueryRuns(
                     queryFallbackRequired,
                     degraded: laneDegraded,
                     orderingInput: orderingInput ?? null,
-                    applied: !laneDegraded && picked === laneRow,
+                    applied: laneApplied,
                   },
                 });
               } catch (laneError) {
@@ -5210,13 +5227,20 @@ export async function scheduleAutonomousQueryRuns(
         `UPDATE query_library
          SET reserved_at=now(), reserved_until=now()+interval '20 minutes', reserved_by=$2, last_queued_at=now()
          WHERE id=$1 AND status='ACTIVE' AND collection<>'REJECTED'
+           -- Authoritative lifecycle gate (covers targeted/experimental/
+           -- research dispatch paths that bypass selector pools): retired
+           -- rows never reserve; in-flight REPROBE rows reserve only for a
+           -- labeled LIFECYCLE_REPROBE dispatch (which transitions from
+           -- DORMANT, so legit reprobes pass and evaluator races cannot).
+           AND lifecycle_state<>'RETIRED_EXHAUSTED'
+           AND (lifecycle_state<>'REPROBE' OR $4 LIKE 'LIFECYCLE_REPROBE%')
            AND (reserved_until IS NULL OR reserved_until <= now())
            AND (next_eligible_at IS NULL OR next_eligible_at <= now())
            AND (novelty_cooldown_until IS NULL OR novelty_cooldown_until <= now())
            AND (last_executed IS NULL OR last_executed <= now()-($3||' minutes')::interval)
            AND NOT EXISTS (SELECT 1 FROM query_runs qr WHERE qr.query_id=query_library.id AND qr.status IN ('SCHEDULED','RUNNING','RETRYING'))
          RETURNING *`,
-        [candidate.query.id, workerId, String(cooldownMinutes)]
+        [candidate.query.id, workerId, String(cooldownMinutes), String(candidate.strategy || '')]
       );
       if(!reserved.rowCount) {
         flushDiagnostic({ selectedQueryId: candidate.query.id, provider: { providerKey: allocatedProvider.providerKey, capability: allocatedProvider.capability, quotaDomain: allocatedProvider.costDomain }, reservationOutcome: 'SKIPPED', reservationReasonCode: 'RESERVATION_PRECONDITION_ZERO_ROWS', disposition: 'SKIPPED', reasonCode: 'RESERVATION_PRECONDITION_ZERO_ROWS' });
@@ -5324,6 +5348,7 @@ export async function scheduleAutonomousQueryRuns(
       const canarySkipReason = canaryTreatmentSkipReason({
         lineageBound: Boolean(allocatedDimensions),
         quotaFreeRequired: candidate.quotaFreeRequired === true,
+        lifecycleReprobe: String(candidate.strategy || '').startsWith('LIFECYCLE_REPROBE'),
       });
       const canaryTreatment = canarySkipReason
         ? { authorized: false, reason: canarySkipReason }
@@ -5579,7 +5604,9 @@ export async function scheduleAutonomousQueryRuns(
       // The job-payload window derives from the persisted ordering envelope
       // and is present only for TREATMENT arms with an applied window, so
       // recorded propensity/arm state always matches executed retrieval.
-      const orderingWindow = candidate.experiment ? resolveScheduledSearchWindow(candidate.experiment.ordering) : undefined;
+      const orderingWindow = candidate.searchWindow
+        ? { ...candidate.searchWindow, lifecycleReprobe: true }
+        : (candidate.experiment ? resolveScheduledSearchWindow(candidate.experiment.ordering) : undefined);
       if (orderingWindow) {
         // Persist the exact window used for this run. An orphan-resumed page
         // rebuilds its job payload from query_runs.metadata, so dropping the
@@ -5676,6 +5703,18 @@ export async function scheduleAutonomousQueryRuns(
       const jobId = job.rows[0].id;
       try { await client.query('UPDATE query_runs SET job_id=$2 WHERE id=$1', [runId, jobId]); }
       catch (error) { await failStep('query_run_job_linkage', error); }
+      if (String(candidate.strategy || '').startsWith('LIFECYCLE_REPROBE')) {
+        // Mark the in-flight reprobe so the sweep evaluates exactly this
+        // run's outcome and the selector does not re-dispatch it. Inside the
+        // scheduling transaction a swallowed error would abort the txn at
+        // the next statement anyway — fail the step explicitly instead.
+        try {
+          await client.query(
+            `UPDATE query_library SET lifecycle_state='REPROBE', last_reprobe_at=now(), state_changed_at=now() WHERE id=$1`,
+            [candidate.query.id],
+          );
+        } catch (error) { await failStep('lifecycle_reprobe_mark', error); }
+      }
 
       try {
         await appendDecisionWith(client,{eventKey:`query-run:${runId}:selected:v1`,subjectType:'QUERY_RUN',subjectId:runId,eventType:'QUERY_SELECTED',queryId:candidate.query.id,queryRunId:runId,jobId,country:candidate.query.country,retrievalLane,eventTime:new Date().toISOString(),payload:{query:candidate.query.query,selectionStrategy:candidate.strategy,selectionReason:candidate.reason,searchOrdering,quotaReserved:scheduledProviderUnits,provider:allocatedProvider,generationMode:candidate.query.generation_mode,...(candidate.allocationProvenance?{creatorIntelligenceAllocation:candidate.allocationProvenance}:{}),...experimentMetadata,...trialMetadata}});
@@ -6483,7 +6522,7 @@ export async function completeQueryRun(runId: string, metrics: {
       };
       const marker = await client.query(`INSERT INTO query_run_accounting_attributions(query_run_id,query_id,attribution_version,performance_score,metrics) VALUES($1,$2,'query-run-accounting-v1',$3,$4) ON CONFLICT(query_run_id) DO NOTHING RETURNING query_run_id`, [runId, run.rows[0].query_id, metrics.performanceScore || 0, JSON.stringify(attributionMetrics)]);
       if (marker.rowCount) {
-        await client.query(`UPDATE query_library SET times_executed=times_executed+1,last_executed=now(),total_channels_found=total_channels_found+$1,unique_channels_found=unique_channels_found+$2,quality_channels_found=quality_channels_found+$3,community_channels_found=community_channels_found+$4,avg_quality_score=ROUND(((avg_quality_score*times_executed)+$5)/(times_executed+1)),performance_score=$6,collection=CASE WHEN collection='REJECTED' AND (COALESCE(generation_metadata,'{}'::jsonb) ? 'queryHold' OR COALESCE(generation_metadata,'{}'::jsonb) ? 'extractedQueryPaused') THEN collection ELSE COALESCE($7,collection) END WHERE id=$8`, [metrics.distinctResults, metrics.newChannels, metrics.qualityChannels, metrics.communitiesDiscovered, metrics.averageQualityScore || 0, metrics.performanceScore || 0, metrics.newCollection || null, run.rows[0].query_id]);
+        await client.query(`UPDATE query_library SET times_executed=times_executed+1,last_executed=now(),total_channels_found=total_channels_found+$1,unique_channels_found=unique_channels_found+$2,quality_channels_found=quality_channels_found+$3,community_channels_found=community_channels_found+$4,avg_quality_score=ROUND(((avg_quality_score*times_executed)+$5)/(times_executed+1)),performance_score=$6,lifecycle_state=CASE WHEN lifecycle_state='NEVER_RUN' THEN 'EXPLORING' ELSE lifecycle_state END,state_changed_at=CASE WHEN lifecycle_state='NEVER_RUN' THEN now() ELSE state_changed_at END,collection=CASE WHEN collection='REJECTED' AND (COALESCE(generation_metadata,'{}'::jsonb) ? 'queryHold' OR COALESCE(generation_metadata,'{}'::jsonb) ? 'extractedQueryPaused') THEN collection ELSE COALESCE($7,collection) END WHERE id=$8`, [metrics.distinctResults, metrics.newChannels, metrics.qualityChannels, metrics.communitiesDiscovered, metrics.averageQualityScore || 0, metrics.performanceScore || 0, metrics.newCollection || null, run.rows[0].query_id]);
         await client.query(`INSERT INTO query_execution_logs(query_run_id,query_id,query,country,executed_at,channels_discovered,unique_new_channels,quality_creators_discovered,communities_discovered,cycle_quality_score,logs) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(query_run_id) WHERE query_run_id IS NOT NULL DO NOTHING`, [runId, run.rows[0].query_id, row.query, row.country, iso(row.completed_at)!, metrics.distinctResults, metrics.newChannels, metrics.qualityChannels, metrics.communitiesDiscovered, metrics.performanceScore || 0, JSON.stringify([`Durable autonomous ${row.retrieval_lane} lane run ${runId} completed via linked query-run accounting.`])]);
         await attributeTerminologyPerformance(rowToQuery(row), attributionMetrics, metrics.quotaUsed, row.retrieval_lane, row.search_ordering, client);
       }

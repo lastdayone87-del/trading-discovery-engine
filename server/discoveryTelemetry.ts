@@ -1,3 +1,5 @@
+import type { LaneProviderDecision } from './innertubeLaneRouting';
+
 export type DiscoveryCandidateDisposition = 'SCHEDULED' | 'SKIPPED' | 'FAILED';
 export type DiscoveryCandidateReasonCode =
   | 'PHASE8_DISABLED'
@@ -69,7 +71,7 @@ export interface DiscoveryCandidateDiagnostic {
   /** Lane-routing decision for this candidate (InnerTube ramp). */
   laneRouting?: {
     providerKey: string;
-    reason: string;
+    reason: LaneProviderDecision['reason'];
     innertubeShare: number;
     guardrailTripped: boolean;
     queryFallbackRequired: boolean;

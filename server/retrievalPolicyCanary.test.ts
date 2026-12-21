@@ -149,4 +149,5 @@ test('lineage-bound and quota-free queries skip incompatible canary treatments',
   assert.equal(canaryTreatmentSkipReason({ lineageBound: true, quotaFreeRequired: true }), 'LINEAGE_BOUND_RETRIEVAL_CONFIGURATION');
   assert.equal(canaryTreatmentSkipReason({ lineageBound: false, quotaFreeRequired: true }), 'QUOTA_FREE_EXPLORATION_RELEVANCE_ONLY');
   assert.equal(canaryTreatmentSkipReason({ lineageBound: false, quotaFreeRequired: false }), null);
+  assert.equal(canaryTreatmentSkipReason({ lineageBound: false, quotaFreeRequired: false, lifecycleReprobe: true }), 'LIFECYCLE_REPROBE_DATE_WINDOW');
 });

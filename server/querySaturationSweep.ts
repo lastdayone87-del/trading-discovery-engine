@@ -1,5 +1,7 @@
 import { getAppSetting, setAppSetting } from './db';
 import { evaluateQuerySaturation, type QuerySaturationPolicy } from './querySaturation';
+import { coverageComplete as lifecycleCoverageComplete, reprobeOutcome, type ArmEvidence } from './queryLifecycle';
+import { classifyQueryShape, discoveryArmPlan } from './queryDiscoveryArms';
 
 export interface QuerySaturationSweepResult {
   baselineFromCache?: boolean;
@@ -10,6 +12,9 @@ export interface QuerySaturationSweepResult {
   skippedExistingDormancy: number;
   policy: QuerySaturationPolicy;
   dormancyDays: number;
+  reprobeReactivated?: number;
+  reprobeExtended?: number;
+  reprobeRetired?: number;
 }
 
 interface BaselineCacheEntry {
@@ -278,7 +283,55 @@ export async function runQuerySaturationSweep(options: {
   const result: QuerySaturationSweepResult = {
     evaluated: 0, dormant: 0, active: 0, insufficient: 0,
     skippedExistingDormancy: 0, policy, dormancyDays, baselineFromCache: useBaselineCache,
+    reprobeReactivated: 0, reprobeExtended: 0, reprobeRetired: 0,
   };
+
+  // Lifecycle v2 kill-switch: when disabled the sweep behaves exactly as
+  // before (no coverage gate, no lifecycle writes, no reprobe evaluation).
+  // Reprobe outcomes are evaluated AFTER the dormancy batch (below) so a
+  // reactivated query cannot be re-dormanted by stale batch evidence in
+  // the same sweep.
+  const lifecycleEnabled = (await readSetting('query_lifecycle_v2_enabled', 'false')) === 'true';
+
+  // Lifecycle coverage gate: dormancy requires every planned arm explored
+  // (≥2 runs AND ≥200 results, shape-aware planned set). Loaded once for
+  // the batch from the arm table.
+  const coverageByQuery = new Map<number, boolean>();
+  if (lifecycleEnabled && batch.length) {
+    const [armRows, shapeRows] = await Promise.all([
+      db.query(
+        `SELECT query_id, retrieval_lane, search_ordering, completed_runs, results_explored
+           FROM query_discovery_arms WHERE query_id = ANY($1::int[])`,
+        [batch.map(r => r.query_id)],
+      ).catch(() => ({ rows: [] as any[] })),
+      db.query(
+        `SELECT id, query, primary_term, intent FROM query_library WHERE id = ANY($1::int[])`,
+        [batch.map(r => Number(r.query_id))],
+      ).catch(() => ({ rows: [] as any[] })),
+    ]);
+    const armsByQuery = new Map<number, ArmEvidence[]>();
+    for (const row of armRows.rows || []) {
+      const qid = Number((row as any).query_id);
+      const list = armsByQuery.get(qid) || [];
+      list.push({
+        lane: String((row as any).retrieval_lane),
+        ordering: String((row as any).search_ordering),
+        runs: Number((row as any).completed_runs || 0),
+        results: Number((row as any).results_explored || 0),
+      });
+      armsByQuery.set(qid, list);
+    }
+    const plannedByQuery = new Map<number, Array<{ lane: string; ordering: string }>>();
+    for (const row of shapeRows.rows || []) {
+      const qid = Number((row as any).id);
+      const shape = classifyQueryShape(String((row as any).query || ''), String((row as any).primary_term || ''), String((row as any).intent || ''));
+      plannedByQuery.set(qid, discoveryArmPlan(shape, String((row as any).query || '')).map(a => ({ lane: a.lane, ordering: a.ordering })));
+    }
+    for (const row of batch) {
+      const qid = Number(row.query_id);
+      coverageByQuery.set(qid, lifecycleCoverageComplete(armsByQuery.get(qid) || [], 2, 200, plannedByQuery.get(qid)));
+    }
+  }
   for (const row of batch) {
     const baseline = countryBaseline.get(row.country) || global;
     const baselineFreshPerRun = baseline.runs > 0 ? baseline.fresh / baseline.runs : 0;
@@ -296,6 +349,7 @@ export async function runQuerySaturationSweep(options: {
       evaluatedRawResults: row.evaluated_raw_results,
       officialQuotaUnits: row.official_quota_units,
       baselineFreshPerRun,
+      coverageComplete: lifecycleEnabled ? (coverageByQuery.get(Number(row.query_id)) ?? false) : true,
     }, policy);
     result.evaluated++;
     if (decision.state === 'INSUFFICIENT_EVIDENCE') {
@@ -309,12 +363,36 @@ export async function runQuerySaturationSweep(options: {
     const updated = await db.query(
       `UPDATE query_library
        SET next_eligible_at = $2::timestamptz,
+           lifecycle_state = CASE WHEN $4::boolean THEN 'DORMANT' ELSE lifecycle_state END,
+           dormancy_cycles = dormancy_cycles + CASE WHEN $4::boolean THEN 1 ELSE 0 END,
+           state_changed_at = CASE WHEN $4::boolean THEN now() ELSE state_changed_at END,
            generation_metadata = COALESCE(generation_metadata,'{}'::jsonb) || jsonb_build_object(
              'saturation', $3::jsonb
            )
        WHERE id=$1
          AND status='ACTIVE'
          AND collection IN ('EXPERIMENTAL','PROVEN')
+         -- Lifecycle DORMANT rows with a deadline are managed by reprobe
+         -- dispatch/evaluation, never renewed here: renewing a due DORMANT
+         -- row would push its reprobe out by another full dormancy period
+         -- on every sweep. Stranded DORMANT rows (deadline cleared by a
+         -- completion after an EXPLORING-tier dispatch) have no reprobe
+         -- pending and must remain sweepable so they can re-dormant.
+         AND (NOT $4::boolean OR (lifecycle_state NOT IN ('RETIRED_EXHAUSTED','REPROBE')
+              AND (lifecycle_state <> 'DORMANT' OR next_eligible_at IS NULL)))
+         -- Recently reactivated rows (state_changed_at = reactivation time,
+         -- reprobe_count reset, last_reprobe_at retained) must not be
+         -- re-dormanted by the pre-reprobe cohort: dormancy writes wait
+         -- until at least $5 mature runs completed at/after reactivation
+         -- exist, so the decision rests on post-reactivation evidence
+         -- rather than expiring on a fixed clock while the cohort still
+         -- contains only pre-reprobe history.
+         AND (NOT $4::boolean OR NOT (lifecycle_state='EXPLORING' AND last_reprobe_at IS NOT NULL
+              AND reprobe_count=0
+              AND (SELECT count(*) FROM query_runs qr2
+                    WHERE qr2.query_id=query_library.id AND qr2.status='COMPLETED'
+                      AND qr2.completed_at >= state_changed_at
+                      AND qr2.completed_at < now()-interval '48 hours') < $5::int))
          -- Never renew a future dormancy on every sweep; only write when the
          -- query is currently eligible for re-evaluation.
          AND (next_eligible_at IS NULL OR next_eligible_at <= now())
@@ -335,10 +413,198 @@ export async function runQuerySaturationSweep(options: {
           metrics: decision.metrics,
           dormancyDays,
         }),
+        lifecycleEnabled,
+        policy.minimumMatureRuns,
       ],
     );
     if (updated.rowCount) result.dormant++;
     else result.skippedExistingDormancy++;
   }
+  if (lifecycleEnabled) {
+    const reprobes = await evaluateLifecycleReprobes(db, now).catch(error => {
+      console.warn('[Lifecycle] reprobe evaluation failed:', error instanceof Error ? error.message : String(error));
+      return { reactivated: 0, extended: 0, retired: 0 };
+    });
+    result.reprobeReactivated = reprobes.reactivated;
+    result.reprobeExtended = reprobes.extended;
+    result.reprobeRetired = reprobes.retired;
+  }
   return result;
+}
+
+/**
+ * Evaluate DATE-window reprobe runs for queries in REPROBE state.
+ * Persisted brand-new creators reactivate regardless of provider dirtiness
+ * (deferring would lose them to was_known on retry); only provider-clean
+ * zero-yield runs count toward extension/retirement (FAILED or
+ * provider-dirty zero-yield runs defer one day — outages must not retire
+ * healthy queries). Judgment also defers while reprobe sightings remain
+ * CLASSIFICATION_PENDING (bounded hold to 7d from the newest reprobe run,
+ * then non-failure +1d deferral — pending is never judged zero yield).
+ * Sightings are summed across
+ * ALL reprobe runs/segments since last_reprobe_at. Stale REPROBE rows
+ * (no reprobe run found for 7d+) recover to DORMANT. Bounded per sweep;
+ * runs still in flight are left for a later pass. All outcome updates
+ * are guarded on the observed last_reprobe_at snapshot, selected as text
+ * (::text) so microsecond precision survives the round trip — a JS Date
+ * snapshot would truncate to milliseconds and match zero rows.
+ */
+export async function evaluateLifecycleReprobes(
+  db: any,
+  now: Date = new Date(),
+  limit: number = 500,
+): Promise<{ reactivated: number; extended: number; retired: number }> {
+  const counts = { reactivated: 0, extended: 0, retired: 0 };
+  const pending = (await db.query(
+    `SELECT id, reprobe_count, dormancy_cycles, last_reprobe_at::text AS last_reprobe_at
+       FROM query_library
+      WHERE lifecycle_state = 'REPROBE'
+      ORDER BY last_reprobe_at ASC NULLS FIRST
+      LIMIT $1`,
+    [Math.max(1, Math.min(2000, Math.trunc(limit) || 500))],
+  ).catch(() => ({ rows: [] as any[] }))).rows as Array<{ id: number; reprobe_count: number; dormancy_cycles: number; last_reprobe_at: string | null }>;
+  for (const row of pending) {
+    const lastReprobeAt = row.last_reprobe_at;
+    // Never judge a reprobe while any of its segments is still in flight:
+    // summing only terminal segments would discard the in-flight segment's
+    // sightings when it lands.
+    const inFlightRes = await db.query(
+      `SELECT count(*)::int AS n FROM query_runs
+        WHERE query_id = $1
+          AND selection_strategy LIKE 'LIFECYCLE_REPROBE%'
+          AND status IN ('SCHEDULED','RUNNING','RETRYING')
+          AND COALESCE(started_at, scheduled_at) >= $2::timestamptz`,
+      [row.id, lastReprobeAt],
+    ).catch(error => {
+      console.warn(`[Lifecycle] reprobe in-flight check failed for query ${row.id}:`, error instanceof Error ? error.message : String(error));
+      return null;
+    });
+    if (!inFlightRes) continue;
+    if (Number(inFlightRes.rows?.[0]?.n || 0) > 0) continue;
+    const runRes = await db.query(
+      `SELECT id, status, provider_requests_failed, provider_rate_limited,
+              COALESCE(performance_details->>'providerRunOutcome','') AS provider_outcome,
+              COALESCE(started_at, scheduled_at) AS ran_at
+         FROM query_runs
+        WHERE query_id = $1
+          AND selection_strategy LIKE 'LIFECYCLE_REPROBE%'
+          AND status IN ('COMPLETED','FAILED')
+          AND COALESCE(started_at, scheduled_at) >= $2::timestamptz
+        ORDER BY COALESCE(started_at, scheduled_at) DESC`,
+      [row.id, lastReprobeAt],
+    ).catch(error => {
+      console.warn(`[Lifecycle] reprobe run lookup failed for query ${row.id}:`, error instanceof Error ? error.message : String(error));
+      return null;
+    });
+    if (!runRes) continue;
+    const runs = (runRes.rows || []) as Array<any>;
+    if (!runs.length) {
+      // No terminal reprobe run found: recover stale rows (scheduling failed
+      // before a run was ever created/started) back to DORMANT eligibility.
+      if (lastReprobeAt && now.getTime() - new Date(lastReprobeAt).getTime() > 7 * 86_400_000) {
+        await db.query(
+          `UPDATE query_library
+              SET lifecycle_state='DORMANT', next_eligible_at=now(), state_changed_at=now()
+            WHERE id=$1 AND lifecycle_state='REPROBE' AND last_reprobe_at=$2::timestamptz`,
+          [row.id, lastReprobeAt],
+        ).catch(() => undefined);
+      }
+      continue;
+    }
+    // Classification-pending sightings are not yet brand-new evidence:
+    // judging now would read a productive reprobe as zero-yield (async
+    // classification resolves funnel outcomes after run completion, the
+    // same hazard the dormancy cohort's pending gate guards). Bounded
+    // hold: defer judgment while pending remains and the newest reprobe
+    // run is <7d old (the stale-recovery bound). Past the bound, pending
+    // still defers — as a non-failure (+1d, uncounted) via
+    // pendingDeferNonFailure below — never as judged zero yield.
+    const pendingRes = await db.query(
+      `SELECT count(*)::int AS n FROM channel_sightings
+        WHERE query_run_id = ANY($1::uuid[]) AND funnel_outcome='CLASSIFICATION_PENDING'`,
+      [runs.map((r: any) => r.id)],
+    ).catch(error => {
+      console.warn(`[Lifecycle] reprobe pending count failed for query ${row.id}:`, error instanceof Error ? error.message : String(error));
+      return null;
+    });
+    if (!pendingRes) continue;
+    let pendingDeferNonFailure = false;
+    if (Number(pendingRes.rows?.[0]?.n || 0) > 0) {
+      const newestRunAt = Math.max(...runs.map((r: any) => new Date(r.ran_at || 0).getTime()));
+      if (now.getTime() - newestRunAt < 7 * 86_400_000) continue;
+      pendingDeferNonFailure = true;
+    }
+    const clean = runs.every((r: any) => String(r.status) === 'COMPLETED'
+      && !(Number(r.provider_requests_failed) > 0)
+      && !(Number(r.provider_rate_limited) > 0)
+      && (String(r.provider_outcome || '') === '' || String(r.provider_outcome).startsWith('SUCCESS')));
+    const freshRes = await db.query(
+      `SELECT count(*)::int AS n FROM channel_sightings
+        WHERE query_run_id = ANY($1::uuid[]) AND persisted AND NOT was_known
+          AND funnel_outcome='TRADING_CONFIRMED' AND country_outcome IN ('CONFIRMED','LIKELY')`,
+      [runs.map((r: any) => r.id)],
+    ).catch(error => {
+      console.warn(`[Lifecycle] reprobe sightings count failed for query ${row.id}:`, error instanceof Error ? error.message : String(error));
+      return null;
+    });
+    if (!freshRes) continue;
+    const brandNew = Number(freshRes.rows?.[0]?.n || 0);
+    if (brandNew > 0) {
+      // Persisted, funnel-confirmed brand-new creators reactivate even when
+      // the reprobe run was provider-dirty: deferring would re-observe those
+      // channels as known (was_known) on retry and falsely record a
+      // zero-yield failure toward extension/retirement.
+      const updated = await db.query(
+        `UPDATE query_library
+            SET lifecycle_state='EXPLORING', next_eligible_at=NULL, reprobe_count=0,
+                dormancy_cycles=0, state_changed_at=now()
+          WHERE id=$1 AND lifecycle_state='REPROBE' AND last_reprobe_at=$2::timestamptz`,
+        [row.id, lastReprobeAt],
+      );
+      if (updated.rowCount) counts.reactivated++;
+      continue;
+    }
+    if (!clean || pendingDeferNonFailure) {
+      // Provider-dirty attempt (or past-bound pending classifications) with
+      // zero proven brand-new yield: retry the reprobe tomorrow; never
+      // count it toward extension/retirement (outages and unresolved
+      // classifications must not retire healthy queries).
+      await db.query(
+        `UPDATE query_library
+            SET lifecycle_state='DORMANT', next_eligible_at=now()+interval '1 day', state_changed_at=now()
+          WHERE id=$1 AND lifecycle_state='REPROBE' AND last_reprobe_at=$2::timestamptz`,
+        [row.id, lastReprobeAt],
+      ).catch(() => undefined);
+      continue;
+    }
+    const outcome = reprobeOutcome({
+      brandNewCreators: brandNew,
+      reprobeCount: Number(row.reprobe_count || 0),
+      dormancyCycles: Number(row.dormancy_cycles || 0),
+    });
+    // brandNew===0 here (positive yield reactivated above), so the outcome
+    // is EXTEND_DORMANCY or RETIRE only.
+    if (outcome.action === 'RETIRE') {
+      const updated = await db.query(
+        `UPDATE query_library
+            SET lifecycle_state='RETIRED_EXHAUSTED', next_eligible_at=NULL,
+                reprobe_count=reprobe_count+1, state_changed_at=now()
+          WHERE id=$1 AND lifecycle_state='REPROBE' AND last_reprobe_at=$2::timestamptz`,
+        [row.id, lastReprobeAt],
+      );
+      if (updated.rowCount) counts.retired++;
+    } else if (outcome.action === 'EXTEND_DORMANCY') {
+      const days = outcome.nextDormancyDays;
+      const updated = await db.query(
+        `UPDATE query_library
+            SET lifecycle_state='DORMANT', reprobe_count=reprobe_count+1,
+                dormancy_cycles=dormancy_cycles+1,
+                next_eligible_at=$2::timestamptz, state_changed_at=now()
+          WHERE id=$1 AND lifecycle_state='REPROBE' AND last_reprobe_at=$3::timestamptz`,
+        [row.id, new Date(now.getTime() + days * 86_400_000).toISOString(), lastReprobeAt],
+      );
+      if (updated.rowCount) counts.extended++;
+    }
+  }
+  return counts;
 }

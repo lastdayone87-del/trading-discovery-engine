@@ -696,8 +696,45 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
     const cycleLineageExcludedRouteKeys = new Set<string>();
     let attempts = 0;
 
+    // Country deficit ordering (lifecycle v2): order this cycle's attempts
+    // by shortfall against proportional daily floors (portfolio share of the
+    // daily run target, minimum 15/country) so under-served countries are
+    // attempted first. Falls back to plain rotation on any read failure.
+    let orderedCountries = countries;
+    let deficitOrderingActive = false;
+    if ((await getAppSetting('query_lifecycle_v2_enabled', 'false')) === 'true') {
+      try {
+        const db = await getDb();
+        const dailyTarget = Math.max(50, Number(await getAppSetting('query_lifecycle_daily_run_target', '900')) || 900);
+        // No per-query catch: a failed read must NOT activate ordering on
+        // empty/incomplete counts — it rejects into the catch below, which
+        // logs and falls back to plain rotation. RETIRED_EXHAUSTED rows are
+        // unschedulable inventory and must not inflate a country's share.
+        // The day boundary is re-wrapped AT TIME ZONE 'UTC' so it is UTC
+        // midnight on any session TimeZone (same idiom as the enrichment
+        // recovery daily ledger).
+        const [portfolioRows, todayRows] = await Promise.all([
+          db.query(`SELECT LOWER(country) AS country, count(*)::int AS n FROM query_library WHERE status='ACTIVE' AND collection<>'REJECTED' AND lifecycle_state<>'RETIRED_EXHAUSTED' GROUP BY 1`),
+          db.query(`SELECT LOWER(country) AS country, count(*)::int AS n FROM query_runs WHERE COALESCE(started_at, scheduled_at) >= (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') GROUP BY 1`),
+        ]);
+        const portfolio = new Map((portfolioRows.rows || []).map((r: any) => [String(r.country).toLowerCase(), Number(r.n || 0)]));
+        const totalPortfolio = [...portfolio.values()].reduce((a, b) => a + b, 0) || 1;
+        const todayCounts = new Map((todayRows.rows || []).map((r: any) => [String(r.country).toLowerCase(), Number(r.n || 0)]));
+        const deficitFor = (c: string) => Math.max(15, Math.round(dailyTarget * ((portfolio.get(c.toLowerCase()) || 0) / totalPortfolio))) - (todayCounts.get(c.toLowerCase()) || 0);
+        orderedCountries = [...countries].sort((a, b) => deficitFor(b) - deficitFor(a));
+        deficitOrderingActive = true;
+      } catch (error) {
+        console.warn('[Lifecycle] country deficit ordering failed; falling back to plain rotation:', error instanceof Error ? error.message : String(error));
+        orderedCountries = countries;
+      }
+    }
+
     while (scheduled.length < capacity && attempts < capacity * Math.max(3, countries.length)) {
-      const legacyCountry = countries[(currentCountryIndex + attempts) % countries.length];
+      // Deficit ordering must start at the highest-deficit country; applying
+      // the persisted rotation offset would skip exactly those countries.
+      const legacyCountry = deficitOrderingActive
+        ? orderedCountries[attempts % orderedCountries.length]
+        : orderedCountries[(currentCountryIndex + attempts) % orderedCountries.length];
       attempts++;
       diagnostics.candidateAttempts++;
       candidateDiagnosticRecorded = false;
@@ -747,7 +784,7 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
         research = await getAllocatedResearchQuery(country);
       }
 
-      let selected: { queryRecord: any; selectionStrategy: any; reason: string; quotaFreeRequired?: boolean };
+      let selected: { queryRecord: any; selectionStrategy: any; reason: string; quotaFreeRequired?: boolean; reprobe?: { publishedAfter: string } };
       // Experiment envelope for the scheduled run, if an opt-in selection
       // experiment served this attempt. Null on every legacy path (targeted,
       // research, native, or no experiment requested).
@@ -998,7 +1035,12 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
         continue;
       }
       const generatedTargetDimensions = materializedGeneratedTargetDimensions(selected.queryRecord.generation_metadata);
-      const selectedArm = frontierAllocationInfo?.authorized
+      // Reprobes never go through arm selection: their arm is forced
+      // VIDEO/DATE below, and selectQueryArm's null path would skip the
+      // candidate (and stamp a novelty cooldown) instead of reprobing.
+      const selectedArm = (selected as any).reprobe
+        ? { lane: 'VIDEO' as const, ordering: 'DATE' as const }
+        : frontierAllocationInfo?.authorized
         ? null
         : await selectQueryArm(
             selected.queryRecord.id,
@@ -1049,8 +1091,8 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
       // neighborhood whose base identity differs from this query's stored
       // materialized lineage, scheduling would deterministically throw
       // FRONTIER_ALLOCATION_NEIGHBORHOOD_LINEAGE_MISMATCH inside dbCore.
-      // Skip here instead (releasing the decision) so the attempt budget
-      // goes to candidates that can actually execute — this was starving
+      // Skip here instead (releasing the decision) so no doomed scheduling
+      // transaction is opened for this candidate — this was starving
       // Australia, whose allocator repeatedly proposed a DATE neighborhood
       // against RELEVANCE-keyed materialized queries.
       const frontierNeighborhoodMismatch = frontierNeighborhoodMismatchFor({
@@ -1099,9 +1141,15 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
         quotaFreeRequired: selected.quotaFreeRequired === true,
         allocationOrigin: frontierAllocationInfo?.authorized ? 'FRONTIER_CANARY' : 'LEGACY',
         frontierDecisionId: frontierAllocationInfo?.authorized ? frontierAllocationInfo.decision?.decisionId : undefined,
-        retrievalLane: selectedArm?.lane,
-        searchOrdering: selectedArm?.ordering,
-        targetNeighborhoodDimensions: routedTargetDimensions,
+        retrievalLane: selected.reprobe ? 'VIDEO' : selectedArm?.lane,
+        searchOrdering: selected.reprobe ? 'DATE' : selectedArm?.ordering,
+        ...(selected.reprobe ? { searchWindow: { publishedAfter: selected.reprobe.publishedAfter, publishedBefore: now.toISOString() } } : {}),
+        // Reprobe dimensions must not let lineage-bound dimensions override
+        // the forced VIDEO/DATE arm downstream (dbCore allocatedDimensions
+        // take precedence over candidate lane/ordering).
+        targetNeighborhoodDimensions: (selected as any).reprobe
+          ? { ...(routedTargetDimensions as any), retrievalLane: 'VIDEO', searchOrdering: 'DATE' }
+          : routedTargetDimensions,
         allowShadowProvider: providerTarget?.allowShadowProvider,
         allocationProvenance: creatorAllocation ? {
           assignmentId: creatorAllocation.assignmentId,

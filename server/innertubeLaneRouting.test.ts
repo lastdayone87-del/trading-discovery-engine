@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
   resolveLaneProviderKey,
   innertubeGuardrailTripped,
@@ -67,6 +68,19 @@ test('lane routing: share bucketing is deterministic and hits the configured sha
   }
   // Sticky per query: same key always lands in the same bucket.
   assert.equal(stableRotationHash('scheduled:42:Germany'), stableRotationHash('scheduled:42:Germany'));
+  // Monotone boundary: a key routed to InnerTube at a lower share stays
+  // routed to InnerTube at every higher share (stage ramps only add keys).
+  const sampleKeys = Array.from({ length: 200 }, (_, i) => `scheduled:${i}:Canada`);
+  for (const key of sampleKeys) {
+    const at60 = resolveLaneProviderKey({ ...base, ordering: 'RELEVANCE', innertubeShare: 0.6, rotationKey: key }).providerKey;
+    const at85 = resolveLaneProviderKey({ ...base, ordering: 'RELEVANCE', innertubeShare: 0.85, rotationKey: key }).providerKey;
+    if (at60 === 'youtube-innertube') {
+      assert.equal(at85, 'youtube-innertube', `key ${key} must stay InnerTube at the intermediate 0.85 step`);
+    }
+    if (at85 === 'youtube-innertube') {
+      assert.equal(resolveLaneProviderKey({ ...base, ordering: 'RELEVANCE', innertubeShare: 0.95, rotationKey: key }).providerKey, 'youtube-innertube', `key ${key} must stay InnerTube at 0.95`);
+    }
+  }
   assert.equal(
     resolveLaneProviderKey({ ...base, ordering: 'RELEVANCE' }).providerKey,
     resolveLaneProviderKey({ ...base, ordering: 'RELEVANCE' }).providerKey,
@@ -120,11 +134,45 @@ test('lane context: DB failures are degraded, uncached, and retried next call', 
   } as any;
   const first = await loadLaneRoutingContext(failingDb);
   assert.equal(first.degraded, true);
-  assert.equal(first.guardrailTripped, false);
+  assert.equal(first.guardrailTripped, true, 'ledger read failure fails closed (official), never silently open');
   const callsAfterFirst = calls;
   // Not cached: a second load retries the queries instead of reusing defaults.
   const second = await loadLaneRoutingContext(failingDb);
   assert.equal(second.degraded, true);
   assert.ok(calls > callsAfterFirst, 'degraded contexts must not be cached');
   resetLaneRoutingContextCacheForTests();
+});
+
+test('lane context: share-row failure degrades without claiming a guardrail trip', async () => {
+  const { loadLaneRoutingContext, resetLaneRoutingContextCacheForTests } = await import('./innertubeLaneRouting.ts');
+  resetLaneRoutingContextCacheForTests();
+  const shareFailDb = {
+    query: async (sql: string) => {
+      if (sql.includes('app_settings')) throw new Error('settings down');
+      return { rows: [{ total: 20, failures: 0 }] };
+    },
+  } as any;
+  const ctx = await loadLaneRoutingContext(shareFailDb);
+  assert.equal(ctx.degraded, true, 'share-read failure degrades the context');
+  assert.equal(ctx.guardrailTripped, false, 'share-read failure must not masquerade as a 0/0 transient-error trip');
+  resetLaneRoutingContextCacheForTests();
+});
+
+test('dbCore wiring: unreadable strike history fails closed to official', () => {
+  // Scheduler-level behavioral coverage for the inline lane block would need
+  // a full scheduling-transaction harness; pin the fail-closed wiring in the
+  // repo's established source-pin style (see candidateScoring.test.ts).
+  const dbCore = readFileSync(new URL('./dbCore.ts', import.meta.url), 'utf8');
+  // Slice-scoped pins (not bare whole-file regexes): the flag must be set in
+  // the recent-runs catch segment and OR-ed into the fallback assignment.
+  const catchIdx = dbCore.indexOf('recent-runs read failed');
+  assert.ok(catchIdx > 0, 'recent-runs failure handler present');
+  assert.match(dbCore.slice(catchIdx, catchIdx + 700), /strikeHistoryFailed = true/, 'recent-runs read failure must record strikeHistoryFailed in its handler');
+  const assignIdx = dbCore.indexOf('queryFallbackRequired = innertubeQueryFallbackRequired');
+  assert.ok(assignIdx > 0, 'fallback assignment present');
+  assert.match(dbCore.slice(assignIdx, assignIdx + 600), /\|\| strikeHistoryFailed/, 'unreadable strike history must force fallback-required (official) at the assignment');
+  const throwIdx = dbCore.indexOf("if (!laneRow && laneDecision.providerKey === 'youtube-search'");
+  assert.ok(throwIdx > 0, 'forced-official missing-row guard present');
+  assert.doesNotMatch(dbCore.slice(Math.max(0, throwIdx - 200), throwIdx + 400), /!laneDegraded\s*&&\s*!laneRow/, 'forced-official-without-row skip must apply even when degraded');
+  assert.match(dbCore, /LANE_FORCED_OFFICIAL_UNAVAILABLE/, 'missing-official fail-closed skip remains wired');
 });
