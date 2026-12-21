@@ -283,7 +283,12 @@ export function evaluateContinuationV2(input: ContinuationV2Input): Continuation
     || freshConfirmed >= 1;
 
   const streaks: ContinuationStreaks = transparent ? { ...priorStreaks } : {
-    lowValue: lowValue ? priorStreaks.lowValue + 1 : 0,
+    // Duplicate-heavy pages are judged by the combined duplicate+zero-new
+    // gate only: they hold (neither increment nor reset) the low-value
+    // streak, since duplicateHeavy implies lowValue and counting them
+    // would stop the run as MARGINAL_VALUE_LOW before the evidence
+    // window completes — bypassing "duplicates alone never stop".
+    lowValue: duplicateHeavy ? priorStreaks.lowValue : (lowValue ? priorStreaks.lowValue + 1 : 0),
     duplicateHeavy: duplicateHeavy ? priorStreaks.duplicateHeavy + 1 : 0,
     wrongCountry: wrongCountry ? priorStreaks.wrongCountry + 1 : 0,
   };
@@ -484,7 +489,11 @@ export function countTrailingContinuationStreaks(
       || codes.has('CONSECUTIVE_LOW_YIELD')
       || codes.has('ZERO_CONFIRMED_VALUE')
     );
-    if (lowActive && lowMatch) lowValue++; else lowActive = false;
+    // Duplicate-heavy pages hold the low-value streak (mirrors the forward
+    // streak computation): they are judged by the combined gate only.
+    if (codes.has('DUPLICATE_HEAVY')) { /* hold lowValue */ }
+    else if (lowActive && lowMatch) lowValue++;
+    else lowActive = false;
     if (duplicateActive && codes.has('DUPLICATE_HEAVY')) duplicateHeavy++; else duplicateActive = false;
     if (wrongActive && codes.has('WRONG_COUNTRY')) wrongCountry++; else wrongActive = false;
     if (!lowActive && !duplicateActive && !wrongActive) break;

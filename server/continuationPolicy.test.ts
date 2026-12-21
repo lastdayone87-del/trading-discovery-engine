@@ -302,6 +302,31 @@ test('duplicate-heavy alone never stops pagination; combined with zero-new windo
   assert.equal(combined.shouldContinue, false, 'duplicate-heavy + 100 results without new creators stops');
 });
 
+test('duplicate-heavy pages hold the low-value streak instead of bypassing the combined gate', () => {
+  const dupOnly = evaluateContinuationV2({
+    ...noveltyBase,
+    pageNumber: 3,
+    duplicateRatio: 0.95,
+    priorDuplicateHeavyStreak: 1,
+    priorLowValueStreak: 1,
+    cumulativeResults: 200,
+    resultsSinceLastNew: 40,
+  });
+  assert.equal(dupOnly.shouldContinue, true, 'duplicate-heavy pages must not stop via MARGINAL_VALUE_LOW before the zero-new window completes');
+  assert.equal(dupOnly.streaks.lowValue, 1, 'low-value streak holds on duplicate-heavy pages');
+  const combined = evaluateContinuationV2({
+    ...noveltyBase,
+    pageNumber: 4,
+    duplicateRatio: 0.95,
+    priorDuplicateHeavyStreak: 2,
+    priorLowValueStreak: 1,
+    cumulativeResults: 300,
+    resultsSinceLastNew: 100,
+  });
+  assert.equal(combined.shouldContinue, false);
+  assert.equal(combined.primaryReason, 'DUPLICATE_HEAVY', 'combined duplicate + zero-new window stops as DUPLICATE_HEAVY');
+});
+
 test('legacy page-2 low-novelty stop reports LOW_NOVELTY without result inputs', () => {
   const decision = evaluateContinuationV2({
     ...noveltyBase,
