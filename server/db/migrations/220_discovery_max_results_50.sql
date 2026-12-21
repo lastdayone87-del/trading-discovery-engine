@@ -1,4 +1,8 @@
 -- Migration 220: official search page size 25 -> 50 results.
+-- Intent: move the previous DEFAULT (25) to 50. The conflict update is
+-- guarded to rows still holding '25', so an explicit operator-set value
+-- survives fresh applies; absent rows insert as 50. (An operator value of
+-- exactly '25' is indistinguishable from the old default and moves to 50.)
 --
 -- search.list costs a flat 100 quota units per call regardless of
 -- maxResults, so 50/page covers the same ~500-result token universe in

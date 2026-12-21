@@ -104,6 +104,11 @@ test('lifecycle reprobe windows apply without experiment metadata, same bounds s
   // Non-true lifecycleReprobe values fall through to the experiment path.
   assert.equal(resolveExecutionSearchWindow({ publishedAfter: '2026-01-01T00:00:00Z', lifecycleReprobe: 'true' }), null);
   assert.equal(resolveExecutionSearchWindow({ publishedAfter: '2026-01-01T00:00:00Z', lifecycleReprobe: 1 }), null);
+  assert.deepEqual(
+    resolveExecutionSearchWindow({ publishedAfter: '2026-01-01T00:00:00Z', lifecycleReprobe: 'true', experimentId: 'exp-1' }),
+    { publishedAfter: '2026-01-01T00:00:00Z' },
+    'non-true reprobe flag with a valid experimentId still applies via the experiment path',
+  );
   assert.equal(resolveExecutionSearchWindow({ lifecycleReprobe: true }), null, 'reprobe flag without bounds resolves null');
   // Reprobe flag wins over a recorded experimentId: with a non-string
   // experimentId the experiment path would resolve null (no usable id),
