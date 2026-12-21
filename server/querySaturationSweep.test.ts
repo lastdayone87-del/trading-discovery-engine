@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { runQuerySaturationSweep, evaluateLifecycleReprobes } from './querySaturationSweep';
 
 const row = {
@@ -309,4 +310,17 @@ test('reprobe evaluator: in-flight reprobe segment defers judgment entirely', as
   const counts = await evaluateLifecycleReprobes(db, new Date('2026-11-21T00:00:00.000Z'));
   assert.deepEqual(counts, { reactivated: 0, extended: 0, retired: 0 });
   assert.equal(updates.length, 0, 'no outcome update while a segment is in flight');
+});
+
+test('reprobe evaluator extensions scale from a configured base', async () => {
+  const { db, updates } = reprobeDb({ reprobeCount: 0, runs: [cleanRun], brandNew: 0 });
+  const now = new Date('2026-11-21T00:00:00.000Z');
+  const counts = await evaluateLifecycleReprobes(db, now, 500, 7);
+  assert.equal(counts.extended, 1);
+  assert.equal(String(updates[0].params[1]), new Date(now.getTime() + 14 * 86_400_000).toISOString(), 'base 7 first extension is 14d');
+});
+
+test('sweep passes configured dormancyDays as reprobe extension base (wiring pin)', () => {
+  const source = readFileSync(new URL('./querySaturationSweep.ts', import.meta.url), 'utf8');
+  assert.match(source, /evaluateLifecycleReprobes\(db, now, 500, dormancyDays\)/);
 });

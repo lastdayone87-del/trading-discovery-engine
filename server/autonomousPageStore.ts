@@ -762,6 +762,54 @@ export async function getPageNoveltyMetrics(
   };
 }
 
+/**
+ * Result-denominated evidence priors for continuation decisions, summed
+ * over the linked-segment lineage (same continued_from_run_id recursion as
+ * getAutonomousContinuationState) so minimum-depth and zero-new windows do
+ * not reset at segment handoffs. Only settled pages (deferred_reason IS
+ * NULL) denominate either sum or the last-new reset point: unsettled
+ * deferred yield is not yet evidence. Ancestor segments contribute all
+ * pages; the current segment contributes pages before pageNumber.
+ */
+export async function getAutonomousResultEvidencePriors(
+  runId: string,
+  pageNumber: number,
+  clientOverride?: PageStoreRunner,
+): Promise<{ priorResults: number; priorSinceLastNew: number }> {
+  const db = clientOverride || await getDb();
+  const res = await db.query(
+    `WITH RECURSIVE lineage AS (
+       SELECT qr.id, 0 AS depth
+         FROM query_runs qr
+        WHERE qr.id=$1::uuid
+       UNION ALL
+       SELECT parent.id, child.depth + 1
+         FROM lineage child
+         JOIN query_runs child_run ON child_run.id=child.id
+         JOIN query_runs parent
+           ON parent.id=NULLIF(child_run.continued_from_run_id,'')::uuid
+     ), settled_pages AS (
+       SELECT o.raw_result_count, o.marginal_new_creators,
+              ROW_NUMBER() OVER (ORDER BY l.depth DESC, o.page_number ASC) AS seq
+         FROM autonomous_query_page_observations o
+         JOIN lineage l ON l.id=o.query_run_id
+        WHERE o.deferred_reason IS NULL
+          AND ((l.depth=0 AND o.page_number < $2) OR l.depth > 0)
+     )
+     SELECT COALESCE(SUM(raw_result_count),0)::int AS prior_results,
+            COALESCE(SUM(raw_result_count) FILTER (
+              WHERE seq > COALESCE((SELECT MAX(seq) FROM settled_pages WHERE marginal_new_creators>0),0)
+            ),0)::int AS prior_since_last_new
+       FROM settled_pages`,
+    [runId, Math.max(1, Math.trunc(pageNumber) || 1)],
+  );
+  const row = (res.rows?.[0] || {}) as any;
+  return {
+    priorResults: Number(row.prior_results || 0),
+    priorSinceLastNew: Number(row.prior_since_last_new || 0),
+  };
+}
+
 export async function getAutonomousContinuationState(runId: string, pageNumber?: number, clientOverride?: PageStoreRunner): Promise<AutonomousContinuationState> {
   const db = clientOverride || await getDb();
   const targetPage = Math.max(1, pageNumber || 1);

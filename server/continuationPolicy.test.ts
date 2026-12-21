@@ -289,6 +289,29 @@ test('evidence stop fires after 100 consecutive results without a new creator', 
   assert.equal(decision.primaryReason, 'LOW_NOVELTY');
 });
 
+test('wrong-country stop is suppressed below minimum depth like other yield stops', () => {
+  const belowDepth = evaluateContinuationV2({
+    ...noveltyBase,
+    pageNumber: 2,
+    countryPrecision: 0.3,
+    priorWrongCountryStreak: 1,
+    cumulativeResults: 50,
+    resultsSinceLastNew: 50,
+  });
+  assert.equal(belowDepth.shouldContinue, true, 'wrong-country streak at threshold still explores to minimum depth');
+  assert.equal(belowDepth.primaryReason, 'MIN_DEPTH_RESULTS');
+  const atDepth = evaluateContinuationV2({
+    ...noveltyBase,
+    pageNumber: 3,
+    countryPrecision: 0.3,
+    priorWrongCountryStreak: 1,
+    cumulativeResults: 150,
+    resultsSinceLastNew: 100,
+  });
+  assert.equal(atDepth.shouldContinue, false);
+  assert.equal(atDepth.primaryReason, 'WRONG_COUNTRY');
+});
+
 test('duplicate-heavy alone never stops pagination; combined with zero-new window it does', () => {
   const dupOnly = evaluateContinuationV2({
     ...noveltyBase,

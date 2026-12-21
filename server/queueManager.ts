@@ -141,6 +141,7 @@ import {
   countNovelCandidateTermsForPage,
   getAutonomousContinuationState,
   getAutonomousPageMarginalMetrics,
+  getAutonomousResultEvidencePriors,
   getAutonomousPageObservation,
   getAutonomousPageSettledGuardMetrics,
   getPageNoveltyMetrics,
@@ -3351,30 +3352,12 @@ export async function processNextSearchJob(
       let cumulativeResults: number | undefined;
       let resultsSinceLastNew: number | undefined;
       try {
-        const evidenceRes = await (await getDb()).query(
-          `WITH prior AS (
-             SELECT page_number, raw_result_count, marginal_new_creators, deferred_reason
-               FROM autonomous_query_page_observations
-              WHERE query_run_id=$1 AND page_number<$2
-           )
-           SELECT COALESCE(SUM(raw_result_count),0)::int AS prior_results,
-                  -- Unsettled deferred pages are excluded from the since-last-new
-                  -- window: their marginal yield is not yet established, so
-                  -- counting their results could fire an evidence stop on
-                  -- pages whose creators settlement later establishes.
-                  COALESCE(SUM(raw_result_count) FILTER (
-                    WHERE deferred_reason IS NULL
-                      AND page_number > COALESCE((SELECT MAX(page_number) FROM prior WHERE marginal_new_creators>0),0)
-                  ),0)::int AS prior_since_last_new
-             FROM prior`,
-          [queryRunId, pageNumber],
-        );
-        const evidenceRow = (evidenceRes.rows?.[0] || {}) as any;
+        const priors = await getAutonomousResultEvidencePriors(queryRunId, pageNumber);
         const currentRawResults = Math.max(0, Number(searchPage?.rawResultCount ?? extracted.length) || 0);
-        cumulativeResults = Number(evidenceRow.prior_results || 0) + currentRawResults;
+        cumulativeResults = priors.priorResults + currentRawResults;
         resultsSinceLastNew = Number(marginal.marginalNewCreators || 0) > 0
           ? 0
-          : Number(evidenceRow.prior_since_last_new || 0) + currentRawResults;
+          : priors.priorSinceLastNew + currentRawResults;
       } catch (error) {
         console.warn('[Continuation] result-evidence inputs unavailable; falling back to page-streak stops:', error instanceof Error ? error.message : String(error));
       }

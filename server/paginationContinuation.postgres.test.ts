@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { getDb } from './db';
 import {
   getAutonomousContinuationState,
+  getAutonomousResultEvidencePriors,
   markAutonomousPageDeferredForAdmissionReview,
   settleAutonomousPageAdmissionDeferral,
 } from './autonomousPageStore';
@@ -213,6 +214,60 @@ maybe('settlement persists marginal_new_creators and null keeps the prior value'
   } finally {
     if (runId) await db.query('DELETE FROM autonomous_query_page_observations WHERE query_run_id=$1', [runId]).catch(() => undefined);
     if (runId) await db.query('DELETE FROM query_runs WHERE id=$1', [runId]).catch(() => undefined);
+    if (queryId) await db.query('DELETE FROM query_library WHERE id=$1', [queryId]).catch(() => undefined);
+  }
+});
+
+maybe('result evidence priors span linked segments and exclude unsettled deferred pages', async () => {
+  const db = await getDb();
+  const suffix = `evidence-${Date.now()}-${process.pid}`;
+  let queryId: number | undefined;
+  let parentRunId: string | undefined;
+  let childRunId: string | undefined;
+  try {
+    queryId = Number((await db.query(
+      `INSERT INTO query_library(query,country,collection,intent,normalized_query)
+       VALUES($1,'FR','EXPERIMENTAL','GENERAL',$1) RETURNING id`,
+      [suffix],
+    )).rows[0].id);
+    const snapshot = JSON.stringify({ providerKey: 'youtube-search', retrievalSurface: 'YOUTUBE_NATIVE', capability: 'SEARCH_YOUTUBE', costDomain: 'YOUTUBE_DATA_API', continuationOwner: 'PHASE_9' });
+    parentRunId = String((await db.query(
+      `INSERT INTO query_runs(query_id,country,source,status,selection_strategy,selection_reason,
+         retrieval_lane,search_ordering,provider_key,retrieval_surface,provider_capability,cost_domain,
+         provider_allocation_snapshot,continuation_segment,pages_completed)
+       VALUES($1,'FR','automated_query','COMPLETED','BASELINE','evidence','VIDEO','RELEVANCE',
+         'youtube-search','YOUTUBE_NATIVE','SEARCH_YOUTUBE','YOUTUBE_DATA_API',$2::jsonb,0,3)
+       RETURNING id`,
+      [queryId, snapshot],
+    )).rows[0].id);
+    childRunId = String((await db.query(
+      `INSERT INTO query_runs(query_id,country,source,status,selection_strategy,selection_reason,
+         retrieval_lane,search_ordering,provider_key,retrieval_surface,provider_capability,cost_domain,
+         provider_allocation_snapshot,continuation_segment,pages_completed,continued_from_run_id)
+       VALUES($1,'FR','automated_query','RUNNING','BASELINE','evidence','VIDEO','RELEVANCE',
+         'youtube-search','YOUTUBE_NATIVE','SEARCH_YOUTUBE','YOUTUBE_DATA_API',$2::jsonb,1,1,$3)
+       RETURNING id`,
+      [queryId, snapshot, parentRunId],
+    )).rows[0].id);
+    const insertPage = (run: string, page: number, marginal: number, deferred: string | null) => db.query(
+      `INSERT INTO autonomous_query_page_observations(
+         query_run_id,page_number,retrieval_lane,should_continue,primary_reason,stopping_reason,
+         decision_reason_codes,page_metrics,continuation_decision_v2,deferred_reason,marginal_new_creators,raw_result_count
+       ) VALUES($1,$2,'VIDEO',true,'CONTINUE_GRACE',NULL,'[]'::jsonb,'{}'::jsonb,$3::jsonb,$4,$5,50)`,
+      [run, page, v2('CONTINUE_GRACE', ['CONTINUE_GRACE'], 0), deferred, marginal],
+    );
+    await insertPage(parentRunId, 1, 2, null);
+    await insertPage(parentRunId, 2, 0, null);
+    await insertPage(parentRunId, 3, 0, 'ADMISSION');
+    await insertPage(childRunId, 1, 0, null);
+    const priors = await getAutonomousResultEvidencePriors(childRunId, 2);
+    assert.equal(priors.priorResults, 150, 'settled lineage pages only: parent p1+p2 and child p1 (deferred parent p3 excluded)');
+    assert.equal(priors.priorSinceLastNew, 100, 'window resets at parent p1 marginal creator and excludes deferred pages');
+  } finally {
+    if (childRunId) await db.query('DELETE FROM autonomous_query_page_observations WHERE query_run_id=$1', [childRunId]).catch(() => undefined);
+    if (parentRunId) await db.query('DELETE FROM autonomous_query_page_observations WHERE query_run_id=$1', [parentRunId]).catch(() => undefined);
+    if (childRunId) await db.query('DELETE FROM query_runs WHERE id=$1', [childRunId]).catch(() => undefined);
+    if (parentRunId) await db.query('DELETE FROM query_runs WHERE id=$1', [parentRunId]).catch(() => undefined);
     if (queryId) await db.query('DELETE FROM query_library WHERE id=$1', [queryId]).catch(() => undefined);
   }
 });
