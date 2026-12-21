@@ -159,6 +159,14 @@ test('a ceiling decision carries its low-value streak into the linked child', ()
   assert.deepEqual(restored, { lowValue: 2, duplicateHeavy: 0, wrongCountry: 0 });
 });
 
+test('legacy streak reconstruction holds low-value on duplicate-heavy rows', () => {
+  const restored = countTrailingContinuationStreaks([
+    { reasonCodes: ['DUPLICATE_HEAVY', 'ZERO_CONFIRMED_VALUE'] },
+    { reasonCodes: ['ZERO_CONFIRMED_VALUE'] },
+  ]);
+  assert.deepEqual(restored, { lowValue: 1, duplicateHeavy: 1, wrongCountry: 0 });
+});
+
 test('a complementary lane with unseen candidates continues', () => {
   const decision = evaluateContinuationV2({
     ...noveltyBase,
