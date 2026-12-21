@@ -350,10 +350,15 @@ test('native replenishment runs below the eligible floor, not only when the pool
     now,
   }), true, 'two permanently eligible queries are below the floor');
   assert.equal(shouldGenerateNativeQueries({
-    active: 10,
+    active: 149,
     lastAttemptAt: '2026-11-01T12:00:00.000Z',
     now,
-  }), false, 'a healthy eligible inventory does not need replenishment');
+  }), true, 'below the 150 eligible floor replenishment runs');
+  assert.equal(shouldGenerateNativeQueries({
+    active: 150,
+    lastAttemptAt: '2026-11-01T12:00:00.000Z',
+    now,
+  }), false, 'a healthy eligible inventory at the floor does not need replenishment');
   assert.equal(shouldGenerateNativeQueries({
     active: 1,
     lastAttemptAt: '2026-11-08T09:00:00.000Z',
@@ -364,4 +369,15 @@ test('native replenishment runs below the eligible floor, not only when the pool
     lastAttemptAt: null,
     now,
   }), true, 'a missing attempt record allows the first replenishment');
+});
+
+test('background generation gate: shared floor, fail-closed on unknown count', async () => {
+  const { generatedProposalsDue, GENERATED_ELIGIBLE_COUNT_SQL } = await import('./autonomousDiscovery');
+  assert.equal(generatedProposalsDue(149), true, 'below the shared floor proposals are due');
+  assert.equal(generatedProposalsDue(150), false, 'at the shared floor no generation');
+  assert.equal(generatedProposalsDue(null), false, 'failed eligible-count query fails closed (skip generation)');
+  assert.match(GENERATED_ELIGIBLE_COUNT_SQL, /collection<>'REJECTED'/);
+  assert.match(GENERATED_ELIGIBLE_COUNT_SQL, /RETIRED_EXHAUSTED/);
+  assert.match(GENERATED_ELIGIBLE_COUNT_SQL, /countryNativeAllocation/);
+  assert.match(GENERATED_ELIGIBLE_COUNT_SQL, /next_eligible_at IS NULL/);
 });

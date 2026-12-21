@@ -289,6 +289,19 @@ test('evidence stop fires after 100 consecutive results without a new creator', 
   assert.equal(decision.primaryReason, 'LOW_NOVELTY');
 });
 
+test('wrong-country stop takes precedence over the generic evidence stop', () => {
+  const decision = evaluateContinuationV2({
+    ...noveltyBase,
+    pageNumber: 6,
+    countryPrecision: 0.3,
+    priorWrongCountryStreak: 1,
+    cumulativeResults: 300,
+    resultsSinceLastNew: 100,
+  });
+  assert.equal(decision.shouldContinue, false);
+  assert.equal(decision.primaryReason, 'WRONG_COUNTRY');
+});
+
 test('wrong-country stop is exempt from minimum depth (unchanged rule)', () => {
   const belowDepth = evaluateContinuationV2({
     ...noveltyBase,

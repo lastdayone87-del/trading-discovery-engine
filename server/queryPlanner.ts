@@ -102,7 +102,7 @@ export function getCuratedQueryCountries(): string[] {
 }
 
 /** Keep a replenishment floor per country so a rejected library can recover. */
-export const NATIVE_QUERY_REFRESH_MIN_ACTIVE = 10;
+export const NATIVE_QUERY_REFRESH_MIN_ACTIVE = 150;
 export const NATIVE_QUERY_REFRESH_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 
 /**

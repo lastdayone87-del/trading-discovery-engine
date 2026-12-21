@@ -49,6 +49,11 @@ test('shape-aware planned override is authoritative over a stray 0-run arm', () 
   assert.equal(classifyLifecycleTier({
     state: 'DORMANT', timesExecuted: 9, arms: evidence, decayedFreshPerRun: 0, dormancyExpired: true, plannedArms: override,
   }), 'REPROBE');
+  // LONG_TAIL dormancy-deadlock guard: VIDEO-only full coverage under a
+  // VIDEO-only plan tiers MATURE_*, never stuck EXPLORING for missing CHANNEL.
+  assert.equal(classifyLifecycleTier({
+    state: 'EXPLORING', timesExecuted: 9, arms: evidence.slice(0, 2), decayedFreshPerRun: 0.8, plannedArms: override,
+  }), 'MATURE_PRODUCTIVE');
 });
 
 test('coverage deficit orders exploring candidates by missing evidence', () => {
