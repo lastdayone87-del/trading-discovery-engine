@@ -173,3 +173,46 @@ maybe('settled productive review clears the provisional low-value streak', async
     if (queryId) await db.query('DELETE FROM query_library WHERE id=$1', [queryId]).catch(() => undefined);
   }
 });
+
+maybe('settlement persists marginal_new_creators and null keeps the prior value', async () => {
+  const db = await getDb();
+  const suffix = `marginal-${Date.now()}-${process.pid}`;
+  let queryId: number | undefined;
+  let runId: string | undefined;
+  try {
+    queryId = Number((await db.query(
+      `INSERT INTO query_library(query,country,collection,intent,normalized_query)
+       VALUES($1,'FR','EXPERIMENTAL','GENERAL',$1) RETURNING id`,
+      [suffix],
+    )).rows[0].id);
+    runId = String((await db.query(
+      `INSERT INTO query_runs(query_id,country,source,status,selection_strategy,selection_reason,
+         retrieval_lane,search_ordering,provider_key,retrieval_surface,provider_capability,cost_domain,
+         provider_allocation_snapshot,continuation_segment,pages_completed)
+       VALUES($1,'FR','automated_query','RUNNING','BASELINE','marginal','VIDEO','RELEVANCE',
+         'youtube-search','YOUTUBE_NATIVE','SEARCH_YOUTUBE','YOUTUBE_DATA_API',$2::jsonb,0,2)
+       RETURNING id`,
+      [queryId, JSON.stringify({ providerKey: 'youtube-search', retrievalSurface: 'YOUTUBE_NATIVE', capability: 'SEARCH_YOUTUBE', costDomain: 'YOUTUBE_DATA_API', continuationOwner: 'PHASE_9' })],
+    )).rows[0].id);
+    await db.query(
+      `INSERT INTO autonomous_query_page_observations(
+         query_run_id,page_number,retrieval_lane,should_continue,primary_reason,stopping_reason,
+         decision_reason_codes,page_metrics,continuation_decision_v2,deferred_reason,marginal_new_creators
+       ) VALUES($1,1,'VIDEO',false,'LOW_NOVELTY','LOW_NOVELTY','[]'::jsonb,'{}'::jsonb,$2::jsonb,'ADMISSION',0),
+              ($1,2,'VIDEO',false,'LOW_NOVELTY','LOW_NOVELTY','[]'::jsonb,'{}'::jsonb,$2::jsonb,'ADMISSION',5)`,
+      [runId, v2('LOW_NOVELTY', ['LOW_NOVELTY'], 1)],
+    );
+    assert.equal(await settleAutonomousPageAdmissionDeferral(runId, 1, false, 'LOW_NOVELTY', [], false, 3), true);
+    assert.equal(await settleAutonomousPageAdmissionDeferral(runId, 2, false, 'LOW_NOVELTY', [], false, null), true);
+    const rows = (await db.query(
+      `SELECT page_number, marginal_new_creators FROM autonomous_query_page_observations WHERE query_run_id=$1 ORDER BY page_number`,
+      [runId],
+    )).rows;
+    assert.equal(rows[0].marginal_new_creators, 3, 'settled marginal is persisted');
+    assert.equal(rows[1].marginal_new_creators, 5, 'null marginal keeps the prior stored value');
+  } finally {
+    if (runId) await db.query('DELETE FROM autonomous_query_page_observations WHERE query_run_id=$1', [runId]).catch(() => undefined);
+    if (runId) await db.query('DELETE FROM query_runs WHERE id=$1', [runId]).catch(() => undefined);
+    if (queryId) await db.query('DELETE FROM query_library WHERE id=$1', [queryId]).catch(() => undefined);
+  }
+});

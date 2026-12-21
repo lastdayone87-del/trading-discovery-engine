@@ -4244,6 +4244,8 @@ export async function resumeOrphanedAutonomousPages(options: {
             false,
             'ADMISSION_CONTAMINATION',
             settledGuard.reasonCodes,
+            false,
+            settledMarginal.marginalNewCreators,
           );
           if (settledGuard.quarantine) {
             await quarantineQuery(run.queryId, settledGuard.reasonCodes).catch(error => {
@@ -4266,7 +4268,7 @@ export async function resumeOrphanedAutonomousPages(options: {
           || (!lowNoveltyStop && Number(settledMarginal.marginalNewCreators || 0) > 0);
         if (lastObservation.shouldContinue === false) {
           if (settledProductive) {
-            await settleAutonomousPageAdmissionDeferral(run.runId, run.pagesCompleted, true, null, [], true);
+            await settleAutonomousPageAdmissionDeferral(run.runId, run.pagesCompleted, true, null, [], true, settledMarginal.marginalNewCreators);
             lastObservation.shouldContinue = true;
             lastObservation.stoppingReason = null;
             if (!hasCursor) {
@@ -4280,6 +4282,9 @@ export async function resumeOrphanedAutonomousPages(options: {
               run.pagesCompleted,
               false,
               lastObservation.stoppingReason || lastObservation.primaryReason,
+              [],
+              false,
+              settledMarginal.marginalNewCreators,
             );
             await finalizeLinkedAutonomousParent(run);
             skipped++;
@@ -4291,6 +4296,9 @@ export async function resumeOrphanedAutonomousPages(options: {
             run.pagesCompleted,
             hasCursor,
             hasCursor ? null : 'NO_NEXT_PAGE',
+            [],
+            false,
+            settledMarginal.marginalNewCreators,
           );
           if (!hasCursor) {
             await finalizeLinkedAutonomousParent(run);

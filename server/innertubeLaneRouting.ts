@@ -7,8 +7,9 @@
  * safety overrides force the official provider for a run regardless of
  * share: the hourly guardrail (InnerTube transient error rate over the
  * last hour above the configured ceiling) and the per-query fallback
- * (the query's last two InnerTube runs ended in provider/transient
- * failures — genuine empty results never strike).
+ * (the query's last two InnerTube runs failed with zero successful
+ * requests — status FAILED or provider/transient errors; genuine empty
+ * results never strike).
  *
  * Provider isolation is preserved: this module only *selects* a provider
  * at scheduling time. Continuation tokens are never reused across

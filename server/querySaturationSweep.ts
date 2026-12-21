@@ -421,6 +421,8 @@ export async function runQuerySaturationSweep(options: {
     else result.skippedExistingDormancy++;
   }
   if (lifecycleEnabled) {
+    // Reprobe extensions scale from the configured saturation dormancy base
+    // (query_saturation_dormancy_days, default 14d => 28d/56d extensions).
     const reprobes = await evaluateLifecycleReprobes(db, now, 500, dormancyDays).catch(error => {
       console.warn('[Lifecycle] reprobe evaluation failed:', error instanceof Error ? error.message : String(error));
       return { reactivated: 0, extended: 0, retired: 0 };

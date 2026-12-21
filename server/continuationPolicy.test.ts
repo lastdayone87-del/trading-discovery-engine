@@ -246,6 +246,30 @@ test('result-based minimum depth suppresses yield stops below 100 results', () =
   assert.equal(decision.primaryReason, 'MIN_DEPTH_RESULTS');
 });
 
+test('minimum depth boundary: 99 cumulative results still suppresses yield stops', () => {
+  const decision = evaluateContinuationV2({
+    ...noveltyBase,
+    globalSeenShare: 0.9,
+    freshCreatorCandidates: 0,
+    cumulativeResults: 99,
+    resultsSinceLastNew: 99,
+  });
+  assert.equal(decision.shouldContinue, true);
+  assert.equal(decision.primaryReason, 'MIN_DEPTH_RESULTS');
+});
+
+test('evidence window at 100 does not stop a productive page', () => {
+  const decision = evaluateContinuationV2({
+    ...noveltyBase,
+    pageNumber: 6,
+    cumulativeResults: 300,
+    resultsSinceLastNew: 100,
+    freshConfirmedCreators: 2,
+  });
+  assert.equal(decision.shouldContinue, true, 'a fresh-confirmed yield signal overrides the evidence window');
+  assert.notEqual(decision.primaryReason, 'LOW_NOVELTY');
+});
+
 test('evidence stop fires after 100 consecutive results without a new creator', () => {
   const decision = evaluateContinuationV2({
     ...noveltyBase,
@@ -278,12 +302,13 @@ test('duplicate-heavy alone never stops pagination; combined with zero-new windo
   assert.equal(combined.shouldContinue, false, 'duplicate-heavy + 100 results without new creators stops');
 });
 
-test('legacy callers without result inputs keep page-streak behavior', () => {
+test('legacy page-2 low-novelty stop reports LOW_NOVELTY without result inputs', () => {
   const decision = evaluateContinuationV2({
     ...noveltyBase,
+    pageNumber: 2,
     globalSeenShare: 0.9,
     freshCreatorCandidates: 0,
   });
   assert.equal(decision.shouldContinue, false);
-  assert.equal(decision.primaryReason, 'LOW_NOVELTY_PROBE');
+  assert.equal(decision.primaryReason, 'LOW_NOVELTY');
 });

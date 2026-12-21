@@ -511,17 +511,8 @@ async function reconcileClassificationResolutionGapsInner(
     // by last_checked, so a repeated failure at the head would otherwise block
     // every later channel on every sweep.
     try {
-      if (decision.action === 'SKIP_TERMINAL' || decision.action === 'SKIP_ACTIVE' || decision.action === 'SKIP_COOLDOWN') {
+      if (decision.action === 'SKIP_TERMINAL' || decision.action === 'SKIP_ACTIVE' || decision.action === 'SKIP_LEGACY' || decision.action === 'SKIP_COOLDOWN') {
         skipped += 1;
-        continue;
-      }
-      if (decision.action === 'SKIP_LEGACY') {
-        // Record a failure event so the candidate query's recent-failure
-        // exclusion rotates this row out of the next batches — otherwise a
-        // head-of-batch legacy pool (last_checked ASC) can starve the
-        // orphans/deferred rows behind it on every sweep.
-        skipped += 1;
-        await recordClassificationResolutionBackoff(db, item, ['BEFORE_RECOVERY_CUTOFF']);
         continue;
       }
       if (decision.action === 'PROJECT_PERMANENT_FAILURE') {
