@@ -5,7 +5,6 @@ import {
   coverageDeficit,
   classifyLifecycleTier,
   reprobeOutcome,
-  dormancyDaysForCycle,
   armCoverageComplete,
   type ArmEvidence,
 } from './queryLifecycle';
@@ -92,7 +91,7 @@ test('reprobe outcomes: reactivate on any brand-new, double dormancy, retire at 
   assert.deepEqual(reprobeOutcome({ brandNewCreators: 0, reprobeCount: 1, dormancyCycles: 2 }), { action: 'EXTEND_DORMANCY', nextDormancyDays: 56 }, 'second failure extends to 56d');
   assert.deepEqual(reprobeOutcome({ brandNewCreators: 0, reprobeCount: 1, dormancyCycles: 99 }), { action: 'EXTEND_DORMANCY', nextDormancyDays: 56 }, 'extension is capped at 56d');
   assert.deepEqual(reprobeOutcome({ brandNewCreators: 0, reprobeCount: 2, dormancyCycles: 2 }), { action: 'RETIRE' });
-  assert.equal(dormancyDaysForCycle(0), 14);
-  assert.equal(dormancyDaysForCycle(1), 28);
-  assert.equal(dormancyDaysForCycle(2), 56);
+  // Extensions grow from the configured dormancy base when provided.
+  assert.deepEqual(reprobeOutcome({ brandNewCreators: 0, reprobeCount: 0, dormancyCycles: 1, baseDormancyDays: 7 }), { action: 'EXTEND_DORMANCY', nextDormancyDays: 14 });
+  assert.deepEqual(reprobeOutcome({ brandNewCreators: 0, reprobeCount: 1, dormancyCycles: 2, baseDormancyDays: 7 }), { action: 'EXTEND_DORMANCY', nextDormancyDays: 28 });
 });

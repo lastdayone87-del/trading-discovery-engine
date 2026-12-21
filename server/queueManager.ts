@@ -3353,13 +3353,18 @@ export async function processNextSearchJob(
       try {
         const evidenceRes = await (await getDb()).query(
           `WITH prior AS (
-             SELECT page_number, raw_result_count, marginal_new_creators
+             SELECT page_number, raw_result_count, marginal_new_creators, deferred_reason
                FROM autonomous_query_page_observations
               WHERE query_run_id=$1 AND page_number<$2
            )
            SELECT COALESCE(SUM(raw_result_count),0)::int AS prior_results,
+                  -- Unsettled deferred pages are excluded from the since-last-new
+                  -- window: their marginal yield is not yet established, so
+                  -- counting their results could fire an evidence stop on
+                  -- pages whose creators settlement later establishes.
                   COALESCE(SUM(raw_result_count) FILTER (
-                    WHERE page_number > COALESCE((SELECT MAX(page_number) FROM prior WHERE marginal_new_creators>0),0)
+                    WHERE deferred_reason IS NULL
+                      AND page_number > COALESCE((SELECT MAX(page_number) FROM prior WHERE marginal_new_creators>0),0)
                   ),0)::int AS prior_since_last_new
              FROM prior`,
           [queryRunId, pageNumber],
@@ -3994,7 +3999,7 @@ export async function settleAdmissionDeferredPages(limit = 200): Promise<{ settl
         priorQueryUniqueChannels: Number(queryRecord?.unique_channels_found || 0),
       });
       if (guard.stop && !guard.defer) {
-        const changed = await settleAutonomousPageAdmissionDeferral(page.runId, page.pageNumber, false, 'ADMISSION_CONTAMINATION', guard.reasonCodes);
+        const changed = await settleAutonomousPageAdmissionDeferral(page.runId, page.pageNumber, false, 'ADMISSION_CONTAMINATION', guard.reasonCodes, false, settledMarginal.marginalNewCreators);
         if (changed) {
           settled++;
           if (guard.quarantine) {
@@ -4019,12 +4024,12 @@ export async function settleAdmissionDeferredPages(limit = 200): Promise<{ settl
         || Number(settledMarginal.marginalFreshQualityCreators || 0) > 0
         || (!lowNoveltyStop && Number(settledMarginal.marginalNewCreators || 0) > 0);
       if (wasProvisionalStop && !settledProductive) {
-        const changed = await settleAutonomousPageAdmissionDeferral(page.runId, page.pageNumber, false, observation.stoppingReason || observation.primaryReason);
+        const changed = await settleAutonomousPageAdmissionDeferral(page.runId, page.pageNumber, false, observation.stoppingReason || observation.primaryReason, [], false, settledMarginal.marginalNewCreators);
         if (changed) settled++;
         continue;
       }
       const changed = await settleAutonomousPageAdmissionDeferral(
-        page.runId, page.pageNumber, hasCursor, hasCursor ? null : 'NO_NEXT_PAGE', [], wasProvisionalStop && settledProductive,
+        page.runId, page.pageNumber, hasCursor, hasCursor ? null : 'NO_NEXT_PAGE', [], wasProvisionalStop && settledProductive, settledMarginal.marginalNewCreators,
       );
       if (changed) settled++;
     } catch (error) {
@@ -6460,7 +6465,7 @@ async function restoreConfirmedDecisionAfterFailedRecheck(
           return undefined;
         });
       if (accepted === false) {
-        console.warn(`[Manual Recheck] confirmed-restore enrichment enqueue not accepted (existing job owns ${channelId}); no duplicate enqueued.`);
+        console.warn(`[Manual Recheck] confirmed-restore enrichment enqueue not accepted (duplicate job or reopen-blocked for ${channelId}); no duplicate enqueued.`);
       } else if (accepted === true) {
         // Ledger the restore enqueue for auditability. Distinct prefix on
         // purpose: restore enqueues are operator-triggered (small volume)

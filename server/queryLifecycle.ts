@@ -166,21 +166,20 @@ export function reprobeOutcome(input: {
   brandNewCreators: number;
   reprobeCount: number;
   dormancyCycles: number;
+  /** Configured initial-dormancy base (query_saturation_dormancy_days); extensions double from it. */
+  baseDormancyDays?: number;
 }): ReprobeOutcome {
   if (input.brandNewCreators > 0) return { action: 'REACTIVATE' };
   const failures = Math.max(0, Math.trunc(input.reprobeCount) || 0) + 1;
   if (failures >= REPROBE_MAX_FAILURES) return { action: 'RETIRE' };
   void input.dormancyCycles;
-  // First failed reprobe extends 14d base dormancy to 28d, second to 56d
-  // (capped): exponent comes from the failed-reprobe count only.
+  const base = Number.isFinite(input.baseDormancyDays) && (input.baseDormancyDays as number) > 0
+    ? Math.trunc(input.baseDormancyDays as number)
+    : REPROBE_BASE_DORMANCY_DAYS;
+  // Extensions grow from the configured dormancy base (first failure 2x,
+  // second 4x, capped): exponent comes from the failed-reprobe count only.
   return {
     action: 'EXTEND_DORMANCY',
-    nextDormancyDays: Math.min(REPROBE_BASE_DORMANCY_DAYS * 4, REPROBE_BASE_DORMANCY_DAYS * 2 ** failures),
+    nextDormancyDays: Math.min(base * 4, base * 2 ** failures),
   };
-}
-
-/** Dormancy length after the n-th dormancy entry (0-based cycles already served). */
-export function dormancyDaysForCycle(cyclesAlreadyServed: number): number {
-  const cycles = Math.max(0, Math.trunc(cyclesAlreadyServed) || 0);
-  return REPROBE_BASE_DORMANCY_DAYS * 2 ** cycles;
 }

@@ -391,8 +391,8 @@ export function evaluateContinuationV2(input: ContinuationV2Input): Continuation
     return finish(false, 'DUPLICATE_HEAVY');
   }
   if (evidenceExhausted) {
+    // ZERO_CONFIRMED_VALUE (when lowValue) was already appended above.
     reasonCodes.push('LOW_NOVELTY');
-    if (lowValue) reasonCodes.push('ZERO_CONFIRMED_VALUE');
     return finish(false, 'LOW_NOVELTY');
   }
   if (!belowMinDepth && lowNovelty) {

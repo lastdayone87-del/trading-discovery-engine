@@ -337,6 +337,7 @@ export async function settleAutonomousPageAdmissionDeferral(
   stoppingReason: string | null,
   reasonCodes: string[] = [],
   resetStreaks = false,
+  marginalNewCreators: number | null = null,
 ): Promise<boolean> {
   const db = await getDb();
   // A page that becomes productive only after settlement must not leave its
@@ -351,6 +352,7 @@ export async function settleAutonomousPageAdmissionDeferral(
         SET should_continue=$3,
             stopping_reason=$4,
             deferred_reason=NULL,
+            marginal_new_creators=COALESCE($7::int, marginal_new_creators),
             decision_reason_codes=CASE
               WHEN $5::jsonb='[]'::jsonb THEN decision_reason_codes
               ELSE COALESCE(decision_reason_codes,'[]'::jsonb)||$5::jsonb
@@ -377,7 +379,7 @@ export async function settleAutonomousPageAdmissionDeferral(
               ELSE continuation_decision_v2
             END
       WHERE query_run_id=$1 AND page_number=$2 AND deferred_reason='ADMISSION'`,
-    [runId, pageNumber, shouldContinue, stoppingReason, JSON.stringify(codes), resetStreaks],
+    [runId, pageNumber, shouldContinue, stoppingReason, JSON.stringify(codes), resetStreaks, marginalNewCreators],
   );
   return (result.rowCount || 0) > 0;
 }
