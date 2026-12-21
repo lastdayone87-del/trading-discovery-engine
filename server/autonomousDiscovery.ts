@@ -17,6 +17,7 @@ import { SUPPORTED_DORMANT_COUNTRIES, SUPPORTED_PRODUCTION_COUNTRIES } from '../
 import { assertCountryAllowed } from './countryExclusion';
 import { countryIdentityKey } from './countryExclusionRules';
 import { authorizeCountryNativeAllocationQuery, selectNextQueryForCountry } from './queryIntelligence';
+import { NATIVE_QUERY_REFRESH_MIN_ACTIVE } from './queryPlanner';
 import {
   selectExperimentalQueryForCountry,
   normalizeSelectionExperimentRequest,
@@ -410,6 +411,23 @@ export async function setDiscoveryScope(scope: DiscoveryScopeMode, selectedCount
  * Produces a quota-paced batch of durable work. It deliberately performs no
  * YouTube or channel processing; workers are the only autonomous executors.
  */
+/** Schedulable-supply count gating background proposal generation (see generatedProposalsDue). */
+export const GENERATED_ELIGIBLE_COUNT_SQL = `SELECT count(*)::int AS n FROM query_library
+    WHERE status='ACTIVE' AND collection<>'REJECTED' AND LOWER(country)=LOWER($1)
+      AND (next_eligible_at IS NULL OR next_eligible_at <= now())
+      AND (novelty_cooldown_until IS NULL OR novelty_cooldown_until <= now())
+      AND COALESCE(lifecycle_state,'EXPLORING')<>'RETIRED_EXHAUSTED'
+      AND NOT (COALESCE(generation_metadata->'countryNativeAllocation'->>'targetNeighborhoodKey','')<>''
+               AND COALESCE(generation_metadata->'countryNativeAllocation'->>'materialized','')<>'true')`;
+
+/** Proposals are due when eligible supply is below the shared native-refresh floor; unknown count (query failed) fails closed. */
+export function generatedProposalsDue(eligibleCount: number | null): boolean {
+  return eligibleCount !== null && eligibleCount < NATIVE_QUERY_REFRESH_MIN_ACTIVE;
+}
+
+export const GENERATED_MATERIALIZATION_LIMIT = 25;
+export const GENERATED_COUNTRY_CONCURRENCY = 4;
+
 export async function runAutonomousDiscoveryCycle(targetCountry?: string, providerTarget?: { targetProviderKey?: string; requiredCapability?: string; allocationType?: string; maxRuns?: number; allowShadowProvider?: boolean; geographicAllocationIntent?: GeographicAllocationIntent }, requestId?: string, experiment?: SelectionExperimentRequest | NormalizedSelectionExperiment | null): Promise<DiscoveryProducerReport & { logs: string[]; isPaused?: boolean }> {
   if (targetCountry) await assertCountryAllowed(targetCountry, 'autonomous_cycle');
   if (isCycleRunning) throw new Error('An autonomous discovery producer cycle is already in progress.');
@@ -654,55 +672,45 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
       }
       return setAppSetting('country_native_materialization_cursor', String(nativeFairnessCursor + 25));
     }).catch(error => console.warn('[FrontierProposals] Adaptive proposal generation warning:', error));
-    // Generated-query throughput: every cycle, admit materialized proposals
-    // for ALL scope countries (≤25/country), and generate new LLM/autocomplete
+    // Generated-query throughput: every cycle, generate new LLM/autocomplete
     // proposals for countries whose eligible pool is below the replenishment
-    // floor (150). Background-only; never blocks the scheduler cycle.
+    // floor (NATIVE_QUERY_REFRESH_MIN_ACTIVE), then admit materialized
+    // proposals for ALL scope countries (≤25/country) so fresh proposals
+    // enter this cycle. Background-only; never blocks the scheduler cycle.
     try {
       const genDb = await getDb();
-      for (const generatedCountry of countries) {
-        void (async () => {
-          const promotionBasis = resolveScopePromotionForScope(scope, generatedCountry, targetCountry);
-          const supply = await materializeAdmittedGeneratedQueriesForCountry(generatedCountry, {
-            limit: 25,
-            // A one-shot direct-target basis applies only to the explicitly
-            // requested allocation, never to every pending proposal in the
-            // background bulk materialization batch.
-            scopePromotionBasis: promotionBasis === 'DIRECT_TARGET' ? undefined : promotionBasis,
-          });
-          if (supply.materialized > 0) {
-            log(`Generated-query supply: ${supply.materialized} admitted proposal(s) entered the normal query library for ${generatedCountry}.`);
-          }
-          // Eligible = actually schedulable supply: ACTIVE, not in the
-          // REJECTED collection, not lifecycle-retired, not preserved
-          // frontier-only lineage rows (unschedulable). On query failure,
-          // skip generation for this country this cycle (fail closed)
-          // instead of treating the pool as empty and generating everywhere.
-          let eligibleCount: number | null = null;
-          const eligibleSql = (withLifecycle: boolean) => `SELECT count(*)::int AS n FROM query_library
-              WHERE status='ACTIVE' AND collection<>'REJECTED' AND LOWER(country)=LOWER($1)
-                AND (next_eligible_at IS NULL OR next_eligible_at <= now())
-                AND (novelty_cooldown_until IS NULL OR novelty_cooldown_until <= now())
-                ${withLifecycle ? `AND COALESCE(lifecycle_state,'EXPLORING')<>'RETIRED_EXHAUSTED'` : ''}
-                AND NOT (COALESCE(generation_metadata->'countryNativeAllocation'->>'targetNeighborhoodKey','')<>''
-                         AND COALESCE(generation_metadata->'countryNativeAllocation'->>'materialized','')<>'true')`;
-          try {
-            const eligibleRes = await genDb.query(eligibleSql(true), [generatedCountry]);
-            eligibleCount = Number(((eligibleRes.rows?.[0] as any)?.n) || 0);
-          } catch {
-            try {
-              const eligibleRes = await genDb.query(eligibleSql(false), [generatedCountry]);
-              eligibleCount = Number(((eligibleRes.rows?.[0] as any)?.n) || 0);
-            } catch (error) {
-              console.warn(`[FrontierProposals] eligible-count query failed for ${generatedCountry}; skipping generation this cycle:`, error instanceof Error ? error.message : String(error));
-            }
-          }
-          if (eligibleCount !== null && eligibleCount < 150) {
-            const result = await materializeGeneratedQueryProposalsForCountry(generatedCountry);
-            if (result.persisted > 0) log(`Generated-query materialization: ${result.persisted} proposal(s) for ${generatedCountry}.`);
-          }
-        })().catch(error => console.warn('[FrontierProposals] Generated-query materialization warning:', error));
-      }
+      const processGeneratedCountry = async (generatedCountry: string) => {
+        const promotionBasis = resolveScopePromotionForScope(scope, generatedCountry, targetCountry);
+        let eligibleCount: number | null = null;
+        try {
+          const eligibleRes = await genDb.query(GENERATED_ELIGIBLE_COUNT_SQL, [generatedCountry]);
+          eligibleCount = Number(((eligibleRes.rows?.[0] as any)?.n) || 0);
+        } catch (error) {
+          console.warn(`[FrontierProposals] eligible-count query failed for ${generatedCountry}; skipping generation this cycle:`, error instanceof Error ? error.message : String(error));
+        }
+        if (generatedProposalsDue(eligibleCount)) {
+          const result = await materializeGeneratedQueryProposalsForCountry(generatedCountry);
+          if (result.persisted > 0) log(`Generated-query materialization: ${result.persisted} proposal(s) for ${generatedCountry}.`);
+        }
+        const supply = await materializeAdmittedGeneratedQueriesForCountry(generatedCountry, {
+          limit: GENERATED_MATERIALIZATION_LIMIT,
+          // A one-shot direct-target basis applies only to the explicitly
+          // requested allocation, never to every pending proposal in the
+          // background bulk materialization batch.
+          scopePromotionBasis: promotionBasis === 'DIRECT_TARGET' ? undefined : promotionBasis,
+        });
+        if (supply.materialized > 0) {
+          log(`Generated-query supply: ${supply.materialized} admitted proposal(s) entered the normal query library for ${generatedCountry}.`);
+        }
+      };
+      // Bounded concurrency in detached chunks: never blocks the cycle, but
+      // country tasks (DB + generation) cannot all spike at once.
+      void (async () => {
+        for (let i = 0; i < countries.length; i += GENERATED_COUNTRY_CONCURRENCY) {
+          await Promise.all(countries.slice(i, i + GENERATED_COUNTRY_CONCURRENCY).map(country =>
+            processGeneratedCountry(country).catch(error => console.warn('[FrontierProposals] Generated-query materialization warning:', error instanceof Error ? error.message : String(error)))));
+        }
+      })();
     } catch (error) {
       console.warn('[FrontierProposals] Generated-query materialization warning:', error);
     }
