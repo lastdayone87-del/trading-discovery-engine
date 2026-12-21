@@ -18,6 +18,8 @@ on:
       - 'server/continuationPolicy.ts'
       - 'server/querySaturationSweep.postgres.test.ts'
       - 'server/querySaturationSweep.ts'
+      - 'server/generatedEligibleCount.postgres.test.ts'
+      - 'server/autonomousDiscovery.ts'
       - 'server/activeQueryRunIds.postgres.test.ts'
       - 'scripts/runMigrations.ts'
       - 'package.json'
@@ -72,4 +74,5 @@ jobs:
           server/continuationResumeUtility.postgres.test.ts
           server/paginationContinuation.postgres.test.ts
           server/querySaturationSweep.postgres.test.ts
+          server/generatedEligibleCount.postgres.test.ts
           server/activeQueryRunIds.postgres.test.ts

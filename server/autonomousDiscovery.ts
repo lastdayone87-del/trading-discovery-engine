@@ -685,12 +685,14 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
     // enter this cycle. Background-only; never blocks the scheduler cycle.
     try {
       const genDb = await getDb();
-      const processGeneratedCountry = async (generatedCountry: string) => {
-        const promotionBasis = resolveScopePromotionForScope(scope, generatedCountry, targetCountry);
+      const generateStep = async (generatedCountry: string) => {
         let eligibleCount: number | null = null;
         try {
           const eligibleRes = await genDb.query(GENERATED_ELIGIBLE_COUNT_SQL, [generatedCountry]);
-          eligibleCount = Number(((eligibleRes.rows?.[0] as any)?.n) || 0);
+          const rawN = (eligibleRes.rows?.[0] as any)?.n;
+          const parsed = Number(rawN);
+          // Fail closed on a missing/unparseable count (never default to 0 = due).
+          eligibleCount = rawN !== undefined && rawN !== null && Number.isFinite(parsed) ? parsed : null;
         } catch (error) {
           console.warn(`[FrontierProposals] eligible-count query failed for ${generatedCountry}; skipping generation this cycle:`, error instanceof Error ? error.message : String(error));
         }
@@ -698,6 +700,9 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
           const result = await materializeGeneratedQueryProposalsForCountry(generatedCountry);
           if (result.persisted > 0) log(`Generated-query materialization: ${result.persisted} proposal(s) for ${generatedCountry}.`);
         }
+      };
+      const admitStep = async (generatedCountry: string) => {
+        const promotionBasis = resolveScopePromotionForScope(scope, generatedCountry, targetCountry);
         const supply = await materializeAdmittedGeneratedQueriesForCountry(generatedCountry, {
           limit: GENERATED_MATERIALIZATION_LIMIT,
           // A one-shot direct-target basis applies only to the explicitly
@@ -709,22 +714,26 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
           log(`Generated-query supply: ${supply.materialized} admitted proposal(s) entered the normal query library for ${generatedCountry}.`);
         }
       };
-      // Bounded concurrency in detached chunks, single-flight across cycles:
-      // never blocks the cycle, country tasks cannot spike at once, and a
-      // slow batch cannot overlap the next cycle's batch.
-      if (!generatedMaterializationInFlight) {
-        generatedMaterializationInFlight = true;
-        void (async () => {
-          try {
-            for (let i = 0; i < countries.length; i += GENERATED_COUNTRY_CONCURRENCY) {
-              await Promise.all(countries.slice(i, i + GENERATED_COUNTRY_CONCURRENCY).map(country =>
-                processGeneratedCountry(country).catch(error => console.warn('[FrontierProposals] Generated-query materialization warning:', error instanceof Error ? error.message : String(error)))));
-            }
-          } finally {
-            generatedMaterializationInFlight = false;
+      // Bounded detached chunks. Generation is single-flight across cycles;
+      // admission (claim-guarded inside materialization) runs every cycle
+      // even while a generation flight is active, so pending supply never
+      // waits for a slow generation batch to drain.
+      const runGeneration = !generatedMaterializationInFlight;
+      if (runGeneration) generatedMaterializationInFlight = true;
+      void (async () => {
+        try {
+          for (let i = 0; i < countries.length; i += GENERATED_COUNTRY_CONCURRENCY) {
+            await Promise.all(countries.slice(i, i + GENERATED_COUNTRY_CONCURRENCY).map(async country => {
+              if (runGeneration) {
+                await generateStep(country).catch(error => console.warn('[FrontierProposals] Generated-query materialization warning:', error instanceof Error ? error.message : String(error)));
+              }
+              await admitStep(country).catch(error => console.warn('[FrontierProposals] Generated-query materialization warning:', error instanceof Error ? error.message : String(error)));
+            }));
           }
-        })();
-      }
+        } finally {
+          if (runGeneration) generatedMaterializationInFlight = false;
+        }
+      })();
     } catch (error) {
       console.warn('[FrontierProposals] Generated-query materialization warning:', error);
     }

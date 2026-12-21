@@ -47,9 +47,11 @@ maybe('generated eligible count excludes ineligible rows behaviorally', async t 
   await insert(9, { meta: { queryHold: { reason: 'operator' } } });
   await insert(10, { status: 'ARCHIVED' });
   await insert(11, { country: 'France' });
+  await insert(12, { meta: { countryNativeAllocation: { targetNeighborhoodKey: 'k', materialized: true } } });
+  await insert(13, { meta: null });
 
   const canada = await client.query(GENERATED_ELIGIBLE_COUNT_SQL, ['Canada']);
-  assert.equal(Number(canada.rows[0].n), 1, 'only the fully eligible Canada row counts');
+  assert.equal(Number(canada.rows[0].n), 3, 'eligible Canada rows count: plain, boolean-materialized allocation, and null metadata');
   const france = await client.query(GENERATED_ELIGIBLE_COUNT_SQL, ['France']);
   assert.equal(Number(france.rows[0].n), 1, 'country parameter scopes the count');
 });
