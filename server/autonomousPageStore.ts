@@ -770,7 +770,8 @@ export async function getPageNoveltyMetrics(
  * or the last-new reset point: ADMISSION-deferred pages are unsettled (yield
  * not yet established), while QUOTA/TIME-deferred pages carry settled
  * explored evidence and are included. Ancestor segments contribute all
- * pages; the current segment contributes pages before pageNumber.
+ * settled pages; the current segment contributes settled pages before
+ * pageNumber.
  */
 export async function getAutonomousResultEvidencePriors(
   runId: string,
