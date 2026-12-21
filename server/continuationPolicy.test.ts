@@ -159,6 +159,14 @@ test('a ceiling decision carries its low-value streak into the linked child', ()
   assert.deepEqual(restored, { lowValue: 2, duplicateHeavy: 0, wrongCountry: 0 });
 });
 
+test('legacy streak reconstruction holds low-value on duplicate-heavy rows', () => {
+  const restored = countTrailingContinuationStreaks([
+    { reasonCodes: ['DUPLICATE_HEAVY', 'ZERO_CONFIRMED_VALUE'] },
+    { reasonCodes: ['ZERO_CONFIRMED_VALUE'] },
+  ]);
+  assert.deepEqual(restored, { lowValue: 1, duplicateHeavy: 1, wrongCountry: 0 });
+});
+
 test('a complementary lane with unseen candidates continues', () => {
   const decision = evaluateContinuationV2({
     ...noveltyBase,
@@ -229,6 +237,123 @@ test('a single unconfirmed new creator does not keep a 95%-overlap page running'
     pageConfirmedCreators: 0,
     pageQualityCreators: 0,
     novelCandidateTerms: 0,
+  });
+  assert.equal(decision.shouldContinue, false);
+  assert.equal(decision.primaryReason, 'LOW_NOVELTY');
+});
+
+test('result-based minimum depth suppresses yield stops below 100 results', () => {
+  const decision = evaluateContinuationV2({
+    ...noveltyBase,
+    globalSeenShare: 0.9,
+    freshCreatorCandidates: 0,
+    cumulativeResults: 50,
+    resultsSinceLastNew: 50,
+  });
+  assert.equal(decision.shouldContinue, true);
+  assert.equal(decision.primaryReason, 'MIN_DEPTH_RESULTS');
+});
+
+test('minimum depth boundary: 99 cumulative results still suppresses yield stops', () => {
+  const decision = evaluateContinuationV2({
+    ...noveltyBase,
+    globalSeenShare: 0.9,
+    freshCreatorCandidates: 0,
+    cumulativeResults: 99,
+    resultsSinceLastNew: 99,
+  });
+  assert.equal(decision.shouldContinue, true);
+  assert.equal(decision.primaryReason, 'MIN_DEPTH_RESULTS');
+});
+
+test('evidence window at 100 does not stop a productive page', () => {
+  const decision = evaluateContinuationV2({
+    ...noveltyBase,
+    pageNumber: 6,
+    cumulativeResults: 300,
+    resultsSinceLastNew: 100,
+    freshConfirmedCreators: 2,
+  });
+  assert.equal(decision.shouldContinue, true, 'a fresh-confirmed yield signal overrides the evidence window');
+  assert.notEqual(decision.primaryReason, 'LOW_NOVELTY');
+});
+
+test('evidence stop fires after 100 consecutive results without a new creator', () => {
+  const decision = evaluateContinuationV2({
+    ...noveltyBase,
+    pageNumber: 6,
+    cumulativeResults: 300,
+    resultsSinceLastNew: 100,
+  });
+  assert.equal(decision.shouldContinue, false);
+  assert.equal(decision.primaryReason, 'LOW_NOVELTY');
+});
+
+test('wrong-country stop is exempt from minimum depth (unchanged rule)', () => {
+  const belowDepth = evaluateContinuationV2({
+    ...noveltyBase,
+    pageNumber: 2,
+    countryPrecision: 0.3,
+    priorWrongCountryStreak: 1,
+    cumulativeResults: 50,
+    resultsSinceLastNew: 50,
+  });
+  assert.equal(belowDepth.shouldContinue, false, 'wrong-country streak stops even below 100 cumulative results');
+  assert.equal(belowDepth.primaryReason, 'WRONG_COUNTRY');
+});
+
+test('duplicate-heavy alone never stops pagination; combined with zero-new window it does', () => {
+  const dupOnly = evaluateContinuationV2({
+    ...noveltyBase,
+    pageNumber: 3,
+    duplicateRatio: 0.95,
+    priorDuplicateHeavyStreak: 1,
+    cumulativeResults: 200,
+    resultsSinceLastNew: 40,
+  });
+  assert.equal(dupOnly.shouldContinue, true, 'duplicate streak without evidence window must not stop');
+  const combined = evaluateContinuationV2({
+    ...noveltyBase,
+    pageNumber: 4,
+    duplicateRatio: 0.95,
+    priorDuplicateHeavyStreak: 1,
+    cumulativeResults: 260,
+    resultsSinceLastNew: 100,
+  });
+  assert.equal(combined.shouldContinue, false, 'duplicate-heavy + 100 results without new creators stops');
+});
+
+test('duplicate-heavy pages hold the low-value streak instead of bypassing the combined gate', () => {
+  const dupOnly = evaluateContinuationV2({
+    ...noveltyBase,
+    pageNumber: 3,
+    duplicateRatio: 0.95,
+    priorDuplicateHeavyStreak: 1,
+    priorLowValueStreak: 1,
+    cumulativeResults: 200,
+    resultsSinceLastNew: 40,
+  });
+  assert.equal(dupOnly.shouldContinue, true, 'duplicate-heavy pages must not stop via MARGINAL_VALUE_LOW before the zero-new window completes');
+  assert.equal(dupOnly.streaks.lowValue, 1, 'low-value streak holds on duplicate-heavy pages');
+  const combined = evaluateContinuationV2({
+    ...noveltyBase,
+    pageNumber: 4,
+    duplicateRatio: 0.95,
+    priorDuplicateHeavyStreak: 2,
+    priorLowValueStreak: 1,
+    cumulativeResults: 300,
+    resultsSinceLastNew: 100,
+  });
+  assert.equal(combined.shouldContinue, false);
+  assert.equal(combined.primaryReason, 'DUPLICATE_HEAVY', 'combined duplicate + zero-new window stops as DUPLICATE_HEAVY');
+});
+
+test('legacy page-2 low-novelty stop reports LOW_NOVELTY without result inputs', () => {
+  const decision = evaluateContinuationV2({
+    ...noveltyBase,
+    pageNumber: 2,
+    globalSeenShare: 0.9,
+    freshCreatorCandidates: 0,
   });
   assert.equal(decision.shouldContinue, false);
   assert.equal(decision.primaryReason, 'LOW_NOVELTY');

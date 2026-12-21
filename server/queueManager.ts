@@ -141,6 +141,7 @@ import {
   countNovelCandidateTermsForPage,
   getAutonomousContinuationState,
   getAutonomousPageMarginalMetrics,
+  getAutonomousResultEvidencePriors,
   getAutonomousPageObservation,
   getAutonomousPageSettledGuardMetrics,
   getPageNoveltyMetrics,
@@ -3343,6 +3344,23 @@ export async function processNextSearchJob(
         : runQuotaBudgetUnits > 0 && consumedAfterPage + pageCostUnits <= runQuotaBudgetUnits;
       const runBudgetExhausted = pageCostUnits > 0
         && (runQuotaBudgetUnits <= 0 || consumedAfterPage + pageCostUnits > runQuotaBudgetUnits);
+      // Result-denominated evidence inputs: cumulative results explored this
+      // run and results since the last page that produced a new creator.
+      // Fail-soft: on query error leave both inputs undefined so the guard
+      // falls back to legacy page-streak stops. Defaulting to 0 would force
+      // MIN_DEPTH_RESULTS and burn pages until the ceiling.
+      let cumulativeResults: number | undefined;
+      let resultsSinceLastNew: number | undefined;
+      try {
+        const priors = await getAutonomousResultEvidencePriors(queryRunId, pageNumber);
+        const currentRawResults = Math.max(0, Number(searchPage?.rawResultCount ?? extracted.length) || 0);
+        cumulativeResults = priors.priorResults + currentRawResults;
+        resultsSinceLastNew = Number(marginal.marginalNewCreators || 0) > 0
+          ? 0
+          : priors.priorSinceLastNew + currentRawResults;
+      } catch (error) {
+        console.warn('[Continuation] result-evidence inputs unavailable; falling back to page-streak stops:', error instanceof Error ? error.message : String(error));
+      }
       const decisionV2 = evaluateContinuationV2({
         pageNumber,
         effectiveMaxPages,
@@ -3377,6 +3395,8 @@ export async function processNextSearchJob(
         globalSeenShare: novelty?.globalSeenShare,
         freshCreatorCandidates: novelty?.freshCandidates,
         freshConfirmedCreators: novelty?.freshConfirmed,
+        cumulativeResults,
+        resultsSinceLastNew,
       });
       const legacyDecision = v2Enabled ? null : evaluateContinuation({
         pageNumber, maxPages: Math.min(effectiveMaxPages, treatmentCapPages ?? effectiveMaxPages, trialCapPages ?? effectiveMaxPages),
@@ -3962,7 +3982,7 @@ export async function settleAdmissionDeferredPages(limit = 200): Promise<{ settl
         priorQueryUniqueChannels: Number(queryRecord?.unique_channels_found || 0),
       });
       if (guard.stop && !guard.defer) {
-        const changed = await settleAutonomousPageAdmissionDeferral(page.runId, page.pageNumber, false, 'ADMISSION_CONTAMINATION', guard.reasonCodes);
+        const changed = await settleAutonomousPageAdmissionDeferral(page.runId, page.pageNumber, false, 'ADMISSION_CONTAMINATION', guard.reasonCodes, false, settledMarginal.marginalNewCreators);
         if (changed) {
           settled++;
           if (guard.quarantine) {
@@ -3987,12 +4007,12 @@ export async function settleAdmissionDeferredPages(limit = 200): Promise<{ settl
         || Number(settledMarginal.marginalFreshQualityCreators || 0) > 0
         || (!lowNoveltyStop && Number(settledMarginal.marginalNewCreators || 0) > 0);
       if (wasProvisionalStop && !settledProductive) {
-        const changed = await settleAutonomousPageAdmissionDeferral(page.runId, page.pageNumber, false, observation.stoppingReason || observation.primaryReason);
+        const changed = await settleAutonomousPageAdmissionDeferral(page.runId, page.pageNumber, false, observation.stoppingReason || observation.primaryReason, [], false, settledMarginal.marginalNewCreators);
         if (changed) settled++;
         continue;
       }
       const changed = await settleAutonomousPageAdmissionDeferral(
-        page.runId, page.pageNumber, hasCursor, hasCursor ? null : 'NO_NEXT_PAGE', [], wasProvisionalStop && settledProductive,
+        page.runId, page.pageNumber, hasCursor, hasCursor ? null : 'NO_NEXT_PAGE', [], wasProvisionalStop && settledProductive, settledMarginal.marginalNewCreators,
       );
       if (changed) settled++;
     } catch (error) {
@@ -4207,6 +4227,8 @@ export async function resumeOrphanedAutonomousPages(options: {
             false,
             'ADMISSION_CONTAMINATION',
             settledGuard.reasonCodes,
+            false,
+            settledMarginal.marginalNewCreators,
           );
           if (settledGuard.quarantine) {
             await quarantineQuery(run.queryId, settledGuard.reasonCodes).catch(error => {
@@ -4229,7 +4251,7 @@ export async function resumeOrphanedAutonomousPages(options: {
           || (!lowNoveltyStop && Number(settledMarginal.marginalNewCreators || 0) > 0);
         if (lastObservation.shouldContinue === false) {
           if (settledProductive) {
-            await settleAutonomousPageAdmissionDeferral(run.runId, run.pagesCompleted, true, null, [], true);
+            await settleAutonomousPageAdmissionDeferral(run.runId, run.pagesCompleted, true, null, [], true, settledMarginal.marginalNewCreators);
             lastObservation.shouldContinue = true;
             lastObservation.stoppingReason = null;
             if (!hasCursor) {
@@ -4243,6 +4265,9 @@ export async function resumeOrphanedAutonomousPages(options: {
               run.pagesCompleted,
               false,
               lastObservation.stoppingReason || lastObservation.primaryReason,
+              [],
+              false,
+              settledMarginal.marginalNewCreators,
             );
             await finalizeLinkedAutonomousParent(run);
             skipped++;
@@ -4254,6 +4279,9 @@ export async function resumeOrphanedAutonomousPages(options: {
             run.pagesCompleted,
             hasCursor,
             hasCursor ? null : 'NO_NEXT_PAGE',
+            [],
+            false,
+            settledMarginal.marginalNewCreators,
           );
           if (!hasCursor) {
             await finalizeLinkedAutonomousParent(run);
@@ -6428,7 +6456,7 @@ async function restoreConfirmedDecisionAfterFailedRecheck(
           return undefined;
         });
       if (accepted === false) {
-        console.warn(`[Manual Recheck] confirmed-restore enrichment enqueue not accepted (existing job owns ${channelId}); no duplicate enqueued.`);
+        console.warn(`[Manual Recheck] confirmed-restore enrichment enqueue not accepted (duplicate job or reopen-blocked for ${channelId}); no duplicate enqueued.`);
       } else if (accepted === true) {
         // Ledger the restore enqueue for auditability. Distinct prefix on
         // purpose: restore enqueues are operator-triggered (small volume)

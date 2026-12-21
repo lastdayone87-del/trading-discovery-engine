@@ -74,7 +74,7 @@ test('resume re-evaluates a settled provisional page before continuing or finali
   assert.match(body, /const lowNoveltyStop =/);
   assert.match(body, /!lowNoveltyStop && Number\(settledMarginal\.marginalNewCreators/);
   assert.match(body, /const settledProductive =/);
-  assert.match(body, /settleAutonomousPageAdmissionDeferral\(run\.runId, run\.pagesCompleted, true, null, \[\], true\)/);
+  assert.match(body, /settleAutonomousPageAdmissionDeferral\(run\.runId, run\.pagesCompleted, true, null, \[\], true, settledMarginal\.marginalNewCreators\)/);
   assert.match(body, /lastObservation\.stoppingReason \|\| lastObservation\.primaryReason/);
   assert.match(pageStore, /continuation_decision_v2=CASE/);
   assert.match(pageStore, /resetStreaks/);

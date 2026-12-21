@@ -421,7 +421,9 @@ export async function runQuerySaturationSweep(options: {
     else result.skippedExistingDormancy++;
   }
   if (lifecycleEnabled) {
-    const reprobes = await evaluateLifecycleReprobes(db, now).catch(error => {
+    // Reprobe extensions scale from the configured saturation dormancy base
+    // (query_saturation_dormancy_days, default 14d => 28d/56d extensions).
+    const reprobes = await evaluateLifecycleReprobes(db, now, 500, dormancyDays).catch(error => {
       console.warn('[Lifecycle] reprobe evaluation failed:', error instanceof Error ? error.message : String(error));
       return { reactivated: 0, extended: 0, retired: 0 };
     });
@@ -453,6 +455,7 @@ export async function evaluateLifecycleReprobes(
   db: any,
   now: Date = new Date(),
   limit: number = 500,
+  baseDormancyDays?: number,
 ): Promise<{ reactivated: number; extended: number; retired: number }> {
   const counts = { reactivated: 0, extended: 0, retired: 0 };
   const pending = (await db.query(
@@ -581,6 +584,7 @@ export async function evaluateLifecycleReprobes(
       brandNewCreators: brandNew,
       reprobeCount: Number(row.reprobe_count || 0),
       dormancyCycles: Number(row.dormancy_cycles || 0),
+      baseDormancyDays,
     });
     // brandNew===0 here (positive yield reactivated above), so the outcome
     // is EXTEND_DORMANCY or RETIRE only.

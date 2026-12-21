@@ -7,14 +7,9 @@
  * so the same thresholds mean the same evidence on either provider.
  */
 
-export type QueryLifecycleState =
-  | 'NEVER_RUN'
-  | 'EXPLORING'
-  | 'MATURE_PRODUCTIVE'
-  | 'MATURE_WEAK'
-  | 'DORMANT'
-  | 'REPROBE'
-  | 'RETIRED_EXHAUSTED';
+import type { QueryLifecycleState } from '../src/types';
+
+export type { QueryLifecycleState };
 
 export type LifecycleTier = 'NEVER_RUN' | 'EXPLORING' | 'REPROBE' | 'MATURE_PRODUCTIVE' | 'MATURE_WEAK';
 
@@ -157,30 +152,31 @@ export type ReprobeOutcome =
  * reactivates the query (stored state returns to EXPLORING, but tiering is
  * evidence-derived — retained covered arm evidence tiers it MATURE_*
  * directly, it does not re-enter the EXPLORING tier); a zero-yield reprobe
- * doubles dormancy (14d → 28d → 56d, capped) and the third failure retires
- * the query. Extension length derives from the failed-reprobe count, NOT
+ * doubles dormancy from the configured base (baseDormancyDays: first
+ * failure 2x, second 4x, capped; at the default base 14 that is the
+ * familiar 28d → 56d ladder) and the third failure retires the query.
+ * Extension length derives from the failed-reprobe count, NOT
  * dormancyCycles: saturation sweeps also increment cycles on re-dormancy,
- * which would otherwise inflate later reprobe intervals past 56d.
+ * which would otherwise inflate later reprobe intervals past the cap.
  */
 export function reprobeOutcome(input: {
   brandNewCreators: number;
   reprobeCount: number;
   dormancyCycles: number;
+  /** Configured initial-dormancy base (query_saturation_dormancy_days); extensions double from it. */
+  baseDormancyDays?: number;
 }): ReprobeOutcome {
   if (input.brandNewCreators > 0) return { action: 'REACTIVATE' };
   const failures = Math.max(0, Math.trunc(input.reprobeCount) || 0) + 1;
   if (failures >= REPROBE_MAX_FAILURES) return { action: 'RETIRE' };
   void input.dormancyCycles;
-  // First failed reprobe extends 14d base dormancy to 28d, second to 56d
-  // (capped): exponent comes from the failed-reprobe count only.
+  const base = Number.isFinite(input.baseDormancyDays) && (input.baseDormancyDays as number) > 0
+    ? Math.trunc(input.baseDormancyDays as number)
+    : REPROBE_BASE_DORMANCY_DAYS;
+  // Extensions grow from the configured dormancy base (first failure 2x,
+  // second 4x, capped): exponent comes from the failed-reprobe count only.
   return {
     action: 'EXTEND_DORMANCY',
-    nextDormancyDays: Math.min(REPROBE_BASE_DORMANCY_DAYS * 4, REPROBE_BASE_DORMANCY_DAYS * 2 ** failures),
+    nextDormancyDays: Math.min(base * 4, base * 2 ** failures),
   };
-}
-
-/** Dormancy length after the n-th dormancy entry (0-based cycles already served). */
-export function dormancyDaysForCycle(cyclesAlreadyServed: number): number {
-  const cycles = Math.max(0, Math.trunc(cyclesAlreadyServed) || 0);
-  return REPROBE_BASE_DORMANCY_DAYS * 2 ** cycles;
 }

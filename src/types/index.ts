@@ -313,6 +313,8 @@ export interface ChannelRecord {
   activity_observed_at?: string | null;
 }
 
+export type QueryLifecycleState = 'NEVER_RUN' | 'EXPLORING' | 'MATURE_PRODUCTIVE' | 'MATURE_WEAK' | 'DORMANT' | 'REPROBE' | 'RETIRED_EXHAUSTED';
+
 export interface QueryRecord {
   id: number;
   query: string;
@@ -340,7 +342,7 @@ export interface QueryRecord {
   novelty_state?: string | null;
   next_eligible_at?: string | null;
   reserved_until?: string | null;
-  lifecycle_state?: string;
+  lifecycle_state?: QueryLifecycleState;
   state_changed_at?: string;
   reprobe_count?: number;
   last_reprobe_at?: string | null;
