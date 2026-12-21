@@ -383,10 +383,11 @@ export function evaluateContinuationV2(input: ContinuationV2Input): Continuation
     && !productive;
   // Specific stops precede the generic evidence stop: wrong-country and
   // combined duplicate+zero-new carry more actionable meaning than the
-  // generic low-novelty label, and must not be masked by it. Minimum depth
-  // is universal: wrong-country (a zero-yield page by construction) is also
-  // suppressed below 100 cumulative results.
-  if (!belowMinDepth && streaks.wrongCountry >= Math.max(1, input.maxWrongCountryPages)) {
+  // generic low-novelty label, and must not be masked by it. Wrong-country
+  // is deliberately exempt from minimum depth (unchanged rule): pages
+  // exploring the wrong country's inventory stop at the streak threshold
+  // regardless of cumulative results.
+  if (streaks.wrongCountry >= Math.max(1, input.maxWrongCountryPages)) {
     return finish(false, 'WRONG_COUNTRY');
   }
   // Duplicate-heavy alone never stops pagination: it must combine with a

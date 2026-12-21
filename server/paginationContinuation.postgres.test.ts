@@ -258,11 +258,12 @@ maybe('result evidence priors span linked segments and exclude unsettled deferre
     );
     await insertPage(parentRunId, 1, 2, null);
     await insertPage(parentRunId, 2, 0, null);
-    await insertPage(parentRunId, 3, 0, 'ADMISSION');
+    await insertPage(parentRunId, 3, 0, 'QUOTA');
+    await insertPage(parentRunId, 4, 0, 'ADMISSION');
     await insertPage(childRunId, 1, 0, null);
     const priors = await getAutonomousResultEvidencePriors(childRunId, 2);
-    assert.equal(priors.priorResults, 150, 'settled lineage pages only: parent p1+p2 and child p1 (deferred parent p3 excluded)');
-    assert.equal(priors.priorSinceLastNew, 100, 'window resets at parent p1 marginal creator and excludes deferred pages');
+    assert.equal(priors.priorResults, 200, 'settled lineage pages: parent p1+p2+p3(QUOTA-deferred counts) and child p1; ADMISSION-deferred parent p4 excluded');
+    assert.equal(priors.priorSinceLastNew, 150, 'window resets at parent p1 marginal creator; QUOTA-deferred counts, ADMISSION-deferred excluded');
   } finally {
     if (childRunId) await db.query('DELETE FROM autonomous_query_page_observations WHERE query_run_id=$1', [childRunId]).catch(() => undefined);
     if (parentRunId) await db.query('DELETE FROM autonomous_query_page_observations WHERE query_run_id=$1', [parentRunId]).catch(() => undefined);

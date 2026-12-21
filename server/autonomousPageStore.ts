@@ -766,9 +766,10 @@ export async function getPageNoveltyMetrics(
  * Result-denominated evidence priors for continuation decisions, summed
  * over the linked-segment lineage (same continued_from_run_id recursion as
  * getAutonomousContinuationState) so minimum-depth and zero-new windows do
- * not reset at segment handoffs. Only settled pages (deferred_reason IS
- * NULL) denominate either sum or the last-new reset point: unsettled
- * deferred yield is not yet evidence. Ancestor segments contribute all
+ * not reset at segment handoffs. Only settled pages denominate either sum
+ * or the last-new reset point: ADMISSION-deferred pages are unsettled (yield
+ * not yet established), while QUOTA/TIME-deferred pages carry settled
+ * explored evidence and are included. Ancestor segments contribute all
  * pages; the current segment contributes pages before pageNumber.
  */
 export async function getAutonomousResultEvidencePriors(
@@ -793,7 +794,7 @@ export async function getAutonomousResultEvidencePriors(
               ROW_NUMBER() OVER (ORDER BY l.depth DESC, o.page_number ASC) AS seq
          FROM autonomous_query_page_observations o
          JOIN lineage l ON l.id=o.query_run_id
-        WHERE o.deferred_reason IS NULL
+        WHERE o.deferred_reason IS DISTINCT FROM 'ADMISSION'
           AND ((l.depth=0 AND o.page_number < $2) OR l.depth > 0)
      )
      SELECT COALESCE(SUM(raw_result_count),0)::int AS prior_results,
