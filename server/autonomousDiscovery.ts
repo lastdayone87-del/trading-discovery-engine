@@ -407,16 +407,15 @@ export async function setDiscoveryScope(scope: DiscoveryScopeMode, selectedCount
   return { scope, selectedCountries: cleanCountries };
 }
 
-/**
- * Produces a quota-paced batch of durable work. It deliberately performs no
- * YouTube or channel processing; workers are the only autonomous executors.
- */
 /** Schedulable-supply count gating background proposal generation (see generatedProposalsDue). */
 export const GENERATED_ELIGIBLE_COUNT_SQL = `SELECT count(*)::int AS n FROM query_library
     WHERE status='ACTIVE' AND collection<>'REJECTED' AND LOWER(country)=LOWER($1)
       AND (next_eligible_at IS NULL OR next_eligible_at <= now())
       AND (novelty_cooldown_until IS NULL OR novelty_cooldown_until <= now())
       AND COALESCE(lifecycle_state,'EXPLORING')<>'RETIRED_EXHAUSTED'
+      AND COALESCE(generation_metadata->>'queryTemplate','')<>'EXTRACTED_STANDALONE'
+      AND COALESCE(generation_metadata->>'extractedQueryPaused','')<>'true'
+      AND COALESCE(generation_metadata->>'queryHold','')=''
       AND NOT (COALESCE(generation_metadata->'countryNativeAllocation'->>'targetNeighborhoodKey','')<>''
                AND COALESCE(generation_metadata->'countryNativeAllocation'->>'materialized','')<>'true')`;
 
@@ -428,6 +427,13 @@ export function generatedProposalsDue(eligibleCount: number | null): boolean {
 export const GENERATED_MATERIALIZATION_LIMIT = 25;
 export const GENERATED_COUNTRY_CONCURRENCY = 4;
 
+/** Process-wide single-flight guard: detached country batches never overlap across cycles. */
+let generatedMaterializationInFlight = false;
+
+/**
+ * Produces a quota-paced batch of durable work. It deliberately performs no
+ * YouTube or channel processing; workers are the only autonomous executors.
+ */
 export async function runAutonomousDiscoveryCycle(targetCountry?: string, providerTarget?: { targetProviderKey?: string; requiredCapability?: string; allocationType?: string; maxRuns?: number; allowShadowProvider?: boolean; geographicAllocationIntent?: GeographicAllocationIntent }, requestId?: string, experiment?: SelectionExperimentRequest | NormalizedSelectionExperiment | null): Promise<DiscoveryProducerReport & { logs: string[]; isPaused?: boolean }> {
   if (targetCountry) await assertCountryAllowed(targetCountry, 'autonomous_cycle');
   if (isCycleRunning) throw new Error('An autonomous discovery producer cycle is already in progress.');
@@ -703,14 +709,22 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
           log(`Generated-query supply: ${supply.materialized} admitted proposal(s) entered the normal query library for ${generatedCountry}.`);
         }
       };
-      // Bounded concurrency in detached chunks: never blocks the cycle, but
-      // country tasks (DB + generation) cannot all spike at once.
-      void (async () => {
-        for (let i = 0; i < countries.length; i += GENERATED_COUNTRY_CONCURRENCY) {
-          await Promise.all(countries.slice(i, i + GENERATED_COUNTRY_CONCURRENCY).map(country =>
-            processGeneratedCountry(country).catch(error => console.warn('[FrontierProposals] Generated-query materialization warning:', error instanceof Error ? error.message : String(error)))));
-        }
-      })();
+      // Bounded concurrency in detached chunks, single-flight across cycles:
+      // never blocks the cycle, country tasks cannot spike at once, and a
+      // slow batch cannot overlap the next cycle's batch.
+      if (!generatedMaterializationInFlight) {
+        generatedMaterializationInFlight = true;
+        void (async () => {
+          try {
+            for (let i = 0; i < countries.length; i += GENERATED_COUNTRY_CONCURRENCY) {
+              await Promise.all(countries.slice(i, i + GENERATED_COUNTRY_CONCURRENCY).map(country =>
+                processGeneratedCountry(country).catch(error => console.warn('[FrontierProposals] Generated-query materialization warning:', error instanceof Error ? error.message : String(error)))));
+            }
+          } finally {
+            generatedMaterializationInFlight = false;
+          }
+        })();
+      }
     } catch (error) {
       console.warn('[FrontierProposals] Generated-query materialization warning:', error);
     }
