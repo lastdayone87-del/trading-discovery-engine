@@ -9,4 +9,5 @@
 
 INSERT INTO app_settings(setting_key, setting_value) VALUES
   ('youtube_discovery_max_results', '50')
-ON CONFLICT(setting_key) DO UPDATE SET setting_value = EXCLUDED.setting_value;
+ON CONFLICT(setting_key) DO UPDATE SET setting_value = EXCLUDED.setting_value
+ WHERE app_settings.setting_value = '25';
