@@ -33,7 +33,7 @@ maybe('generated eligible count excludes ineligible rows behaviorally', async t 
     } as any;
     return client.query(
       `INSERT INTO query_library VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb)`,
-      [id, r.status, r.collection, r.country, r.nextEligible, r.novelty, r.lifecycle, JSON.stringify(r.meta)],
+      [id, r.status, r.collection, r.country, r.nextEligible, r.novelty, r.lifecycle, r.meta === null ? null : JSON.stringify(r.meta)],
     );
   };
   await insert(1); // eligible
