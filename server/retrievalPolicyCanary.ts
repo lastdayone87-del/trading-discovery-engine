@@ -106,9 +106,14 @@ export function evaluateRetrievalPolicyEligibility(input: {
 export function canaryTreatmentSkipReason(input: {
   lineageBound: boolean;
   quotaFreeRequired: boolean;
+  lifecycleReprobe?: boolean;
 }): string | null {
   if (input.lineageBound) return 'LINEAGE_BOUND_RETRIEVAL_CONFIGURATION';
   if (input.quotaFreeRequired) return 'QUOTA_FREE_EXPLORATION_RELEVANCE_ONLY';
+  // A lifecycle reprobe is judged as a DATE+window run by the sweep
+  // evaluator; a canary config overriding its ordering would make the
+  // evaluator judge a non-DATE run as the reprobe.
+  if (input.lifecycleReprobe) return 'LIFECYCLE_REPROBE_DATE_WINDOW';
   return null;
 }
 

@@ -1451,6 +1451,8 @@ export async function selectNextQueryForCountry(
   admission?: QuerySelectionResult['admission'];
   reason: string;
   quotaFreeRequired?: boolean;
+  lifecycleTier?: LifecycleTier;
+  reprobe?: { publishedAfter: string };
 } | null> {
   const now = new Date();
   const nowIso = now.toISOString();
@@ -2007,6 +2009,10 @@ async function buildSelectorPool(
       if (!frontierExactMatch) continue;
     }
     if (query.lifecycle_state === 'RETIRED_EXHAUSTED') continue;
+    // In-flight reprobes (state REPROBE) must not enter any pool path —
+    // targeted frontier matching included; legit reprobe dispatch starts
+    // from DORMANT via the tiered/fallthrough labeled paths.
+    if (options.lifecycleEnabled && query.lifecycle_state === 'REPROBE') continue;
     if (!admissionInfo.eligible) continue;
     if (admissionInfo.admission.tier === 'SPECULATIVE') continue;
     // The execution authority is the last gate before quota spend. Applying it

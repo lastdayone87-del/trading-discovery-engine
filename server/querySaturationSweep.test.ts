@@ -222,6 +222,7 @@ function reprobeDb(opts: {
   reprobeCount: number;
   runs: Array<Record<string, unknown>>;
   brandNew: number;
+  pending?: number;
   inFlight?: number;
 }) {
   const updates: Array<{ sql: string; params: unknown[] }> = [];
@@ -231,6 +232,7 @@ function reprobeDb(opts: {
       if (sql.includes("lifecycle_state = 'REPROBE'")) {
         return { rows: [{ id: 7, reprobe_count: opts.reprobeCount, dormancy_cycles: 1, last_reprobe_at: '2026-11-20T00:00:00.000Z' }] };
       }
+      if (sql.includes('CLASSIFICATION_PENDING')) return { rows: [{ n: opts.pending || 0 }] };
       if (sql.includes('channel_sightings')) return { rows: [{ n: opts.brandNew }] };
       if (sql.includes('selection_strategy LIKE')) {
         return sql.includes("'SCHEDULED'") ? { rows: [{ n: opts.inFlight || 0 }] } : { rows: opts.runs };
@@ -241,8 +243,8 @@ function reprobeDb(opts: {
   return { db, updates };
 }
 
-const dirtyRun = { id: 'run-dirty', status: 'COMPLETED', provider_requests_failed: 2, provider_rate_limited: 0, provider_outcome: '' };
-const cleanRun = { id: 'run-clean', status: 'COMPLETED', provider_requests_failed: 0, provider_rate_limited: 0, provider_outcome: 'SUCCESS' };
+const dirtyRun = { id: 'run-dirty', status: 'COMPLETED', provider_requests_failed: 2, provider_rate_limited: 0, provider_outcome: '', ran_at: '2026-11-20T12:00:00.000Z' };
+const cleanRun = { id: 'run-clean', status: 'COMPLETED', provider_requests_failed: 0, provider_rate_limited: 0, provider_outcome: 'SUCCESS', ran_at: '2026-11-20T12:00:00.000Z' };
 
 test('reprobe evaluator: provider-dirty run with brand-new yield reactivates', async () => {
   const { db, updates } = reprobeDb({ reprobeCount: 0, runs: [dirtyRun], brandNew: 3 });
@@ -276,6 +278,21 @@ test('reprobe evaluator: clean zero-yield third failure retires', async () => {
   const counts = await evaluateLifecycleReprobes(db, new Date('2026-11-21T00:00:00.000Z'));
   assert.equal(counts.retired, 1);
   assert.match(updates[0].sql, /RETIRED_EXHAUSTED/);
+});
+
+test('reprobe evaluator: classification-pending sightings defer judgment while run is fresh', async () => {
+  const { db, updates } = reprobeDb({ reprobeCount: 0, runs: [cleanRun], brandNew: 4, pending: 2 });
+  const counts = await evaluateLifecycleReprobes(db, new Date('2026-11-21T00:00:00.000Z'));
+  assert.deepEqual(counts, { reactivated: 0, extended: 0, retired: 0 });
+  assert.equal(updates.length, 0, 'pending yield must not be judged zero (nor reactivated prematurely) within 48h');
+});
+
+test('reprobe evaluator: pending sightings older than 48h judge on resolved evidence', async () => {
+  const oldClean = { ...cleanRun, ran_at: '2026-11-17T00:00:00.000Z' };
+  const { db, updates } = reprobeDb({ reprobeCount: 0, runs: [oldClean], brandNew: 0, pending: 2 });
+  const counts = await evaluateLifecycleReprobes(db, new Date('2026-11-21T00:00:00.000Z'));
+  assert.equal(counts.extended, 1, 'past the 48h maturity window the zero resolved yield extends dormancy');
+  assert.equal(updates.length, 1);
 });
 
 test('reprobe evaluator: in-flight reprobe segment defers judgment entirely', async () => {

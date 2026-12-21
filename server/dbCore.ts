@@ -5227,13 +5227,20 @@ export async function scheduleAutonomousQueryRuns(
         `UPDATE query_library
          SET reserved_at=now(), reserved_until=now()+interval '20 minutes', reserved_by=$2, last_queued_at=now()
          WHERE id=$1 AND status='ACTIVE' AND collection<>'REJECTED'
+           -- Authoritative lifecycle gate (covers targeted/experimental/
+           -- research dispatch paths that bypass selector pools): retired
+           -- rows never reserve; in-flight REPROBE rows reserve only for a
+           -- labeled LIFECYCLE_REPROBE dispatch (which transitions from
+           -- DORMANT, so legit reprobes pass and evaluator races cannot).
+           AND lifecycle_state<>'RETIRED_EXHAUSTED'
+           AND (lifecycle_state<>'REPROBE' OR $4 LIKE 'LIFECYCLE_REPROBE%')
            AND (reserved_until IS NULL OR reserved_until <= now())
            AND (next_eligible_at IS NULL OR next_eligible_at <= now())
            AND (novelty_cooldown_until IS NULL OR novelty_cooldown_until <= now())
            AND (last_executed IS NULL OR last_executed <= now()-($3||' minutes')::interval)
            AND NOT EXISTS (SELECT 1 FROM query_runs qr WHERE qr.query_id=query_library.id AND qr.status IN ('SCHEDULED','RUNNING','RETRYING'))
          RETURNING *`,
-        [candidate.query.id, workerId, String(cooldownMinutes)]
+        [candidate.query.id, workerId, String(cooldownMinutes), String(candidate.strategy || '')]
       );
       if(!reserved.rowCount) {
         flushDiagnostic({ selectedQueryId: candidate.query.id, provider: { providerKey: allocatedProvider.providerKey, capability: allocatedProvider.capability, quotaDomain: allocatedProvider.costDomain }, reservationOutcome: 'SKIPPED', reservationReasonCode: 'RESERVATION_PRECONDITION_ZERO_ROWS', disposition: 'SKIPPED', reasonCode: 'RESERVATION_PRECONDITION_ZERO_ROWS' });
@@ -5341,6 +5348,7 @@ export async function scheduleAutonomousQueryRuns(
       const canarySkipReason = canaryTreatmentSkipReason({
         lineageBound: Boolean(allocatedDimensions),
         quotaFreeRequired: candidate.quotaFreeRequired === true,
+        lifecycleReprobe: String(candidate.strategy || '').startsWith('LIFECYCLE_REPROBE'),
       });
       const canaryTreatment = canarySkipReason
         ? { authorized: false, reason: canarySkipReason }

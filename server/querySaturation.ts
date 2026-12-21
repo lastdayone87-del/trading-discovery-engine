@@ -143,7 +143,7 @@ export function evaluateQuerySaturation(
   };
 
   const reasons: string[] = [];
-  if (input.coverageComplete === false) reasons.push('INSUFFICIENT_COVERAGE');
+  if (input.coverageComplete !== true) reasons.push('INSUFFICIENT_COVERAGE');
   if (matureRuns < effectivePolicy.minimumMatureRuns) reasons.push('INSUFFICIENT_MATURE_RUNS');
   if (pendingShare > effectivePolicy.maximumPendingShare) reasons.push('CLASSIFICATION_PENDING_EXCEEDS_POLICY');
   if (reasons.length > 0) {

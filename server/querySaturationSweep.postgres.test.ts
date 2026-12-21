@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Pool } from 'pg';
-import { runQuerySaturationSweep } from './querySaturationSweep';
+import { runQuerySaturationSweep, evaluateLifecycleReprobes } from './querySaturationSweep';
 
 const databaseUrl = process.env.QUERY_SATURATION_TEST_DATABASE_URL || process.env.DATABASE_URL;
 const maybe = databaseUrl ? test : test.skip;
@@ -87,7 +87,7 @@ maybe('saturation sweep reads current sightings, excludes degraded runs, and wri
   // Queries 101/102 have no arm rows either, but they are insufficient for
   // their own pending/degraded reasons — the coverage gate is not what
   // keeps them out. Query 105 below isolates the coverage gate itself.
-  for (const qid of [103, 104]) {
+  for (const qid of [103, 104, 106]) {
     for (const [lane, ordering] of [['VIDEO', 'RELEVANCE'], ['CHANNEL', 'RELEVANCE'], ['VIDEO', 'DATE']] as const) {
       await client.query(
         `INSERT INTO query_discovery_arms VALUES($1,$2,$3,2,200)`,
@@ -102,6 +102,19 @@ maybe('saturation sweep reads current sightings, excludes degraded runs, and wri
   for (let i = 0; i < 8; i++) {
     await client.query(insertRun, [1050 + i, 105, 29, 10, { providerRequestsFailed: 0, providerRateLimited: 0 }]);
   }
+
+  // Query 106: clean exhausted pre-reactivation runs + complete arms, but
+  // reactivated 1h ago — the sweep must NOT re-dormant it on stale cohort
+  // evidence (all mature runs predate the reactivation).
+  await client.query(insertLibrary, [106]);
+  for (let i = 0; i < 8; i++) {
+    await client.query(insertRun, [1060 + i, 106, 29, 10, { providerRequestsFailed: 0, providerRateLimited: 0 }]);
+  }
+  await client.query(
+    `UPDATE query_library SET lifecycle_state='EXPLORING', reprobe_count=0, dormancy_cycles=0,
+            last_reprobe_at=now()-interval '1 hour', state_changed_at=now()-interval '1 hour'
+      WHERE id=106`,
+  );
 
   const readSetting = async (key: string, fallback: string) => key === 'query_lifecycle_v2_enabled' ? 'true' : fallback;
   const result = await runQuerySaturationSweep({
@@ -125,4 +138,41 @@ maybe('saturation sweep reads current sightings, excludes degraded runs, and wri
     const row = (await client.query(`SELECT next_eligible_at FROM query_library WHERE id=$1`, [id])).rows[0];
     assert.equal(row.next_eligible_at, null);
   }
+
+  const reactivated = (await client.query(`SELECT next_eligible_at, lifecycle_state FROM query_library WHERE id=106`)).rows[0];
+  assert.equal(reactivated.next_eligible_at, null, 'recently reactivated query is not re-dormanted on pre-reactivation evidence');
+  assert.equal(reactivated.lifecycle_state, 'EXPLORING');
+});
+
+maybe('reprobe evaluator snapshot guard survives microsecond round trip', async t => {
+  const pool = new Pool({ connectionString: databaseUrl! });
+  const client = await pool.connect();
+  t.after(async () => {
+    client.release();
+    await pool.end();
+  });
+  await client.query(`
+    CREATE TEMP TABLE query_library (
+      id int primary key, lifecycle_state text, reprobe_count int, dormancy_cycles int,
+      last_reprobe_at timestamptz, next_eligible_at timestamptz, state_changed_at timestamptz
+    );
+    CREATE TEMP TABLE query_runs (
+      id uuid primary key, query_id int, selection_strategy text, status text,
+      provider_requests_failed int, provider_rate_limited int,
+      performance_details jsonb, started_at timestamptz, scheduled_at timestamptz
+    );
+    CREATE TEMP TABLE channel_sightings (
+      query_run_id uuid, persisted boolean, was_known boolean,
+      funnel_outcome text, country_outcome text
+    );
+    INSERT INTO query_library VALUES(201,'REPROBE',0,1,'2026-11-20T00:00:00.123456Z',NULL,now());
+    INSERT INTO query_runs VALUES(
+      '11111111-1111-1111-1111-111111111111',201,'LIFECYCLE_REPROBE','COMPLETED',0,0,'{}'::jsonb,
+      '2026-11-20T01:00:00Z','2026-11-20T01:00:00Z');
+  `);
+  const counts = await evaluateLifecycleReprobes(client, new Date('2026-11-21T00:00:00.000Z'));
+  assert.equal(counts.extended, 1, 'microsecond snapshot guard must match (a millisecond Date snapshot would match zero rows)');
+  const row = (await client.query(`SELECT lifecycle_state, next_eligible_at FROM query_library WHERE id=201`)).rows[0];
+  assert.equal(row.lifecycle_state, 'DORMANT');
+  assert.ok(row.next_eligible_at, 'extension writes a new dormancy deadline');
 });

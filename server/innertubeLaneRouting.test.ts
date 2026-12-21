@@ -163,8 +163,16 @@ test('dbCore wiring: unreadable strike history fails closed to official', () => 
   // a full scheduling-transaction harness; pin the fail-closed wiring in the
   // repo's established source-pin style (see candidateScoring.test.ts).
   const dbCore = readFileSync(new URL('./dbCore.ts', import.meta.url), 'utf8');
-  assert.match(dbCore, /strikeHistoryFailed = true/, 'recent-runs read failure must be recorded');
-  assert.match(dbCore, /\|\| strikeHistoryFailed/, 'unreadable strike history must force fallback-required (official)');
-  assert.doesNotMatch(dbCore, /!laneDegraded\s*&&\s*!laneRow/, 'forced-official-without-row skip must apply even when degraded');
+  // Slice-scoped pins (not bare whole-file regexes): the flag must be set in
+  // the recent-runs catch segment and OR-ed into the fallback assignment.
+  const catchIdx = dbCore.indexOf('recent-runs read failed');
+  assert.ok(catchIdx > 0, 'recent-runs failure handler present');
+  assert.match(dbCore.slice(catchIdx, catchIdx + 700), /strikeHistoryFailed = true/, 'recent-runs read failure must record strikeHistoryFailed in its handler');
+  const assignIdx = dbCore.indexOf('queryFallbackRequired = innertubeQueryFallbackRequired');
+  assert.ok(assignIdx > 0, 'fallback assignment present');
+  assert.match(dbCore.slice(assignIdx, assignIdx + 600), /\|\| strikeHistoryFailed/, 'unreadable strike history must force fallback-required (official) at the assignment');
+  const throwIdx = dbCore.indexOf("if (!laneRow && laneDecision.providerKey === 'youtube-search'");
+  assert.ok(throwIdx > 0, 'forced-official missing-row guard present');
+  assert.doesNotMatch(dbCore.slice(Math.max(0, throwIdx - 200), throwIdx + 400), /!laneDegraded\s*&&\s*!laneRow/, 'forced-official-without-row skip must apply even when degraded');
   assert.match(dbCore, /LANE_FORCED_OFFICIAL_UNAVAILABLE/, 'missing-official fail-closed skip remains wired');
 });
