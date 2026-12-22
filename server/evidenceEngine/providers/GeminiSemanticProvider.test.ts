@@ -490,6 +490,28 @@ test('an already-expired Gemini caller is a TIMEOUT, not a cancellation', async 
   assert.equal(calls, 0);
 });
 
+test('expired Gemini keys ahead of the healthy route do not exhaust the route budget', async () => {
+  const { runGeminiRouteFailover } = await import('./GeminiSemanticProvider');
+  const routes = [
+    { id: 'gemini-1', key: 'dead-1', orgId: 'proj-1' },
+    { id: 'gemini-2', key: 'dead-2', orgId: 'proj-2' },
+    { id: 'gemini-3', key: 'dead-3', orgId: 'proj-3' },
+    { id: 'gemini-4', key: 'dead-4', orgId: 'proj-4' },
+    { id: 'gemini-5', key: 'live-key', orgId: 'proj-5' },
+  ];
+  const budget = { remaining: 3, limit: 3, providerAttempts: {} as Record<string, number> };
+  const order: string[] = [];
+  const result = await runGeminiRouteFailover(routes, async route => {
+    order.push(route.id);
+    if (route.id !== 'gemini-5') throw classifyProviderError(Object.assign(new Error('unauthorized'), { status: 401 }));
+    return { route: route.id };
+  }, { budget });
+  assert.deepEqual(result, { route: 'gemini-5' });
+  assert.deepEqual(order, ['gemini-1', 'gemini-2', 'gemini-3', 'gemini-4', 'gemini-5']);
+  assert.equal(budget.remaining, 2);
+  assert.equal(budget.providerAttempts.gemini, 1);
+});
+
 test('route-scoped credential failure retries sibling keys and independent accounts', async () => {
   const { runGeminiRouteFailover } = await import('./GeminiSemanticProvider');
   const calls: string[] = [];

@@ -436,7 +436,15 @@ export async function runGeminiRouteFailover<T>(
         // that shares its quota label: sibling keys may still serve. Only the
         // failing route is marked tried.
         const reasons = Array.isArray(error.providerReasons) ? error.providerReasons : [];
-        if (reasons.includes('PROVIDER_ROUTE_UNAUTHORIZED')) unauthorizedFailures++;
+        if (reasons.includes('PROVIDER_ROUTE_UNAUTHORIZED')) {
+          unauthorizedFailures++;
+          // Credential rejection never spent model/token capacity. Refund
+          // the attempt slot so a pool with dead keys cannot exhaust the
+          // small route budget before reaching a healthy key.
+          attemptsMade -= 1;
+          refundProviderAttempt(opts?.budget, 'gemini');
+          if (opts?.budget) opts.budget.remaining += 1;
+        }
         if (!ordered.some(candidate => !tried.has(candidate))) {
           // One rejected key must not block its siblings, but a pool where
           // every configured route rejected its credential cannot recover

@@ -248,6 +248,7 @@ const GEMINI_CAPACITY_LOCK_NAMESPACE = 741963285;
 const GEMINI_SEMANTIC_OPERATION = 'multilingual-semantic-classification';
 const GEMINI_VOCABULARY_OPERATION = 'vocabulary-extraction';
 const GEMINI_LOCK_POLL_MS = 100;
+const GEMINI_LOCK_MAX_POLL_MS = 1000;
 const GEMINI_OUTCOME_CLEANUP_TIMEOUT_MS = 1000;
 
 export const DEFAULT_GEMINI_ROUTE_ID = 'gemini-1';
@@ -593,9 +594,33 @@ async function queryWithDeadline(client:any,text:string,values:any[],signal?:Abo
   if(remainingMs!=null&&remainingMs<=0)throw abortError();
   const query:any={text,values};
   if(remainingMs!=null)query.query_timeout=Math.max(1,remainingMs);
-  const result=await client.query(query);
-  if(signal?.aborted)throw abortError();
-  return result;
+  const pending=client.query(query);
+  // If an abort wins the race below, the underlying query may still reject
+  // later when its connection is destroyed. Observe it so that late failure
+  // is never reported as an unhandled rejection.
+  pending.catch(()=>undefined);
+  if(!signal){
+    const result=await pending;
+    if(signal?.aborted)throw abortError();
+    return result;
+  }
+  return await new Promise((resolve,reject)=>{
+    let settled=false;
+    let timer:ReturnType<typeof setTimeout>|undefined;
+    const cleanup=()=>{ if(timer)clearTimeout(timer); signal.removeEventListener('abort',onAbort); };
+    const onAbort=()=>{ if(settled)return; settled=true; cleanup(); reject(abortError()); };
+    if(signal.aborted)return onAbort();
+    signal.addEventListener('abort',onAbort,{once:true});
+    if(remainingMs!=null){
+      timer=setTimeout(()=>{ if(settled)return; settled=true; cleanup(); reject(abortError()); },Math.max(0,remainingMs));
+      timer.unref?.();
+    }
+    pending.then((result:any)=>{
+      if(settled)return; settled=true; cleanup(); resolve(result);
+    },(error:any)=>{
+      if(settled)return; settled=true; cleanup(); reject(error);
+    });
+  });
 }
 
 type GeminiPersistenceContext={signal?:AbortSignal;deadlineAtMs?:number};
@@ -643,19 +668,32 @@ async function acquireGeminiCapacity(context:ProviderCallContext,signal?:AbortSi
   // so the fallback only matters for untagged legacy callers).
   const orgId = String((context.requestMetadata as any)?.geminiOrg || routeId);
   let client:any;
+  const destroyClient=()=>{ if(!client)return; const leased=client; client=undefined; try{ leased.release(true); }catch{} };
+  const unlockAndRelease=async()=>{
+    if(!client)return;
+    const leased=client; client=undefined;
+    try{ await leased.query({text:'SELECT pg_advisory_unlock($1,hashtext($2))',values:[GEMINI_CAPACITY_LOCK_NAMESPACE,orgId],query_timeout:1000}); leased.release(); }
+    catch{ leased.release(true); }
+  };
   try{
     const { getDb }=await import('./db');
     const db=await getDb();
+    if(signal?.aborted)throw abortError();
+    client=await connectWithAbort(db,signal);
+    // Per-account advisory lock: same account calls serialize; independent
+    // Google projects proceed in parallel. hashtext gives a stable int4
+    // object key without storing or exposing credentials. Poll on the same
+    // connection with bounded exponential backoff instead of reconnecting
+    // every 100ms, which amplified contention under concurrent workers.
+    let pollAttempt=0;
     while(true){
       if(signal?.aborted)throw abortError();
-      client=await connectWithAbort(db,signal);
-      // Per-account advisory lock: same account calls serialize; independent
-      // Google projects proceed in parallel. hashtext gives a stable int4
-      // object key without storing or exposing credentials.
       const lock=await queryWithDeadline(client,'SELECT pg_try_advisory_lock($1,hashtext($2)) AS acquired',[GEMINI_CAPACITY_LOCK_NAMESPACE,orgId],signal,deadlineAtMs);
       if(lock.rows[0]?.acquired)break;
-      client.release();client=undefined;
-      await waitForCapacity(GEMINI_LOCK_POLL_MS,signal);
+      const base=Math.min(GEMINI_LOCK_MAX_POLL_MS,GEMINI_LOCK_POLL_MS*Math.pow(2,Math.min(pollAttempt,4)));
+      pollAttempt+=1;
+      // Jitter avoids a thundering herd of workers retrying in lockstep.
+      await waitForCapacity(Math.max(1,Math.round(base*(0.5+Math.random()*0.5))),signal);
     }
     if(signal?.aborted)throw abortError();
     const capacityConfig = geminiCapacityConfig();
@@ -688,15 +726,7 @@ async function acquireGeminiCapacity(context:ProviderCallContext,signal?:AbortSi
       const bucketRetryAfterMs=decision.reasonCode==='GEMINI_ORG_TOKEN_BUCKET_EMPTY'&&oldestMs!=null&&Number.isFinite(oldestMs)
         ? Math.max(1,oldestMs+(capacityConfig.orgRateLimitWindowMs??60000)-Date.now())
         : undefined;
-      try{
-        await client.query({text:'SELECT pg_advisory_unlock($1,hashtext($2))',values:[GEMINI_CAPACITY_LOCK_NAMESPACE,orgId],query_timeout:1000});
-        client.release();
-      }catch{
-        // If the unlock cannot be confirmed, destroy the session so its
-        // advisory lock cannot outlive the deferral.
-        client.release(true);
-      }
-      client=undefined;
+      await unlockAndRelease();
       // Carry the deferring account so retry scheduling can align run_after
       // with this account's cooldown instead of a global window. The route
       // id is kept alongside for ledger correlation.
@@ -707,12 +737,23 @@ async function acquireGeminiCapacity(context:ProviderCallContext,signal?:AbortSi
     return {
       persistOutcome:async(event:ProviderCallEvent,persistenceContext?:GeminiPersistenceContext)=>{
         if(!client)return;
-        await queryWithDeadline(client,`INSERT INTO provider_call_events(id,provider,operation,request_id,run_id,job_id,request_metadata,attempt,status,latency_ms,reserved_cost,actual_cost,error_class,policy_version,occurred_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) ON CONFLICT(id) DO NOTHING`,[event.id,event.provider,event.operation,event.requestId||null,event.runId||null,event.jobId||null,JSON.stringify(event.requestMetadata||{}),event.attempt,event.status,event.latencyMs,event.reservedCost,event.actualCost,event.errorClass||null,event.policyVersion,event.occurredAt],persistenceContext?.signal??signal,persistenceContext?.deadlineAtMs??deadlineAtMs);
+        try{
+          await queryWithDeadline(client,`INSERT INTO provider_call_events(id,provider,operation,request_id,run_id,job_id,request_metadata,attempt,status,latency_ms,reserved_cost,actual_cost,error_class,policy_version,occurred_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) ON CONFLICT(id) DO NOTHING`,[event.id,event.provider,event.operation,event.requestId||null,event.runId||null,event.jobId||null,JSON.stringify(event.requestMetadata||{}),event.attempt,event.status,event.latencyMs,event.reservedCost,event.actualCost,event.errorClass||null,event.policyVersion,event.occurredAt],persistenceContext?.signal??signal,persistenceContext?.deadlineAtMs??deadlineAtMs);
+        }catch(persistError){
+          if((persistError as any)?.name==='AbortError')destroyClient();
+          throw persistError;
+        }
       },
-      release:async()=>{if(!client)return;const leasedClient=client;client=undefined;try{await leasedClient.query({text:'SELECT pg_advisory_unlock($1,hashtext($2))',values:[GEMINI_CAPACITY_LOCK_NAMESPACE,orgId],query_timeout:1000});leasedClient.release();}catch{leasedClient.release(true);}}
+      release:unlockAndRelease
     };
   }catch(error){
-    if(client){const leasedClient=client;client=undefined;try{await leasedClient.query({text:'SELECT pg_advisory_unlock($1,hashtext($2))',values:[GEMINI_CAPACITY_LOCK_NAMESPACE,orgId],query_timeout:1000});leasedClient.release();}catch{leasedClient.release(true);}}
+    if(signal?.aborted||(error as any)?.name==='AbortError'){
+      // Destroy the session rather than returning a connection with an
+      // abandoned query to the pool; closing it also releases the advisory lock.
+      destroyClient();
+    } else if(client){
+      await unlockAndRelease();
+    }
     if(error instanceof ProviderCallError) throw error;
     if((error as any)?.name==='AbortError')throw error;
     if(context.operation===GEMINI_VOCABULARY_OPERATION) throw new ProviderCallError('Gemini vocabulary extraction deferred because capacity state is unavailable.','TRANSIENT',true,{cause:error,providerReasons:['VOCABULARY_CAPACITY_STATE_UNAVAILABLE']});
@@ -785,7 +826,21 @@ export async function executeProviderCall<T>(args:{context:ProviderCallContext; 
     if(controller.signal.aborted)throw abortError();
     args.trace?.('before provider-call at server/providerResilience.ts');
     providerCallStarted=true;
-    const value=await args.call(controller.signal);
+    // Race the provider call against the controller abort/deadline. Some SDKs
+    // accept abortSignal without promptly rejecting the pending promise; the
+    // race guarantees deadline-bound calls settle on time and the caller can
+    // move to its next route/fallback instead of occupying a worker past the
+    // attempt budget. Observe the abandoned promise so a late rejection is
+    // never unhandled.
+    const callPromise=Promise.resolve().then(()=>args.call(controller.signal));
+    callPromise.catch(()=>undefined);
+    const value=await new Promise<T>((resolve,reject)=>{
+      const signal=controller.signal;
+      if(signal.aborted)return reject(abortError());
+      const onAbort=()=>{ signal.removeEventListener('abort',onAbort); reject(abortError()); };
+      signal.addEventListener('abort',onAbort,{once:true});
+      callPromise.then(result=>{ signal.removeEventListener('abort',onAbort); resolve(result); },error=>{ signal.removeEventListener('abort',onAbort); reject(error); });
+    });
     args.trace?.('after provider-call at server/providerResilience.ts');
     const event:ProviderCallEvent={...base,status:'SUCCESS',latencyMs:Date.now()-started,actualCost:args.context.actualCost||0,occurredAt:new Date().toISOString()};
     try { await persistCapacityOutcome(event); } catch (pacingStateError) { console.warn('[Gemini Capacity Diagnostic] Failed to persist successful pacing outcome before unlock.',String((pacingStateError as any)?.message||pacingStateError)); }
