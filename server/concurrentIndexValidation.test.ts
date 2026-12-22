@@ -10,7 +10,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
-import { concurrentIndexDefinitionMatches, type ExpectedConcurrentIndex } from './dbCore';
+import { concurrentIndexDefinitionMatches, loadConcurrentIndexState, type ExpectedConcurrentIndex } from './dbCore';
 
 const dbCore = readFileSync(new URL('./dbCore.ts', import.meta.url), 'utf8');
 const migration222 = readFileSync(new URL('./db/migrations/222_live_search_run_key_index.sql', import.meta.url), 'utf8');
@@ -83,6 +83,28 @@ test('concurrentIndexDefinitionMatches rejects every structural mismatch', () =>
   for (const [label, row, expected] of cases) {
     assert.equal(concurrentIndexDefinitionMatches(row, expected), false, label);
   }
+});
+
+test('loadConcurrentIndexState binds only referenced placeholders', async () => {
+  const calls: Array<{ text: string; values?: unknown[] }> = [];
+  const client = {
+    query: async (text: string, values?: unknown[]) => {
+      calls.push({ text, values });
+      return { rows: [{ oid: 42 }] };
+    },
+  };
+  const row = await loadConcurrentIndexState(client, 'idx_jobs_live_search_run_keys', 'jobs');
+  assert.deepEqual(row, { oid: 42 });
+  assert.equal(calls.length, 1);
+  const { text, values } = calls[0];
+  const placeholders = [...text.matchAll(/\$(\d+)/g)].map(match => Number(match[1]));
+  const max = Math.max(...placeholders);
+  assert.equal(values?.length, max, 'bound parameter count must match the highest placeholder');
+  for (let index = 1; index <= max; index += 1) {
+    assert.ok(placeholders.includes(index), `placeholder $${index} must be referenced so PostgreSQL can type every bound parameter`);
+  }
+  assert.deepEqual(values, ['public.idx_jobs_live_search_run_keys', 'public.jobs']);
+  assert.match(text, /i\.indrelid = to_regclass\(\$2\)/);
 });
 
 test('ensureConcurrentIndex fails closed on a mismatched existing definition and verifies the rebuild', () => {

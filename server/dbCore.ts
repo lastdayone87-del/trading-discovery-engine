@@ -763,7 +763,7 @@ export function concurrentIndexDefinitionMatches(
     && actualPredicate === expectedPredicate;
 }
 
-async function loadConcurrentIndexState(
+export async function loadConcurrentIndexState(
   client: { query: (text: string, values?: unknown[]) => Promise<{ rows: any[] }> },
   name: string,
   table: string,
@@ -771,7 +771,7 @@ async function loadConcurrentIndexState(
   const index = await client.query(`
     SELECT c.oid, i.indisvalid, i.indisready, i.indisunique,
            i.indnatts, i.indnkeyatts, am.amname,
-           CASE WHEN i.indrelid = to_regclass($3) THEN true ELSE false END AS correct_table,
+           CASE WHEN i.indrelid = to_regclass($2) THEN true ELSE false END AS correct_table,
            pg_get_expr(i.indpred, i.indrelid) AS predicate,
            ARRAY(
              SELECT pg_get_indexdef(i.indexrelid, k, true)
@@ -782,7 +782,7 @@ async function loadConcurrentIndexState(
       JOIN pg_index i ON i.indexrelid = c.oid
       JOIN pg_am am ON am.oid = c.relam
      WHERE c.oid = to_regclass($1)
-  `, [`public.${name}`, name, `public.${table}`]);
+  `, [`public.${name}`, `public.${table}`]);
   return index.rows[0];
 }
 
