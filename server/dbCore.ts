@@ -1129,8 +1129,21 @@ async function ensurePhase4ScaleIndexes(client: { query: (text: string, values?:
 }
 
 /**
- * Terminal-jobs retention index (migration 215): supports the batched
- * 30-day prune of COMPLETED/FAILED jobs without scanning the hot queue.
+ * Live search-run key index (migration 222): lets getActiveQueryRunQueryIds
+ * collect live search page jobs once instead of rescanning the whole pending
+ * queue per active run.
+ */
+async function ensureLiveSearchRunKeyIndex(client: { query: (text: string, values?: unknown[]) => Promise<{ rows: any[]; rowCount?: number | null }> }): Promise<void> {
+  await ensureConcurrentIndex(client,
+    'idx_jobs_live_search_run_keys',
+    'jobs',
+    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_jobs_live_search_run_keys ON public.jobs (split_part(idempotency_key, ':', 2), id) INCLUDE (idempotency_key) WHERE status IN ('PENDING','PROCESSING') AND idempotency_key LIKE 'search-run:%'`,
+  );
+}
+
+/**
+ * Migration 215: terminal-jobs retention index (built concurrently before the
+ * transactional migration loop; the SQL migration only adopts/verifies).
  */
 async function ensureTerminalJobsRetentionIndex(client: { query: (text: string, values?: unknown[]) => Promise<{ rows: any[]; rowCount?: number | null }> }): Promise<void> {
   await ensureConcurrentIndex(client,
@@ -1227,6 +1240,8 @@ export async function runMigrations(): Promise<Array<{ version: number; name: st
     // migration runners on shared test databases (deadlock detected).
     const migration215 = await client.query('SELECT 1 FROM schema_migrations WHERE version=215');
     if (!migration215.rowCount) await ensureTerminalJobsRetentionIndex(client);
+    const migration222 = await client.query('SELECT 1 FROM schema_migrations WHERE version=222');
+    if (!migration222.rowCount) await ensureLiveSearchRunKeyIndex(client);
     const migration185 = await client.query('SELECT 1 FROM schema_migrations WHERE version=185');
     if (!migration185.rowCount) await ensureQuerySaturationIndexes(client);
     const migration206 = await client.query('SELECT 1 FROM schema_migrations WHERE version=206');
@@ -3131,7 +3146,17 @@ export async function getActiveQueryRunQueryIds(country?:string,completedJobGrac
   // query reach lifecycle reconciliation; otherwise the active-run gate hides
   // the only path that can close the orphan. A deferred run stays in this set:
   // the resume sweep owns it and its saved cursor.
-  const res=await db.query(`SELECT DISTINCT qr.query_id
+  // Materialize the live search-page keys once. Probing the pending queue
+  // per active run rescanned every pending community job and took 15s+ on
+  // production. The partial jobs index (migration 222) keeps this to the
+  // handful of live search-run keys.
+  const res=await db.query(`WITH live_search_jobs AS MATERIALIZED (
+      SELECT id, idempotency_key, split_part(idempotency_key, ':', 2) AS run_id
+      FROM jobs
+      WHERE status IN ('PENDING','PROCESSING')
+        AND idempotency_key LIKE 'search-run:%'
+    )
+    SELECT DISTINCT qr.query_id
     FROM query_runs qr
     LEFT JOIN jobs j ON j.id=qr.job_id
     WHERE qr.query_id IS NOT NULL
@@ -3140,9 +3165,9 @@ export async function getActiveQueryRunQueryIds(country?:string,completedJobGrac
       AND NOT (
         COALESCE(qr.continuation_status,'') NOT LIKE 'DEFERRED_%'
         AND NOT EXISTS (
-          SELECT 1 FROM jobs live
-          WHERE live.status IN ('PENDING','PROCESSING')
-            AND live.id <> qr.job_id
+          SELECT 1 FROM live_search_jobs live
+          WHERE live.id <> qr.job_id
+            AND live.run_id = qr.id::text
             AND (
               live.idempotency_key = 'search-run:' || qr.id::text
               OR live.idempotency_key LIKE 'search-run:' || qr.id::text || ':page:%'
