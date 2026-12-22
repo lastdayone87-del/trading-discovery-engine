@@ -1,7 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
-import { adaptInnertubeVideosToRecentItems, shouldAttemptAdmissionPublicAbout } from './youtube';
+import {
+  adaptInnertubeVideosToRecentItems,
+  shouldAttemptAdmissionPublicAbout,
+  youtubeFetch,
+  OfficialHundredUnitFallbackCapError,
+  isOfficialHundredUnitFallbackCapError,
+  type OfficialHundredUnitFallbackOperation,
+} from './youtube';
+import { runWithOfficialYouTubeQuotaOrigin } from './officialYouTubeQuotaFence';
 
 test('InnerTube channel videos are adapted into the official playlist-item shape', () => {
   const adapted = adaptInnertubeVideosToRecentItems([
@@ -66,12 +74,239 @@ test('enrichment wires topicDetails, Innertube uploads fallback, and public Abou
   assert.match(source, /PLAYLIST_DISCOVERY_SIGNAL/);
   assert.match(source, /videoSampleFailure/);
   // Playlist discovery must try keyless InnerTube before the capped 100-unit fallback.
+  assert.match(source, /const failed = \['NOT_FOUND', 'TEMPORARY_FAILURE', 'RATE_LIMITED', 'CONSENT_BLOCKED', 'INCOMPLETE_RESPONSE'\]/);
+  assert.match(source, /const enrichmentRequestUnits = 2;/);
   const playlistBlock = source.slice(
     source.indexOf('const playlistDiscoveryJustified'),
     source.indexOf('// The 1-unit videos.list follow-up'),
   );
   assert.ok(playlistBlock.length > 0, 'playlist discovery block remains discoverable');
   assert.ok(playlistBlock.indexOf('loadInnertubePlaylists()') >= 0);
-  assert.ok(playlistBlock.indexOf("consumeOfficialHundredUnitFallbackCall('enrichment-playlists')")
-    > playlistBlock.indexOf('loadInnertubePlaylists()'));
+  assert.doesNotMatch(playlistBlock, /reserveOfficialHundredUnitFallbackCall/);
+  assert.match(playlistBlock, /availableKeyIndexes\(keyPool, 100\)/);
+  const topUpIdx = playlistBlock.indexOf('if(attempt>0)await topUp(100)');
+  const playlistFetchIdx = playlistBlock.indexOf("'enrichment-playlists'");
+  assert.ok(topUpIdx > 0 && playlistFetchIdx > topUpIdx, 'quota admission must precede the optional playlist fetch');
+  // The optional official playlist fallback is attempted at most once per
+  // enrichment invocation even if the outer key-attempt loop retries; the
+  // shared daily budget itself is reserved per actual HTTP dispatch inside
+  // youtubeFetch, so a rejected topUp(100) consumes no slot.
+  const enrichment = source.slice(
+    source.indexOf('export async function fetchYouTubeChannelEnrichment'),
+    source.indexOf('/** One-unit basic metadata hydration'),
+  );
+  assert.equal((enrichment.match(/reserveOfficialHundredUnitFallbackCall\(/g) || []).length, 0);
+  assert.equal((enrichment.match(/playlistOfficialFallbackAttempted=true/g) || []).length, 1);
+  assert.ok(enrichment.indexOf('let playlistOfficialFallbackAttempted = false;')
+    < enrichment.indexOf('for (let attempt = 0; attempt < providerIndexes.length; attempt++)'));
+  assert.match(playlistBlock, /if\(fallbackEligible&&!playlistOfficialFallbackAttempted\)/);
+  assert.match(playlistBlock, /const fallbackCapError=officialHundredUnitFallbackCapError\(error\)/);
+  assert.match(playlistBlock, /INNERTUBE_PLAYLISTS_OFFICIAL_CAPPED:\$\{fallbackCapError\.quotaDay\}/);
+  // Recent search reserves the durable cap per actual HTTP dispatch inside
+  // youtubeFetch; a cap refusal propagates as a typed retryable error instead
+  // of returning an authoritative-looking empty sample.
+  const recent = source.slice(
+    source.indexOf('async function fetchRecentViaSearchListWithIds'),
+    source.indexOf('/** Maximum video IDs per videos.list request'),
+  );
+  assert.doesNotMatch(recent, /reserveOfficialHundredUnitFallbackCall/);
+  assert.match(recent, /const fallbackCapError=officialHundredUnitFallbackCapError\(e\);\s*if\(fallbackCapError\)throw fallbackCapError;/);
+  const acquiredIdx = recent.indexOf('acquiredResponse = true;');
+  const finalEmptyReturnIdx = recent.lastIndexOf('return [];');
+  assert.ok(acquiredIdx > 0 && finalEmptyReturnIdx > acquiredIdx, 'empty recent sample is returned only after an acquired provider response');
+  // Dispatch-boundary accounting: the reservation sits after key selection,
+  // probe/cap admission, day-current checks, abort check and shadow start, and
+  // immediately before fetch().
+  const youtubeFetchStart = source.indexOf('export async function youtubeFetch(');
+  const youtubeFetch = source.slice(youtubeFetchStart, source.indexOf('export type YouTubeAdditionalQuotaCallback', youtubeFetchStart));
+  const reserveDispatchIdx = youtubeFetch.indexOf('await reserveFallback(officialFallbackOperation)');
+  const fetchIdx = youtubeFetch.indexOf('response=await fetch(dispatchedUrl,{signal})');
+  assert.ok(reserveDispatchIdx > 0 && fetchIdx > reserveDispatchIdx, 'fallback budget must be reserved after admission and before fetch');
+  for (const marker of [
+    'if(dispatchedProviderKey && isProbeOfficialYouTubeQuotaOrigin())',
+    'if(await resolveKeyCapEnforcement(readSetting))',
+    'assertKeyCapReservationDayCurrent(capReservation, new Date())',
+    'if(signal.aborted)',
+    'recordShadowDispatchSafe(',
+  ]) {
+    const markerIdx = youtubeFetch.indexOf(marker);
+    assert.ok(markerIdx >= 0 && markerIdx < reserveDispatchIdx, `${marker} must precede dispatch-boundary budget reservation`);
+  }
+  assert.match(youtubeFetch, /const officialFallbackOperation=actualCost===100&&isOfficialHundredUnitFallbackOperation\(operation\)\?operation:null/);
+  // Refusal/error cleanup releases admission state and aborts shadow work,
+  // and the typed cap error is unwrapped so the scheduler never retries it.
+  const refusalBlock = youtubeFetch.slice(reserveDispatchIdx, fetchIdx);
+  assert.match(refusalBlock, /shadowAbort\?\.abort\(\)/);
+  assert.match(refusalBlock, /settleKeyCapReservation\(pool, capReservation\)/);
+  assert.match(refusalBlock, /releaseProbeReservationSafe\(\)/);
+  assert.match(refusalBlock, /throw new OfficialHundredUnitFallbackCapError/);
+  assert.match(youtubeFetch, /\.catch\(error => \{[\s\S]*const capError = officialHundredUnitFallbackCapError\(error\);\s*if \(capError\) throw capError;/);
+  const fetchCatch = youtubeFetch.slice(youtubeFetch.indexOf('} catch(error) {', fetchIdx));
+  assert.match(fetchCatch, /const fallbackCapError = officialHundredUnitFallbackCapError\(error\);/);
+  assert.match(source, /function officialHundredUnitFallbackCapError\(error: unknown\): OfficialHundredUnitFallbackCapError \| null \{[\s\S]*isOfficialHundredUnitFallbackCapError/);
+});
+
+
+const withStubFetch = async <T>(
+  fetchImpl: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>,
+  fn: () => Promise<T>,
+): Promise<T> => {
+  const saved = globalThis.fetch;
+  globalThis.fetch = fetchImpl as typeof fetch;
+  try {
+    return await fn();
+  } finally {
+    globalThis.fetch = saved;
+  }
+};
+
+const fallbackFetchDeps = (
+  reserve: (operation: OfficialHundredUnitFallbackOperation) => Promise<{ allowed: boolean; operation: OfficialHundredUnitFallbackOperation; quotaDay: string; used: number; dailyMax: number }>,
+  overrides: { readAppSetting?: (key: string, defaultValue: string) => Promise<string> } = {},
+) => ({
+  readAppSetting: overrides.readAppSetting ?? (async (_key: string, defaultValue: string) => defaultValue),
+  reserveOfficialHundredUnitFallback: reserve,
+  emitProviderCallEvent: async () => undefined,
+  getDb: async () => { throw new Error('unexpected database access'); },
+});
+
+test('youtubeFetch reserves a 100-unit fallback slot per actual dispatch, including scheduler retries', async () => {
+  let reserved = 0;
+  let reservationCalls = 0;
+  let fetchCalls = 0;
+  const reservation = async (operation: OfficialHundredUnitFallbackOperation) => {
+    reservationCalls += 1;
+    if (reserved >= 1) {
+      return { allowed: false, operation, quotaDay: '2026-12-22', used: 1, dailyMax: 1 };
+    }
+    reserved += 1;
+    return { allowed: true, operation, quotaDay: '2026-12-22', used: 1, dailyMax: 1 };
+  };
+  const fetchImpl = async () => {
+    fetchCalls += 1;
+    return new Response(JSON.stringify({ error: { status: 'RESOURCE_EXHAUSTED', errors: [{ reason: 'rateLimitExceeded' }] } }), {
+      status: 429,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+  await assert.rejects(
+    withStubFetch(fetchImpl, () => runWithOfficialYouTubeQuotaOrigin('NORMAL', 'dispatch-budget-test', () =>
+      youtubeFetch(
+        'https://youtube.googleapis.com/youtube/v3/search?part=snippet&channelId=UCtest&key=test-key',
+        'recent-videos-search',
+        100,
+        1,
+        undefined,
+        'enrichment',
+        undefined,
+        undefined,
+        fallbackFetchDeps(reservation),
+      ))),
+    (error: unknown) => isOfficialHundredUnitFallbackCapError(error)
+      && error instanceof OfficialHundredUnitFallbackCapError
+      && error.operation === 'recent-videos-search'
+      && error.dailyMax === 1,
+  );
+  assert.equal(reservationCalls, 2, 'scheduler retry attempts a second real dispatch and checks the shared budget again');
+  assert.equal(fetchCalls, 1, 'the refused retry never reaches fetch()');
+});
+
+test('youtubeFetch cap refusal consumes no fetch and surfaces the typed cap error', async () => {
+  let reservationCalls = 0;
+  let fetchCalls = 0;
+  const reservation = async (operation: OfficialHundredUnitFallbackOperation) => {
+    reservationCalls += 1;
+    return { allowed: false, operation, quotaDay: '2026-12-22', used: 10, dailyMax: 10 };
+  };
+  const fetchImpl = async () => {
+    fetchCalls += 1;
+    return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  await assert.rejects(
+    withStubFetch(fetchImpl, () => runWithOfficialYouTubeQuotaOrigin('NORMAL', 'dispatch-budget-test', () =>
+      youtubeFetch(
+        'https://youtube.googleapis.com/youtube/v3/search?part=snippet&channelId=UCtest&key=test-key',
+        'enrichment-playlists',
+        100,
+        1,
+        undefined,
+        'enrichment',
+        undefined,
+        undefined,
+        fallbackFetchDeps(reservation),
+      ))),
+    (error: unknown) => error instanceof OfficialHundredUnitFallbackCapError
+      && error.operation === 'enrichment-playlists'
+      && error.retryable === true,
+  );
+  assert.equal(reservationCalls, 1);
+  assert.equal(fetchCalls, 0, 'a capped fallback must not dispatch an official HTTP request');
+});
+
+test('youtubeFetch does not reserve budget before admission checks or for one-unit metadata', async () => {
+  let reservationCalls = 0;
+  let fetchCalls = 0;
+  const reservation = async (operation: OfficialHundredUnitFallbackOperation) => {
+    reservationCalls += 1;
+    return { allowed: true, operation, quotaDay: '2026-12-22', used: 1, dailyMax: 10 };
+  };
+  const fetchImpl = async () => {
+    fetchCalls += 1;
+    return new Response(JSON.stringify({ items: [] }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+  // A failure before dispatch (here the timeout-setting read) must not spend
+  // a 100-unit fallback slot.
+  await assert.rejects(
+    withStubFetch(fetchImpl, () => runWithOfficialYouTubeQuotaOrigin('NORMAL', 'dispatch-budget-test', () =>
+      youtubeFetch(
+        'https://youtube.googleapis.com/youtube/v3/search?part=snippet&channelId=UCtest&key=test-key',
+        'recent-videos-search',
+        100,
+        1,
+        undefined,
+        'enrichment',
+        undefined,
+        undefined,
+        fallbackFetchDeps(reservation, {
+          readAppSetting: async () => { throw new Error('settings unavailable'); },
+        }),
+      ))),
+    /settings unavailable/,
+  );
+  assert.equal(reservationCalls, 0);
+  assert.equal(fetchCalls, 0);
+  // One-unit metadata requests never consume the 100-unit fallback budget,
+  // and an actually acquired empty sample is allowed to complete normally.
+  const metadataResponse = await withStubFetch(fetchImpl, () => runWithOfficialYouTubeQuotaOrigin('NORMAL', 'dispatch-budget-test', () =>
+    youtubeFetch(
+      'https://youtube.googleapis.com/youtube/v3/videos?part=snippet&id=vid1&key=test-key',
+      'video-details',
+      1,
+      1,
+      undefined,
+      'enrichment',
+      undefined,
+      undefined,
+      fallbackFetchDeps(reservation),
+    )));
+  assert.equal(metadataResponse.status, 200);
+  assert.equal(reservationCalls, 0);
+  const emptySearchResponse = await withStubFetch(fetchImpl, () => runWithOfficialYouTubeQuotaOrigin('NORMAL', 'dispatch-budget-test', () =>
+    youtubeFetch(
+      'https://youtube.googleapis.com/youtube/v3/search?part=snippet&channelId=UCtest&key=test-key',
+      'recent-videos-search',
+      100,
+      1,
+      undefined,
+      'enrichment',
+      undefined,
+      undefined,
+      fallbackFetchDeps(reservation),
+    )));
+  assert.equal(emptySearchResponse.status, 200);
+  assert.equal(reservationCalls, 1, 'only the actual 100-unit dispatch consumes a slot');
+  assert.equal(fetchCalls, 2);
 });

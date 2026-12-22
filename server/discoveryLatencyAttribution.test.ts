@@ -63,12 +63,13 @@ test('phase timings attach to the breakdown and residuals stay non-negative', ()
   const phases = createSearchPhaseTimingsMs();
   phases.nominationMs = 600;
   phases.routingMs = 2000;
+  phases.channelPrefetchMs = 150;
   phases.sightingsPersistMs = 200;
   phases.pageInputsMs = 500;
   phases.pagePersistMs = 300;
   phases.finalizeMs = 1000;
   const completed = completeSearchPhaseTimingsMs(phases, breakdown);
-  assert.equal(completed.channelLoopOtherMs, 400);
+  assert.equal(completed.channelLoopOtherMs, 250);
   assert.equal(completed.workerOtherMs, 2900);
   const withPhases = buildSearchLatencyBreakdownMs(0, 100, 1000, 100, 1000, 4000, 9000, completed);
   assert.deepEqual(withPhases.phases, completed);
@@ -88,17 +89,27 @@ test('overlapping phase samples clamp residual buckets to zero', () => {
   assert.equal(completed.workerOtherMs, 0);
 });
 
-test('SEARCH pages batch known-channel reads and cache per-page settings', async () => {
+test('SEARCH pages batch known-channel reads and read admission settings live per channel', async () => {
   const fs = await import('node:fs');
   const { fileURLToPath } = await import('node:url');
   const queue = fs.readFileSync(fileURLToPath(new URL('./queueManager.ts', import.meta.url)), 'utf8');
   const dbCore = fs.readFileSync(fileURLToPath(new URL('./dbCore.ts', import.meta.url)), 'utf8');
   const nominationStore = fs.readFileSync(fileURLToPath(new URL('./candidateAdmission/store.ts', import.meta.url)), 'utf8');
   assert.match(queue, /await getChannelsByIds\(loopChannels\.map\(channel => channel\.channelId\)\)/);
-  assert.match(queue, /let pageNominationLedgerEnabled: Promise<boolean> \| null = null/);
-  assert.match(queue, /let pageAdmissionMode: Promise<AdmissionMode> \| null = null/);
+  assert.doesNotMatch(queue, /pageNominationLedgerEnabled|pageAdmissionMode|resolvePageAdmissionMode/);
+  const nominationCallStart = queue.indexOf("'INVESTIGATION_QUEUED'");
+  const nominationCallEnd = queue.indexOf('searchPhaseTimingsMs.nominationMs +=', nominationCallStart);
+  assert.ok(nominationCallStart > 0 && nominationCallEnd > nominationCallStart);
+  assert.doesNotMatch(queue.slice(nominationCallStart, nominationCallEnd), /ledgerEnabled/,
+    'nomination ledger setting must be read live inside recordNomination, not cached for the page');
+  const admitCallStart = queue.indexOf('return admitDiscoveredChannel({');
+  const admitCallEnd = queue.indexOf('observePhase: (phase, elapsedMs) => {', admitCallStart);
+  assert.ok(admitCallStart > 0 && admitCallEnd > admitCallStart);
+  assert.doesNotMatch(queue.slice(admitCallStart, admitCallEnd), /admissionMode:/,
+    'admission mode must be read live inside admitDiscoveredChannel, not cached for the page');
   assert.match(queue, /existing: prefetchedExisting/);
-  assert.match(queue, /admissionMode: await resolvePageAdmissionMode\(\)/);
+  assert.match(queue, /updateAutonomousPagePhaseTimings\(queryRunId, pageNumber, pageObservation\.phaseTimingsMs\)/);
+  assert.match(queue, /- searchPhaseTimingsMs\.channelPrefetchMs/);
   assert.match(dbCore, /WHERE c\.channel_id = ANY\(\$1::text\[\]\)/);
   assert.match(nominationStore, /if\(typeof options\?\.ledgerEnabled==='boolean'\)/);
 });

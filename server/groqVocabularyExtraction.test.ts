@@ -1282,3 +1282,11 @@ test('paused extracted query discovery writes no candidate ledger rows', {
     await setAppSetting('extracted_query_discovery_enabled', previousExtractedSetting);
   }
 });
+
+test('gemini vocabulary fallback passes the provider deadline abort signal to generateContent', async () => {
+  const fs = await import('node:fs');
+  const source = fs.readFileSync(new URL('./queryIntelligence.ts', import.meta.url), 'utf8');
+  const fallback = source.slice(source.indexOf("if (!parsed && ai)"), source.indexOf('rejectedRows.push', source.indexOf("if (!parsed && ai)")));
+  assert.match(fallback, /call:\(signal\)\s*=>\s*ai\.models\.generateContent\(\{/);
+  assert.match(fallback, /config:\s*\{\s*abortSignal:\s*signal\s*\}/);
+});

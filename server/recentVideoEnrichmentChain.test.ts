@@ -5,9 +5,9 @@ import {
   assessRecentDescriptionsCoverage,
   VIDEO_SNIPPETS_MAX_IDS,
   officialHundredUnitFallbackDailyMax,
-  consumeOfficialHundredUnitFallbackCall,
+  reserveOfficialHundredUnitFallbackCall,
   officialHundredUnitFallbackUsedToday,
-  resetOfficialHundredUnitFallbackBudgetsForTests,
+  OfficialHundredUnitFallbackCapError,
 } from './youtube';
 
 const RSS = `<?xml version="1.0" encoding="UTF-8"?>
@@ -200,26 +200,77 @@ test('chain: failed InnerTube attempt falls through to the official fallback', a
   assert.equal(searchCalls, 1);
 });
 
-test('official 100-unit fallback budgets are configurable and capped per UTC day', () => {
+test('official 100-unit fallback budgets are configurable and durably capped per Pacific quota day', async () => {
   const saved = process.env.RECENT_VIDEO_SEARCH_FALLBACK_DAILY_MAX;
+  const settings = new Map<string, string>();
+  const statements: string[] = [];
+  const db = {
+    query: async (text: string, values?: unknown[]) => {
+      statements.push(text);
+      if (text.includes('INSERT INTO app_settings')) {
+        const [key, max] = values as [string, number];
+        const current = settings.get(key);
+        if (current === undefined) {
+          settings.set(key, '1');
+          return { rows: [{ setting_value: '1' }] };
+        }
+        const used = Number(current);
+        if (/^[0-9]+$/.test(current) && used < max) {
+          settings.set(key, String(used + 1));
+          return { rows: [{ setting_value: String(used + 1) }] };
+        }
+        return { rows: [] };
+      }
+      if (text.includes('SELECT setting_value FROM app_settings')) {
+        const value = settings.get(String(values?.[0]));
+        return { rows: value === undefined ? [] : [{ setting_value: value }] };
+      }
+      return { rows: [] };
+    },
+  };
   try {
     assert.equal(officialHundredUnitFallbackDailyMax('recent-videos-search', {}), 50);
     assert.equal(officialHundredUnitFallbackDailyMax('recent-videos-search', { RECENT_VIDEO_SEARCH_FALLBACK_DAILY_MAX: '0' }), 0);
     assert.equal(officialHundredUnitFallbackDailyMax('enrichment-playlists', { PLAYLIST_SEARCH_FALLBACK_DAILY_MAX: '3' }), 3);
     assert.equal(officialHundredUnitFallbackDailyMax('enrichment-playlists', { PLAYLIST_SEARCH_FALLBACK_DAILY_MAX: 'nonsense' }), 10);
+    // A disabled cap must not reserve or touch shared state.
+    const disabled = await reserveOfficialHundredUnitFallbackCall('recent-videos-search', {
+      dailyMax: 0, nowMs: Date.parse('2026-12-22T10:00:00Z'), db,
+    });
+    assert.equal(disabled.allowed, false);
+    assert.equal(statements.length, 0);
     process.env.RECENT_VIDEO_SEARCH_FALLBACK_DAILY_MAX = '2';
-    resetOfficialHundredUnitFallbackBudgetsForTests();
-    const now = Date.parse('2026-12-22T10:00:00Z');
-    assert.equal(consumeOfficialHundredUnitFallbackCall('recent-videos-search', now), true);
-    assert.equal(consumeOfficialHundredUnitFallbackCall('recent-videos-search', now), true);
-    assert.equal(consumeOfficialHundredUnitFallbackCall('recent-videos-search', now), false);
-    assert.equal(officialHundredUnitFallbackUsedToday('recent-videos-search', now), 2);
-    const nextDay = Date.parse('2026-12-23T00:00:01Z');
-    assert.equal(consumeOfficialHundredUnitFallbackCall('recent-videos-search', nextDay), true);
-    assert.equal(officialHundredUnitFallbackUsedToday('recent-videos-search', nextDay), 1);
+    const now = Date.parse('2026-12-22T10:00:00Z'); // 02:00 Pacific on Dec 22
+    assert.equal((await reserveOfficialHundredUnitFallbackCall('recent-videos-search', { nowMs: now, db })).allowed, true);
+    assert.equal((await reserveOfficialHundredUnitFallbackCall('recent-videos-search', { nowMs: now, db })).allowed, true);
+    assert.equal((await reserveOfficialHundredUnitFallbackCall('recent-videos-search', { nowMs: now, db })).allowed, false);
+    assert.equal(await officialHundredUnitFallbackUsedToday('recent-videos-search', { nowMs: now, db }), 2);
+    // UTC midnight is still the same Pacific quota day (16:00 Dec 22): no reset.
+    const utcMidnight = Date.parse('2026-12-23T00:00:01Z');
+    assert.equal((await reserveOfficialHundredUnitFallbackCall('recent-videos-search', { nowMs: utcMidnight, db })).allowed, false);
+    assert.equal(await officialHundredUnitFallbackUsedToday('recent-videos-search', { nowMs: utcMidnight, db }), 2);
+    // Pacific midnight (08:00 UTC on Dec 23) starts a fresh quota day.
+    const pacificMidnight = Date.parse('2026-12-23T08:00:01Z');
+    assert.equal((await reserveOfficialHundredUnitFallbackCall('recent-videos-search', { nowMs: pacificMidnight, db })).allowed, true);
+    assert.equal(await officialHundredUnitFallbackUsedToday('recent-videos-search', { nowMs: pacificMidnight, db }), 1);
+    // The conditional UPSERT is one atomic statement, not a read-then-write,
+    // so replicas serialize on the app_settings row.
+    const write = statements.find(statement => statement.includes('INSERT INTO app_settings')) || '';
+    assert.match(write, /ON CONFLICT\(setting_key\) DO UPDATE/);
+    assert.match(write, /app_settings\.setting_value\)::bigint < \$2/);
+    assert.match(write, /RETURNING setting_value/);
+    // A corrupt stored counter fails closed.
+    settings.set('youtube_official_100_unit_fallback:recent-videos-search:2026-12-22', 'corrupt');
+    assert.equal((await reserveOfficialHundredUnitFallbackCall('recent-videos-search', {
+      dailyMax: 2, nowMs: now, db,
+    })).allowed, false);
+    // Capped error is retryable and carries the next Pacific reset.
+    const capped = new OfficialHundredUnitFallbackCapError('recent-videos-search', '2026-12-22', 2, now);
+    assert.equal(capped.retryable, true);
+    assert.equal(capped.code, 'OFFICIAL_HUNDRED_UNIT_FALLBACK_CAPPED');
+    assert.ok(capped.retryAt > now);
   } finally {
     if (saved === undefined) delete process.env.RECENT_VIDEO_SEARCH_FALLBACK_DAILY_MAX;
     else process.env.RECENT_VIDEO_SEARCH_FALLBACK_DAILY_MAX = saved;
-    resetOfficialHundredUnitFallbackBudgetsForTests();
   }
 });

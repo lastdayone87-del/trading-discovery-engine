@@ -161,6 +161,27 @@ export async function recordAutonomousPage(p: AutonomousPageObservation): Promis
   }
 }
 
+/**
+ * Persist the completed phase breakdown after the durable page insert. The
+ * page-persistence phase itself can only be measured after the insert/replay
+ * finishes, so recovery reads this follow-up snapshot instead of the pre-write
+ * zero.
+ */
+export async function updateAutonomousPagePhaseTimings(
+  runId: string,
+  pageNumber: number,
+  phaseTimingsMs: Record<string, number>,
+): Promise<boolean> {
+  const db = await getDb();
+  const r = await db.query(
+    `UPDATE autonomous_query_page_observations
+     SET phase_timings_ms=$3::jsonb
+     WHERE query_run_id=$1 AND page_number=$2`,
+    [runId, pageNumber, JSON.stringify(normalizePhaseTimingsMs(phaseTimingsMs))],
+  );
+  return !!r.rowCount;
+}
+
 export async function autonomousPageExists(runId: string, pageNumber: number): Promise<boolean> {
   const db = await getDb();
   const r = await db.query('SELECT 1 FROM autonomous_query_page_observations WHERE query_run_id=$1 AND page_number=$2', [runId, pageNumber]);

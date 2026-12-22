@@ -16,6 +16,7 @@ import {
   getChannelsByIds,
   getQueriesByCountry,
   upsertChannel,
+  upsertChannelWithResult,
   getCountryVocabularies,
   getQueueStatus,
   getQueryById,
@@ -103,7 +104,7 @@ import { resolveScopeEligibility } from './scopeEligibility';
 import { processChannelThroughPipeline, isTerminalState, applyGate1CountryRejectionToExisting, type PipelineExecutionOptions } from './ingestionPipeline';
 import { evaluateLowAudienceGate, shouldReclassifyPreservedCompletedChannel } from './lowAudienceGate';
 import { applyPublicAboutToCandidate, fetchLiveYouTubeChannelData } from './youtubePublicAbout';
-import { shouldBypassPreservationForDiscordEvidence, shouldPreserveExistingChannel, shouldRevalidateConfirmedCountry, terminalScanStatusForConfirmedRediscovery } from './terminalPreservationPolicy';
+import { countryPolicySnapshotFromRow, shouldBypassPreservationForDiscordEvidence, shouldPreserveExistingChannel, shouldRevalidateConfirmedCountry, terminalScanStatusForConfirmedRediscovery } from './terminalPreservationPolicy';
 import { discoveryEvidenceChecksum } from './unifiedAdmission';
 import { shouldEnqueueDiscordEvidenceReclassification, validatedDiscordEvidenceInvite } from './discordEvidence';
 import { resolveTerminalEnrichmentFailure } from './enrichmentLifecycle';
@@ -153,6 +154,7 @@ import {
   markAutonomousPageDeferredForAdmission,
   markAutonomousPageDeferredForAdmissionReview,
   recordAutonomousPage,
+  updateAutonomousPagePhaseTimings,
   settleAutonomousPageAdmissionDeferral,
 } from './autonomousPageStore';
 import { recordPassivePage, recordShadowFailure } from './passiveExploration';
@@ -1683,7 +1685,7 @@ export async function admitDiscoveredChannel(input: {
   resultRank?: number;
   backpressure: ClassificationBackpressureState;
   existing?: ChannelRecord | null;
-  /** Page-scoped cached admission mode; avoids one app_settings query per new creator. */
+  /** Optional seam; production omits it so the live admission mode is read per channel. */
   admissionMode?: AdmissionMode;
   /** Observability only: wall time of serial admission phases. */
   observePhase?: AdmissionPhaseObserver;
@@ -1809,6 +1811,10 @@ export async function admitDiscoveredChannel(input: {
     })
     && !shouldReclassifyPreservedCompletedChannel(existing.scan_status, evaluateLowAudienceGate(raw.subscriberCount), existing.trading_status)
   ) {
+    // Capture the policy snapshot this pass read before the repair pass and
+    // mutations below. The guarded write must not overwrite a concurrent
+    // country decision committed while this branch was running.
+    const countryPolicySnapshot = countryPolicySnapshotFromRow(existing);
     // Preserved rows still need the legacy repair pass: a retried search job
     // may be repairing vocabulary that failed after its observation committed,
     // and fresh provider metadata must not be stranded behind the early return.
@@ -1833,7 +1839,18 @@ export async function admitDiscoveredChannel(input: {
       existing.scan_status = confirmedScanStatus;
       metadataUpdated = true;
     }
-    if (metadataUpdated) await upsertChannel(existing);
+    if (metadataUpdated) {
+      const written = await upsertChannelWithResult(existing, countryPolicySnapshot
+        ? { requireCountrySnapshot: countryPolicySnapshot }
+        : undefined);
+      if (!written) {
+        // Another pass changed the authoritative row (for example rejected or
+        // confirmed the country) while this branch was running. Report the
+        // committed row instead of the snapshot the database refused.
+        const refreshed = await getChannelById(existing.channel_id);
+        if (refreshed) return { outcome: preservedChannelOutcome(refreshed), pending: false };
+      }
+    }
     return { outcome: preservedChannelOutcome(existing), pending: false };
   }
   const inline = () => processDiscoveredChannelContained(raw, targetCountry, source, {
@@ -3313,26 +3330,6 @@ export async function processNextSearchJob(
         searchPhaseTimingsMs.channelPrefetchMs += Date.now() - prefetchStart;
       }
     }
-    let pageNominationLedgerEnabled: Promise<boolean> | null = null;
-    const resolvePageNominationLedgerEnabled = (): Promise<boolean> => {
-      if (!pageNominationLedgerEnabled) {
-        const settingStart = Date.now();
-        pageNominationLedgerEnabled = getAppSetting('nomination_ledger_enabled', 'false')
-          .then(value => value === 'true')
-          .finally(() => { searchPhaseTimingsMs.nominationSettingMs += Date.now() - settingStart; });
-      }
-      return pageNominationLedgerEnabled;
-    };
-    let pageAdmissionMode: Promise<AdmissionMode> | null = null;
-    const resolvePageAdmissionMode = (): Promise<AdmissionMode> => {
-      if (!pageAdmissionMode) {
-        const modeStart = Date.now();
-        pageAdmissionMode = getAdmissionMode().finally(() => {
-          searchPhaseTimingsMs.admissionModeMs += Date.now() - modeStart;
-        });
-      }
-      return pageAdmissionMode;
-    };
     for (const [index, raw] of loopChannels.entries()) {
       const prefetchedExisting = prefetchedChannels?.get(raw.channelId);
       // A durable nomination is written before channel processing. When the
@@ -3348,13 +3345,6 @@ export async function processNextSearchJob(
           else if (phase === 'stage1Observation') searchPhaseTimingsMs.nominationStage1Ms += elapsedMs;
           else if (phase === 'ledgerSetting') searchPhaseTimingsMs.nominationSettingMs += elapsedMs;
           else if (phase === 'nominationWrite') searchPhaseTimingsMs.nominationWriteMs += elapsedMs;
-        }, {
-          ledgerEnabled: await resolvePageNominationLedgerEnabled(),
-          existingChannelState: prefetchedExisting ? {
-            country_status: prefetchedExisting.country_status,
-            trading_status: prefetchedExisting.trading_status,
-            scan_status: prefetchedExisting.scan_status,
-          } : undefined,
         });
       searchPhaseTimingsMs.nominationMs += Date.now() - nominationStartedAt;
       raw.nominationId=nomination.id||undefined;raw.queryRunId=queryRunId;raw.queryPageNumber=pageNumber;raw.discoveryJobId=job.id;
@@ -3391,7 +3381,6 @@ export async function processNextSearchJob(
             resultRank: index + 1,
             backpressure: classificationBackpressure,
             existing: prefetchedExisting,
-            admissionMode: await resolvePageAdmissionMode(),
             observePhase: (phase, elapsedMs) => {
               if (phase === 'existingLookup') searchPhaseTimingsMs.channelLookupMs += elapsedMs;
               else if (phase === 'admissionMode') searchPhaseTimingsMs.admissionModeMs += elapsedMs;
@@ -3442,7 +3431,8 @@ export async function processNextSearchJob(
     searchPhaseTimingsMs.channelLoopOtherMs = Math.max(0, Math.round(
       (channelLoopEndMs - channelLoopStartMs)
       - searchPhaseTimingsMs.nominationMs
-      - searchPhaseTimingsMs.routingMs,
+      - searchPhaseTimingsMs.routingMs
+      - searchPhaseTimingsMs.channelPrefetchMs,
     ));
     const deferredResults = countDeferredRawResults(
       extracted.map(channel => channel.channelId),
@@ -3675,6 +3665,15 @@ export async function processNextSearchJob(
       await replayPageAdmissionOutcomesSafe(queryRunId, pageNumber, true);
       try{await recordPassivePage({query,jobId:job.id,observation:pageObservation});}catch(shadowError){console.error('[Phase 5 shadow] Passive page write failed.',shadowError);await recordShadowFailure({queryRunId,jobId:job.id,stage:'PAGE_OUTCOME',error:shadowError}).catch(()=>undefined);}
       searchPhaseTimingsMs.pagePersistMs += Date.now() - pagePersistStartedAt;
+      pageObservation.phaseTimingsMs = { ...searchPhaseTimingsMs };
+      await updateAutonomousPagePhaseTimings(queryRunId, pageNumber, pageObservation.phaseTimingsMs)
+        .catch(error => console.warn(JSON.stringify({
+          event: 'autonomous_page_phase_timings_update_failed',
+          queryRunId,
+          pageNumber,
+          reason: error instanceof Error ? error.message : String(error),
+          timestamp: new Date().toISOString(),
+        })));
       if (!queryResultHold && deferDecision) {
         if (decisionV2.deferReason === 'QUOTA') await deferAutonomousRunForQuota(queryRunId, decisionV2.primaryReason);
         else await deferAutonomousRunForTime(queryRunId, decisionV2.primaryReason);

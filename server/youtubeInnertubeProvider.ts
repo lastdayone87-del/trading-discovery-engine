@@ -1172,7 +1172,17 @@ export async function fetchChannelPlaylistsViaInnertube(
       });
     }
     const channel = await pacedCall<any>(() => session.getChannel!.call(session, channelId) as Promise<any>);
-    if (!channel) return { status: 'NOT_FOUND', items: [], reason: 'CHANNEL_NOT_FOUND' };
+    if (!channel) {
+      await emit({
+        ...base,
+        status: 'SUCCESS',
+        latencyMs: Date.now() - started,
+        actualCost: 0,
+        occurredAt: new Date().toISOString(),
+        requestMetadata: { ...base.requestMetadata, acquisitionStatus: 'NOT_FOUND' },
+      }).catch(() => undefined);
+      return { status: 'NOT_FOUND', items: [], reason: 'CHANNEL_NOT_FOUND' };
+    }
     if (typeof channel.getPlaylists !== 'function') {
       throw Object.assign(new Error('InnerTube channel cannot list playlists.'), {
         code: INNERTUBE_FAILURE_CODE,
@@ -1183,7 +1193,25 @@ export async function fetchChannelPlaylistsViaInnertube(
     try {
       const tab = await pacedCall<{ playlists?: unknown }>(() => channel.getPlaylists());
       const raw = tab?.playlists;
-      nodes = Array.isArray(raw) ? raw : [];
+      if (!Array.isArray(raw)) {
+        // A response without a playlists array is incomplete, never an
+        // authoritative empty tab: enrichment must still try its fallback.
+        await emit({
+          ...base,
+          status: 'TRANSIENT_ERROR',
+          latencyMs: Date.now() - started,
+          actualCost: 0,
+          errorClass: 'TRANSIENT',
+          occurredAt: new Date().toISOString(),
+          requestMetadata: {
+            ...base.requestMetadata,
+            acquisitionStatus: 'INCOMPLETE_RESPONSE',
+            errorClass: 'PLAYLISTS_PAYLOAD_MISSING',
+          },
+        }).catch(() => undefined);
+        return { status: 'INCOMPLETE_RESPONSE', items: [], reason: 'PLAYLISTS_PAYLOAD_MISSING' };
+      }
+      nodes = raw;
     } catch (error) {
       // A channel with no playlists tab is authoritative empty, not an outage.
       if (!/tab\s+"[^"]*"\s+not found/i.test(String((error as Error)?.message || ''))) throw error;
@@ -1205,17 +1233,20 @@ export async function fetchChannelPlaylistsViaInnertube(
     if (typed.code === INNERTUBE_RATE_LIMITED_CODE && !String(typed.message).includes('cooling down')) {
       innertubeCooldownUntilMs = Date.now() + innertubeCooldownMs();
     }
+    const notFound = typed.code !== INNERTUBE_RATE_LIMITED_CODE && /not.?found|404/i.test(String(typed.message || ''));
     await emit({
       ...base,
-      status: typed.code === INNERTUBE_RATE_LIMITED_CODE ? 'RATE_LIMITED' : 'TRANSIENT_ERROR',
+      status: typed.code === INNERTUBE_RATE_LIMITED_CODE ? 'RATE_LIMITED' : notFound ? 'SUCCESS' : 'TRANSIENT_ERROR',
       latencyMs: Date.now() - started,
       actualCost: 0,
-      errorClass: typed.code === INNERTUBE_RATE_LIMITED_CODE ? 'RATE_LIMIT' : 'TRANSIENT',
+      ...(notFound ? {} : { errorClass: typed.code === INNERTUBE_RATE_LIMITED_CODE ? 'RATE_LIMIT' as const : 'TRANSIENT' as const }),
       occurredAt: new Date().toISOString(),
-      requestMetadata: { ...base.requestMetadata, errorClass: typed.code },
-    });
+      requestMetadata: notFound
+        ? { ...base.requestMetadata, acquisitionStatus: 'NOT_FOUND', errorClass: typed.code }
+        : { ...base.requestMetadata, errorClass: typed.code },
+    }).catch(() => undefined);
     return {
-      status: typed.code === INNERTUBE_RATE_LIMITED_CODE ? 'RATE_LIMITED' : 'TEMPORARY_FAILURE',
+      status: typed.code === INNERTUBE_RATE_LIMITED_CODE ? 'RATE_LIMITED' : notFound ? 'NOT_FOUND' : 'TEMPORARY_FAILURE',
       items: [],
       reason: typed.message,
     };

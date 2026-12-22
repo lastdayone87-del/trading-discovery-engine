@@ -70,3 +70,20 @@ test('audited review actions are the only direct-SQL escape from a confirmed row
   assert.match(reviewStore, /if \(input\.action !== 'APPROVE'\)/);
   assert.match(reviewStore, /SET LOCAL app\.force_review_rescan='on'/);
 });
+
+test('preserved rediscovery writes use a pre-repair country policy snapshot and report the committed row on conflict', () => {
+  const start = queueManager.indexOf('if (\n    existing\n    && shouldPreserveExistingChannel');
+  const end = queueManager.indexOf('const inline = () => processDiscoveredChannelContained', start);
+  assert.ok(start >= 0 && end > start, 'preserved-channel branch must be discoverable');
+  const branch = queueManager.slice(start, end);
+  const snapshot = branch.indexOf('const countryPolicySnapshot = countryPolicySnapshotFromRow(existing);');
+  const replay = branch.indexOf('await replayVocabularyForRetry(existing, raw, source, input.forceExtraction);');
+  const mutation = branch.indexOf('let metadataUpdated = false;');
+  assert.ok(snapshot > 0 && replay > snapshot && mutation > replay,
+    'country policy snapshot must be captured before the repair pass and mutations');
+  assert.match(branch, /upsertChannelWithResult\(existing, countryPolicySnapshot\s*\?\s*\{ requireCountrySnapshot: countryPolicySnapshot \}\s*:\s*undefined\)/);
+  assert.match(branch, /const refreshed = await getChannelById\(existing\.channel_id\);/);
+  assert.match(branch, /if \(refreshed\) return \{ outcome: preservedChannelOutcome\(refreshed\), pending: false \};/);
+  assert.doesNotMatch(branch, /if \(metadataUpdated\) await upsertChannel\(existing\);/,
+    'preserved metadata updates must not bypass the guarded upsert');
+});

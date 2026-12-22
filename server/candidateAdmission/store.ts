@@ -15,20 +15,20 @@ export function requiresStage1AssignmentBeforeClassification(sourceType:string):
 export type NominationPhase = 'existingLookup' | 'stage1Observation' | 'ledgerSetting' | 'nominationWrite';
 export type NominationPhaseObserver = (phase: NominationPhase, elapsedMs: number) => void;
 
-export async function recordNomination(input:NominationInput,initialState:NominationState='OBSERVED',observePhase?:NominationPhaseObserver,options?:{ledgerEnabled?:boolean;existingChannelState?:{country_status?:string|null;trading_status?:string|null;scan_status?:string|null}|null}):Promise<{id:string;nominationKey:string;created:boolean;ledgerEnabled:boolean}>{
+export async function recordNomination(input:NominationInput,initialState:NominationState='OBSERVED',observePhase?:NominationPhaseObserver,options?:{ledgerEnabled?:boolean}):Promise<{id:string;nominationKey:string;created:boolean;ledgerEnabled:boolean}>{
  const identity=nominationIdentity(input),db=await getDb();
  // Stage 1 prospective evaluation capture must correspond to a channel that will
  // actually cross the automated classification boundary. Stable/terminal
  // duplicates are short-circuited by ingestion and therefore must not receive a
  // fresh assignment that can never acquire a post-assignment diagnostic.
- let existingChannel: { rows: Array<{ country_status?: string | null; trading_status?: string | null; scan_status?: string | null }> };
- if(options?.existingChannelState===undefined){
-  const existingLookupStart=Date.now();
-  existingChannel=await db.query('SELECT country_status,trading_status,scan_status FROM channels WHERE channel_id=$1',[input.channelId]);
-  observePhase?.('existingLookup',Date.now()-existingLookupStart);
- }else{
-  existingChannel={rows:options.existingChannelState===null?[]:[options.existingChannelState]};
- }
+ // Always read the current row here: a page-start prefetch snapshot can be
+ // stale by the time this per-channel ordering gate runs, and trusting it
+ // could skip the required assignment for a reopened/eligible channel (or
+ // assign one ingestion will terminalize). The cheap indexed lookup is kept
+ // out of the larger channel-row prefetch cache path.
+ const existingLookupStart=Date.now();
+ const existingChannel=await db.query('SELECT country_status,trading_status,scan_status FROM channels WHERE channel_id=$1',[input.channelId]);
+ observePhase?.('existingLookup',Date.now()-existingLookupStart);
  if(stage1ProspectiveNominationEligible(existingChannel.rows[0])){
   const assignmentCapture=async()=>{const start=Date.now();try{return await observeRetrievalAssignmentReliably(buildStage1ProspectiveRetrievalAssignment(input,identity.observedAt));}finally{observePhase?.('stage1Observation',Date.now()-start);}};
   // Normal/manual production discovery classifies immediately after this call.

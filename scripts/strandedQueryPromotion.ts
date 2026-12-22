@@ -1,28 +1,10 @@
 import { promoteStrandedProposedCandidates } from '../server/strandedQueryPromotion';
 import { createOperatorWriteDbPool, createReadOnlyDbPool } from '../server/dbCore';
-
-function arg(name: string): string | undefined {
-  const index = process.argv.indexOf(name);
-  return index >= 0 ? process.argv[index + 1] : undefined;
-}
+import { parseStrandedPromotionCliArgs } from './strandedQueryPromotionArgs';
 
 async function main() {
-  const dryRunFlag = process.argv.includes('--dry-run');
-  const auditAll = process.argv.includes('--audit-all');
-  const apply = process.argv.includes('--apply') && !dryRunFlag && !auditAll;
-  if (auditAll && process.argv.includes('--apply')) {
-    throw new Error('--audit-all is read-only and cannot be combined with --apply.');
-  }
-  const rawLimit = arg('--limit');
-  const rawScan = arg('--scan-limit');
-  const totalLimit = rawLimit === undefined ? undefined : Number(rawLimit);
-  const scanLimit = rawScan === undefined ? undefined : Number(rawScan);
-  if (totalLimit !== undefined && (!Number.isInteger(totalLimit) || totalLimit < 1 || totalLimit > 1000)) {
-    throw new Error('--limit must be an integer between 1 and 1000.');
-  }
-  if (scanLimit !== undefined && (!Number.isInteger(scanLimit) || scanLimit < 1 || scanLimit > 100000)) {
-    throw new Error('--scan-limit must be an integer between 1 and 100000.');
-  }
+  const options = parseStrandedPromotionCliArgs(process.argv.slice(2));
+  const { apply, auditAll, totalLimit, scanLimit } = options;
   // Dry runs are strictly read-only: use the operator read-only pool so this
   // command can audit production without running migrations or writing.
   const db = apply
@@ -35,6 +17,10 @@ async function main() {
       totalLimit,
       scanLimit,
       db,
+      // `--apply` is the explicit operator approval. The autonomous background
+      // caller never passes this flag and still requires the persisted
+      // stranded_candidate_promotion_enabled=true setting.
+      approved: apply,
     });
     console.log(JSON.stringify(result, null, 2));
     if (!apply) {

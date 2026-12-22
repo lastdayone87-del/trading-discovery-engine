@@ -116,9 +116,12 @@ function prefixPlan(country: string, language: string, existing: CandidateHistor
   return [...new Set(candidates)];
 }
 
-async function localVocabulary(country: string): Promise<string[]> {
+async function localVocabulary(
+  country: string,
+  getVocabularies: typeof getCountryVocabularies = getCountryVocabularies,
+): Promise<string[]> {
   try {
-    const vocabularies = await getCountryVocabularies();
+    const vocabularies = await getVocabularies();
     const vocabulary = vocabularies.find(item => item.country.toLowerCase() === country.toLowerCase());
     if (!vocabulary) return [];
     return [...new Set([
@@ -166,19 +169,53 @@ export interface AutocompleteGenerationResult {
   cacheHits: number;
 }
 
+/** Runtime seams used by tests; production uses the module imports above. */
+export interface AutocompleteQueriesDeps {
+  assertCountryAllowed?: typeof assertCountryAllowed;
+  getAppSetting?: typeof getAppSetting;
+  setAppSetting?: typeof setAppSetting;
+  getQueriesByCountry?: typeof getQueriesByCountry;
+  getCandidateMemory?: typeof getCandidateMemory;
+  getCountryVocabularies?: typeof getCountryVocabularies;
+  getGenerationBatch?: typeof getGenerationBatch;
+  upsertGenerationBatch?: typeof upsertGenerationBatch;
+  rememberQueryCandidates?: typeof rememberQueryCandidates;
+}
+
 /**
  * Real YouTube autocomplete discovery. Suggestions are cached per prefix and
  * only validated, normalized, de-duplicated candidates leave this module.
  * They become COUNTRY_NATIVE proposals; this function never writes query_library.
  */
-export async function generateAutocompleteQueries(input: {
-  country: string;
-  limit?: number;
-  fetchAutocomplete?: typeof fetchYouTubeAutocomplete;
-}): Promise<AutocompleteGenerationResult> {
+export async function generateAutocompleteQueries(
+  input: {
+    country: string;
+    limit?: number;
+    fetchAutocomplete?: typeof fetchYouTubeAutocomplete;
+  },
+  deps: AutocompleteQueriesDeps = {},
+): Promise<AutocompleteGenerationResult> {
   const country = input.country;
-  await assertCountryAllowed(country, 'youtube_autocomplete');
-  const enabled = await getAppSetting(
+  // The caller's limit is the actual consumption bound for this turn. The
+  // returned pool is persisted in full before the prefix cursor advances, so
+  // persisting more than the caller can consume would strand candidates in
+  // memory. Clamp to the provider-turn ceiling and return before any cursor or
+  // cache side effect for a non-positive limit.
+  const requestedLimit = Number.isFinite(input.limit)
+    ? Math.max(0, Math.trunc(input.limit as number))
+    : YOUTUBE_AUTOCOMPLETE_MAX_CANDIDATES_PER_TURN;
+  const maxAccepted = Math.min(YOUTUBE_AUTOCOMPLETE_MAX_CANDIDATES_PER_TURN, requestedLimit);
+  if (maxAccepted === 0) return { candidates: [], prefixesAttempted: 0, cacheHits: 0 };
+  const checkCountryAllowed = deps.assertCountryAllowed || assertCountryAllowed;
+  const readSetting = deps.getAppSetting || getAppSetting;
+  const writeSetting = deps.setAppSetting || setAppSetting;
+  const readCountryQueries = deps.getQueriesByCountry || getQueriesByCountry;
+  const readCandidateMemory = deps.getCandidateMemory || getCandidateMemory;
+  const getGenerationBatchFn = deps.getGenerationBatch || getGenerationBatch;
+  const upsertGenerationBatchFn = deps.upsertGenerationBatch || upsertGenerationBatch;
+  const rememberCandidates = deps.rememberQueryCandidates || rememberQueryCandidates;
+  await checkCountryAllowed(country, 'youtube_autocomplete');
+  const enabled = await readSetting(
     'youtube_autocomplete_enabled',
     process.env.NODE_ENV === 'production' ? 'true' : 'false',
   );
@@ -188,30 +225,35 @@ export async function generateAutocompleteQueries(input: {
   const languages = countryDiscoveryLanguagesByWeight(country);
   if (!languages.length) return { candidates: [], prefixesAttempted: 0, cacheHits: 0 };
   const cursorKey = `youtube_autocomplete_cursor:${country}`;
-  const cursor = normalizeRotationCursor(await getAppSetting(cursorKey, '0'));
+  const cursor = normalizeRotationCursor(await readSetting(cursorKey, '0'));
   const language = languages[cursor % languages.length];
   const lastAttemptKey = `youtube_autocomplete_last_attempt:${country}`;
-  const lastAttempt = await getAppSetting(lastAttemptKey, '');
+  const lastAttempt = await readSetting(lastAttemptKey, '');
   const intervalMs = resolveQueryGenerationIntervalMs(
-    await getAppSetting(YOUTUBE_AUTOCOMPLETE_INTERVAL_SETTING, ''),
+    await readSetting(YOUTUBE_AUTOCOMPLETE_INTERVAL_SETTING, ''),
   );
   if (!queryGenerationIntervalDue(lastAttempt, Date.now(), intervalMs)) {
     return { candidates: [], prefixesAttempted: 0, cacheHits: 0 };
   }
   // Advance the language turn only when generation is actually attempted.
-  await setAppSetting(cursorKey, String(cursor + 1)).catch(() => undefined);
-  await setAppSetting(lastAttemptKey, new Date().toISOString()).catch(() => undefined);
+  await writeSetting(cursorKey, String(cursor + 1)).catch(() => undefined);
+  await writeSetting(lastAttemptKey, new Date().toISOString()).catch(() => undefined);
 
-  const existing = (await getQueriesByCountry(country)).map(query => ({
+  const existing = (await readCountryQueries(country)).map(query => ({
     query: query.query,
     country: query.country,
     intent: query.intent,
   }));
-  const memory = await getCandidateMemory(country, language.code).catch(() => []);
+  const memory = await readCandidateMemory(country, language.code).catch(() => []);
   const acceptedHistory: CandidateHistoryItem[] = [];
-  const allPrefixes = prefixPlan(country, language.code, existing, await localVocabulary(country));
+  const allPrefixes = prefixPlan(
+    country,
+    language.code,
+    existing,
+    await localVocabulary(country, deps.getCountryVocabularies || getCountryVocabularies),
+  );
   const prefixCursorKey = autocompletePrefixCursorKey(country, language.code);
-  const prefixCursor = normalizeRotationCursor(await getAppSetting(prefixCursorKey, '0'));
+  const prefixCursor = normalizeRotationCursor(await readSetting(prefixCursorKey, '0'));
   const prefixes = autocompletePrefixWindow({
     country,
     language: language.code,
@@ -224,10 +266,6 @@ export async function generateAutocompleteQueries(input: {
   const accepted: NativeQueryCandidate[] = [];
   let cacheHits = 0;
   let prefixesAttempted = 0;
-  const maxAccepted = Math.max(
-    YOUTUBE_AUTOCOMPLETE_MAX_CANDIDATES_PER_TURN,
-    Number.isFinite(input.limit) ? Math.max(0, Math.trunc(input.limit as number)) : 0,
-  );
 
   for (const prefix of prefixes) {
     prefixesAttempted += 1;
@@ -242,7 +280,7 @@ export async function generateAutocompleteQueries(input: {
     });
     let suggestions: string[] = [];
     let cachedGeneratedAt: string | null = null;
-    const cached = await getGenerationBatch(batchKey).catch(() => null);
+    const cached = await getGenerationBatchFn(batchKey).catch(() => null);
     if (cached && Array.isArray(cached.suggestions)) {
       suggestions = cached.suggestions.map(String);
       cachedGeneratedAt = typeof cached.generatedAt === 'string' ? cached.generatedAt : null;
@@ -253,7 +291,7 @@ export async function generateAutocompleteQueries(input: {
       // A successful empty response is left uncached until the negative-cache
       // path has an explicit success/failure signal.
       if (suggestions.length > 0) {
-        await upsertGenerationBatch({
+        await upsertGenerationBatchFn({
           batchKey,
           country,
           language: language.code,
@@ -294,7 +332,6 @@ export async function generateAutocompleteQueries(input: {
     const prefixHistory: CandidateHistoryItem[] = [
       ...existing,
       ...memory
-        .filter(row => row.batchKey !== batchKey)
         .map(row => ({
           query: row.normalizedQuery,
           country,
@@ -303,12 +340,16 @@ export async function generateAutocompleteQueries(input: {
       ...acceptedHistory,
     ];
     const deduped = dedupeCandidateBatch(assessed, prefixHistory);
-    for (const candidate of deduped.accepted) {
+    // Only persist the accepted candidates this turn can actually return.
+    // Persisting a larger per-prefix accepted set used to create PROPOSED rows
+    // that no caller ever consumed after the prefix cursor moved on.
+    const acceptedForPersistence = deduped.accepted.slice(0, Math.max(0, maxAccepted - accepted.length));
+    for (const candidate of acceptedForPersistence) {
       accepted.push(candidate);
       acceptedHistory.push({ query: candidate.query, country, intent: candidate.intent });
     }
-    await rememberQueryCandidates([
-      ...deduped.accepted.map(candidate => ({
+    await rememberCandidates([
+      ...acceptedForPersistence.map(candidate => ({
         country,
         language: language.code,
         source: 'AUTOCOMPLETE' as const,
@@ -337,7 +378,7 @@ export async function generateAutocompleteQueries(input: {
   }
 
   if (prefixesAttempted > 0) {
-    await setAppSetting(prefixCursorKey, String(prefixCursor + prefixesAttempted)).catch(() => undefined);
+    await writeSetting(prefixCursorKey, String(prefixCursor + prefixesAttempted)).catch(() => undefined);
   }
   return {
     candidates: accepted.slice(0, maxAccepted),

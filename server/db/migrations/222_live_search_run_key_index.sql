@@ -23,12 +23,33 @@ BEGIN
     JOIN pg_index i ON i.indexrelid = c.oid
    WHERE c.oid = to_regclass('public.idx_jobs_live_search_run_keys');
 
-  IF index_oid IS NOT NULL AND (NOT index_valid OR NOT index_ready) THEN
-    RAISE EXCEPTION 'idx_jobs_live_search_run_keys exists but is not valid/ready; rebuild it CONCURRENTLY out-of-band before applying migration 222';
-  END IF;
-
-  IF index_oid IS NOT NULL AND pg_get_indexdef(index_oid) NOT ILIKE '%split_part(idempotency_key%' THEN
-    RAISE EXCEPTION 'idx_jobs_live_search_run_keys exists with an unexpected definition; rebuild it CONCURRENTLY out-of-band before applying migration 222';
+  IF index_oid IS NOT NULL THEN
+    IF NOT index_valid OR NOT index_ready THEN
+      RAISE EXCEPTION 'idx_jobs_live_search_run_keys exists but is not valid/ready; rebuild it CONCURRENTLY out-of-band before applying migration 222';
+    END IF;
+    -- Verify the complete structural definition, not just the index name or
+    -- one expression substring: target table, method, uniqueness, key/include
+    -- columns, and the full partial predicate.
+    IF NOT EXISTS (
+      SELECT 1
+        FROM pg_index i
+        JOIN pg_class ic ON ic.oid = i.indexrelid
+        JOIN pg_am am ON am.oid = ic.relam
+       WHERE i.indexrelid = index_oid
+         AND i.indrelid = 'public.jobs'::regclass
+         AND NOT i.indisunique
+         AND am.amname = 'btree'
+         AND i.indnkeyatts = 2
+         AND i.indnatts = 3
+         AND pg_get_expr(i.indpred, i.indrelid) = '((status = ANY (ARRAY[''PENDING''::text, ''PROCESSING''::text])) AND (idempotency_key ~~ ''search-run:%''::text))'
+         AND ARRAY(
+               SELECT pg_get_indexdef(i.indexrelid, k, true)
+                 FROM generate_series(1, i.indnatts) k
+                ORDER BY k
+             ) = ARRAY['split_part(idempotency_key, '':''::text, 2)', 'id', 'idempotency_key']
+    ) THEN
+      RAISE EXCEPTION 'idx_jobs_live_search_run_keys exists with an unexpected definition; rebuild it CONCURRENTLY out-of-band before applying migration 222';
+    END IF;
   END IF;
 
   IF index_oid IS NULL THEN

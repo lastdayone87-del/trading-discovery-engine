@@ -13,6 +13,8 @@ import {
 } from './discoveryProposalGenerators';
 import { normalizeCandidateText } from './queryDuplicateGuard';
 import { semanticQueryKey } from './queryQuality/composition';
+import { SUPPORTED_DORMANT_COUNTRIES, SUPPORTED_PRODUCTION_COUNTRIES } from '../src/data/initial_countries';
+import { countryIdentityKey, findCountryExclusion } from './countryExclusionRules';
 import type { QueryGenerationMode, QueryGenerationSource } from './queryGenerationProvenance';
 
 export const STRANDED_PROMOTION_COHORT = 'stranded_candidate_memory_stage0';
@@ -22,12 +24,27 @@ export const STRANDED_PROMOTION_SCAN_BATCH_SETTING = 'stranded_candidate_promoti
 export const STRANDED_PROMOTION_CUTOFF_SETTING = 'stranded_candidate_promotion_cutoff';
 export const STRANDED_PROMOTION_TOTAL_SETTING = 'stranded_candidate_promotion_promoted_total';
 export const STRANDED_PROMOTION_LAST_RUN_SETTING = 'stranded_candidate_promotion_last_run';
-export const STRANDED_PROMOTION_AUDIT_SETTING = 'stranded_candidate_promotion_audit';
+
+/** Cross-process cohort lock; held only for the duration of one apply transaction. */
+export const STRANDED_PROMOTION_ADVISORY_LOCK = 'stranded_candidate_promotion_stage0';
 
 export const STRANDED_PROMOTION_DEFAULT_TOTAL_LIMIT = 750;
 export const STRANDED_PROMOTION_DEFAULT_SCAN_BATCH = 250;
 export const STRANDED_PROMOTION_MAX_TOTAL_LIMIT = 1000;
 export const STRANDED_PROMOTION_MIN_LLM_CONFIDENCE = 0.75;
+
+/**
+ * Per-country history caps for the duplicate screen. Promotion scans are
+ * bounded, so the comparison corpus must be bounded too: an unbounded load
+ * made each pass proportional to all historical queries ever generated.
+ * Newest/most recently exercised rows are retained because they are the most
+ * likely duplicate surfaces.
+ */
+export const STRANDED_DUPLICATE_HISTORY_LIMITS = Object.freeze({
+  library: 1500,
+  frontier: 1500,
+  memory: 2000,
+});
 
 const VALID_MODES = new Set<QueryGenerationMode>(['OPEN_WORLD', 'REAL_SIGNAL', 'GROUNDED']);
 const VALID_SOURCES = new Set<QueryGenerationSource>(['LLM', 'AUTOCOMPLETE']);
@@ -48,6 +65,24 @@ export interface StrandedMemoryRow {
   last_seen_at?: string | Date | null;
 }
 
+/**
+ * Country-policy snapshot used by the pure evaluator. Production loads this
+ * from the same registry/exclusion/scope sources as live generation; tests can
+ * inject it directly. A direct target mirrors resolveAutonomousCountries: it
+ * bypasses scope/dormant gating but never the hard-exclusion list.
+ */
+export interface StrandedCountryPolicy {
+  /** Live autonomous sweep vocabulary (country_vocabularies); when present,
+   * a country outside this vocabulary is never scheduled by the live policy. */
+  vocabCountries?: readonly string[];
+  supportedCountries?: readonly string[];
+  dormantCountries?: readonly string[];
+  excludedCountries?: ReadonlyArray<{ country_name: string; reason?: string | null }>;
+  scope?: 'GLOBAL' | 'SELECTED_COUNTRIES';
+  selectedCountries?: readonly string[];
+  targetCountry?: string | null;
+}
+
 export interface StrandedCandidateEvaluation {
   status: 'ELIGIBLE' | 'REJECTED';
   reasons: string[];
@@ -61,6 +96,7 @@ interface DuplicateHistoryEntry {
 }
 
 type Queryable = { query: (text: string, params?: unknown[]) => Promise<{ rows: any[]; rowCount?: number | null }> };
+type TransactionRunner = Queryable & { release?: (destroy?: boolean) => void };
 
 async function readSetting(db: Queryable, key: string, fallback: string): Promise<string> {
   const res = await db.query('SELECT setting_value FROM app_settings WHERE setting_key=$1', [key]);
@@ -140,12 +176,64 @@ export function classifyAgainstDuplicateIndex(
   return { duplicate: false, class: null };
 }
 
+/**
+ * Pure country-policy screen for a stranded row. Mirrors the live autonomous
+ * sweep resolver: supported registry first, then hard exclusions, then the
+ * selected-country scope and dormant preservation. The registry defaults are
+ * the production constants, so an evaluator caller cannot silently accept an
+ * unsupported country by omitting a policy.
+ */
+const COUNTRY_POLICY_KEY = (value: string) => value.normalize('NFKC').trim().replace(/\s+/g, ' ').toLocaleLowerCase('en');
+
+export function strandedCountryPolicyRejection(
+  country: string,
+  policy: StrandedCountryPolicy = {},
+): string | null {
+  const key = COUNTRY_POLICY_KEY(country);
+  const identity = countryIdentityKey(country);
+  if (!identity || !key) return 'COUNTRY_MISSING';
+  const exclusion = findCountryExclusion(
+    country,
+    (policy.excludedCountries || []).map(item => ({ country_name: item.country_name, reason: String(item.reason || '') })),
+  );
+
+  // A deliberate single-target override resolves only that target (unless it
+  // is excluded): it bypasses the registry, vocabulary, scope and dormant
+  // filters, exactly like resolveAutonomousCountries.
+  if (policy.targetCountry) {
+    if (countryIdentityKey(policy.targetCountry) !== identity) return 'COUNTRY_OUT_OF_TARGET';
+    return exclusion ? 'COUNTRY_EXCLUDED' : null;
+  }
+
+  if (policy.vocabCountries !== undefined) {
+    const vocab = new Set(policy.vocabCountries.map(item => COUNTRY_POLICY_KEY(item)).filter(Boolean));
+    if (!vocab.has(key)) return 'COUNTRY_UNSUPPORTED';
+  }
+  const supported = new Set(policy.supportedCountries ?? SUPPORTED_PRODUCTION_COUNTRIES);
+  if (!new Set([...supported].map(item => COUNTRY_POLICY_KEY(item))).has(key)) return 'COUNTRY_UNSUPPORTED';
+  if (exclusion) return 'COUNTRY_EXCLUDED';
+
+  // The live resolver compares raw lowercased selected/dormant entries, not
+  // identity keys: mirror that so an alias entry that never matches a live
+  // sweep country cannot silently widen stranded promotion.
+  const selectedScope = new Set((policy.selectedCountries || []).map(item => String(item).toLowerCase()));
+  const selectionActive = policy.scope === 'SELECTED_COUNTRIES' && selectedScope.size > 0;
+  if (selectionActive && !selectedScope.has(country.toLowerCase())) return 'COUNTRY_OUT_OF_SCOPE';
+  const dormant = new Set((policy.dormantCountries ?? SUPPORTED_DORMANT_COUNTRIES).map(item => String(item).toLowerCase()));
+  // Dormant status gates only unselected sweeping; an explicit persistent
+  // selection promotes a dormant supported country into active scope.
+  if (dormant.has(country.toLowerCase()) && !(selectionActive && selectedScope.has(country.toLowerCase()))) return 'COUNTRY_DORMANT';
+
+  return null;
+}
+
 export interface StrandedEvaluationContext {
   duplicateIndex: ConcreteDuplicateIndex;
   surfaceHistory?: GeneratedSurfaceHistoryRow[];
   batchSurfaces?: string[];
   batchId?: string;
   now?: Date;
+  countryPolicy?: StrandedCountryPolicy;
 }
 
 function isoOrNow(value: unknown, now: Date): string {
@@ -178,6 +266,8 @@ export function evaluateStrandedCandidate(
   if (!VALID_MODES.has(mode)) return reject('MODE_UNSUPPORTED');
   const country = canonicalCountry(String(row.country || ''));
   if (!country) return reject('COUNTRY_MISSING');
+  const countryRejection = strandedCountryPolicyRejection(country, context.countryPolicy);
+  if (countryRejection) return reject(countryRejection);
   const language = String(row.language || '').trim();
   if (!language || language.toLowerCase() === 'und') return reject('LANGUAGE_MISSING');
   const metadata = row.metadata && typeof row.metadata === 'object' && !Array.isArray(row.metadata)
@@ -308,30 +398,69 @@ function bumpReason(target: Record<string, number>, reasons: string[]): void {
   }
 }
 
-async function loadDuplicateHistory(db: Queryable, countries: Set<string>): Promise<Map<string, ConcreteDuplicateIndex>> {
+/**
+ * Loads a bounded duplicate corpus per country. Each source is independently
+ * ranked and capped so a large library or candidate-memory backlog cannot make
+ * one promotion pass unbounded. Pending PROPOSED memory is included (minus the
+ * rows currently being screened) because a sibling pending row is just as much
+ * a duplicate surface as an admitted/rejected one.
+ */
+export async function loadDuplicateHistory(
+  db: Queryable,
+  countries: Set<string>,
+  options: { excludeMemoryIds?: readonly number[] } = {},
+): Promise<Map<string, ConcreteDuplicateIndex>> {
   const countryList = [...countries];
-  const [library, frontier, memory] = await Promise.all([
-    db.query(
-      `SELECT country, query, intent FROM query_library
-       WHERE $1::text[] = '{}'::text[] OR LOWER(country) = ANY($1::text[])`,
-      [countryList],
-    ),
-    db.query(
-      `SELECT country, COALESCE(supporting_evidence->>'nativeTerm', concept) AS query,
-              target_dimensions->>'queryIntent' AS intent
+  const excludeMemoryIds = [...new Set((options.excludeMemoryIds || []).map(Number).filter(Number.isFinite))];
+  const limits = STRANDED_DUPLICATE_HISTORY_LIMITS;
+  // Run these on the same connection sequentially: apply executes on a
+  // single transaction client, and concurrent client.query() calls are
+  // invalid (and warned on) in node-postgres.
+  const library = await db.query(
+    `SELECT country, query, intent FROM (
+       SELECT country, query, intent,
+              row_number() OVER (
+                PARTITION BY LOWER(country)
+                ORDER BY last_executed DESC NULLS LAST, id DESC
+              ) AS bucket_rank
+       FROM query_library
+       WHERE $1::text[] = '{}'::text[] OR LOWER(country) = ANY($1::text[])
+     ) ranked
+     WHERE bucket_rank <= $2`,
+    [countryList, limits.library],
+  );
+  const frontier = await db.query(
+    `SELECT country, COALESCE(supporting_evidence->>'nativeTerm', concept) AS query,
+            target_dimensions->>'queryIntent' AS intent
+     FROM (
+       SELECT country, concept, supporting_evidence, target_dimensions,
+              row_number() OVER (
+                PARTITION BY LOWER(country)
+                ORDER BY created_at DESC NULLS LAST, proposal_id DESC
+              ) AS bucket_rank
        FROM frontier_discovery_proposals
        WHERE proposal_family='COUNTRY_NATIVE'
-         AND ($1::text[] = '{}'::text[] OR LOWER(country) = ANY($1::text[]))`,
-      [countryList],
-    ),
-    db.query(
-      `SELECT country, normalized_query AS query, metadata->>'intent' AS intent
+         AND ($1::text[] = '{}'::text[] OR LOWER(country) = ANY($1::text[]))
+     ) ranked
+     WHERE bucket_rank <= $2`,
+    [countryList, limits.frontier],
+  );
+  const memory = await db.query(
+    `SELECT country, normalized_query AS query, metadata->>'intent' AS intent
+     FROM (
+       SELECT country, normalized_query, metadata, status,
+              row_number() OVER (
+                PARTITION BY LOWER(country)
+                ORDER BY last_seen_at DESC NULLS LAST, id DESC
+              ) AS bucket_rank
        FROM query_candidate_memory
-       WHERE status IN ('ADMITTED','REJECTED','DUPLICATE')
-         AND ($1::text[] = '{}'::text[] OR LOWER(country) = ANY($1::text[]))`,
-      [countryList],
-    ),
-  ]);
+       WHERE status IN ('ADMITTED','REJECTED','DUPLICATE','PROPOSED')
+         AND NOT (id = ANY($2::bigint[]))
+         AND ($1::text[] = '{}'::text[] OR LOWER(country) = ANY($1::text[]))
+     ) ranked
+     WHERE bucket_rank <= $3`,
+    [countryList, excludeMemoryIds, limits.memory],
+  );
   const grouped = new Map<string, Array<{ query: string; intent?: string | null }>>();
   const add = (countryValue: unknown, query: unknown, intent: unknown) => {
     const key = canonicalCountry(String(countryValue || '')).toLocaleLowerCase('en');
@@ -383,59 +512,147 @@ async function loadSurfaceHistoryByCountry(
   return byCountry;
 }
 
+function parseStrandedCountryPolicySetting(scopeRaw: unknown, selectedRaw: unknown): StrandedCountryPolicy {
+  // Fail closed exactly like getDiscoveryScope: a malformed persisted mode or
+  // selection throws rather than collapsing to GLOBAL/empty and widening the
+  // set of countries eligible for promotion.
+  const scope = String(scopeRaw);
+  if (scope !== 'GLOBAL' && scope !== 'SELECTED_COUNTRIES') {
+    throw new Error('STRANDED_PROMOTION_SCOPE_MALFORMED');
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(String(selectedRaw));
+  } catch {
+    throw new Error('STRANDED_PROMOTION_SELECTION_MALFORMED');
+  }
+  if (!Array.isArray(parsed) || parsed.some(item => typeof item !== 'string')) {
+    throw new Error('STRANDED_PROMOTION_SELECTION_MALFORMED');
+  }
+  return { scope, selectedCountries: parsed as string[] };
+}
+
+/** Loads the live country policy through the caller's runner (no global getDb). */
+export async function loadStrandedCountryPolicy(db: Queryable): Promise<StrandedCountryPolicy> {
+  // Sequential on one runner/connection (apply runs on a transaction client).
+  const vocabularies = await db.query('SELECT country FROM country_vocabularies ORDER BY country');
+  const exclusions = await db.query('SELECT country_name, reason FROM excluded_countries ORDER BY country_name');
+  const settings = await db.query(
+    'SELECT setting_key, setting_value FROM app_settings WHERE setting_key IN ($1,$2)',
+    ['query_intelligence_discovery_scope', 'query_intelligence_selected_countries'],
+  );
+  const byKey = new Map<string, unknown>(settings.rows.map((row: { setting_key: string; setting_value: unknown }) => [row.setting_key, row.setting_value]));
+  const policy = parseStrandedCountryPolicySetting(
+    byKey.has('query_intelligence_discovery_scope') ? byKey.get('query_intelligence_discovery_scope') : 'GLOBAL',
+    byKey.has('query_intelligence_selected_countries') ? byKey.get('query_intelligence_selected_countries') : '[]',
+  );
+  return {
+    ...policy,
+    vocabCountries: vocabularies.rows.map((row: { country?: unknown }) => String(row.country || '')).filter(Boolean),
+    excludedCountries: exclusions.rows.map((row: { country_name: unknown; reason?: unknown }) => ({
+      country_name: String(row.country_name || ''),
+      reason: row.reason === undefined || row.reason === null ? '' : String(row.reason),
+    })),
+  };
+}
+
 let strandedPromotionInFlight = false;
+
+export interface StrandedPromotionOptions {
+  dryRun?: boolean;
+  auditAll?: boolean;
+  scanLimit?: number;
+  totalLimit?: number;
+  now?: Date;
+  db?: Queryable;
+  /**
+   * Explicit operator approval. The CLI `--apply` path sets this; the
+   * autonomous background caller never does. Without either this flag or the
+   * persisted `stranded_candidate_promotion_enabled=true` setting, an apply
+   * invocation is a no-op.
+   */
+  approved?: boolean;
+  /** Test/embedding seam; production loads the live policy through `db`. */
+  countryPolicy?: StrandedCountryPolicy;
+}
+
+function inFlightResult(): StrandedPromotionResult {
+  return {
+    enabled: true,
+    dryRun: false,
+    batchId: '',
+    cutoff: '',
+    scanned: 0,
+    eligible: 0,
+    selected: 0,
+    promoted: 0,
+    rejected: 0,
+    rejectedReasons: {},
+    totalPromoted: 0,
+    totalLimit: STRANDED_PROMOTION_DEFAULT_TOTAL_LIMIT,
+    done: false,
+  };
+}
 
 /**
  * Bounded background promotion of stranded PROPOSED candidates. The first
  * invocation snapshots a cutoff timestamp so newly generated candidates stay
  * in the normal live pipeline; only the pre-cutoff stranded pool is screened.
+ *
+ * Apply runs are serialized across processes by a transaction-scoped advisory
+ * lock on one dedicated connection, and every read/write of the cohort uses
+ * that same runner. The cap counter is incremented atomically in SQL.
  */
-export async function promoteStrandedProposedCandidates(options: {
-  dryRun?: boolean;
-  auditAll?: boolean;
-  scanLimit?: number;
-  totalLimit?: number;
-  now?: Date;
-  db?: Queryable;
-} = {}): Promise<StrandedPromotionResult> {
-  const dryRun = options.dryRun === true;
-  if (!dryRun && strandedPromotionInFlight) {
-    return {
-      enabled: true,
-      dryRun: false,
-      batchId: '',
-      cutoff: '',
-      scanned: 0,
-      eligible: 0,
-      selected: 0,
-      promoted: 0,
-      rejected: 0,
-      rejectedReasons: {},
-      totalPromoted: 0,
-      totalLimit: STRANDED_PROMOTION_DEFAULT_TOTAL_LIMIT,
-      done: false,
-    };
-  }
+export async function promoteStrandedProposedCandidates(
+  options: StrandedPromotionOptions = {},
+): Promise<StrandedPromotionResult> {
+  // `--audit-all` is advertised as read-only; force dry-run even if a caller
+  // forgets to set it explicitly.
+  const dryRun = options.dryRun === true || options.auditAll === true;
+  if (!dryRun && strandedPromotionInFlight) return inFlightResult();
   if (!dryRun) strandedPromotionInFlight = true;
   try {
-    return await runStrandedPromotion(options);
+    const baseDb = options.db || await getDb();
+    if (dryRun) {
+      return await runStrandedPromotion({ ...options, dryRun: true }, baseDb);
+    }
+
+    // The operator write pool exposes connect(); an already-open transaction
+    // client does not (pooled clients expose release()). Supporting both lets
+    // tests and embedded callers reuse a runner without opening a nested pool
+    // connection.
+    const connect = (baseDb as Queryable & { connect?: () => Promise<TransactionRunner> }).connect;
+    const canCheckout = typeof connect === 'function' && typeof (baseDb as TransactionRunner).release !== 'function';
+    const runner: TransactionRunner = canCheckout
+      ? await connect!.call(baseDb)
+      : baseDb as TransactionRunner;
+    const ownsRunner = runner !== baseDb;
+    try {
+      await runner.query('BEGIN');
+      await runner.query('SELECT pg_advisory_xact_lock(hashtext($1))', [STRANDED_PROMOTION_ADVISORY_LOCK]);
+      const result = await runStrandedPromotion({ ...options, dryRun: false, auditAll: false }, runner);
+      await runner.query('COMMIT');
+      return result;
+    } catch (error) {
+      await runner.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally {
+      if (ownsRunner) runner.release?.();
+    }
   } finally {
     if (!dryRun) strandedPromotionInFlight = false;
   }
 }
 
-async function runStrandedPromotion(options: {
-  dryRun?: boolean;
-  auditAll?: boolean;
-  scanLimit?: number;
-  totalLimit?: number;
-  now?: Date;
-  db?: Queryable;
-}): Promise<StrandedPromotionResult> {
-  const db: Queryable = options.db || await getDb();
+async function runStrandedPromotion(
+  options: StrandedPromotionOptions,
+  db: Queryable,
+): Promise<StrandedPromotionResult> {
   const now = options.now || new Date();
   const dryRun = options.dryRun === true;
-  const enabled = dryRun || String(await readSetting(db, STRANDED_PROMOTION_ENABLED_SETTING, 'true')).trim().toLowerCase() === 'true';
+  const enabled = dryRun
+    || options.approved === true
+    || String(await readSetting(db, STRANDED_PROMOTION_ENABLED_SETTING, 'false')).trim().toLowerCase() === 'true';
   const batchId = randomUUID();
   const empty: StrandedPromotionResult = {
     enabled,
@@ -490,7 +707,12 @@ async function runStrandedPromotion(options: {
               b.provider, b.model, b.prompt_version,
               row_number() OVER (
                 PARTITION BY LOWER(m.country), m.source
-                ORDER BY COALESCE((m.metadata->>'confidence')::numeric, 0.7) DESC,
+                ORDER BY COALESCE(
+                           CASE WHEN jsonb_typeof(m.metadata->'confidence') = 'number'
+                                THEN (m.metadata->>'confidence')::numeric
+                           END,
+                           0.7
+                         ) DESC,
                          m.last_seen_at DESC NULLS LAST, m.id ASC
               ) AS bucket_rank
        FROM query_candidate_memory m
@@ -528,11 +750,12 @@ async function runStrandedPromotion(options: {
     if (canonical) countries.add(canonical.toLocaleLowerCase('en'));
   }
   const duplicateIndexes = rows.length
-    ? await loadDuplicateHistory(db, countries)
+    ? await loadDuplicateHistory(db, countries, { excludeMemoryIds: rows.map(row => row.id) })
     : new Map<string, ConcreteDuplicateIndex>();
   const surfaceHistory = rows.length
     ? await loadSurfaceHistoryByCountry(db, countries)
     : new Map<string, GeneratedSurfaceHistoryRow[]>();
+  const countryPolicy = options.countryPolicy || (rows.length ? await loadStrandedCountryPolicy(db) : undefined);
   const batchSurfaces = new Map<string, string[]>();
 
   const rejectedRows: Array<{ id: number; reasons: string[] }> = [];
@@ -549,13 +772,14 @@ async function runStrandedPromotion(options: {
     if (!options.auditAll && selectedRows.length >= remaining) break;
     const countryKey = canonicalCountry(row.country).toLocaleLowerCase('en');
     const duplicateIndex = duplicateIndexes.get(countryKey) || buildDuplicateIndex([]);
-    const countryBatchSurfaces = options.auditAll ? [] : (batchSurfaces.get(countryKey) || []);
+    const countryBatchSurfaces = batchSurfaces.get(countryKey) || [];
     const evaluation = evaluateStrandedCandidate(row, {
       duplicateIndex,
       surfaceHistory: surfaceHistory.get(countryKey) || [],
       batchSurfaces: countryBatchSurfaces,
       batchId,
       now,
+      countryPolicy,
     });
     result.scanned += 1;
     if (evaluation.status === 'REJECTED') {
@@ -567,9 +791,8 @@ async function runStrandedPromotion(options: {
     result.eligible += 1;
     if (!evaluation.proposal) continue;
     addToDuplicateIndex(duplicateIndex, evaluation.proposal.concept, String(evaluation.proposal.targetDimensions.queryIntent || 'strategy'));
-    const surfaces = batchSurfaces.get(countryKey) || [];
-    surfaces.push(evaluation.proposal.concept);
-    batchSurfaces.set(countryKey, surfaces);
+    countryBatchSurfaces.push(evaluation.proposal.concept);
+    batchSurfaces.set(countryKey, countryBatchSurfaces);
     if (options.auditAll) continue;
     selectedRows.push({ row, proposal: evaluation.proposal });
   }
@@ -592,7 +815,8 @@ async function runStrandedPromotion(options: {
          'reasons', v.reasons
        ))
        FROM jsonb_to_recordset($4::jsonb) AS v(id bigint, reasons jsonb)
-       WHERE m.id = v.id`,
+       WHERE m.id = v.id
+         AND NOT (m.metadata ? 'strandedPromotion')`,
       [
         STRANDED_PROMOTION_COHORT,
         batchId,
@@ -600,6 +824,16 @@ async function runStrandedPromotion(options: {
         JSON.stringify(rejectedRows.map(item => ({ id: String(item.id), reasons: item.reasons }))),
       ],
     );
+  };
+
+  const countSkipped = (item: { row: StrandedMemoryRow }) => {
+    rejectedRows.push({ id: item.row.id, reasons: ['DUPLICATE_PREEXISTING_PROPOSAL'] });
+    result.rejected += 1;
+    // A skipped row is no longer an eligible promotion candidate; keep the
+    // invariant scanned = rejected + eligible so summaries cannot overstate
+    // the recoverable cohort.
+    result.eligible = Math.max(0, result.eligible - 1);
+    bumpReason(result.rejectedReasons, ['DUPLICATE_PREEXISTING_PROPOSAL']);
   };
 
   if (!selectedRows.length) {
@@ -618,7 +852,7 @@ async function runStrandedPromotion(options: {
       done: totalPromoted >= totalLimit,
       completedAt: now.toISOString(),
     };
-    await writeSetting(db, STRANDED_PROMOTION_LAST_RUN_SETTING, JSON.stringify(summary)).catch(() => undefined);
+    await writeSetting(db, STRANDED_PROMOTION_LAST_RUN_SETTING, JSON.stringify(summary));
     result.totalPromoted = totalPromoted;
     result.done = summary.done;
     return result;
@@ -635,25 +869,22 @@ async function runStrandedPromotion(options: {
   const existingKeys = new Set(existing.rows.map((row: any) => String(row.dedup_key)));
   const toPersist: Array<{ row: StrandedMemoryRow; proposal: DiscoveryFrontierProposal }> = [];
   for (const item of selectedRows) {
-    if (existingKeys.has(item.proposal.dedupKey)) {
-      rejectedRows.push({ id: item.row.id, reasons: ['DUPLICATE_PREEXISTING_PROPOSAL'] });
-      result.rejected += 1;
-      bumpReason(result.rejectedReasons, ['DUPLICATE_PREEXISTING_PROPOSAL']);
-    } else {
-      toPersist.push(item);
-    }
+    if (existingKeys.has(item.proposal.dedupKey)) countSkipped(item);
+    else toPersist.push(item);
   }
-  result.eligible = Math.max(0, result.eligible - (selectedRows.length - toPersist.length));
   result.selected = toPersist.length;
 
   let promoted = 0;
   const promotedAt = now.toISOString();
   for (let index = 0; index < toPersist.length; index += 100) {
     const chunk = toPersist.slice(index, index + 100);
-    await persistFrontierProposals(chunk.map(item => item.proposal));
+    await persistFrontierProposals(chunk.map(item => item.proposal), db, {
+      skipExisting: true,
+      existingTransactionClient: true,
+    });
     // Determine exactly which proposals in this chunk now carry our cohort
-    // marker: ON CONFLICT can skip an existing row, and only rows that were
-    // actually persisted should be marked as promoted in memory.
+    // marker: ON CONFLICT DO NOTHING can skip an existing row, and only rows
+    // that were actually inserted should be marked as promoted in memory.
     const confirmed = await db.query(
       `SELECT dedup_key FROM frontier_discovery_proposals
        WHERE dedup_key = ANY($1::text[])
@@ -664,11 +895,7 @@ async function runStrandedPromotion(options: {
     const confirmedKeys = new Set(confirmed.rows.map((row: any) => String(row.dedup_key)));
     const promotedRows = chunk.filter(item => confirmedKeys.has(item.proposal.dedupKey));
     const skippedRows = chunk.filter(item => !confirmedKeys.has(item.proposal.dedupKey));
-    for (const skipped of skippedRows) {
-      rejectedRows.push({ id: skipped.row.id, reasons: ['DUPLICATE_PREEXISTING_PROPOSAL'] });
-      result.rejected += 1;
-      bumpReason(result.rejectedReasons, ['DUPLICATE_PREEXISTING_PROPOSAL']);
-    }
+    for (const skipped of skippedRows) countSkipped(skipped);
     if (promotedRows.length) {
       await db.query(
         `UPDATE query_candidate_memory m
@@ -696,8 +923,23 @@ async function runStrandedPromotion(options: {
   result.selected = promoted;
 
   await markRejected();
-  const nextTotal = totalPromoted + promoted;
-  await writeSetting(db, STRANDED_PROMOTION_TOTAL_SETTING, String(nextTotal));
+  let nextTotal = totalPromoted + promoted;
+  if (promoted > 0) {
+    // Atomic increment under the cohort lock. The regex guard keeps a
+    // manually-corrupted setting from aborting the whole transaction.
+    const totalResult = await db.query(
+      `INSERT INTO app_settings(setting_key,setting_value) VALUES($1,$2::text)
+       ON CONFLICT(setting_key) DO UPDATE SET setting_value = (
+         (CASE WHEN app_settings.setting_value ~ '^[0-9]+$'
+               THEN app_settings.setting_value::bigint ELSE 0 END)
+         + EXCLUDED.setting_value::bigint
+       )::text
+       RETURNING setting_value`,
+      [STRANDED_PROMOTION_TOTAL_SETTING, String(promoted)],
+    );
+    const parsed = Number(totalResult.rows[0]?.setting_value);
+    if (Number.isFinite(parsed)) nextTotal = Math.max(0, Math.trunc(parsed));
+  }
   const summary = {
     batchId,
     cutoff,
@@ -712,10 +954,7 @@ async function runStrandedPromotion(options: {
     done: nextTotal >= totalLimit,
     completedAt: now.toISOString(),
   };
-  await writeSetting(db, STRANDED_PROMOTION_LAST_RUN_SETTING, JSON.stringify(summary)).catch(() => undefined);
-  if (options.auditAll) {
-    await writeSetting(db, STRANDED_PROMOTION_AUDIT_SETTING, JSON.stringify(summary)).catch(() => undefined);
-  }
+  await writeSetting(db, STRANDED_PROMOTION_LAST_RUN_SETTING, JSON.stringify(summary));
   result.promoted = promoted;
   result.totalPromoted = nextTotal;
   result.done = nextTotal >= totalLimit;

@@ -991,14 +991,14 @@ export async function generateAutocompleteProposals(
   try {
     const canonicalC = canonicalCountry(country);
     const generateAutocomplete = deps.generateAutocomplete || generateAutocompleteQueries;
-    // The generator returns the full accepted pool for its rotated prefix
-    // window (up to YOUTUBE_AUTOCOMPLETE_MAX_CANDIDATES_PER_TURN), not a
-    // pre-sliced 20-item page. Each turn surfaces the next proposal slice from
-    // that full pool; the generator's prefix cursor advances the window, so a
-    // persisted proposal cursor would skip the head of every new window.
+    // The generator persists every accepted candidate it returns before the
+    // prefix cursor advances, so the proposal slice must be the actual
+    // consumption limit. Asking for a larger pool and slicing it here would
+    // strand the excess in query_candidate_memory with no proposal cursor to
+    // recover it.
     const result = await generateAutocomplete({
       country: canonicalC,
-      limit: Math.max(boundedLimit, 20),
+      limit: boundedLimit,
     });
     const selected = result.candidates.slice(0, boundedLimit);
     return {
@@ -1155,12 +1155,22 @@ export async function generateTemporalProposals(country: string, limit = 10): Pr
  * when deterministic provenance precedence is stronger, or same-tier evidence
  * improves monotonically without losing an already persisted signal.
  */
+export interface PersistFrontierProposalOptions {
+  /** Insert new proposal rows only; never overwrite an existing proposal. */
+  skipExisting?: boolean;
+  /** `dbOverride` is an already-open client inside the caller's transaction. */
+  existingTransactionClient?: boolean;
+}
+
 export async function persistFrontierProposals(
   proposals: DiscoveryFrontierProposal[],
-  dbOverride?: any
+  dbOverride?: any,
+  options: PersistFrontierProposalOptions = {},
 ): Promise<number> {
   if (!proposals.length) return 0;
   const db = dbOverride || await getDb();
+  const skipExisting = options.skipExisting === true;
+  const existingTransactionClient = options.existingTransactionClient === true;
   let inserted = 0;
 
   for (const p of proposals) {
@@ -1168,10 +1178,21 @@ export async function persistFrontierProposals(
     let runner: any = db;
     try {
       const canonicalTermId = Number(p.supportingEvidence.canonicalTermId);
-      if (p.proposalFamily === 'COUNTRY_NATIVE' && Number.isSafeInteger(canonicalTermId) && canonicalTermId > 0) {
-        client = await db.connect();
-        runner = client;
-        await runner.query('BEGIN');
+      const needsProjectionValidation = p.proposalFamily === 'COUNTRY_NATIVE'
+        && Number.isSafeInteger(canonicalTermId) && canonicalTermId > 0;
+      if (needsProjectionValidation) {
+        if (existingTransactionClient) {
+          // The caller already owns the transaction and the connection; do not
+          // open a nested one or call connect() on an open client.
+          runner = db;
+        } else {
+          if (typeof db.connect !== 'function') {
+            throw new Error('persistFrontierProposals requires a connection pool to validate country-native projection evidence.');
+          }
+          client = await db.connect();
+          runner = client;
+          await runner.query('BEGIN');
+        }
         await runner.query('SELECT id FROM canonical_trading_terms WHERE id=$1 FOR SHARE', [canonicalTermId]);
         const authoritative = await runner.query(
           `SELECT native_evidence_status,source_provenance_family,source_provenance_families,
@@ -1182,7 +1203,8 @@ export async function persistFrontierProposals(
           [canonicalTermId]
         );
         if (!authoritative.rowCount) {
-          await runner.query('ROLLBACK'); client.release(); client = null; continue;
+          if (client) { await runner.query('ROLLBACK'); client.release(); client = null; }
+          continue;
         }
         const row = authoritative.rows[0];
         const effective = effectiveProjectionProposalEvidence(row);
@@ -1193,7 +1215,8 @@ export async function persistFrontierProposals(
             String(p.supportingEvidence.evidenceRevision || '0') !== currentRevision ||
             p.supportingEvidence.nativeEvidenceStatus !== effective.nativeEvidenceStatus ||
             p.supportingEvidence.sourceProvenanceFamily !== effective.sourceProvenanceFamily) {
-          await runner.query('ROLLBACK'); client.release(); client = null; continue;
+          if (client) { await runner.query('ROLLBACK'); client.release(); client = null; }
+          continue;
         }
       }
       if (p.targetNeighborhoodKey) {
@@ -1208,101 +1231,110 @@ export async function persistFrontierProposals(
           d.queryIntent, d.primaryTermFamily, d.retrievalLane, d.searchOrdering, d.instrumentOrTheme, d.sourceFamily]
       );
       }
-      const res = await runner.query(
-      `INSERT INTO frontier_discovery_proposals(
-         dedup_key, proposal_family, country, language, concept,
-         target_neighborhood_key, target_dimensions, source_provenance,
-         supporting_evidence, confidence, novelty_rationale, trial_status, expires_at
-       )
-       VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-       ON CONFLICT(dedup_key) DO UPDATE SET
-         country=excluded.country,
-         language=excluded.language,
-         target_neighborhood_key=excluded.target_neighborhood_key,
-         target_dimensions=excluded.target_dimensions,
-         source_provenance=excluded.source_provenance,
-         supporting_evidence=excluded.supporting_evidence,
-         confidence=excluded.confidence,
-         novelty_rationale=excluded.novelty_rationale,
-         trial_status=CASE
-           WHEN frontier_discovery_proposals.trial_status IN ('TRIED','EXPIRED') THEN frontier_discovery_proposals.trial_status
-           WHEN frontier_discovery_proposals.trial_status='DISABLED' THEN excluded.trial_status
-           ELSE frontier_discovery_proposals.trial_status
-         END,
-         expires_at=excluded.expires_at
-       WHERE frontier_discovery_proposals.proposal_family='COUNTRY_NATIVE'
-         AND excluded.proposal_family='COUNTRY_NATIVE'
-         AND ((CASE
-           WHEN excluded.supporting_evidence->>'nativeEvidenceStatus'='NATIVE_OBSERVED' THEN 400
-           WHEN excluded.supporting_evidence->>'sourceProvenanceFamily'='COUNTRY_VOCABULARY' THEN 300
-           WHEN excluded.supporting_evidence->>'nativeEvidenceStatus'='TRANSLATED_SEED' THEN 200
-           WHEN excluded.supporting_evidence->>'sourceProvenanceFamily'='STATIC_BOOTSTRAP' THEN 100
-           ELSE 0 END)
-         > (CASE
-           WHEN frontier_discovery_proposals.supporting_evidence->>'nativeEvidenceStatus'='NATIVE_OBSERVED' THEN 400
-           WHEN frontier_discovery_proposals.supporting_evidence->>'sourceProvenanceFamily'='COUNTRY_VOCABULARY' THEN 300
-           WHEN frontier_discovery_proposals.supporting_evidence->>'nativeEvidenceStatus'='TRANSLATED_SEED' THEN 200
-           WHEN frontier_discovery_proposals.supporting_evidence->>'sourceProvenanceFamily'='STATIC_BOOTSTRAP' THEN 100
-           ELSE 0 END)
-         OR (
-           (CASE
-             WHEN excluded.supporting_evidence->>'nativeEvidenceStatus'='NATIVE_OBSERVED' THEN 400
-             WHEN excluded.supporting_evidence->>'sourceProvenanceFamily'='COUNTRY_VOCABULARY' THEN 300
-             WHEN excluded.supporting_evidence->>'nativeEvidenceStatus'='TRANSLATED_SEED' THEN 200
-             WHEN excluded.supporting_evidence->>'sourceProvenanceFamily'='STATIC_BOOTSTRAP' THEN 100
-             ELSE 0 END)
-           = (CASE
-             WHEN frontier_discovery_proposals.supporting_evidence->>'nativeEvidenceStatus'='NATIVE_OBSERVED' THEN 400
-             WHEN frontier_discovery_proposals.supporting_evidence->>'sourceProvenanceFamily'='COUNTRY_VOCABULARY' THEN 300
-             WHEN frontier_discovery_proposals.supporting_evidence->>'nativeEvidenceStatus'='TRANSLATED_SEED' THEN 200
-             WHEN frontier_discovery_proposals.supporting_evidence->>'sourceProvenanceFamily'='STATIC_BOOTSTRAP' THEN 100
-             ELSE 0 END)
-           AND (
-             COALESCE((excluded.supporting_evidence->>'lastObservedAt')::timestamptz,'epoch'::timestamptz)
-               > COALESCE((frontier_discovery_proposals.supporting_evidence->>'lastObservedAt')::timestamptz,'epoch'::timestamptz)
+      const insertSql = skipExisting
+        ? `INSERT INTO frontier_discovery_proposals(
+             dedup_key, proposal_family, country, language, concept,
+             target_neighborhood_key, target_dimensions, source_provenance,
+             supporting_evidence, confidence, novelty_rationale, trial_status, expires_at
+           )
+           VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+           ON CONFLICT(dedup_key) DO NOTHING`
+        : `INSERT INTO frontier_discovery_proposals(
+             dedup_key, proposal_family, country, language, concept,
+             target_neighborhood_key, target_dimensions, source_provenance,
+             supporting_evidence, confidence, novelty_rationale, trial_status, expires_at
+           )
+           VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+           ON CONFLICT(dedup_key) DO UPDATE SET
+             country=excluded.country,
+             language=excluded.language,
+             target_neighborhood_key=excluded.target_neighborhood_key,
+             target_dimensions=excluded.target_dimensions,
+             source_provenance=excluded.source_provenance,
+             supporting_evidence=excluded.supporting_evidence,
+             confidence=excluded.confidence,
+             novelty_rationale=excluded.novelty_rationale,
+             trial_status=CASE
+               WHEN frontier_discovery_proposals.trial_status IN ('TRIED','EXPIRED') THEN frontier_discovery_proposals.trial_status
+               WHEN frontier_discovery_proposals.trial_status='DISABLED' THEN excluded.trial_status
+               ELSE frontier_discovery_proposals.trial_status
+             END,
+             expires_at=excluded.expires_at
+           WHERE frontier_discovery_proposals.proposal_family='COUNTRY_NATIVE'
+             AND excluded.proposal_family='COUNTRY_NATIVE'
+             AND ((CASE
+               WHEN excluded.supporting_evidence->>'nativeEvidenceStatus'='NATIVE_OBSERVED' THEN 400
+               WHEN excluded.supporting_evidence->>'sourceProvenanceFamily'='COUNTRY_VOCABULARY' THEN 300
+               WHEN excluded.supporting_evidence->>'nativeEvidenceStatus'='TRANSLATED_SEED' THEN 200
+               WHEN excluded.supporting_evidence->>'sourceProvenanceFamily'='STATIC_BOOTSTRAP' THEN 100
+               ELSE 0 END)
+             > (CASE
+               WHEN frontier_discovery_proposals.supporting_evidence->>'nativeEvidenceStatus'='NATIVE_OBSERVED' THEN 400
+               WHEN frontier_discovery_proposals.supporting_evidence->>'sourceProvenanceFamily'='COUNTRY_VOCABULARY' THEN 300
+               WHEN frontier_discovery_proposals.supporting_evidence->>'nativeEvidenceStatus'='TRANSLATED_SEED' THEN 200
+               WHEN frontier_discovery_proposals.supporting_evidence->>'sourceProvenanceFamily'='STATIC_BOOTSTRAP' THEN 100
+               ELSE 0 END)
              OR (
-               COALESCE((excluded.supporting_evidence->>'lastObservedAt')::timestamptz,'epoch'::timestamptz)
-                 = COALESCE((frontier_discovery_proposals.supporting_evidence->>'lastObservedAt')::timestamptz,'epoch'::timestamptz)
+               (CASE
+                 WHEN excluded.supporting_evidence->>'nativeEvidenceStatus'='NATIVE_OBSERVED' THEN 400
+                 WHEN excluded.supporting_evidence->>'sourceProvenanceFamily'='COUNTRY_VOCABULARY' THEN 300
+                 WHEN excluded.supporting_evidence->>'nativeEvidenceStatus'='TRANSLATED_SEED' THEN 200
+                 WHEN excluded.supporting_evidence->>'sourceProvenanceFamily'='STATIC_BOOTSTRAP' THEN 100
+                 ELSE 0 END)
+               = (CASE
+                 WHEN frontier_discovery_proposals.supporting_evidence->>'nativeEvidenceStatus'='NATIVE_OBSERVED' THEN 400
+                 WHEN frontier_discovery_proposals.supporting_evidence->>'sourceProvenanceFamily'='COUNTRY_VOCABULARY' THEN 300
+                 WHEN frontier_discovery_proposals.supporting_evidence->>'nativeEvidenceStatus'='TRANSLATED_SEED' THEN 200
+                 WHEN frontier_discovery_proposals.supporting_evidence->>'sourceProvenanceFamily'='STATIC_BOOTSTRAP' THEN 100
+                 ELSE 0 END)
                AND (
-                 COALESCE((excluded.supporting_evidence->>'evidenceRevision')::numeric,0)
-                   > COALESCE((frontier_discovery_proposals.supporting_evidence->>'evidenceRevision')::numeric,0)
+                 COALESCE((excluded.supporting_evidence->>'lastObservedAt')::timestamptz,'epoch'::timestamptz)
+                   > COALESCE((frontier_discovery_proposals.supporting_evidence->>'lastObservedAt')::timestamptz,'epoch'::timestamptz)
                  OR (
-                   COALESCE((excluded.supporting_evidence->>'evidenceRevision')::numeric,0)
-                     = COALESCE((frontier_discovery_proposals.supporting_evidence->>'evidenceRevision')::numeric,0)
-                   AND COALESCE((excluded.supporting_evidence->>'projectionRevision')::timestamptz,'epoch'::timestamptz)
-                     > COALESCE((frontier_discovery_proposals.supporting_evidence->>'projectionRevision')::timestamptz,'epoch'::timestamptz)
+                   COALESCE((excluded.supporting_evidence->>'lastObservedAt')::timestamptz,'epoch'::timestamptz)
+                     = COALESCE((frontier_discovery_proposals.supporting_evidence->>'lastObservedAt')::timestamptz,'epoch'::timestamptz)
+                   AND (
+                     COALESCE((excluded.supporting_evidence->>'evidenceRevision')::numeric,0)
+                       > COALESCE((frontier_discovery_proposals.supporting_evidence->>'evidenceRevision')::numeric,0)
+                     OR (
+                       COALESCE((excluded.supporting_evidence->>'evidenceRevision')::numeric,0)
+                         = COALESCE((frontier_discovery_proposals.supporting_evidence->>'evidenceRevision')::numeric,0)
+                       AND COALESCE((excluded.supporting_evidence->>'projectionRevision')::timestamptz,'epoch'::timestamptz)
+                         > COALESCE((frontier_discovery_proposals.supporting_evidence->>'projectionRevision')::timestamptz,'epoch'::timestamptz)
+                     )
+                   )
                  )
                )
              )
-           )
-         )
-         OR (
-           excluded.supporting_evidence ? 'projectionRevision'
-           AND excluded.supporting_evidence->>'canonicalTermId' = frontier_discovery_proposals.supporting_evidence->>'canonicalTermId'
-           AND excluded.supporting_evidence->>'nativeEvidenceStatus' IS DISTINCT FROM frontier_discovery_proposals.supporting_evidence->>'nativeEvidenceStatus'
-           AND COALESCE((excluded.supporting_evidence->>'projectionRevision')::timestamptz,'epoch'::timestamptz)
-             > COALESCE((frontier_discovery_proposals.supporting_evidence->>'projectionRevision')::timestamptz,'epoch'::timestamptz)
-         ))`,
-      [
-        p.dedupKey,
-        p.proposalFamily,
-        p.country,
-        p.language,
-        p.concept,
-        p.targetNeighborhoodKey,
-        JSON.stringify(p.targetDimensions),
-        p.sourceProvenance,
-        JSON.stringify(p.supportingEvidence),
-        p.confidence,
-        p.noveltyRationale,
-        p.trialStatus,
-        p.expiresAt
-      ]
-    );
+             OR (
+               excluded.supporting_evidence ? 'projectionRevision'
+               AND excluded.supporting_evidence->>'canonicalTermId' = frontier_discovery_proposals.supporting_evidence->>'canonicalTermId'
+               AND excluded.supporting_evidence->>'nativeEvidenceStatus' IS DISTINCT FROM frontier_discovery_proposals.supporting_evidence->>'nativeEvidenceStatus'
+               AND COALESCE((excluded.supporting_evidence->>'projectionRevision')::timestamptz,'epoch'::timestamptz)
+                 > COALESCE((frontier_discovery_proposals.supporting_evidence->>'projectionRevision')::timestamptz,'epoch'::timestamptz)
+             ))`;
+      const res = await runner.query(
+        insertSql,
+        [
+          p.dedupKey,
+          p.proposalFamily,
+          p.country,
+          p.language,
+          p.concept,
+          p.targetNeighborhoodKey,
+          JSON.stringify(p.targetDimensions),
+          p.sourceProvenance,
+          JSON.stringify(p.supportingEvidence),
+          p.confidence,
+          p.noveltyRationale,
+          p.trialStatus,
+          p.expiresAt
+        ]
+      );
       if (res.rowCount) inserted++;
       if (client) await runner.query('COMMIT');
     } catch (error) {
-      if (client) await runner.query('ROLLBACK');
+      if (client) await runner.query('ROLLBACK').catch(() => undefined);
       throw error;
     } finally {
       if (client) client.release();
