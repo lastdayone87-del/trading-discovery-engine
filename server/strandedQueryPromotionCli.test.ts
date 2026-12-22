@@ -35,6 +35,18 @@ test('stranded promotion CLI rejects dangling options and out-of-range bounds', 
     () => parseStrandedPromotionCliArgs(['--audit-all', '--apply']),
     /--audit-all is read-only and cannot be combined with --apply/,
   );
+  for (const argv of [
+    ['--apply', '--limt', '1'],
+    ['--limit=5'],
+    ['--apply', 'extra'],
+    ['-x'],
+  ]) {
+    assert.throws(() => parseStrandedPromotionCliArgs(argv), /Unknown option|Unexpected positional argument/, argv.join(' '));
+  }
+  assert.throws(
+    () => parseStrandedPromotionCliArgs(['--apply', '--limit', '2', '--limit', '3']),
+    /must not be provided more than once/,
+  );
 });
 
 test('stranded promotion CLI parses safe dry-run, audit-all, and explicit apply defaults', () => {

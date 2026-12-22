@@ -620,24 +620,30 @@ export async function promoteStrandedProposedCandidates(
     // The operator write pool exposes connect(); an already-open transaction
     // client does not (pooled clients expose release()). Supporting both lets
     // tests and embedded callers reuse a runner without opening a nested pool
-    // connection.
+    // connection. Transaction control belongs to the caller when they supply
+    // an already-open transaction client: issuing BEGIN/COMMIT/ROLLBACK here
+    // would commit or roll back their outer transaction (nested BEGIN is a
+    // no-op in PostgreSQL).
     const connect = (baseDb as Queryable & { connect?: () => Promise<TransactionRunner> }).connect;
     const canCheckout = typeof connect === 'function' && typeof (baseDb as TransactionRunner).release !== 'function';
     const runner: TransactionRunner = canCheckout
       ? await connect!.call(baseDb)
       : baseDb as TransactionRunner;
-    const ownsRunner = runner !== baseDb;
+    const ownsTransaction = canCheckout;
     try {
-      await runner.query('BEGIN');
+      if (ownsTransaction) await runner.query('BEGIN');
+      // Inside the caller-owned transaction client this lock is released when
+      // the caller commits or rolls back; on our own transaction we commit or
+      // roll back below.
       await runner.query('SELECT pg_advisory_xact_lock(hashtext($1))', [STRANDED_PROMOTION_ADVISORY_LOCK]);
       const result = await runStrandedPromotion({ ...options, dryRun: false, auditAll: false }, runner);
-      await runner.query('COMMIT');
+      if (ownsTransaction) await runner.query('COMMIT');
       return result;
     } catch (error) {
-      await runner.query('ROLLBACK').catch(() => undefined);
+      if (ownsTransaction) await runner.query('ROLLBACK').catch(() => undefined);
       throw error;
     } finally {
-      if (ownsRunner) runner.release?.();
+      if (ownsTransaction) runner.release?.();
     }
   } finally {
     if (!dryRun) strandedPromotionInFlight = false;

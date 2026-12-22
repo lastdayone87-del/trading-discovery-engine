@@ -135,11 +135,17 @@ test('enrichment wires topicDetails, Innertube uploads fallback, and public Abou
   assert.match(youtubeFetch, /const officialFallbackOperation=actualCost===100&&isOfficialHundredUnitFallbackOperation\(operation\)\?operation:null/);
   // Refusal/error cleanup releases admission state and aborts shadow work,
   // and the typed cap error is unwrapped so the scheduler never retries it.
+  const cleanupHelperIdx = youtubeFetch.indexOf('const releaseAdmissionLeases=async()=>{');
+  assert.ok(cleanupHelperIdx > 0 && cleanupHelperIdx < reserveDispatchIdx, 'pre-dispatch cleanup helper must precede reservation');
+  const cleanupHelper = youtubeFetch.slice(cleanupHelperIdx, reserveDispatchIdx);
+  assert.match(cleanupHelper, /shadowAbort\?\.abort\(\)/);
+  assert.match(cleanupHelper, /settleKeyCapReservation\(pool,\s*capReservation\)/);
+  assert.match(cleanupHelper, /releaseProbeReservationSafe\(\)/);
   const refusalBlock = youtubeFetch.slice(reserveDispatchIdx, fetchIdx);
-  assert.match(refusalBlock, /shadowAbort\?\.abort\(\)/);
-  assert.match(refusalBlock, /settleKeyCapReservation\(pool, capReservation\)/);
-  assert.match(refusalBlock, /releaseProbeReservationSafe\(\)/);
+  assert.match(refusalBlock, /await releaseAdmissionLeases\(\)/);
   assert.match(refusalBlock, /throw new OfficialHundredUnitFallbackCapError/);
+  assert.match(refusalBlock, /const capError = officialHundredUnitFallbackCapError\(error\);\s*throw capError \?\? error;/);
+  assert.match(refusalBlock, /await releaseFallback\(reservation\.operation, \{ quotaDay: reservation\.quotaDay \}\)/);
   assert.match(youtubeFetch, /\.catch\(error => \{[\s\S]*const capError = officialHundredUnitFallbackCapError\(error\);\s*if \(capError\) throw capError;/);
   const fetchCatch = youtubeFetch.slice(youtubeFetch.indexOf('} catch(error) {', fetchIdx));
   assert.match(fetchCatch, /const fallbackCapError = officialHundredUnitFallbackCapError\(error\);/);
@@ -309,4 +315,89 @@ test('youtubeFetch does not reserve budget before admission checks or for one-un
   assert.equal(emptySearchResponse.status, 200);
   assert.equal(reservationCalls, 1, 'only the actual 100-unit dispatch consumes a slot');
   assert.equal(fetchCalls, 2);
+});
+
+test('youtubeFetch releases an aborted pending fallback reservation through the injected pool', async () => {
+  let fetchCalls = 0;
+  let releaseInsert!: () => void;
+  const insertGate = new Promise<void>(resolve => { releaseInsert = resolve; });
+  let insertStarted!: () => void;
+  const insertStartedPromise = new Promise<void>(resolve => { insertStarted = resolve; });
+  let releaseDone!: () => void;
+  const released = new Promise<void>(resolve => { releaseDone = resolve; });
+  const queries: Array<{ sql: string; params: unknown[] }> = [];
+  const fakeDb = {
+    query: async (sql: string, params: unknown[] = []) => {
+      queries.push({ sql, params });
+      if (sql.includes('INSERT INTO app_settings')) {
+        insertStarted();
+        await insertGate;
+        return { rows: [{ setting_value: '1' }], rowCount: 1 };
+      }
+      if (sql.includes('UPDATE app_settings')) {
+        releaseDone();
+        return { rows: [], rowCount: 1 };
+      }
+      throw new Error(`unexpected query: ${sql.slice(0, 80)}`);
+    },
+  };
+  await assert.rejects(
+    withStubFetch(async () => {
+      fetchCalls += 1;
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    }, () => runWithOfficialYouTubeQuotaOrigin('NORMAL', 'dispatch-budget-abort-test', () =>
+      youtubeFetch(
+        'https://youtube.googleapis.com/youtube/v3/search?part=snippet&channelId=UCtest&key=test-key',
+        'recent-videos-search',
+        100,
+        1,
+        undefined,
+        'enrichment',
+        undefined,
+        undefined,
+        {
+          readAppSetting: async (key, defaultValue) => key === 'youtube_provider_timeout_ms' ? '10' : defaultValue,
+          emitProviderCallEvent: async () => undefined,
+          getDb: async () => fakeDb,
+        },
+      ))),
+    (error: unknown) => error instanceof Error && /deadline|cancelled|timeout/i.test(error.message),
+  );
+  await insertStartedPromise;
+  releaseInsert();
+  await released;
+  assert.equal(fetchCalls, 0, 'an aborted reservation must not dispatch');
+  const insert = queries.find(entry => entry.sql.includes('INSERT INTO app_settings'));
+  const update = queries.find(entry => entry.sql.includes('UPDATE app_settings'));
+  assert.ok(insert && update, 'both reservation and release must use the injected pool');
+  assert.match(String(update!.sql), /::bigint - 1/);
+  assert.equal(insert!.params[0], update!.params[0]);
+  assert.match(String(insert!.params[0]), /^youtube_official_100_unit_fallback:recent-videos-search:\d{4}-\d{2}-\d{2}$/);
+});
+
+test('youtubeFetch preserves transient fallback reservation failures instead of reporting a daily cap', async () => {
+  let fetchCalls = 0;
+  const reservation = async () => {
+    throw new Error('settings database unavailable');
+  };
+  await assert.rejects(
+    withStubFetch(async () => {
+      fetchCalls += 1;
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    }, () => runWithOfficialYouTubeQuotaOrigin('NORMAL', 'dispatch-budget-error-test', () =>
+      youtubeFetch(
+        'https://youtube.googleapis.com/youtube/v3/search?part=snippet&channelId=UCtest&key=test-key',
+        'recent-videos-search',
+        100,
+        1,
+        undefined,
+        'enrichment',
+        undefined,
+        undefined,
+        fallbackFetchDeps(reservation),
+      ))),
+    (error: unknown) => !isOfficialHundredUnitFallbackCapError(error)
+      && /settings database unavailable/.test(String((error as any)?.cause?.message ?? (error as Error)?.message ?? error)),
+  );
+  assert.equal(fetchCalls, 0);
 });

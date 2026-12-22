@@ -672,12 +672,16 @@ export interface YouTubeFetchDeps {
   readAppSetting?: (key: string, defaultValue: string) => Promise<string>;
   getDb?: () => Promise<any>;
   reserveOfficialHundredUnitFallback?: typeof reserveOfficialHundredUnitFallbackCall;
+  releaseOfficialHundredUnitFallback?: typeof releaseOfficialHundredUnitFallbackCall;
   emitProviderCallEvent?: (event: ProviderCallEvent) => Promise<void>;
 }
 
 export async function youtubeFetch(url:string,operation:string,actualCost:number,attempt=1,acquisition?:YouTubePoolAcquisition,priority:YouTubeRequestPriority='enrichment',providerKey?:string,lifecycle?:YouTubeProviderLifecycle,deps:YouTubeFetchDeps={}):Promise<Response>{
   const getPool=deps.getDb??getDb;
-  const reserveFallback=deps.reserveOfficialHundredUnitFallback??reserveOfficialHundredUnitFallbackCall;
+  const reserveFallback=deps.reserveOfficialHundredUnitFallback??(async (fallbackOperation: OfficialHundredUnitFallbackOperation, opts: Parameters<typeof reserveOfficialHundredUnitFallbackCall>[1] = {}) =>
+    reserveOfficialHundredUnitFallbackCall(fallbackOperation, { ...opts, db: opts.db ?? await getPool() }));
+  const releaseFallback=deps.releaseOfficialHundredUnitFallback??(async (fallbackOperation: OfficialHundredUnitFallbackOperation, opts: Parameters<typeof releaseOfficialHundredUnitFallbackCall>[1] = {}) =>
+    releaseOfficialHundredUnitFallbackCall(fallbackOperation, { ...opts, db: opts.db ?? await getPool() }));
   const emitProviderEvent=deps.emitProviderCallEvent??appendProviderCallEvent;
   const officialFallbackOperation=actualCost===100&&isOfficialHundredUnitFallbackOperation(operation)?operation:null;
   // Single choke point for every official YouTube Data API request. Probe
@@ -857,6 +861,13 @@ export async function youtubeFetch(url:string,operation:string,actualCost:number
             }catch{/* shadow accounting is observational only */}
           })();
         }
+        const releaseAdmissionLeases=async()=>{
+          shadowAbort?.abort();
+          if(capReservation){
+            try{const pool=await getPool();await settleKeyCapReservation(pool,capReservation);}catch{/* expiry remains the backstop */}
+          }
+          await releaseProbeReservationSafe();
+        };
         if (officialFallbackOperation) {
           // Reserve the shared daily 100-unit fallback budget at the actual
           // HTTP dispatch boundary, after all admission checks and before
@@ -866,28 +877,30 @@ export async function youtubeFetch(url:string,operation:string,actualCost:number
           try {
             reservation = await reserveFallback(officialFallbackOperation);
           } catch (error) {
-            shadowAbort?.abort();
-            if (capReservation) {
-              try { const pool = await getPool(); await settleKeyCapReservation(pool, capReservation); } catch { /* expiry remains the backstop */ }
-            }
-            await releaseProbeReservationSafe();
-            throw new OfficialHundredUnitFallbackCapError(
-              officialFallbackOperation,
-              getYouTubeQuotaDay(new Date()),
-              officialHundredUnitFallbackDailyMax(officialFallbackOperation),
-              Date.now(),
-              error,
-            );
+            await releaseAdmissionLeases();
+            if (signal.aborted) throw preDispatchAbortError(signal);
+            // Reservation infrastructure failures are operational failures, not
+            // a daily cap: preserve the original error (and its normal retry
+            // semantics) instead of delaying the caller until the quota reset.
+            const capError = officialHundredUnitFallbackCapError(error);
+            throw capError ?? error;
           }
           if (!reservation.allowed) {
-            shadowAbort?.abort();
-            if (capReservation) {
-              try { const pool = await getPool(); await settleKeyCapReservation(pool, capReservation); } catch { /* expiry remains the backstop */ }
-            }
-            await releaseProbeReservationSafe();
+            await releaseAdmissionLeases();
             throw new OfficialHundredUnitFallbackCapError(
               officialFallbackOperation, reservation.quotaDay, reservation.dailyMax, Date.now(),
             );
+          }
+          if (signal.aborted) {
+            // The provider deadline can fire while the durable reservation is
+            // awaiting the database. fetch() would abort without dispatching,
+            // so release the exact fallback slot and other pre-dispatch leases
+            // instead of consuming budget for a request that never left.
+            await releaseAdmissionLeases();
+            try {
+              await releaseFallback(reservation.operation, { quotaDay: reservation.quotaDay });
+            } catch { /* the slot stays conservatively counted until reset */ }
+            throw preDispatchAbortError(signal);
           }
         }
         let response: Response;
@@ -1863,6 +1876,33 @@ export async function reserveOfficialHundredUnitFallbackCall(
     }));
   }
   return { allowed: false, operation, quotaDay, used: dailyMax, dailyMax };
+}
+
+/**
+ * Return one reserved fallback slot when dispatch did not happen (for example,
+ * the provider deadline aborted while the durable reservation was pending).
+ * Decrements only a numeric positive counter so a corrupt value fails closed;
+ * the quota day of the original reservation is used even across midnight.
+ */
+export async function releaseOfficialHundredUnitFallbackCall(
+  operation: OfficialHundredUnitFallbackOperation,
+  opts: {
+    quotaDay?: string;
+    nowMs?: number;
+    db?: { query: (text: string, values?: unknown[]) => Promise<{ rows: Array<Record<string, unknown>> }> };
+  } = {},
+): Promise<void> {
+  const quotaDay = opts.quotaDay ?? getYouTubeQuotaDay(new Date(opts.nowMs ?? Date.now()));
+  const key = `youtube_official_100_unit_fallback:${operation}:${quotaDay}`;
+  const db = opts.db ?? await getDb();
+  await db.query(
+    `UPDATE app_settings
+        SET setting_value = ((app_settings.setting_value)::bigint - 1)::text
+      WHERE setting_key = $1
+        AND app_settings.setting_value ~ '^[0-9]+$'
+        AND (app_settings.setting_value)::bigint > 0`,
+    [key],
+  );
 }
 
 /**

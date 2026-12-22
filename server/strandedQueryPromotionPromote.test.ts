@@ -132,7 +132,20 @@ class FakePromotionDb {
         this.block.started();
         await this.block.wait;
       }
-      return { rows: this.memoryRows, rowCount: this.memoryRows.length };
+      // Mirror the production filter enough that fixtures cannot pass only
+      // because the simulator returned rows the strict SQL predicate rejects.
+      const cutoffMs = Date.parse(String(params[0]));
+      const screened = this.memoryRows.filter(row => {
+        const metadata = (row.metadata || {}) as Row;
+        const status = row.status === undefined ? 'PROPOSED' : String(row.status);
+        const firstSeenMs = Date.parse(String(row.first_seen_at));
+        return status === 'PROPOSED'
+          && !('strandedPromotion' in metadata)
+          && !('strandedScreenRejected' in metadata)
+          && Number.isFinite(firstSeenMs)
+          && firstSeenMs < cutoffMs;
+      });
+      return { rows: screened, rowCount: screened.length };
     }
     if (sql.includes("SELECT country, query, intent FROM (")) {
       return { rows: this.libraryRows, rowCount: this.libraryRows.length };
@@ -202,8 +215,8 @@ function memoryRow(overrides: Partial<StrandedMemoryRow> = {}): StrandedMemoryRo
     provider: null,
     model: null,
     prompt_version: 'youtube-autocomplete-v1',
-    first_seen_at: '2026-12-01T00:00:00.000Z',
-    last_seen_at: '2026-12-01T00:00:00.000Z',
+    first_seen_at: '2026-11-30T00:00:00.000Z',
+    last_seen_at: '2026-11-30T00:00:00.000Z',
     ...overrides,
   };
 }
@@ -307,6 +320,8 @@ test('audit-all is forced read-only and scans the full bounded cohort without co
   db.memoryRows = [
     memoryRow(),
     memoryRow({ id: 102, normalized_query: 'melbourne shares trading', metadata: { prefix: 'melbourne shares' }, batch_key: 'ac-batch-2' }),
+    // A row at the exact cutoff is excluded by production's strict `<`.
+    memoryRow({ id: 103, normalized_query: 'boundary cutoff query', metadata: { prefix: 'boundary' }, batch_key: 'ac-batch-3', first_seen_at: '2026-12-01T00:00:00.000Z' }),
   ];
   db.settings.set(STRANDED_PROMOTION_TOTAL_SETTING, '3');
   db.settings.set(STRANDED_PROMOTION_TOTAL_LIMIT_SETTING, '750');
@@ -552,6 +567,58 @@ test('persisted enabled setting authorizes background promotion without the CLI 
   assert.equal(db.promotedMemoryCalls.length, 1);
   assert.equal(String(db.promotedMemoryCalls[0].rows[0].id), '101');
   assert.ok(typeof db.promotedMemoryCalls[0].rows[0].dedup_key === 'string' && db.promotedMemoryCalls[0].rows[0].dedup_key.length > 0);
+});
+
+test('caller-owned transaction clients keep commit and rollback ownership', async () => {
+  const policy = { vocabCountries: ['Australia'], excludedCountries: [], scope: 'GLOBAL' as const, selectedCountries: [] };
+  const makeCallerClient = (db: FakePromotionDb) => {
+    const sqlLog: string[] = [];
+    let released = 0;
+    return {
+      sqlLog,
+      released: () => released,
+      client: {
+        query: async (text: string, params?: unknown[]) => {
+          sqlLog.push(text.replace(/\s+/g, ' ').trim());
+          return db.query(text, params);
+        },
+        release: () => { released += 1; },
+      },
+    };
+  };
+
+  const successDb = new FakePromotionDb();
+  successDb.memoryRows = [memoryRow()];
+  const successCaller = makeCallerClient(successDb);
+  const result = await promoteStrandedProposedCandidates({
+    db: successCaller.client as any,
+    approved: true,
+    now: NOW,
+    countryPolicy: policy,
+  });
+  assert.equal(result.promoted, 1);
+  assert.ok(successCaller.sqlLog.some(sql => sql.includes('pg_advisory_xact_lock')));
+  assert.equal(successCaller.sqlLog.some(sql => sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK'), false,
+    'a caller-owned transaction must not be begun, committed, or rolled back');
+  assert.equal(successDb.connectCalls, 0);
+  assert.equal(successCaller.released(), 0);
+
+  const failureDb = new FakePromotionDb();
+  failureDb.memoryRows = [memoryRow()];
+  failureDb.failOn = 'INSERT INTO frontier_discovery_proposals';
+  const failureCaller = makeCallerClient(failureDb);
+  await assert.rejects(
+    promoteStrandedProposedCandidates({
+      db: failureCaller.client as any,
+      approved: true,
+      now: NOW,
+      countryPolicy: policy,
+    }),
+    /fake failure/,
+  );
+  assert.equal(failureCaller.sqlLog.some(sql => sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK'), false,
+    'a promotion error must not roll back the caller-owned transaction');
+  assert.equal(failureCaller.released(), 0);
 });
 
 test('promotion summary write failures propagate instead of being silently swallowed', async () => {

@@ -11,27 +11,47 @@ export interface StrandedPromotionCliOptions {
   scanLimit?: number;
 }
 
-function arg(argv: string[], name: string): string | undefined {
-  const index = argv.indexOf(name);
-  if (index < 0) return undefined;
-  const value = argv[index + 1];
-  // A dangling option must never silently fall back to the configured/default
-  // bound: that could process more rows than the operator specified.
-  if (value === undefined || value.startsWith('--')) {
-    throw new Error(`${name} requires an explicit value.`);
-  }
-  return value;
-}
+const FLAG_OPTIONS = new Set(['--dry-run', '--audit-all', '--apply']);
+const VALUE_OPTIONS = new Set(['--limit', '--scan-limit']);
 
 export function parseStrandedPromotionCliArgs(argv: string[]): StrandedPromotionCliOptions {
-  const dryRunFlag = argv.includes('--dry-run');
-  const auditAll = argv.includes('--audit-all');
-  const apply = argv.includes('--apply') && !dryRunFlag && !auditAll;
-  if (auditAll && argv.includes('--apply')) {
+  const flags = new Set<string>();
+  const values = new Map<string, string>();
+  for (let index = 0; index < argv.length; index += 1) {
+    const token = argv[index];
+    if (FLAG_OPTIONS.has(token)) {
+      flags.add(token);
+      continue;
+    }
+    if (VALUE_OPTIONS.has(token)) {
+      const value = argv[index + 1];
+      // A dangling option must never silently fall back to the configured/
+      // default bound: that could process more rows than the operator
+      // specified.
+      if (value === undefined || value.startsWith('--') || value.startsWith('-')) {
+        throw new Error(`${token} requires an explicit value.`);
+      }
+      if (values.has(token)) {
+        throw new Error(`${token} must not be provided more than once.`);
+      }
+      values.set(token, value);
+      index += 1;
+      continue;
+    }
+    if (token.startsWith('-')) {
+      throw new Error(`Unknown option: ${token}`);
+    }
+    throw new Error(`Unexpected positional argument: ${token}`);
+  }
+
+  const dryRunFlag = flags.has('--dry-run');
+  const auditAll = flags.has('--audit-all');
+  const apply = flags.has('--apply') && !dryRunFlag && !auditAll;
+  if (auditAll && flags.has('--apply')) {
     throw new Error('--audit-all is read-only and cannot be combined with --apply.');
   }
-  const rawLimit = arg(argv, '--limit');
-  const rawScan = arg(argv, '--scan-limit');
+  const rawLimit = values.get('--limit');
+  const rawScan = values.get('--scan-limit');
   const totalLimit = rawLimit === undefined ? undefined : Number(rawLimit);
   const scanLimit = rawScan === undefined ? undefined : Number(rawScan);
   if (totalLimit !== undefined && (!Number.isInteger(totalLimit) || totalLimit < 1 || totalLimit > 1000)) {

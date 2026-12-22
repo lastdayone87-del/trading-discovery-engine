@@ -6,6 +6,7 @@ import {
   VIDEO_SNIPPETS_MAX_IDS,
   officialHundredUnitFallbackDailyMax,
   reserveOfficialHundredUnitFallbackCall,
+  releaseOfficialHundredUnitFallbackCall,
   officialHundredUnitFallbackUsedToday,
   OfficialHundredUnitFallbackCapError,
 } from './youtube';
@@ -225,6 +226,15 @@ test('official 100-unit fallback budgets are configurable and durably capped per
         const value = settings.get(String(values?.[0]));
         return { rows: value === undefined ? [] : [{ setting_value: value }] };
       }
+      if (text.includes('UPDATE app_settings') && text.includes('::bigint - 1')) {
+        const key = String(values?.[0]);
+        const current = settings.get(key);
+        if (current !== undefined && /^[0-9]+$/.test(current) && Number(current) > 0) {
+          settings.set(key, String(Number(current) - 1));
+          return { rows: [], rowCount: 1 };
+        }
+        return { rows: [], rowCount: 0 };
+      }
       return { rows: [] };
     },
   };
@@ -268,7 +278,13 @@ test('official 100-unit fallback budgets are configurable and durably capped per
     const capped = new OfficialHundredUnitFallbackCapError('recent-videos-search', '2026-12-22', 2, now);
     assert.equal(capped.retryable, true);
     assert.equal(capped.code, 'OFFICIAL_HUNDRED_UNIT_FALLBACK_CAPPED');
-    assert.ok(capped.retryAt > now);
+    assert.equal(capped.retryAt, Date.parse('2026-12-23T08:00:00Z'));
+    // A slot released before dispatch (for example, an aborted call) returns
+    // to the same quota day and can be reserved again.
+    settings.set('youtube_official_100_unit_fallback:recent-videos-search:2026-12-22', '2');
+    await releaseOfficialHundredUnitFallbackCall('recent-videos-search', { quotaDay: '2026-12-22', db });
+    assert.equal(await officialHundredUnitFallbackUsedToday('recent-videos-search', { nowMs: now, db }), 1);
+    assert.equal((await reserveOfficialHundredUnitFallbackCall('recent-videos-search', { nowMs: now, db })).allowed, true);
   } finally {
     if (saved === undefined) delete process.env.RECENT_VIDEO_SEARCH_FALLBACK_DAILY_MAX;
     else process.env.RECENT_VIDEO_SEARCH_FALLBACK_DAILY_MAX = saved;
