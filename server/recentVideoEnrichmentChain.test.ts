@@ -4,6 +4,10 @@ import {
   parseRssVideoIds,
   assessRecentDescriptionsCoverage,
   VIDEO_SNIPPETS_MAX_IDS,
+  officialHundredUnitFallbackDailyMax,
+  consumeOfficialHundredUnitFallbackCall,
+  officialHundredUnitFallbackUsedToday,
+  resetOfficialHundredUnitFallbackBudgetsForTests,
 } from './youtube';
 
 const RSS = `<?xml version="1.0" encoding="UTF-8"?>
@@ -153,9 +157,69 @@ test('chain: failed final search propagates instead of returning a partial sampl
         quarantineCheck: noQuarantine,
         rssEntries: async () => { throw new Error('rss down'); },
         uploadsEntries: async () => [],
+        innertubeEntries: async () => [],
         cachedDescriptions: async () => new Map(),
         searchFallback: async () => { throw new Error('search provider down'); },
       })),
     /search provider down/,
   );
+});
+
+test('chain: keyless InnerTube descriptions avoid the 100-unit official fallback', async () => {
+  let searchCalls = 0;
+  const detailed = await runWithOfficialYouTubeQuotaOrigin('NORMAL', 'chain-test', () =>
+    fetchRecentVideoDescriptionsDetailed('UCtestchain5', {
+      quarantineCheck: noQuarantine,
+      rssEntries: async () => { throw new Error('rss down'); },
+      uploadsEntries: async () => [],
+      innertubeEntries: async () => [
+        { videoId: 'it1', description: desc('inner one') },
+        { videoId: 'it2', description: desc('inner two') },
+      ],
+      cachedDescriptions: async () => new Map(),
+      searchFallback: async () => { searchCalls++; return [{ videoId: 'x', description: desc('search') }]; },
+    }));
+  assert.equal(detailed.method, 'innertube');
+  assert.equal(detailed.items.length, 2);
+  assert.equal(searchCalls, 0);
+});
+
+test('chain: failed InnerTube attempt falls through to the official fallback', async () => {
+  let searchCalls = 0;
+  const detailed = await runWithOfficialYouTubeQuotaOrigin('NORMAL', 'chain-test', () =>
+    fetchRecentVideoDescriptionsDetailed('UCtestchain6', {
+      quarantineCheck: noQuarantine,
+      rssEntries: async () => [],
+      uploadsEntries: async () => [],
+      innertubeEntries: async () => { throw new Error('innertube throttled'); },
+      cachedDescriptions: async () => new Map(),
+      searchFallback: async () => { searchCalls++; return [{ videoId: 's1', description: desc('official') }]; },
+    }));
+  assert.equal(detailed.method, 'search');
+  assert.equal(detailed.items.length, 1);
+  assert.equal(searchCalls, 1);
+});
+
+test('official 100-unit fallback budgets are configurable and capped per UTC day', () => {
+  const saved = process.env.RECENT_VIDEO_SEARCH_FALLBACK_DAILY_MAX;
+  try {
+    assert.equal(officialHundredUnitFallbackDailyMax('recent-videos-search', {}), 50);
+    assert.equal(officialHundredUnitFallbackDailyMax('recent-videos-search', { RECENT_VIDEO_SEARCH_FALLBACK_DAILY_MAX: '0' }), 0);
+    assert.equal(officialHundredUnitFallbackDailyMax('enrichment-playlists', { PLAYLIST_SEARCH_FALLBACK_DAILY_MAX: '3' }), 3);
+    assert.equal(officialHundredUnitFallbackDailyMax('enrichment-playlists', { PLAYLIST_SEARCH_FALLBACK_DAILY_MAX: 'nonsense' }), 10);
+    process.env.RECENT_VIDEO_SEARCH_FALLBACK_DAILY_MAX = '2';
+    resetOfficialHundredUnitFallbackBudgetsForTests();
+    const now = Date.parse('2026-12-22T10:00:00Z');
+    assert.equal(consumeOfficialHundredUnitFallbackCall('recent-videos-search', now), true);
+    assert.equal(consumeOfficialHundredUnitFallbackCall('recent-videos-search', now), true);
+    assert.equal(consumeOfficialHundredUnitFallbackCall('recent-videos-search', now), false);
+    assert.equal(officialHundredUnitFallbackUsedToday('recent-videos-search', now), 2);
+    const nextDay = Date.parse('2026-12-23T00:00:01Z');
+    assert.equal(consumeOfficialHundredUnitFallbackCall('recent-videos-search', nextDay), true);
+    assert.equal(officialHundredUnitFallbackUsedToday('recent-videos-search', nextDay), 1);
+  } finally {
+    if (saved === undefined) delete process.env.RECENT_VIDEO_SEARCH_FALLBACK_DAILY_MAX;
+    else process.env.RECENT_VIDEO_SEARCH_FALLBACK_DAILY_MAX = saved;
+    resetOfficialHundredUnitFallbackBudgetsForTests();
+  }
 });

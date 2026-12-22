@@ -52,6 +52,7 @@ test('enrichment wires topicDetails, Innertube uploads fallback, and public Abou
   assert.match(source, /part:'snippet,brandingSettings,statistics,contentDetails,topicDetails'/);
   assert.match(source, /parseChannelTopicDetails\(channel\)/);
   assert.match(source, /fetchChannelVideoDescriptionsViaInnertube\(channelId/);
+  assert.match(source, /fetchChannelPlaylistsViaInnertube\(channelId/);
   assert.match(source, /event: 'youtube_innertube_sample_unavailable'/);
   assert.match(source, /fetchPublicAboutEvidence\(`https:\/\/www\.youtube\.com\/channel\/\$\{channelId\}`\)/);
   assert.match(source, /fetchChannelAboutViaInnertube\(channelId\)/);
@@ -64,4 +65,13 @@ test('enrichment wires topicDetails, Innertube uploads fallback, and public Abou
   assert.match(source, /videos\.length === 0/);
   assert.match(source, /PLAYLIST_DISCOVERY_SIGNAL/);
   assert.match(source, /videoSampleFailure/);
+  // Playlist discovery must try keyless InnerTube before the capped 100-unit fallback.
+  const playlistBlock = source.slice(
+    source.indexOf('const playlistDiscoveryJustified'),
+    source.indexOf('// The 1-unit videos.list follow-up'),
+  );
+  assert.ok(playlistBlock.length > 0, 'playlist discovery block remains discoverable');
+  assert.ok(playlistBlock.indexOf('loadInnertubePlaylists()') >= 0);
+  assert.ok(playlistBlock.indexOf("consumeOfficialHundredUnitFallbackCall('enrichment-playlists')")
+    > playlistBlock.indexOf('loadInnertubePlaylists()'));
 });

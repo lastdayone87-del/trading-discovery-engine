@@ -1375,7 +1375,7 @@ export async function fetchRecentVideoDescriptionsFromAPI(channelId: string): Pr
  * the same uploads) merge by video instead of by exact text. Quota, rotation,
  * retry, and error semantics are identical — this is the same code path.
  */
-export type RecentVideoDescriptionMethod = 'rss' | 'uploads' | 'search';
+export type RecentVideoDescriptionMethod = 'rss' | 'uploads' | 'innertube' | 'search';
 
 export interface RecentVideoDescriptionsDetailed {
   items: RecentVideoDescription[];
@@ -1607,6 +1607,7 @@ export interface RecentDescriptionsDeps {
   quarantineCheck?: (channelId: string) => Promise<void>;
   rssEntries?: (channelId: string) => Promise<Array<{ videoId: string; description: string }>>;
   uploadsEntries?: (channelId: string) => Promise<Array<{ videoId: string; description: string }>>;
+  innertubeEntries?: (channelId: string) => Promise<Array<{ videoId: string; description: string }>>;
   searchFallback?: (channelId: string) => Promise<RecentVideoDescription[]>;
   cachedDescriptions?: (channelId: string, videoIds: string[]) => Promise<Map<string, string>>;
 }
@@ -1676,16 +1677,99 @@ function recordRecentSearchFallback(channelId: string): void {
   recentSearchFallbackAt.set(channelId, Date.now());
 }
 
+export type OfficialHundredUnitFallbackOperation = 'recent-videos-search' | 'enrichment-playlists';
+
+const OFFICIAL_HUNDRED_UNIT_FALLBACK_DEFAULTS: Record<OfficialHundredUnitFallbackOperation, number> = {
+  'recent-videos-search': 50,
+  'enrichment-playlists': 10,
+};
+
+/**
+ * Daily cap for legacy 100-unit official search.list fallbacks. Primary
+ * acquisition paths are quota-free (RSS / uploads playlist for recent
+ * descriptions, InnerTube channel listings for playlists); official search.list
+ * is only a bounded last resort. Set the env var to 0 to disable the fallback.
+ */
+export function officialHundredUnitFallbackDailyMax(
+  operation: OfficialHundredUnitFallbackOperation,
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  const envName = operation === 'recent-videos-search'
+    ? 'RECENT_VIDEO_SEARCH_FALLBACK_DAILY_MAX'
+    : 'PLAYLIST_SEARCH_FALLBACK_DAILY_MAX';
+  const raw = env[envName];
+  const fallback = OFFICIAL_HUNDRED_UNIT_FALLBACK_DEFAULTS[operation];
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(5_000, Math.max(0, Math.floor(parsed)));
+}
+
+interface OfficialHundredUnitBudgetState {
+  day: string;
+  used: number;
+  warned: boolean;
+}
+
+const officialHundredUnitBudgets = new Map<OfficialHundredUnitFallbackOperation, OfficialHundredUnitBudgetState>();
+
+function officialFallbackUtcDay(nowMs: number): string {
+  return new Date(nowMs).toISOString().slice(0, 10);
+}
+
+/** Test-only reset so budget assertions are deterministic. */
+export function resetOfficialHundredUnitFallbackBudgetsForTests(): void {
+  officialHundredUnitBudgets.clear();
+}
+
+export function consumeOfficialHundredUnitFallbackCall(
+  operation: OfficialHundredUnitFallbackOperation,
+  nowMs: number = Date.now(),
+): boolean {
+  const max = officialHundredUnitFallbackDailyMax(operation);
+  const day = officialFallbackUtcDay(nowMs);
+  let state = officialHundredUnitBudgets.get(operation);
+  if (!state || state.day !== day) {
+    state = { day, used: 0, warned: false };
+    officialHundredUnitBudgets.set(operation, state);
+  }
+  if (max <= 0 || state.used >= max) {
+    if (!state.warned) {
+      state.warned = true;
+      console.warn(JSON.stringify({
+        event: 'youtube_official_100_unit_fallback_capped',
+        operation,
+        dailyMax: max,
+        used: state.used,
+        day,
+        timestamp: new Date(nowMs).toISOString(),
+      }));
+    }
+    return false;
+  }
+  state.used += 1;
+  return true;
+}
+
+export function officialHundredUnitFallbackUsedToday(
+  operation: OfficialHundredUnitFallbackOperation,
+  nowMs: number = Date.now(),
+): number {
+  const state = officialHundredUnitBudgets.get(operation);
+  return state && state.day === officialFallbackUtcDay(nowMs) ? state.used : 0;
+}
+
 /**
  * Recent-video descriptions via the cheapest reliable source first:
  * RSS entries (0 units; media:description is byte-identical to
  * videos.list) -> evidence-document cache fills empty entry descriptions
  * (0 units, 30-day freshness) -> uploads playlist entries (2 units;
- * snippet descriptions likewise verified identical) -> the legacy
- * search.list path (101 units, cooldown-bound) as final fallback.
+ * snippet descriptions likewise verified identical) -> keyless InnerTube
+ * channel videos (0 official units) -> the legacy official search.list path
+ * (101 units, daily-capped and cooldown-bound) as final fallback.
  * Entry IDs are authoritative metadata records: they are never
  * detail-fetched via videos.list, and fetchedVideoIds is therefore
- * always 0 for the rss/uploads methods (kept for reporting symmetry).
+ * always 0 for the rss/uploads/innertube methods (kept for reporting symmetry).
  * Coverage is authoritative-metadata based (>=50% of candidate IDs
  * observed), so legitimately short/empty descriptions (Shorts creators)
  * do not trigger redundant fallbacks. A failed final search propagates
@@ -1714,9 +1798,20 @@ export async function fetchRecentVideoDescriptionsDetailed(
 
   let best: (RecentVideoDescriptionsDetailed & { _coverage: ReturnType<typeof assessRecentDescriptionsCoverage> }) | null = null;
   const sharedFetched = new Map<string, string>();
-  const attempts: Array<{ method: 'rss' | 'uploads'; loadEntries: () => Promise<Array<{ videoId: string; description: string }>> }> = [
+  const attempts: Array<{ method: 'rss' | 'uploads' | 'innertube'; loadEntries: () => Promise<Array<{ videoId: string; description: string }>> }> = [
     { method: 'rss', loadEntries: () => (deps.rssEntries ? deps.rssEntries(channelId) : fetchRssEntries(channelId)) },
     { method: 'uploads', loadEntries: () => (deps.uploadsEntries ? deps.uploadsEntries(channelId) : fetchUploadsEntries(channelId)) },
+    {
+      method: 'innertube',
+      loadEntries: async () => {
+        if (deps.innertubeEntries) return deps.innertubeEntries(channelId);
+        const { fetchChannelVideoDescriptionsViaInnertube } = await import('./youtubeInnertubeProvider');
+        const sample = await fetchChannelVideoDescriptionsViaInnertube(channelId, { maxVideos: 10 });
+        return sample.items
+          .filter(item => Boolean(item.videoId))
+          .map(item => ({ videoId: item.videoId, description: String(item.description || '') }));
+      },
+    },
   ];
   for (const attempt of attempts) {
     let entries: Array<{ videoId: string; description: string }>;
@@ -1746,10 +1841,12 @@ export async function fetchRecentVideoDescriptionsDetailed(
     }
   }
 
-  // Final fallback: legacy search.list (101 units). Cooldown-bound when a
-  // partial sample already exists, so repeated incomplete cheap attempts do
-  // not pay 100 units per inspection; a failed search propagates instead of
-  // returning the partial sample as a completed acquisition.
+  // Final fallback: legacy official search.list (101 units). Cooldown-bound
+  // when a partial sample already exists, and daily-capped by
+  // consumeOfficialHundredUnitFallbackCall inside the official fetch so
+  // repeated incomplete cheap attempts do not pay 100 units per inspection;
+  // a failed search propagates instead of returning the partial sample as a
+  // completed acquisition.
   if (best && best.items.length && recentSearchFallbackCoolingDown(channelId)) {
     const { _coverage, ...result } = best;
     return result;
@@ -1796,6 +1893,12 @@ async function fetchRecentViaSearchListWithIds(channelId: string): Promise<Recen
   try { const providerIndexes=await availableKeyIndexes(keyPool, 100); for (let attempt = 0; attempt < providerIndexes.length; attempt++) {
     const currentIndex = providerIndexes[attempt];
     const apiKey = keyPool[currentIndex];
+    // Bound legacy 100-unit official search.list calls per UTC day. The
+    // keyless InnerTube attempt runs before this function; when its result is
+    // absent the capped fallback degrades gracefully instead of erroring.
+    if (!consumeOfficialHundredUnitFallbackCall('recent-videos-search')) {
+      return [];
+    }
 
     try {
       const searchUrl = buildYouTubeApiUrl('search',apiKey,{part:'snippet',channelId,order:'date',type:'video',maxResults:10});
@@ -2220,6 +2323,7 @@ export async function fetchYouTubeChannelEnrichment(
   let quotaAdmissionError:unknown;
   let innertubeAboutCheckpoint: any | undefined;
   let publicAboutCheckpoint: any | undefined;
+  let innertubePlaylistCheckpoint: { items: Array<{id?:string;name:string;description?:string}>; failed: boolean } | undefined;
   let evidenceAcquisitionFailure: string | undefined;
   let videoSampleFailure: string | undefined;
   const rememberAcquisitionFailure = (reason: string | undefined): void => {
@@ -2243,6 +2347,20 @@ export async function fetchYouTubeChannelEnrichment(
       rememberAcquisitionFailure(`PUBLIC_ABOUT_${String(publicAboutCheckpoint?.status || 'FAILED')}:${String(publicAboutCheckpoint?.reason || '')}`);
     }
     return publicAboutCheckpoint;
+  };
+  const loadInnertubePlaylists = async (): Promise<{ items: Array<{id?:string;name:string;description?:string}>; failed: boolean }> => {
+    if (innertubePlaylistCheckpoint !== undefined) return innertubePlaylistCheckpoint;
+    try {
+      const { fetchChannelPlaylistsViaInnertube } = await import('./youtubeInnertubeProvider');
+      const result = await fetchChannelPlaylistsViaInnertube(channelId, { maxPlaylists: 10 });
+      const failed = ['TEMPORARY_FAILURE', 'RATE_LIMITED', 'CONSENT_BLOCKED', 'INCOMPLETE_RESPONSE'].includes(String(result.status));
+      if (failed) rememberAcquisitionFailure(`INNERTUBE_PLAYLISTS_${String(result.status)}:${String(result.reason || '')}`);
+      innertubePlaylistCheckpoint = { items: Array.isArray(result.items) ? result.items : [], failed };
+    } catch (error) {
+      rememberAcquisitionFailure(`INNERTUBE_PLAYLISTS_FAILED:${error instanceof Error ? error.message : String(error)}`);
+      innertubePlaylistCheckpoint = { items: [], failed: true };
+    }
+    return innertubePlaylistCheckpoint;
   };
   const topUp=async(units:number):Promise<void>=>{
     try{await onAdditionalQuota?.(units);}catch(error){quotaAdmissionError=error;throw error;}
@@ -2389,23 +2507,30 @@ export async function fetchYouTubeChannelEnrichment(
       }
       let videos: Array<{id?:string;title:string;description?:string;published_at?:string;content_type?:string;language?:string}>=recentItems.map((item:any)=>({id:item.id?.videoId,title:String(item.snippet?.title||''),description:String(item.snippet?.description||''),published_at:item.snippet?.publishedAt,content_type:'youtube_video'})).filter((video:any)=>String(video.title||'').trim()||String(video.description||'').trim());
       let playlists=fallback.playlists||[];
-      // Stage 2 search.list costs 100 units. Spend it only when stage 1/InnerTube
-      // produced no video sample, no playlists are already available, and the
-      // creator text has a trading/finance signal that could justify discovery.
+      // Stage 2 playlist discovery previously spent 100 official units via
+      // search.list. Use keyless InnerTube channel playlists first; only a
+      // transient InnerTube failure reaches the daily-capped official fallback.
       const playlistDiscoveryJustified = stage >= 2
         && videos.length === 0
         && playlists.length === 0
         && PLAYLIST_DISCOVERY_SIGNAL.test(`${description} ${fallback.channelName || ''}`);
       if(playlistDiscoveryJustified){
-        if(!playlistsCheckpoint){
-          if(attempt>0)await topUp(100);
-          const playlistResponse=await youtubeFetch(buildYouTubeApiUrl('search',apiKey,{part:'snippet',channelId,type:'playlist',maxResults:10}),'enrichment-playlists',100,attempt+1,acquisition,priority,apiKey);
-          await accountYouTubeQuotaResponse(playlistResponse, 100);
-          const playlistPayload=await readYouTubeJsonObject(playlistResponse,'enrichment-playlists');
-          playlistsCheckpoint=playlistPayload;
+        if(playlistsCheckpoint){
+          const playlistPayload=playlistsCheckpoint;
+          playlists=playlistPayload.items.map((item:any)=>({id:item.id?.playlistId,name:String(item.snippet?.title||''),description:String(item.snippet?.description||'')})).filter((item:any)=>item.name);
+        }else{
+          const innertubePlaylists=await loadInnertubePlaylists();
+          if(innertubePlaylists.items.length){
+            playlists=innertubePlaylists.items;
+          }else if(innertubePlaylists.failed && consumeOfficialHundredUnitFallbackCall('enrichment-playlists')){
+            if(attempt>0)await topUp(100);
+            const playlistResponse=await youtubeFetch(buildYouTubeApiUrl('search',apiKey,{part:'snippet',channelId,type:'playlist',maxResults:10}),'enrichment-playlists',100,attempt+1,acquisition,priority,apiKey);
+            await accountYouTubeQuotaResponse(playlistResponse, 100);
+            const playlistPayload=await readYouTubeJsonObject(playlistResponse,'enrichment-playlists');
+            playlistsCheckpoint=playlistPayload;
+            playlists=playlistPayload.items.map((item:any)=>({id:item.id?.playlistId,name:String(item.snippet?.title||''),description:String(item.snippet?.description||'')})).filter((item:any)=>item.name);
+          }
         }
-        const playlistPayload=playlistsCheckpoint;
-        playlists=playlistPayload.items.map((item:any)=>({id:item.id?.playlistId,name:String(item.snippet?.title||''),description:String(item.snippet?.description||'')})).filter((item:any)=>item.name);
       }
       // The 1-unit videos.list follow-up is independent of the 100-unit
       // playlist search: keep hydrating descriptions/languages whenever a
