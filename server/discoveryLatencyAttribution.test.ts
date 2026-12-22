@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { summarizeRecoveredStaleJobs } from './dbCore';
-import { buildSearchLatencyBreakdownMs } from './queueManager';
+import { buildSearchLatencyBreakdownMs, completeSearchPhaseTimingsMs, createSearchPhaseTimingsMs } from './queueManager';
 
 test('stale recovery summary groups by type and tracks the oldest stuck lock', () => {
   const now = Date.now();
@@ -56,4 +56,49 @@ test('nested top-up waits are not double-counted in retrieval', () => {
   assert.equal(breakdown.quotaWaitMs, 400);
   assert.equal(breakdown.retrievalMs, 700);
   assert.equal(buildSearchLatencyBreakdownMs(0, 0, 100, 500, 0, 0, 1000).retrievalMs, 0);
+});
+
+test('phase timings attach to the breakdown and residuals stay non-negative', () => {
+  const breakdown = buildSearchLatencyBreakdownMs(0, 100, 1000, 100, 1000, 4000, 9000);
+  const phases = createSearchPhaseTimingsMs();
+  phases.nominationMs = 600;
+  phases.routingMs = 2000;
+  phases.sightingsPersistMs = 200;
+  phases.pageInputsMs = 500;
+  phases.pagePersistMs = 300;
+  phases.finalizeMs = 1000;
+  const completed = completeSearchPhaseTimingsMs(phases, breakdown);
+  assert.equal(completed.channelLoopOtherMs, 400);
+  assert.equal(completed.workerOtherMs, 2900);
+  const withPhases = buildSearchLatencyBreakdownMs(0, 100, 1000, 100, 1000, 4000, 9000, completed);
+  assert.deepEqual(withPhases.phases, completed);
+});
+
+test('overlapping phase samples clamp residual buckets to zero', () => {
+  const breakdown = buildSearchLatencyBreakdownMs(1000, 0, 0, 0, 1000, 1100, 1500);
+  const completed = completeSearchPhaseTimingsMs({
+    nominationMs: 80,
+    routingMs: 80,
+    sightingsPersistMs: 100,
+    pageInputsMs: 100,
+    pagePersistMs: 100,
+    finalizeMs: 100,
+  }, breakdown);
+  assert.equal(completed.channelLoopOtherMs, 0);
+  assert.equal(completed.workerOtherMs, 0);
+});
+
+test('SEARCH pages batch known-channel reads and cache per-page settings', async () => {
+  const fs = await import('node:fs');
+  const { fileURLToPath } = await import('node:url');
+  const queue = fs.readFileSync(fileURLToPath(new URL('./queueManager.ts', import.meta.url)), 'utf8');
+  const dbCore = fs.readFileSync(fileURLToPath(new URL('./dbCore.ts', import.meta.url)), 'utf8');
+  const nominationStore = fs.readFileSync(fileURLToPath(new URL('./candidateAdmission/store.ts', import.meta.url)), 'utf8');
+  assert.match(queue, /await getChannelsByIds\(loopChannels\.map\(channel => channel\.channelId\)\)/);
+  assert.match(queue, /let pageNominationLedgerEnabled: Promise<boolean> \| null = null/);
+  assert.match(queue, /let pageAdmissionMode: Promise<AdmissionMode> \| null = null/);
+  assert.match(queue, /existing: prefetchedExisting/);
+  assert.match(queue, /admissionMode: await resolvePageAdmissionMode\(\)/);
+  assert.match(dbCore, /WHERE c\.channel_id = ANY\(\$1::text\[\]\)/);
+  assert.match(nominationStore, /if\(typeof options\?\.ledgerEnabled==='boolean'\)/);
 });

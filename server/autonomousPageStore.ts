@@ -59,6 +59,8 @@ export interface AutonomousPageObservation {
   marginalUtilityV2?: number;
   continuationDecisionV2?: ContinuationDecisionV2 | null;
   resumeMode?: 'TOKEN' | 'REWALK' | 'OFFSET' | 'NONE';
+  /** Wall-time breakdown of the SEARCH worker's serial phases (observability only). */
+  phaseTimingsMs?: Record<string, number> | null;
   /**
    * ADMISSION is a provisional evidence wait: the page remains continuable and
    * is retried after the async admission verdicts settle. QUOTA/TIME are the
@@ -69,6 +71,15 @@ export interface AutonomousPageObservation {
 
 function asContinuationDecisionV2(decision: AutonomousPageDecision): ContinuationDecisionV2 | null {
   return 'streaks' in decision && decision.streaks ? decision : null;
+}
+
+function normalizePhaseTimingsMs(value: Record<string, number>): Record<string, number> {
+  const normalized: Record<string, number> = {};
+  for (const [key, raw] of Object.entries(value)) {
+    const numeric = Number(raw);
+    if (Number.isFinite(numeric)) normalized[key] = Math.max(0, Math.round(numeric));
+  }
+  return normalized;
 }
 
 export async function recordAutonomousPage(p: AutonomousPageObservation): Promise<boolean> {
@@ -89,11 +100,11 @@ export async function recordAutonomousPage(p: AutonomousPageObservation): Promis
          novel_candidate_terms,cross_page_repeat_creators,cumulative_unique_creators,
          provider_page_cost_units,provider_page_cost_usd,relevance,marginal_utility_v2,
          continuation_decision_v2,resume_mode,deferred_reason,
-         marginal_fresh_confirmed_creators,marginal_fresh_quality_creators,novelty
+         marginal_fresh_confirmed_creators,marginal_fresh_quality_creators,novelty,phase_timings_ms
        ) VALUES(
          $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,
          $23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,$41,$42,$43,
-         $44,$45,$46
+         $44,$45,$46,$47
        ) ON CONFLICT(query_run_id,page_number) DO NOTHING RETURNING id`,
       [
         p.queryRunId, p.pageNumber, p.inputPageToken, p.nextPageToken, p.retrievalLane, p.searchOrdering,
@@ -113,6 +124,7 @@ export async function recordAutonomousPage(p: AutonomousPageObservation): Promis
         p.marginalFreshConfirmedCreators === undefined ? null : Math.max(0, Math.trunc(p.marginalFreshConfirmedCreators)),
         p.marginalFreshQualityCreators === undefined ? null : Math.max(0, Math.trunc(p.marginalFreshQualityCreators)),
         p.novelty ? JSON.stringify(p.novelty) : null,
+        p.phaseTimingsMs ? JSON.stringify(normalizePhaseTimingsMs(p.phaseTimingsMs)) : null,
       ],
     );
     if (r.rowCount) {
@@ -170,6 +182,7 @@ export interface PersistedAutonomousPage {
   processingMs: number;
   providerPageCostUnits: number;
   providerPageCostUsd: number;
+  phaseTimingsMs: Record<string, number> | null;
 }
 
 /**
@@ -182,7 +195,7 @@ export async function getAutonomousPageObservation(runId: string, pageNumber: nu
   const r = await db.query(
     `SELECT page_number,next_page_token,should_continue,primary_reason,stopping_reason,continuation_decision_v2,
             page_metrics,resume_mode,deferred_reason,elapsed_ms,retrieval_ms,processing_ms,
-            provider_page_cost_units,provider_page_cost_usd
+            provider_page_cost_units,provider_page_cost_usd,phase_timings_ms
      FROM autonomous_query_page_observations
      WHERE query_run_id=$1 AND page_number=$2`,
     [runId, pageNumber],
@@ -211,6 +224,12 @@ export async function getAutonomousPageObservation(runId: string, pageNumber: nu
     processingMs: Math.max(0, Number(row.processing_ms || 0)),
     providerPageCostUnits: Math.max(0, Number(row.provider_page_cost_units || 0)),
     providerPageCostUsd: Math.max(0, Number(row.provider_page_cost_usd || 0)),
+    phaseTimingsMs: (() => {
+      const parsed = parse<unknown>(row.phase_timings_ms, null);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? normalizePhaseTimingsMs(parsed as Record<string, number>)
+        : null;
+    })(),
   };
 }
 /**

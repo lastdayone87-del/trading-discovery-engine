@@ -1796,6 +1796,29 @@ export async function getChannelById(channelId: string): Promise<ChannelRecord |
   return rowToChannelWithDiscoveryVisibility(res.rows[0]);
 }
 
+/**
+ * Batched variant of getChannelById for search pages: one round-trip for all
+ * already-known creators instead of one correlated query per channel.
+ * Missing ids are simply absent from the returned map.
+ */
+export async function getChannelsByIds(channelIds: string[]): Promise<Map<string, ChannelRecord>> {
+  const ids = [...new Set(channelIds.filter(id => typeof id === 'string' && id.length > 0))];
+  const out = new Map<string, ChannelRecord>();
+  if (!ids.length) return out;
+  const db = await getDb();
+  const res = await db.query(`SELECT c.*,
+    ${DISCORD_SELECTED_INVITE_CONFLICT_SQL} AS discord_selected_invite_conflict,
+    ${discordInviteLastVerifiedSql('c')} AS discord_invite_last_verified_at,
+    (SELECT owner.channel_name FROM channels owner WHERE owner.channel_id=c.discord_duplicate_owner_channel_id) discord_duplicate_owner_channel_name,
+    (SELECT COUNT(*)::int FROM discord_candidates dc WHERE dc.channel_id=c.channel_id) candidate_count
+    FROM channels c WHERE c.channel_id = ANY($1::text[])`, [ids]);
+  for (const row of res.rows) {
+    const channel = rowToChannelWithDiscoveryVisibility(row);
+    if (channel.channel_id) out.set(channel.channel_id, channel);
+  }
+  return out;
+}
+
 const DISCORD_PROJECTION_WRITE_COLUMNS=[
   'discord_status','discord_invite','discord_discovery_status','discord_candidate_locator',
   'discord_candidate_id','discord_candidate_raw_locator','discord_candidate_type',
@@ -6394,7 +6417,8 @@ export async function completeQueryRun(runId: string, metrics: {
    * per-channel processing vs total worker time. Persisted inside
    * performance_details via the metrics JSON; never affects scoring.
    */
-  latencyBreakdownMs?: { workerTotalMs: number; quotaWaitMs: number; retrievalMs: number; channelProcessingMs: number };
+  /** Observability only: quota-wait vs retrieval vs per-channel processing vs total worker time. */
+  latencyBreakdownMs?: { workerTotalMs: number; quotaWaitMs: number; retrievalMs: number; channelProcessingMs: number; phases?: Record<string, number> };
   /** Post-retrieval consistency hold, persisted atomically with completion. */
   queryHold?: { hold?: boolean } | null;
 }): Promise<void> {
