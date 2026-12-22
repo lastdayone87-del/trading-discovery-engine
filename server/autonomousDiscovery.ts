@@ -30,6 +30,7 @@ import { getAllocatedResearchQuery, markResearchActionQueued, rejectResearchActi
 import { sweepRelationshipCanarySeeds } from './relationshipCanarySeeds';
 import { materializeGeneratedQueryProposalsForCountry } from './discoveryProposalGenerators';
 import { materializeAdmittedGeneratedQueriesForCountry, materializedGeneratedTargetDimensions } from './generatedQueryMaterialization';
+import { promoteStrandedProposedCandidates } from './strandedQueryPromotion';
 import { frontierNeighborhoodMismatchFor, laneAgnosticGeneratedLineage, lineageBaseDimensionsMatch } from './frontierLineage';
 import { createNeighborhoodKey } from './discoveryNeighborhood';
 import { discoveryDiversityKeys } from './discoveryDiversity';
@@ -424,6 +425,15 @@ export function generatedProposalsDue(eligibleCount: number | null): boolean {
   return eligibleCount !== null && eligibleCount < NATIVE_QUERY_REFRESH_MIN_ACTIVE;
 }
 
+/**
+ * Stage 0 all-country ramp: generation is paced per country by the generator
+ * interval settings instead of hard-gating above-floor countries out. A
+ * failed eligible-count read still fails closed.
+ */
+export function generatedProposalsDueForAllCountries(eligibleCount: number | null): boolean {
+  return eligibleCount !== null;
+}
+
 export const GENERATED_MATERIALIZATION_LIMIT = 25;
 export const GENERATED_COUNTRY_CONCURRENCY = 4;
 
@@ -679,10 +689,22 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
       return setAppSetting('country_native_materialization_cursor', String(nativeFairnessCursor + 25));
     }).catch(error => console.warn('[FrontierProposals] Adaptive proposal generation warning:', error));
     // Generated-query throughput: every cycle, generate new LLM/autocomplete
-    // proposals for countries whose eligible pool is below the replenishment
-    // floor (NATIVE_QUERY_REFRESH_MIN_ACTIVE), then admit materialized
-    // proposals for ALL scope countries (≤25/country) so fresh proposals
-    // enter this cycle. Background-only; never blocks the scheduler cycle.
+    // proposals for ALL scope countries (their per-country interval settings
+    // pace provider traffic), then admit materialized proposals for ALL scope
+    // countries (≤25/country) so fresh proposals enter this cycle.
+    // Background-only; never blocks the scheduler cycle.
+    //
+    // Stranded-candidate recovery runs detached alongside generation: it
+    // quality-screens the pre-cutoff PROPOSED backlog and promotes at most
+    // the configured test batch (500-1,000, default 750) into the same
+    // frontier/materialization path.
+    void promoteStrandedProposedCandidates()
+      .then(result => {
+        if (result.promoted > 0 || result.scanned > 0) {
+          log(`Stranded query recovery: scanned ${result.scanned}, eligible ${result.eligible}, promoted ${result.promoted} (total ${result.totalPromoted}/${result.totalLimit}).`);
+        }
+      })
+      .catch(error => console.warn('[FrontierProposals] Stranded-candidate promotion warning:', error instanceof Error ? error.message : String(error)));
     try {
       const genDb = await getDb();
       const generateStep = async (generatedCountry: string) => {
@@ -696,7 +718,7 @@ export async function runAutonomousDiscoveryCycle(targetCountry?: string, provid
         } catch (error) {
           console.warn(`[FrontierProposals] eligible-count query failed for ${generatedCountry}; skipping generation this cycle:`, error instanceof Error ? error.message : String(error));
         }
-        if (generatedProposalsDue(eligibleCount)) {
+        if (generatedProposalsDueForAllCountries(eligibleCount)) {
           const result = await materializeGeneratedQueryProposalsForCountry(generatedCountry);
           if (result.persisted > 0) log(`Generated-query materialization: ${result.persisted} proposal(s) for ${generatedCountry}.`);
         }

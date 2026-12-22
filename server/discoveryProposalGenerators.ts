@@ -12,6 +12,9 @@ import { generateAutocompleteQueries, getCachedAutocompleteSuggestions } from '.
 import { getCandidateMemory, type CandidateMemoryRow } from './queryGenerationMemory';
 import { dedupeCandidateBatch, type CandidateHistoryItem } from './queryDuplicateGuard';
 import { normalizeRotationCursor } from './rotationCursor';
+import { queryGenerationIntervalDue, resolveQueryGenerationIntervalMs } from './queryGenerationPacing';
+
+export const NATIVE_QUERY_GENERATION_INTERVAL_SETTING = 'native_query_generation_interval_minutes';
 
 export type ProposalFamily =
   | 'LEARNED'
@@ -806,8 +809,13 @@ export async function generateLlmNativeProposals(country: string, limit = 10): P
       languages[(cursor + index) % languages.length],
     );
     const lastAttemptKey = `native_query_generation_last_attempt:${canonicalC}`;
-    const lastAttempt = Date.parse(await getAppSetting(lastAttemptKey, ''));
-    if (Number.isFinite(lastAttempt) && Date.now() - lastAttempt < 6 * 60 * 60 * 1000) return { proposals: [], nextSelectionCursors: null };
+    const lastAttempt = await getAppSetting(lastAttemptKey, '');
+    const intervalMs = resolveQueryGenerationIntervalMs(
+      await getAppSetting(NATIVE_QUERY_GENERATION_INTERVAL_SETTING, ''),
+    );
+    if (!queryGenerationIntervalDue(lastAttempt, Date.now(), intervalMs)) {
+      return { proposals: [], nextSelectionCursors: null };
+    }
     // Advance the language turn only when generation is actually attempted.
     // Cooldown-only calls must not consume a language slot.
     await setAppSetting(cursorKey, String(cursor + selectedLanguages.length)).catch(() => undefined);
@@ -983,16 +991,19 @@ export async function generateAutocompleteProposals(
   try {
     const canonicalC = canonicalCountry(country);
     const generateAutocomplete = deps.generateAutocomplete || generateAutocompleteQueries;
-    const result = await generateAutocomplete({ country: canonicalC, limit: Math.max(boundedLimit * 3, 20) });
-    const language = result.candidates[0]?.language || 'und';
-    const selectionCursorKey = `youtube_autocomplete_proposal_cursor:${canonicalC}:${language}`;
-    const selectionCursor = normalizeRotationCursor(await getAppSetting(selectionCursorKey, '0'));
-    const rotation = rotateCachedSelection(result.candidates, selectionCursor, boundedLimit);
+    // The generator returns the full accepted pool for its rotated prefix
+    // window (up to YOUTUBE_AUTOCOMPLETE_MAX_CANDIDATES_PER_TURN), not a
+    // pre-sliced 20-item page. Each turn surfaces the next proposal slice from
+    // that full pool; the generator's prefix cursor advances the window, so a
+    // persisted proposal cursor would skip the head of every new window.
+    const result = await generateAutocomplete({
+      country: canonicalC,
+      limit: Math.max(boundedLimit, 20),
+    });
+    const selected = result.candidates.slice(0, boundedLimit);
     return {
-      nextSelectionCursor: rotation.selected.length > 0
-        ? { key: selectionCursorKey, cursor: rotation.nextCursor }
-        : null,
-      proposals: rotation.selected.map(candidate => buildFrontierProposal({
+      nextSelectionCursor: null,
+      proposals: selected.map(candidate => buildFrontierProposal({
       proposalFamily: 'COUNTRY_NATIVE',
       country: canonicalC,
       preserveCountryIdentity: true,
@@ -1044,7 +1055,7 @@ export async function materializeGeneratedQueryProposalsForCountry(country: stri
   try {
     const [llmBatch, autocompleteBatch] = await Promise.all([
       generateLlmNativeProposals(canonicalC, 5).catch(() => ({ proposals: [], nextSelectionCursors: null })),
-      generateAutocompleteProposals(canonicalC, 5).catch(() => ({ proposals: [], nextSelectionCursor: null })),
+      generateAutocompleteProposals(canonicalC, 20).catch(() => ({ proposals: [], nextSelectionCursor: null })),
     ]);
     const proposals = [...llmBatch.proposals, ...autocompleteBatch.proposals];
     if (!proposals.length) return { generated: 0, persisted: 0, proposals: [] };

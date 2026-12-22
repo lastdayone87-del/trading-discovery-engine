@@ -5,10 +5,18 @@ import { assessGeneratedNativeQuery, type NativeQueryCandidate } from './nativeQ
 import { getCandidateMemory, getGenerationBatch, queryGenerationBatchKey, rememberQueryCandidates, upsertGenerationBatch } from './queryGenerationMemory';
 import { dedupeCandidateBatch, normalizeCandidateText, type CandidateHistoryItem } from './queryDuplicateGuard';
 import { normalizeRotationCursor } from './rotationCursor';
+import { queryGenerationIntervalDue, resolveQueryGenerationIntervalMs } from './queryGenerationPacing';
 
 export const YOUTUBE_AUTOCOMPLETE_PROVIDER = 'youtube-autocomplete';
 export const YOUTUBE_AUTOCOMPLETE_TTL_DAYS = 7;
 export const YOUTUBE_AUTOCOMPLETE_MAX_PREFIXES = 20;
+/**
+ * One turn can return every accepted suggestion from all rotated prefixes.
+ * The previous 20-item slice stranded valid suggestions inside cached prefix
+ * batches and made the proposal cursor wrap over the same small window.
+ */
+export const YOUTUBE_AUTOCOMPLETE_MAX_CANDIDATES_PER_TURN = 200;
+export const YOUTUBE_AUTOCOMPLETE_INTERVAL_SETTING = 'youtube_autocomplete_interval_minutes';
 /** Prefix rotation is per country + language, not shared across rotating languages. */
 export function autocompletePrefixCursorKey(country: string, language: string): string {
   return `youtube_autocomplete_prefix_cursor:${country}:${language}`;
@@ -183,8 +191,11 @@ export async function generateAutocompleteQueries(input: {
   const cursor = normalizeRotationCursor(await getAppSetting(cursorKey, '0'));
   const language = languages[cursor % languages.length];
   const lastAttemptKey = `youtube_autocomplete_last_attempt:${country}`;
-  const lastAttempt = Date.parse(await getAppSetting(lastAttemptKey, ''));
-  if (Number.isFinite(lastAttempt) && Date.now() - lastAttempt < 6 * 60 * 60 * 1000) {
+  const lastAttempt = await getAppSetting(lastAttemptKey, '');
+  const intervalMs = resolveQueryGenerationIntervalMs(
+    await getAppSetting(YOUTUBE_AUTOCOMPLETE_INTERVAL_SETTING, ''),
+  );
+  if (!queryGenerationIntervalDue(lastAttempt, Date.now(), intervalMs)) {
     return { candidates: [], prefixesAttempted: 0, cacheHits: 0 };
   }
   // Advance the language turn only when generation is actually attempted.
@@ -213,6 +224,10 @@ export async function generateAutocompleteQueries(input: {
   const accepted: NativeQueryCandidate[] = [];
   let cacheHits = 0;
   let prefixesAttempted = 0;
+  const maxAccepted = Math.max(
+    YOUTUBE_AUTOCOMPLETE_MAX_CANDIDATES_PER_TURN,
+    Number.isFinite(input.limit) ? Math.max(0, Math.trunc(input.limit as number)) : 0,
+  );
 
   for (const prefix of prefixes) {
     prefixesAttempted += 1;
@@ -315,14 +330,17 @@ export async function generateAutocompleteQueries(input: {
         metadata: { prefix, regionCode: regionCode || null },
       })),
     ]).catch(() => 0);
-    if (accepted.length >= Math.max(1, input.limit ?? 20)) break;
+    // Keep walking the rotated prefix window until the turn is exhausted or
+    // the returntable bound is reached. Stopping at the caller's proposal
+    // slice (often 20) discarded the rest of a prefix's real suggestions.
+    if (accepted.length >= maxAccepted) break;
   }
 
   if (prefixesAttempted > 0) {
     await setAppSetting(prefixCursorKey, String(prefixCursor + prefixesAttempted)).catch(() => undefined);
   }
   return {
-    candidates: accepted.slice(0, Math.max(1, input.limit ?? 20)),
+    candidates: accepted.slice(0, maxAccepted),
     prefixesAttempted,
     cacheHits,
   };

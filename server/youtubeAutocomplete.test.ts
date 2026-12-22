@@ -84,3 +84,45 @@ test('prefix rotation keeps independent offsets per language across turns', () =
   assert.deepEqual(frenchFirst, prefixes.slice(0, 20));
   assert.deepEqual(englishSecond, prefixes.slice(20, 40));
 });
+
+test('autocomplete proposals surface the full requested slice from the generator pool without a stale cross-window cursor', async () => {
+  const candidates = Array.from({ length: 30 }, (_, index) => ({
+    query: `forex strategy ${index}`,
+    language: 'en',
+    intent: 'strategy',
+    confidence: 0.7,
+    source: 'AUTOCOMPLETE' as const,
+    mode: 'REAL_SIGNAL' as const,
+    provider: 'youtube-autocomplete',
+    model: null,
+    promptVersion: 'youtube-autocomplete-v1',
+    batchId: `batch-${index}`,
+    persona: null,
+    scenario: 'autocomplete prefix: forex',
+    provenance: {
+      source: 'AUTOCOMPLETE' as const,
+      mode: 'REAL_SIGNAL' as const,
+      provider: 'youtube-autocomplete',
+      model: null,
+      promptVersion: 'youtube-autocomplete-v1',
+      batchId: `batch-${index}`,
+      country: 'Australia',
+      language: 'en',
+      persona: null,
+      scenario: 'autocomplete prefix: forex',
+      prefix: 'forex',
+      generatedAt: '2026-12-01T00:00:00.000Z',
+    },
+  }));
+  let requestedLimit = 0;
+  const result = await generateAutocompleteProposals('Australia', 20, {
+    generateAutocomplete: (async (input: { limit?: number }) => {
+      requestedLimit = input.limit ?? 0;
+      return { candidates, prefixesAttempted: 2, cacheHits: 0 };
+    }) as typeof import('./youtubeAutocomplete').generateAutocompleteQueries,
+  });
+  assert.ok(requestedLimit >= 20, `generator must be asked for at least the proposal slice, got ${requestedLimit}`);
+  assert.equal(result.proposals.length, 20);
+  assert.deepEqual(result.proposals.map(proposal => proposal.concept), candidates.slice(0, 20).map(candidate => candidate.query));
+  assert.equal(result.nextSelectionCursor, null);
+});
