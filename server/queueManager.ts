@@ -1841,11 +1841,7 @@ export async function admitDiscoveredChannel(input: {
     jobId: input.discoveryJobId,
     runId: input.queryRunId,
     admissionBypass: true,
-  });
-  const timedInline = async () => {
-    const start = Date.now();
-    try { return await inline(); } finally { observePhase?.('inlineProcessing', Date.now() - start); }
-  };
+  }, (elapsedMs) => observePhase?.('inlineProcessing', elapsedMs));
   // A durable job already owns this channel. Check it before the backpressure
   // decision: at a cap, rediscovery must reuse the in-flight work instead of
   // running a second inline pipeline that races the job's writes.
@@ -1899,7 +1895,7 @@ export async function admitDiscoveredChannel(input: {
       try { owned = await hasActiveClassificationJob(raw.channelId); } catch { owned = false; }
       if (owned) return { outcome: classificationPendingOutcome(raw, existing), pending: true };
     }
-    return { outcome: await timedInline(), pending: false };
+    return { outcome: await inline(), pending: false };
   }
   const config = resolveClassificationDecouplingConfig();
   const ambientOrigin = currentOfficialYouTubeQuotaOrigin();
@@ -1974,7 +1970,7 @@ export async function admitDiscoveredChannel(input: {
       timestamp: new Date().toISOString(),
     }));
   }
-  return { outcome: await timedInline(), pending: false };
+  return { outcome: await inline(), pending: false };
 }
 
 /**
@@ -3367,11 +3363,9 @@ export async function processNextSearchJob(
       const routingStartedAt = Date.now();
       const routed = await routeSearchPageChannel({
         decouplingEnabled: classificationDecoupling.enabled,
-        inline: async () => {
-          const inlineStartedAt = Date.now();
-          try { return await processDiscoveredChannelContained(raw, country, source, { forceExtraction: isRepairEligibleRetry(job) }); }
-          finally { searchPhaseTimingsMs.inlineProcessingMs += Date.now() - inlineStartedAt; }
-        },
+        inline: () => processDiscoveredChannelContained(raw, country, source, { forceExtraction: isRepairEligibleRetry(job) }, (elapsedMs) => {
+          searchPhaseTimingsMs.inlineProcessingMs += elapsedMs;
+        }),
         admit: async () => {
           if (!classificationBackpressure) {
             const backpressureStartedAt = Date.now();
@@ -5027,7 +5021,9 @@ export async function processDiscoveredChannelContained(
   targetCountry: string,
   source: DiscoverySource,
   options?: PipelineExecutionOptions,
+  observeMs?: (elapsedMs: number) => void,
 ): Promise<ProcessDiscoveredChannelOutcome | null> {
+  const startedAt = Date.now();
   try {
     return await processDiscoveredChannel(raw, targetCountry, source, options);
   } catch (error) {
@@ -5071,6 +5067,8 @@ export async function processDiscoveredChannelContained(
       timestamp: new Date().toISOString(),
     }));
     return null;
+  } finally {
+    observeMs?.(Math.max(0, Date.now() - startedAt));
   }
 }
 
