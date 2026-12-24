@@ -395,6 +395,91 @@ test('chain: concurrent fallback requests for one channel share a single in-flig
   assert.equal(cooldownState.get('UCtestchaininflight'), nowMs);
 });
 
+test('chain: concurrent caller with a partial best sample awaits the shared fallback result', async () => {
+  let searchCalls = 0;
+  let innertubeCalls = 0;
+  let releaseSearch!: () => void;
+  const searchGate = new Promise<void>(resolve => { releaseSearch = resolve; });
+  const cooldownState = new Map<string, number>();
+  const inFlightState = new Map<string, Promise<Array<{ videoId: string; description: string }>>>();
+  const nowMs = Date.parse('2026-12-22T10:00:00Z');
+  const run = () => runWithOfficialYouTubeQuotaOrigin('NORMAL', 'chain-test', () =>
+    fetchRecentVideoDescriptionsDetailed('UCtestchainpartialinflight', {
+      quarantineCheck: noQuarantine,
+      rssEntries: async () => [{ videoId: 'p1', description: desc('partial') }],
+      uploadsEntries: async () => [],
+      innertubeEntries: async () => { innertubeCalls++; return []; },
+      cachedDescriptions: async () => new Map(),
+      assessCoverage: () => ({ withDescription: 1, metadataAcquired: 1, coverageOk: false }),
+      recentSearchFallbackState: cooldownState,
+      recentSearchFallbackInFlightState: inFlightState,
+      nowMs: () => nowMs,
+      searchFallback: async () => {
+        searchCalls++;
+        await searchGate;
+        return [{ videoId: 's1', description: desc('search') }];
+      },
+    }));
+  const first = run();
+  while (searchCalls === 0) await new Promise(resolve => setImmediate(resolve));
+  const second = run();
+  let secondSettled = false;
+  void second.then(() => { secondSettled = true; }, () => { secondSettled = true; });
+  while (innertubeCalls < 2) await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(searchCalls, 1, 'the second partial-best caller must join the in-flight fallback');
+  assert.equal(secondSettled, false,
+    'a partial best sample must not short-circuit the in-flight fallback success result');
+  releaseSearch();
+  const results = await Promise.all([first, second]);
+  assert.equal(searchCalls, 1);
+  assert.equal(results[0].method, 'search');
+  assert.equal(results[1].method, 'search');
+  assert.equal(results[1].items.length, 1);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(inFlightState.size, 0);
+  assert.equal(cooldownState.get('UCtestchainpartialinflight'), nowMs);
+});
+
+test('chain: concurrent caller with a partial best sample observes shared fallback failures', async () => {
+  let searchCalls = 0;
+  let innertubeCalls = 0;
+  let rejectSearch!: (error: Error) => void;
+  const cooldownState = new Map<string, number>();
+  const inFlightState = new Map<string, Promise<Array<{ videoId: string; description: string }>>>();
+  const nowMs = Date.parse('2026-12-22T10:00:00Z');
+  const run = () => runWithOfficialYouTubeQuotaOrigin('NORMAL', 'chain-test', () =>
+    fetchRecentVideoDescriptionsDetailed('UCtestchainpartialinflightfail', {
+      quarantineCheck: noQuarantine,
+      rssEntries: async () => [{ videoId: 'p1', description: desc('partial') }],
+      uploadsEntries: async () => [],
+      innertubeEntries: async () => { innertubeCalls++; return []; },
+      cachedDescriptions: async () => new Map(),
+      assessCoverage: () => ({ withDescription: 1, metadataAcquired: 1, coverageOk: false }),
+      recentSearchFallbackState: cooldownState,
+      recentSearchFallbackInFlightState: inFlightState,
+      nowMs: () => nowMs,
+      searchFallback: async () => {
+        searchCalls++;
+        await new Promise<void>((_resolve, reject) => { rejectSearch = reject; });
+        return [];
+      },
+    }));
+  const first = run();
+  while (searchCalls === 0) await new Promise(resolve => setImmediate(resolve));
+  const second = run();
+  while (innertubeCalls < 2) await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(searchCalls, 1);
+  rejectSearch(new OfficialHundredUnitFallbackCapError('recent-videos-search', '2026-12-22', 50, nowMs));
+  await assert.rejects(first, error => error instanceof OfficialHundredUnitFallbackCapError);
+  await assert.rejects(second, error => error instanceof OfficialHundredUnitFallbackCapError);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(inFlightState.size, 0);
+  assert.equal(cooldownState.has('UCtestchainpartialinflightfail'), false,
+    'a capped failed dispatch must not start a cooldown');
+});
+
 test('chain: a rejected in-flight fallback clears the reservation without starting cooldown', async () => {
   let searchCalls = 0;
   let rejectSearch!: (error: Error) => void;

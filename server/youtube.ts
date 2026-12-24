@@ -2097,9 +2097,11 @@ export async function fetchRecentVideoDescriptionsDetailed(
   // of returning the partial sample as a completed acquisition.
   const inFlightState = deps.recentSearchFallbackInFlightState || recentSearchFallbackInFlight;
   const existingFallback = inFlightState.get(channelId);
-  if (best && best.items.length && (
-    recentSearchFallbackCoolingDown(channelId, cooldownState, nowMs()) || existingFallback
-  )) {
+  // Only an already-completed search acquisition's cooldown may suppress the
+  // fallback behind a partial sample. An in-flight fallback must still be
+  // awaited (below) so concurrent callers receive its result and observe
+  // provider/cap failures instead of treating the partial sample as success.
+  if (best && best.items.length && recentSearchFallbackCoolingDown(channelId, cooldownState, nowMs())) {
     const { _coverage, ...result } = best;
     return result;
   }
