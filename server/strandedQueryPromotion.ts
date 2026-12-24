@@ -401,9 +401,11 @@ function bumpReason(target: Record<string, number>, reasons: string[]): void {
 /**
  * Loads a bounded duplicate corpus per country. Each source is independently
  * ranked and capped so a large library or candidate-memory backlog cannot make
- * one promotion pass unbounded. Pending PROPOSED memory is included (minus the
- * rows currently being screened) because a sibling pending row is just as much
- * a duplicate surface as an admitted/rejected one.
+ * one promotion pass unbounded. Pending PROPOSED memory rows are deliberately
+ * excluded: including them would let two equivalent pending candidates reject
+ * each other before either produced a proposal. Only committed library/
+ * frontier/admitted/rejected/duplicate history and accepted representatives
+ * from the current batch block a candidate.
  */
 export async function loadDuplicateHistory(
   db: Queryable,
@@ -454,7 +456,7 @@ export async function loadDuplicateHistory(
                 ORDER BY last_seen_at DESC NULLS LAST, id DESC
               ) AS bucket_rank
        FROM query_candidate_memory
-       WHERE status IN ('ADMITTED','REJECTED','DUPLICATE','PROPOSED')
+       WHERE status IN ('ADMITTED','REJECTED','DUPLICATE')
          AND NOT (id = ANY($2::bigint[]))
          AND ($1::text[] = '{}'::text[] OR LOWER(country) = ANY($1::text[]))
      ) ranked
@@ -690,8 +692,12 @@ async function runStrandedPromotion(
     STRANDED_PROMOTION_TOTAL_LIMIT_SETTING,
     String(STRANDED_PROMOTION_DEFAULT_TOTAL_LIMIT),
   ));
-  const storedTotal = Number(await readSetting(db, STRANDED_PROMOTION_TOTAL_SETTING, '0'));
-  const totalPromoted = Number.isFinite(storedTotal) && storedTotal > 0 ? Math.trunc(storedTotal) : 0;
+  // Use the same canonical digits-only rule as the atomic increment below:
+  // a noncanonical stored value (for example '650.0' or ' 650 ') must not read
+  // as one total while the increment treats it as zero.
+  const rawTotal = await readSetting(db, STRANDED_PROMOTION_TOTAL_SETTING, '0');
+  const storedTotal = /^[0-9]+$/.test(rawTotal) ? Number(rawTotal) : 0;
+  const totalPromoted = Number.isFinite(storedTotal) ? storedTotal : 0;
   const remaining = options.auditAll ? Number.MAX_SAFE_INTEGER : Math.max(0, totalLimit - totalPromoted);
   if (!options.auditAll && remaining === 0) {
     return { ...empty, cutoff, totalPromoted, totalLimit, done: true };
@@ -764,7 +770,7 @@ async function runStrandedPromotion(
   const countryPolicy = options.countryPolicy || (rows.length ? await loadStrandedCountryPolicy(db) : undefined);
   const batchSurfaces = new Map<string, string[]>();
 
-  const rejectedRows: Array<{ id: number; reasons: string[] }> = [];
+  const rejectedRows: Array<{ row: StrandedMemoryRow; reasons: string[] }> = [];
   const selectedRows: Array<{ row: StrandedMemoryRow; proposal: DiscoveryFrontierProposal }> = [];
   const result: StrandedPromotionResult = {
     ...empty,
@@ -791,7 +797,7 @@ async function runStrandedPromotion(
     if (evaluation.status === 'REJECTED') {
       result.rejected += 1;
       bumpReason(result.rejectedReasons, evaluation.reasons);
-      rejectedRows.push({ id: row.id, reasons: evaluation.reasons });
+      rejectedRows.push({ row, reasons: evaluation.reasons });
       continue;
     }
     result.eligible += 1;
@@ -820,20 +826,35 @@ async function runStrandedPromotion(
          'at', $3::timestamptz,
          'reasons', v.reasons
        ))
-       FROM jsonb_to_recordset($4::jsonb) AS v(id bigint, reasons jsonb)
+       FROM jsonb_to_recordset($4::jsonb) AS v(
+         id bigint, reasons jsonb, source text, mode text, batch_key text, metadata jsonb
+       )
        WHERE m.id = v.id
-         AND NOT (m.metadata ? 'strandedPromotion')`,
+         AND m.status = 'PROPOSED'
+         AND m.source = v.source
+         AND m.mode = v.mode
+         AND m.batch_key IS NOT DISTINCT FROM v.batch_key
+         AND m.metadata = v.metadata
+         AND NOT (m.metadata ? 'strandedPromotion')
+         AND NOT (m.metadata ? 'strandedScreenRejected')`,
       [
         STRANDED_PROMOTION_COHORT,
         batchId,
         now.toISOString(),
-        JSON.stringify(rejectedRows.map(item => ({ id: String(item.id), reasons: item.reasons }))),
+        JSON.stringify(rejectedRows.map(item => ({
+          id: String(item.row.id),
+          reasons: item.reasons,
+          source: item.row.source,
+          mode: item.row.mode,
+          batch_key: item.row.batch_key,
+          metadata: item.row.metadata,
+        }))),
       ],
     );
   };
 
   const countSkipped = (item: { row: StrandedMemoryRow }) => {
-    rejectedRows.push({ id: item.row.id, reasons: ['DUPLICATE_PREEXISTING_PROPOSAL'] });
+    rejectedRows.push({ row: item.row, reasons: ['DUPLICATE_PREEXISTING_PROPOSAL'] });
     result.rejected += 1;
     // A skipped row is no longer an eligible promotion candidate; keep the
     // invariant scanned = rejected + eligible so summaries cannot overstate

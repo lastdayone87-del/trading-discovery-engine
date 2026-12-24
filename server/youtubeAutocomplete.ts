@@ -3,7 +3,7 @@ import { countryDiscoveryLanguagesByWeight, countryDiscoveryRegionCode } from '.
 import { assertCountryAllowed } from './countryExclusion';
 import { assessGeneratedNativeQuery, type NativeQueryCandidate } from './nativeQueryGeneration';
 import { getCandidateMemory, getGenerationBatch, queryGenerationBatchKey, rememberQueryCandidates, upsertGenerationBatch } from './queryGenerationMemory';
-import { dedupeCandidateBatch, normalizeCandidateText, type CandidateHistoryItem } from './queryDuplicateGuard';
+import { classifyCandidateDuplicate, normalizeCandidateText, type CandidateHistoryItem } from './queryDuplicateGuard';
 import { normalizeRotationCursor } from './rotationCursor';
 import { queryGenerationIntervalDue, resolveQueryGenerationIntervalMs } from './queryGenerationPacing';
 
@@ -308,8 +308,28 @@ export async function generateAutocompleteQueries(
         }).catch(() => undefined);
       }
     }
-    const assessed: NativeQueryCandidate[] = [];
+    const prefixHistory: CandidateHistoryItem[] = [
+      ...existing,
+      ...memory
+        // A PROPOSED row only proves a materialized frontier proposal once a
+        // successful frontier write marked it. Unmarked PROPOSED rows remain
+        // retryable instead of suppressing themselves as duplicates.
+        .filter(row => row.status !== 'PROPOSED' || Boolean(row.metadata?.frontierPersistedAt))
+        .map(row => ({
+          query: row.normalizedQuery,
+          country,
+          intent: typeof row.metadata?.intent === 'string' ? row.metadata.intent : null,
+        })),
+      ...acceptedHistory,
+    ];
+    const seenHistory: CandidateHistoryItem[] = [...prefixHistory];
+    const acceptedThisPrefix: NativeQueryCandidate[] = [];
+    const rejectedThisPrefix: Array<{ query: string; reason: string }> = [];
     for (const suggestion of suggestions) {
+      // Stop as soon as the caller's consumption budget is filled. Evaluating
+      // later suggestions would persist duplicate rejections whose accepted
+      // representative was never consumed and would suppress it next turn.
+      if (accepted.length >= maxAccepted) break;
       const candidate = assessGeneratedNativeQuery({
         query: suggestion,
         country,
@@ -327,29 +347,19 @@ export async function generateAutocompleteQueries(
         promptVersion: 'youtube-autocomplete-v1',
         generatedAt: cachedGeneratedAt,
       });
-      if (candidate) assessed.push(candidate);
-    }
-    const prefixHistory: CandidateHistoryItem[] = [
-      ...existing,
-      ...memory
-        .map(row => ({
-          query: row.normalizedQuery,
-          country,
-          intent: typeof row.metadata?.intent === 'string' ? row.metadata.intent : null,
-        })),
-      ...acceptedHistory,
-    ];
-    const deduped = dedupeCandidateBatch(assessed, prefixHistory);
-    // Only persist the accepted candidates this turn can actually return.
-    // Persisting a larger per-prefix accepted set used to create PROPOSED rows
-    // that no caller ever consumed after the prefix cursor moved on.
-    const acceptedForPersistence = deduped.accepted.slice(0, Math.max(0, maxAccepted - accepted.length));
-    for (const candidate of acceptedForPersistence) {
+      if (!candidate) continue;
+      const duplicate = classifyCandidateDuplicate(candidate, seenHistory);
+      if (duplicate.duplicate) {
+        rejectedThisPrefix.push({ query: candidate.query, reason: duplicate.class || 'DUPLICATE' });
+        continue;
+      }
       accepted.push(candidate);
+      acceptedThisPrefix.push(candidate);
       acceptedHistory.push({ query: candidate.query, country, intent: candidate.intent });
+      seenHistory.push({ query: candidate.query, country, intent: candidate.intent });
     }
     await rememberCandidates([
-      ...acceptedForPersistence.map(candidate => ({
+      ...acceptedThisPrefix.map(candidate => ({
         country,
         language: language.code,
         source: 'AUTOCOMPLETE' as const,
@@ -359,20 +369,20 @@ export async function generateAutocompleteQueries(
         batchKey,
         metadata: { prefix, regionCode: regionCode || null },
       })),
-      ...deduped.rejected.map(item => ({
+      ...rejectedThisPrefix.map(item => ({
         country,
         language: language.code,
         source: 'AUTOCOMPLETE' as const,
         mode: 'REAL_SIGNAL' as const,
-        query: item.candidate.query,
+        query: item.query,
         status: 'REJECTED' as const,
-        reasonCodes: [item.decision.class || 'DUPLICATE'],
+        reasonCodes: [item.reason],
         batchKey,
         metadata: { prefix, regionCode: regionCode || null },
       })),
     ]).catch(() => 0);
     // Keep walking the rotated prefix window until the turn is exhausted or
-    // the returntable bound is reached. Stopping at the caller's proposal
+    // the returnable bound is reached. Stopping at the caller's proposal
     // slice (often 20) discarded the rest of a prefix's real suggestions.
     if (accepted.length >= maxAccepted) break;
   }

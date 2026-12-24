@@ -1692,7 +1692,7 @@ export async function admitDiscoveredChannel(input: {
 }): Promise<{ outcome: ProcessDiscoveredChannelOutcome | null; pending: boolean }> {
   const { raw, targetCountry, source, backpressure, observePhase } = input;
   const existingLookupStart = Date.now();
-  const existing = input.existing === undefined ? await getChannelById(raw.channelId) : input.existing;
+  let existing = input.existing === undefined ? await getChannelById(raw.channelId) : input.existing;
   if (input.existing === undefined) observePhase?.('existingLookup', Date.now() - existingLookupStart);
   // New creators are admitted by the semantic gate before any channels row is
   // written. Existing rows keep their normal preservation/recheck path.
@@ -1797,9 +1797,9 @@ export async function admitDiscoveredChannel(input: {
       observePhase?.('inlineProcessing', Date.now() - revalidateStart);
     }
   }
-  if (
-    existing
-    && shouldPreserveExistingChannel(existing, source, false, Date.now(), {
+  const isPreservedDiscoveryState = (row: ChannelRecord | null | undefined): row is ChannelRecord => Boolean(
+    row
+    && shouldPreserveExistingChannel(row, source, false, Date.now(), {
       currentEvidenceChecksum: discoveryEvidenceChecksum({
         channelName: raw.channelName,
         description: raw.description,
@@ -1809,8 +1809,9 @@ export async function admitDiscoveredChannel(input: {
         description: raw.description,
       },
     })
-    && !shouldReclassifyPreservedCompletedChannel(existing.scan_status, evaluateLowAudienceGate(raw.subscriberCount), existing.trading_status)
-  ) {
+    && !shouldReclassifyPreservedCompletedChannel(row.scan_status, evaluateLowAudienceGate(raw.subscriberCount), row.trading_status),
+  );
+  if (existing && isPreservedDiscoveryState(existing)) {
     // Capture the policy snapshot this pass read before the repair pass and
     // mutations below. The guarded write must not overwrite a concurrent
     // country decision committed while this branch was running.
@@ -1843,15 +1844,20 @@ export async function admitDiscoveredChannel(input: {
       const written = await upsertChannelWithResult(existing, countryPolicySnapshot
         ? { requireCountrySnapshot: countryPolicySnapshot }
         : undefined);
-      if (!written) {
-        // Another pass changed the authoritative row (for example rejected or
-        // confirmed the country) while this branch was running. Report the
-        // committed row instead of the snapshot the database refused.
-        const refreshed = await getChannelById(existing.channel_id);
-        if (refreshed) return { outcome: preservedChannelOutcome(refreshed), pending: false };
-      }
+      if (written) return { outcome: preservedChannelOutcome(existing), pending: false };
+      // Another pass changed the authoritative row (for example rejected,
+      // rescanned, or confirmed the country) while this branch was running.
+      // Do not report the refused snapshot; reconcile below.
     }
-    return { outcome: preservedChannelOutcome(existing), pending: false };
+    // Even when no metadata write was needed, a concurrent review action may
+    // have replaced the prefetched row (for example HUMAN_REJECTED or a review
+    // rescan). Refresh and re-evaluate preservation before returning; if the
+    // row now needs normal processing, fall through with the authoritative row.
+    const refreshed = await getChannelById(existing.channel_id);
+    if (refreshed && isPreservedDiscoveryState(refreshed)) {
+      return { outcome: preservedChannelOutcome(refreshed), pending: false };
+    }
+    existing = refreshed;
   }
   const inline = () => processDiscoveredChannelContained(raw, targetCountry, source, {
     forceExtraction: input.forceExtraction,

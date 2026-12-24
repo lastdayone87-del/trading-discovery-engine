@@ -5,11 +5,14 @@ import {
   adaptInnertubeVideosToRecentItems,
   shouldAttemptAdmissionPublicAbout,
   youtubeFetch,
+  fetchRecentViaSearchListWithIds,
   OfficialHundredUnitFallbackCapError,
+  OfficialHundredUnitFallbackDayRolloverError,
   isOfficialHundredUnitFallbackCapError,
   type OfficialHundredUnitFallbackOperation,
 } from './youtube';
 import { runWithOfficialYouTubeQuotaOrigin } from './officialYouTubeQuotaFence';
+import { getYouTubeQuotaDay } from './youtubeQuotaDay';
 
 test('InnerTube channel videos are adapted into the official playlist-item shape', () => {
   const adapted = adaptInnertubeVideosToRecentItems([
@@ -102,6 +105,15 @@ test('enrichment wires topicDetails, Innertube uploads fallback, and public Abou
   assert.match(playlistBlock, /if\(fallbackEligible&&!playlistOfficialFallbackAttempted\)/);
   assert.match(playlistBlock, /const fallbackCapError=officialHundredUnitFallbackCapError\(error\)/);
   assert.match(playlistBlock, /INNERTUBE_PLAYLISTS_OFFICIAL_CAPPED:\$\{fallbackCapError\.quotaDay\}/);
+  // The optional 100-unit playlist search must dispatch and attribute
+  // failures to the key that passed its 100-unit preflight, retaining the
+  // current key whenever it qualifies.
+  assert.match(playlistBlock, /let fallbackKeyIndex=currentIndex;/);
+  assert.match(playlistBlock, /const selectedIndex=officialIndexes\.includes\(currentIndex\)\s*\?\s*currentIndex\s*:\s*officialIndexes\.find\(index=>Number\.isInteger\(index\)&&index>=0&&index<keyPool\.length\);/);
+  assert.match(playlistBlock, /if\(selectedIndex!==undefined\)\{fallbackEligible=true;fallbackKeyIndex=selectedIndex;\}/);
+  assert.match(playlistBlock, /const fallbackApiKey=keyPool\[fallbackKeyIndex\];/);
+  assert.match(playlistBlock, /youtubeFetch\(buildYouTubeApiUrl\('search',fallbackApiKey,\{part:'snippet',channelId,type:'playlist',maxResults:10\}\),'enrichment-playlists',100,attempt\+1,acquisition,priority,fallbackApiKey\)/);
+  assert.match(playlistBlock, /recordProviderFailure\(fallbackApiKey,error\)/);
   // Recent search reserves the durable cap per actual HTTP dispatch inside
   // youtubeFetch; a cap refusal propagates as a typed retryable error instead
   // of returning an authoritative-looking empty sample.
@@ -168,10 +180,17 @@ const withStubFetch = async <T>(
 
 const fallbackFetchDeps = (
   reserve: (operation: OfficialHundredUnitFallbackOperation) => Promise<{ allowed: boolean; operation: OfficialHundredUnitFallbackOperation; quotaDay: string; used: number; dailyMax: number }>,
-  overrides: { readAppSetting?: (key: string, defaultValue: string) => Promise<string> } = {},
+  overrides: {
+    readAppSetting?: (key: string, defaultValue: string) => Promise<string>;
+    releaseOfficialHundredUnitFallback?: (
+      operation: OfficialHundredUnitFallbackOperation,
+      opts?: { quotaDay?: string },
+    ) => Promise<void>;
+  } = {},
 ) => ({
   readAppSetting: overrides.readAppSetting ?? (async (_key: string, defaultValue: string) => defaultValue),
   reserveOfficialHundredUnitFallback: reserve,
+  releaseOfficialHundredUnitFallback: overrides.releaseOfficialHundredUnitFallback,
   emitProviderCallEvent: async () => undefined,
   getDb: async () => { throw new Error('unexpected database access'); },
 });
@@ -180,13 +199,14 @@ test('youtubeFetch reserves a 100-unit fallback slot per actual dispatch, includ
   let reserved = 0;
   let reservationCalls = 0;
   let fetchCalls = 0;
+  const quotaDay = getYouTubeQuotaDay(new Date());
   const reservation = async (operation: OfficialHundredUnitFallbackOperation) => {
     reservationCalls += 1;
     if (reserved >= 1) {
-      return { allowed: false, operation, quotaDay: '2026-12-22', used: 1, dailyMax: 1 };
+      return { allowed: false, operation, quotaDay, used: 1, dailyMax: 1 };
     }
     reserved += 1;
-    return { allowed: true, operation, quotaDay: '2026-12-22', used: 1, dailyMax: 1 };
+    return { allowed: true, operation, quotaDay, used: 1, dailyMax: 1 };
   };
   const fetchImpl = async () => {
     fetchCalls += 1;
@@ -220,9 +240,10 @@ test('youtubeFetch reserves a 100-unit fallback slot per actual dispatch, includ
 test('youtubeFetch cap refusal consumes no fetch and surfaces the typed cap error', async () => {
   let reservationCalls = 0;
   let fetchCalls = 0;
+  const quotaDay = getYouTubeQuotaDay(new Date());
   const reservation = async (operation: OfficialHundredUnitFallbackOperation) => {
     reservationCalls += 1;
-    return { allowed: false, operation, quotaDay: '2026-12-22', used: 10, dailyMax: 10 };
+    return { allowed: false, operation, quotaDay, used: 10, dailyMax: 10 };
   };
   const fetchImpl = async () => {
     fetchCalls += 1;
@@ -252,9 +273,10 @@ test('youtubeFetch cap refusal consumes no fetch and surfaces the typed cap erro
 test('youtubeFetch does not reserve budget before admission checks or for one-unit metadata', async () => {
   let reservationCalls = 0;
   let fetchCalls = 0;
+  const quotaDay = getYouTubeQuotaDay(new Date());
   const reservation = async (operation: OfficialHundredUnitFallbackOperation) => {
     reservationCalls += 1;
-    return { allowed: true, operation, quotaDay: '2026-12-22', used: 1, dailyMax: 10 };
+    return { allowed: true, operation, quotaDay, used: 1, dailyMax: 10 };
   };
   const fetchImpl = async () => {
     fetchCalls += 1;
@@ -400,4 +422,77 @@ test('youtubeFetch preserves transient fallback reservation failures instead of 
       && /settings database unavailable/.test(String((error as any)?.cause?.message ?? (error as Error)?.message ?? error)),
   );
   assert.equal(fetchCalls, 0);
+});
+
+
+test('youtubeFetch releases a fallback reservation whose quota day rolls over before dispatch', async () => {
+  let fetchCalls = 0;
+  const released: Array<{ operation: string; quotaDay?: string }> = [];
+  const staleDay = '2000-01-01';
+  const reservation = async (operation: OfficialHundredUnitFallbackOperation) => ({
+    allowed: true, operation, quotaDay: staleDay, used: 1, dailyMax: 10,
+  });
+  await assert.rejects(
+    withStubFetch(async () => {
+      fetchCalls += 1;
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    }, () => runWithOfficialYouTubeQuotaOrigin('NORMAL', 'dispatch-rollover-test', () =>
+      youtubeFetch(
+        'https://youtube.googleapis.com/youtube/v3/search?part=snippet&channelId=UCtest&key=test-key',
+        'recent-videos-search',
+        100,
+        1,
+        undefined,
+        'enrichment',
+        undefined,
+        undefined,
+        fallbackFetchDeps(reservation, {
+          releaseOfficialHundredUnitFallback: async (operation, opts) => {
+            released.push({ operation, quotaDay: opts?.quotaDay });
+          },
+        }),
+      ))),
+    (error: unknown) => error instanceof OfficialHundredUnitFallbackDayRolloverError
+      && error.code === 'OFFICIAL_HUNDRED_UNIT_FALLBACK_DAY_ROLLOVER'
+      && error.operation === 'recent-videos-search'
+      && error.quotaDay === staleDay
+      && error.retryable === true
+      && error.providerFailureRecorded === true
+      && error.markSuspension === false,
+  );
+  assert.equal(fetchCalls, 0, 'a reservation from a previous quota day must not dispatch');
+  assert.deepEqual(released, [{ operation: 'recent-videos-search', quotaDay: staleDay }]);
+});
+
+test('fetchRecentViaSearchListWithIds returns a validated empty first-key sample without touching later keys', async () => {
+  const fetchedUrls: string[] = [];
+  let accounted = 0;
+  let reads = 0;
+  const result = await runWithOfficialYouTubeQuotaOrigin('NORMAL', 'recent-search-empty-test', () =>
+    fetchRecentViaSearchListWithIds('UCtest', {
+      keyPool: ['key-one', 'key-two'],
+      quarantineCheck: async () => undefined,
+      availableIndexes: async () => [0, 1],
+      fetchImpl: async (url: string) => {
+        fetchedUrls.push(String(url));
+        return new Response(JSON.stringify({ items: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      },
+      accountResponse: async () => {
+        accounted += 1;
+        return 'key-one';
+      },
+      readJson: async () => {
+        reads += 1;
+        return { items: [] };
+      },
+    }));
+  assert.deepEqual(result, []);
+  assert.equal(fetchedUrls.length, 1, 'an acquired empty sample completes on the first key');
+  assert.match(fetchedUrls[0], /key=key-one/);
+  assert.doesNotMatch(fetchedUrls[0], /key=key-two/);
+  assert.equal(accounted, 1);
+  assert.equal(reads, 1);
 });

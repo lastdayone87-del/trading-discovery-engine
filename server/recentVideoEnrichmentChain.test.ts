@@ -10,6 +10,7 @@ import {
   officialHundredUnitFallbackUsedToday,
   OfficialHundredUnitFallbackCapError,
 } from './youtube';
+import { readFileSync } from 'node:fs';
 
 const RSS = `<?xml version="1.0" encoding="UTF-8"?>
 <feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns:media="http://search.yahoo.com/mrss/">
@@ -289,4 +290,30 @@ test('official 100-unit fallback budgets are configurable and durably capped per
     if (saved === undefined) delete process.env.RECENT_VIDEO_SEARCH_FALLBACK_DAILY_MAX;
     else process.env.RECENT_VIDEO_SEARCH_FALLBACK_DAILY_MAX = saved;
   }
+});
+
+test('chain: failed fallback search does not start the channel cooldown', async () => {
+  let searchCalls = 0;
+  const run = () => runWithOfficialYouTubeQuotaOrigin('NORMAL', 'chain-test', () =>
+    fetchRecentVideoDescriptionsDetailed('UCtestchaincap', {
+      quarantineCheck: noQuarantine,
+      rssEntries: async () => [],
+      uploadsEntries: async () => [],
+      innertubeEntries: async () => [],
+      cachedDescriptions: async () => new Map(),
+      searchFallback: async () => {
+        searchCalls++;
+        throw new OfficialHundredUnitFallbackCapError('recent-videos-search', '2026-12-22', 50, Date.now());
+      },
+    }));
+  await assert.rejects(run(), error => error instanceof OfficialHundredUnitFallbackCapError);
+  await assert.rejects(run(), error => error instanceof OfficialHundredUnitFallbackCapError);
+  assert.equal(searchCalls, 2, 'a capped dispatch must not leave a cooldown that turns the next inspection into a partial success');
+  const youtubeSource = readFileSync(new URL('./youtube.ts', import.meta.url), 'utf8');
+  const start = youtubeSource.indexOf('export async function fetchRecentVideoDescriptionsDetailed');
+  const end = youtubeSource.indexOf('export async function fetchRecentVideoDescriptionsWithIds', start);
+  const loader = youtubeSource.slice(start, end);
+  const fallback = loader.indexOf('const searchItems = deps.searchFallback');
+  const record = loader.indexOf('recordRecentSearchFallback(channelId);');
+  assert.ok(fallback > 0 && record > fallback, 'record cooldown only after the search acquisition settles');
 });

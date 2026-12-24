@@ -9,7 +9,7 @@ import { assertCountryAllowed } from './countryExclusion';
 import { countryDiscoveryLanguagesByWeight, countryDiscoveryRegionCode } from './countryDiscoveryProfile';
 import { generateNativeQueriesWithLlm, NATIVE_QUERY_BATCH_SIZE, type NativeQueryCandidate } from './nativeQueryGeneration';
 import { generateAutocompleteQueries, getCachedAutocompleteSuggestions } from './youtubeAutocomplete';
-import { getCandidateMemory, type CandidateMemoryRow } from './queryGenerationMemory';
+import { getCandidateMemory, markQueryCandidatesFrontierPersisted, type CandidateMemoryRow } from './queryGenerationMemory';
 import { dedupeCandidateBatch, type CandidateHistoryItem } from './queryDuplicateGuard';
 import { normalizeRotationCursor } from './rotationCursor';
 import { queryGenerationIntervalDue, resolveQueryGenerationIntervalMs } from './queryGenerationPacing';
@@ -1042,7 +1042,17 @@ const generatedQueryCountriesInFlight = new Set<string>();
  * provider cannot block the legacy query scheduler. The per-country cooldowns
  * in the generators keep this from repeating every cycle.
  */
-export async function materializeGeneratedQueryProposalsForCountry(country: string): Promise<{
+export async function materializeGeneratedQueryProposalsForCountry(
+  country: string,
+  deps: {
+    generateLlmNative?: typeof generateLlmNativeProposals;
+    generateAutocomplete?: typeof generateAutocompleteProposals;
+    loadGeneratedSurfaceHistory?: typeof loadGeneratedSurfaceHistory;
+    persistFrontierProposals?: typeof persistFrontierProposals;
+    markCandidatesFrontierPersisted?: typeof markQueryCandidatesFrontierPersisted;
+    setAppSetting?: typeof setAppSetting;
+  } = {},
+): Promise<{
   generated: number;
   persisted: number;
   proposals: DiscoveryFrontierProposal[];
@@ -1053,14 +1063,20 @@ export async function materializeGeneratedQueryProposalsForCountry(country: stri
   }
   generatedQueryCountriesInFlight.add(canonicalC);
   try {
+    const generateLlm = deps.generateLlmNative || generateLlmNativeProposals;
+    const generateAutocomplete = deps.generateAutocomplete || generateAutocompleteProposals;
+    const loadHistory = deps.loadGeneratedSurfaceHistory || loadGeneratedSurfaceHistory;
+    const persist = deps.persistFrontierProposals || persistFrontierProposals;
+    const markPersisted = deps.markCandidatesFrontierPersisted || markQueryCandidatesFrontierPersisted;
+    const writeSetting = deps.setAppSetting || setAppSetting;
     const [llmBatch, autocompleteBatch] = await Promise.all([
-      generateLlmNativeProposals(canonicalC, 5).catch(() => ({ proposals: [], nextSelectionCursors: null })),
-      generateAutocompleteProposals(canonicalC, 20).catch(() => ({ proposals: [], nextSelectionCursor: null })),
+      generateLlm(canonicalC, 5).catch(() => ({ proposals: [], nextSelectionCursors: null })),
+      generateAutocomplete(canonicalC, 20).catch(() => ({ proposals: [], nextSelectionCursor: null })),
     ]);
     const proposals = [...llmBatch.proposals, ...autocompleteBatch.proposals];
     if (!proposals.length) return { generated: 0, persisted: 0, proposals: [] };
     const seen = new Set<string>();
-    const history = await loadGeneratedSurfaceHistory(canonicalC);
+    const history = await loadHistory(canonicalC);
     const batchSurfaces: string[] = [];
     const deduped = proposals.filter(proposal => {
       if (seen.has(proposal.dedupKey)) return false;
@@ -1071,19 +1087,29 @@ export async function materializeGeneratedQueryProposalsForCountry(country: stri
       batchSurfaces.push(text);
       return true;
     });
-    const persisted = await persistFrontierProposals(deduped);
+    const persisted = await persist(deduped);
+    // Only mark candidate-memory rows after the frontier insert completed and
+    // every proposal was accounted for. Unpersisted PROPOSED rows stay
+    // eligible for autocomplete retry instead of suppressing themselves.
+    if (deduped.length && persisted === deduped.length) {
+      await markPersisted(deduped.map(proposal => ({
+        country: canonicalC,
+        language: proposal.language || 'und',
+        query: String(proposal.supportingEvidence?.nativeTerm || proposal.concept || ''),
+      }))).catch(() => 0);
+    }
     // Advance the cached-batch selection cursor only after persistence
     // completed without throwing. A failed write keeps the previous cursor so
     // the next cycle retries the same candidates instead of skipping them.
     if (proposals.length > 0) {
       if (llmBatch.nextSelectionCursors) {
-        await setAppSetting(
+        await writeSetting(
           `native_query_generation_selection_cursor:${canonicalC}`,
           JSON.stringify(llmBatch.nextSelectionCursors),
         ).catch(() => undefined);
       }
       if (autocompleteBatch.nextSelectionCursor) {
-        await setAppSetting(
+        await writeSetting(
           autocompleteBatch.nextSelectionCursor.key,
           String(autocompleteBatch.nextSelectionCursor.cursor),
         ).catch(() => undefined);

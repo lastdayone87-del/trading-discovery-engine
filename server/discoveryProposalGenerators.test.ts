@@ -5,6 +5,7 @@ import {
   createProposalDedupKey,
   generateCountryNativeProposals,
   generateCreatorDerivedProposals,
+  materializeGeneratedQueryProposalsForCountry,
   generateFrontierProposalsForCountry,
   cachedSelectionStart,
   generateLlmNativeProposals,
@@ -187,4 +188,61 @@ test('a negative LLM proposal limit returns no proposals', async () => {
     proposals: [],
     nextSelectionCursors: null,
   });
+});
+
+
+test('materializeGeneratedQueryProposalsForCountry marks candidate memory only after frontier persistence succeeds', async () => {
+  const proposal = buildFrontierProposal({
+    proposalFamily: 'COUNTRY_NATIVE',
+    country: 'Australia',
+    preserveCountryIdentity: true,
+    language: 'en',
+    concept: 'sydney session forex',
+    sourceProvenance: 'youtube_autocomplete:sydney session:autocomplete-batch',
+    supportingEvidence: {
+      nativeTerm: 'sydney session forex',
+      sourceProvenanceFamily: 'YOUTUBE_AUTOCOMPLETE',
+    },
+    confidence: 0.7,
+    noveltyRationale: 'Autocomplete candidate.',
+  });
+  const marked: Array<Record<string, unknown>> = [];
+  const settings: unknown[][] = [];
+  const baseDeps = {
+    generateLlmNative: async () => ({ proposals: [], nextSelectionCursors: null }),
+    generateAutocomplete: async () => ({
+      proposals: [proposal],
+      nextSelectionCursor: { key: 'youtube_autocomplete_prefix_cursor:Australia:en', cursor: 4 },
+    }),
+    loadGeneratedSurfaceHistory: async () => [],
+    markCandidatesFrontierPersisted: async (entries: Array<Record<string, unknown>>) => {
+      marked.push(...entries);
+      return entries.length;
+    },
+    setAppSetting: async (...args: unknown[]) => { settings.push(args); },
+  };
+  const result = await materializeGeneratedQueryProposalsForCountry('Australia', {
+    ...baseDeps,
+    persistFrontierProposals: async (proposals: unknown[]) => proposals.length,
+  });
+  assert.equal(result.generated, 1);
+  assert.equal(result.persisted, 1);
+  assert.deepEqual(marked, [{
+    country: 'Australia',
+    language: 'en',
+    query: 'sydney session forex',
+  }]);
+  assert.equal(settings.length, 1);
+
+  let markedOnFailure = 0;
+  await assert.rejects(
+    materializeGeneratedQueryProposalsForCountry('Australia', {
+      ...baseDeps,
+      persistFrontierProposals: async () => { throw new Error('frontier persistence failed'); },
+      markCandidatesFrontierPersisted: async () => { markedOnFailure += 1; return 1; },
+      setAppSetting: async () => { throw new Error('cursor must not advance after failure'); },
+    }),
+    /frontier persistence failed/,
+  );
+  assert.equal(markedOnFailure, 0, 'a failed frontier write must not mark candidate memory as persisted');
 });

@@ -72,18 +72,28 @@ test('audited review actions are the only direct-SQL escape from a confirmed row
 });
 
 test('preserved rediscovery writes use a pre-repair country policy snapshot and report the committed row on conflict', () => {
-  const start = queueManager.indexOf('if (\n    existing\n    && shouldPreserveExistingChannel');
-  const end = queueManager.indexOf('const inline = () => processDiscoveredChannelContained', start);
-  assert.ok(start >= 0 && end > start, 'preserved-channel branch must be discoverable');
-  const branch = queueManager.slice(start, end);
+  const helperStart = queueManager.indexOf('const isPreservedDiscoveryState =');
+  const end = queueManager.indexOf('const inline = () => processDiscoveredChannelContained', helperStart);
+  assert.ok(helperStart >= 0 && end > helperStart, 'preserved-channel branch must be discoverable');
+  assert.match(queueManager.slice(helperStart, end),
+    /shouldPreserveExistingChannel\(row, source, false, Date\.now\(\),/);
+  assert.match(queueManager.slice(helperStart, end),
+    /!shouldReclassifyPreservedCompletedChannel\(row\.scan_status, evaluateLowAudienceGate\(raw\.subscriberCount\), row\.trading_status\)/);
+  const branchStart = queueManager.indexOf('if (existing && isPreservedDiscoveryState(existing))', helperStart);
+  const branch = queueManager.slice(branchStart, end);
+  assert.ok(branchStart > helperStart && branch.length > 0, 'preserved-channel branch body must be discoverable');
   const snapshot = branch.indexOf('const countryPolicySnapshot = countryPolicySnapshotFromRow(existing);');
   const replay = branch.indexOf('await replayVocabularyForRetry(existing, raw, source, input.forceExtraction);');
   const mutation = branch.indexOf('let metadataUpdated = false;');
   assert.ok(snapshot > 0 && replay > snapshot && mutation > replay,
     'country policy snapshot must be captured before the repair pass and mutations');
   assert.match(branch, /upsertChannelWithResult\(existing, countryPolicySnapshot\s*\?\s*\{ requireCountrySnapshot: countryPolicySnapshot \}\s*:\s*undefined\)/);
+  assert.match(branch, /if \(written\) return \{ outcome: preservedChannelOutcome\(existing\), pending: false \};/);
   assert.match(branch, /const refreshed = await getChannelById\(existing\.channel_id\);/);
-  assert.match(branch, /if \(refreshed\) return \{ outcome: preservedChannelOutcome\(refreshed\), pending: false \};/);
+  assert.match(branch, /if \(refreshed && isPreservedDiscoveryState\(refreshed\)\) \{\s*return \{ outcome: preservedChannelOutcome\(refreshed\), pending: false \};\s*\}/);
+  assert.match(branch, /existing = refreshed;/);
+  assert.doesNotMatch(branch, /return \{ outcome: preservedChannelOutcome\(existing\), pending: false \};\s*\}\s*\n\s*const inline/,
+    'the no-write path must refresh and recheck preservation instead of returning the prefetched row');
   assert.doesNotMatch(branch, /if \(metadataUpdated\) await upsertChannel\(existing\);/,
     'preserved metadata updates must not bypass the guarded upsert');
 });

@@ -902,6 +902,25 @@ export async function youtubeFetch(url:string,operation:string,actualCost:number
             } catch { /* the slot stays conservatively counted until reset */ }
             throw preDispatchAbortError(signal);
           }
+          // The durable fallback SQL wait (and any earlier cap/probe
+          // reservation wait) may have crossed the Pacific quota day. Check
+          // every applicable reservation against one dispatch timestamp and
+          // release exact leases before surfacing a retryable day-rollover
+          // control error; dispatching would charge yesterday's budget.
+          const dispatchNow = new Date();
+          try {
+            if (capReservation) assertKeyCapReservationDayCurrent(capReservation, dispatchNow);
+            if (probeReservation) assertProbeQuotaReservationDayCurrent(probeReservation, dispatchNow);
+            if (reservation.quotaDay !== getYouTubeQuotaDay(dispatchNow)) {
+              throw new OfficialHundredUnitFallbackDayRolloverError(officialFallbackOperation, reservation.quotaDay);
+            }
+          } catch (staleError) {
+            await releaseAdmissionLeases();
+            try {
+              await releaseFallback(reservation.operation, { quotaDay: reservation.quotaDay });
+            } catch { /* the slot stays conservatively counted until reset */ }
+            throw staleError;
+          }
         }
         let response: Response;
         try {
@@ -980,9 +999,17 @@ export async function youtubeFetch(url:string,operation:string,actualCost:number
         // ProviderCallError (classifying the "quota" wording as RATE_LIMIT).
         // The durable fallback cap is a policy terminal, not a runtime rate
         // limit: surface the typed error so the scheduler neither retries it
-        // nor applies rate-pressure pacing.
+        // nor applies rate-pressure pacing. Quota-day rollovers and key-cap
+        // control refusals are likewise not provider rate pressure.
         const capError = officialHundredUnitFallbackCapError(error);
         if (capError) throw capError;
+        const rolloverError = officialHundredUnitFallbackDayRolloverError(error);
+        if (rolloverError) throw rolloverError;
+        if (isProbeQuotaControlError(error)) throw error;
+        if (isYouTubeKeyCapError(error)) throw error;
+        const wrappedCause = (error as { cause?: unknown } | null)?.cause;
+        if (isProbeQuotaControlError(wrappedCause)) throw wrappedCause;
+        if (isYouTubeKeyCapError(wrappedCause)) throw wrappedCause;
         throw error;
       });
     }, trace, priority);
@@ -1004,7 +1031,9 @@ export async function youtubeFetch(url:string,operation:string,actualCost:number
     // unwrap them so callers can see YOUTUBE_KEY_CAP_EXCEEDED/UNAVAILABLE and
     // never mark the key suspended.
     const fallbackCapError = officialHundredUnitFallbackCapError(error);
+    const fallbackRolloverError = officialHundredUnitFallbackDayRolloverError(error);
     const controlError = fallbackCapError
+      ?? fallbackRolloverError
       ?? (isYouTubeKeyCapError(error) || isProbeQuotaControlError(error)
         ? error
         : isYouTubeKeyCapError((error as any)?.cause) || isProbeQuotaControlError((error as any)?.cause)
@@ -1815,10 +1844,40 @@ export function isOfficialHundredUnitFallbackCapError(error: unknown): error is 
     || (error as { code?: unknown } | null)?.code === 'OFFICIAL_HUNDRED_UNIT_FALLBACK_CAPPED';
 }
 
+/**
+ * The durable fallback reservation was created for the quota day that was
+ * current when it started waiting on SQL. If that wait crosses the Pacific
+ * reset, the reservation must be released and the request retried/deferred:
+ * dispatching a new-day request against yesterday's allowance under-counts
+ * today's shared fallback budget.
+ */
+export class OfficialHundredUnitFallbackDayRolloverError extends Error {
+  readonly code = 'OFFICIAL_HUNDRED_UNIT_FALLBACK_DAY_ROLLOVER';
+  readonly retryable = true;
+  readonly providerFailureRecorded = true;
+  readonly markSuspension = false;
+  constructor(
+    readonly operation: OfficialHundredUnitFallbackOperation,
+    readonly quotaDay: string,
+  ) {
+    super(`Official 100-unit ${operation} fallback reservation crossed the Pacific quota day before dispatch.`);
+    this.name = 'OfficialHundredUnitFallbackDayRolloverError';
+  }
+}
+
 function officialHundredUnitFallbackCapError(error: unknown): OfficialHundredUnitFallbackCapError | null {
   let current: unknown = error;
   for (let depth = 0; current && typeof current === 'object' && depth < 5; depth += 1) {
     if (isOfficialHundredUnitFallbackCapError(current)) return current;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return null;
+}
+
+function officialHundredUnitFallbackDayRolloverError(error: unknown): OfficialHundredUnitFallbackDayRolloverError | null {
+  let current: unknown = error;
+  for (let depth = 0; current && typeof current === 'object' && depth < 5; depth += 1) {
+    if (current instanceof OfficialHundredUnitFallbackDayRolloverError) return current;
     current = (current as { cause?: unknown }).cause;
   }
   return null;
@@ -2016,10 +2075,13 @@ export async function fetchRecentVideoDescriptionsDetailed(
     const { _coverage, ...result } = best;
     return result;
   }
-  recordRecentSearchFallback(channelId);
   const searchItems = deps.searchFallback
     ? await deps.searchFallback(channelId)
     : await fetchRecentViaSearchListWithIds(channelId);
+  // Start the per-channel cooldown only after a validated search acquisition
+  // actually ran. A cap refusal or provider failure before acquisition must
+  // not suppress the next inspection's fallback attempt.
+  recordRecentSearchFallback(channelId);
   if (searchItems.length) return { items: searchItems, method: 'search', cacheHits: 0, fetchedVideoIds: 0 };
   if (best) {
     const { _coverage, ...result } = best;
@@ -2037,25 +2099,41 @@ export async function fetchRecentVideoDescriptionsWithIds(
   return detailed.items;
 }
 
-async function fetchRecentViaSearchListWithIds(channelId: string): Promise<RecentVideoDescription[]> {
+export interface RecentSearchListDeps {
+  keyPool?: string[];
+  quarantineCheck?: (channelId: string) => Promise<void>;
+  availableIndexes?: (keys: string[], units: number) => Promise<number[]>;
+  fetchImpl?: typeof youtubeFetch;
+  accountResponse?: (response: Response, units: number) => Promise<string>;
+  readJson?: (response: Response, operation: string) => Promise<any>;
+}
+
+export async function fetchRecentViaSearchListWithIds(channelId: string, deps: RecentSearchListDeps = {}): Promise<RecentVideoDescription[]> {
   assertOfficialYouTubeQuotaOriginKnown('fetchRecentVideoDescriptionsWithIds');
-  const keyPool = getYouTubeKeyPool();
+  const keyPool = deps.keyPool ?? getYouTubeKeyPool();
   if (!channelId) return [];
   if (keyPool.length === 0) throw new Error('Recent-video description API is unavailable because no provider is configured.');
   // Fail fast on a durably quarantined channel before touching any key.
-  await throwIfYouTubeInputQuarantined('recent-videos-search', {
-    channelId,
-    signature: youtubeRequestSignature('youtube', 'recent-videos-search', {
-      part: 'snippet', channelId, order: 'date', type: 'video',
-    }),
-  });
+  if (deps.quarantineCheck) {
+    await deps.quarantineCheck(channelId);
+  } else {
+    await throwIfYouTubeInputQuarantined('recent-videos-search', {
+      channelId,
+      signature: youtubeRequestSignature('youtube', 'recent-videos-search', {
+        part: 'snippet', channelId, order: 'date', type: 'video',
+      }),
+    });
+  }
   const acquisition = youtubePoolBackoff.beginAcquisition();
   let quotaExceededCount = 0;
+  const fetchSearch = deps.fetchImpl ?? youtubeFetch;
+  const accountResponse = deps.accountResponse ?? accountYouTubeQuotaResponse;
+  const readJson = deps.readJson ?? readYouTubeJsonObject;
 
   let acquiredResponse = false;
   // The primary search.search call is the gate: 100 units. The optional
   // 1-unit video-details follow-up degrades gracefully if it cannot run.
-  try { const providerIndexes=await availableKeyIndexes(keyPool, 100);
+  try { const providerIndexes=await (deps.availableIndexes ?? availableKeyIndexes)(keyPool, 100);
     // Each actual search dispatch reserves the shared daily cap inside
     // youtubeFetch (including scheduler retries). A refusal before any sample
     // is acquired propagates as a typed retryable error so callers never
@@ -2066,12 +2144,12 @@ async function fetchRecentViaSearchListWithIds(channelId: string): Promise<Recen
 
     try {
       const searchUrl = buildYouTubeApiUrl('search',apiKey,{part:'snippet',channelId,order:'date',type:'video',maxResults:10});
-      const res = await youtubeFetch(searchUrl,'recent-videos-search',100,attempt+1,acquisition,'enrichment',apiKey);
+      const res = await fetchSearch(searchUrl,'recent-videos-search',100,attempt+1,acquisition,'enrichment',apiKey);
 
       if (res.ok) {
         acquiredResponse = true;
-        await accountYouTubeQuotaResponse(res, 100);
-        const data = await readYouTubeJsonObject(res, 'recent-videos-search');
+        await accountResponse(res, 100);
+        const data = await readJson(res, 'recent-videos-search');
         const searchItems: RecentVideoDescription[] = [];
         const videoIds: string[] = [];
 
@@ -2086,9 +2164,9 @@ async function fetchRecentViaSearchListWithIds(channelId: string): Promise<Recen
         if (videoIds.length > 0) {
           try {
             const videosUrl = buildYouTubeApiUrl('videos',apiKey,{part:'snippet',id:videoIds.join(',')});
-            const vRes = await youtubeFetch(videosUrl,'video-details',1,1,acquisition,'enrichment',apiKey);
-            await accountYouTubeQuotaResponse(vRes, 1);
-            const vData = await readYouTubeJsonObject(vRes, 'video-details');
+            const vRes = await fetchSearch(videosUrl,'video-details',1,1,acquisition,'enrichment',apiKey);
+            await accountResponse(vRes, 1);
+            const vData = await readJson(vRes, 'video-details');
             const fullItems: RecentVideoDescription[] = [];
             for (const item of vData.items || []) {
               if (item.snippet?.description) {
@@ -2109,7 +2187,10 @@ async function fetchRecentViaSearchListWithIds(channelId: string): Promise<Recen
           }
         }
 
-        if (searchItems.length > 0) return searchItems;
+        // A validated successful response is a completed acquisition even when
+        // it contains no items. Return it before advancing to another key,
+        // whose cap refusal must not discard the acquired empty sample.
+        return searchItems;
       }
     } catch (e) {
       if(isYouTubeQuotaAccountingError(e))throw e;
@@ -2695,9 +2776,17 @@ export async function fetchYouTubeChannelEnrichment(
             // reserve the shared daily cap. Any local admission refusal
             // degrades this optional block instead of failing the enrichment.
             let fallbackEligible=false;
+            let fallbackKeyIndex=currentIndex;
             try {
               const officialIndexes=await availableKeyIndexes(keyPool, 100);
-              fallbackEligible=officialIndexes.includes(currentIndex);
+              // The mandatory two-unit preflight admits keys with only stage
+              // capacity; the optional 100-unit playlist search needs a key
+              // with 100 units of headroom. Prefer the current key when it
+              // qualifies, otherwise reuse the eligible key selected above.
+              const selectedIndex=officialIndexes.includes(currentIndex)
+                ? currentIndex
+                : officialIndexes.find(index=>Number.isInteger(index)&&index>=0&&index<keyPool.length);
+              if(selectedIndex!==undefined){fallbackEligible=true;fallbackKeyIndex=selectedIndex;}
             } catch (error) {
               if (!isYouTubeKeyCapError(error)) throw error;
               rememberAcquisitionFailure(`INNERTUBE_PLAYLISTS_OFFICIAL_CAPACITY:${error instanceof Error ? error.message : String(error)}`);
@@ -2708,9 +2797,10 @@ export async function fetchYouTubeChannelEnrichment(
               // reserved per actual HTTP dispatch inside youtubeFetch, so a
               // rejected topUp(100) admission consumes no slot.
               playlistOfficialFallbackAttempted=true;
+              const fallbackApiKey=keyPool[fallbackKeyIndex];
               try {
                 if(attempt>0)await topUp(100);
-                const playlistResponse=await youtubeFetch(buildYouTubeApiUrl('search',apiKey,{part:'snippet',channelId,type:'playlist',maxResults:10}),'enrichment-playlists',100,attempt+1,acquisition,priority,apiKey);
+                const playlistResponse=await youtubeFetch(buildYouTubeApiUrl('search',fallbackApiKey,{part:'snippet',channelId,type:'playlist',maxResults:10}),'enrichment-playlists',100,attempt+1,acquisition,priority,fallbackApiKey);
                 await accountYouTubeQuotaResponse(playlistResponse, 100);
                 const playlistPayload=await readYouTubeJsonObject(playlistResponse,'enrichment-playlists');
                 playlistsCheckpoint=playlistPayload;
@@ -2722,7 +2812,7 @@ export async function fetchYouTubeChannelEnrichment(
                 }else{
                   if(isYouTubeQuotaAccountingError(error)||isProbeQuotaControlError(error)||isYouTubePermanentInputError(error))throw error;
                   rememberAcquisitionFailure(`INNERTUBE_PLAYLISTS_OFFICIAL_FALLBACK_FAILED:${error instanceof Error ? error.message : String(error)}`);
-                  recordProviderFailure(apiKey,error);
+                  recordProviderFailure(fallbackApiKey,error);
                 }
               }
             }

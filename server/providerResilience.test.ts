@@ -1,5 +1,5 @@
 import test from 'node:test'; import assert from 'node:assert/strict'; import { readFileSync } from 'node:fs';
-import { executeProviderCall, classifyProviderError, ProviderCallError, decideGeminiCapacity, isGeminiCapacityDeferral, isGeminiScaleGateDeferral, resolveGeminiRouteId, extractGoogleQuotaFailure, parseProviderRetryDelayMs, nextPacificMidnightMs, providerCooldownExpiryMs, acquireGeminiAccountLock, settleAbandonedGeminiCall, type ProviderCallEvent } from './providerResilience';
+import { executeProviderCall, classifyProviderError, ProviderCallError, decideGeminiCapacity, isGeminiCapacityDeferral, isGeminiScaleGateDeferral, resolveGeminiRouteId, extractGoogleQuotaFailure, parseProviderRetryDelayMs, nextPacificMidnightMs, providerCooldownExpiryMs, acquireGeminiAccountLock, acquireGeminiCapacity, settleAbandonedGeminiCall, type ProviderCallEvent } from './providerResilience';
 
 test('successful calls emit bounded, payload-free cost telemetry',async()=>{const events:ProviderCallEvent[]=[];const result=await executeProviderCall({context:{provider:'fake',operation:'read',actualCost:3,requestId:'r',runId:'run-1',jobId:'job-1',requestMetadata:{regionCode:'FR',relevanceLanguage:'fr'},attempt:2},timeoutMs:50,call:async()=>({secret:'not logged'}),emit:async e=>{events.push(e)}});assert.equal(result.secret,'not logged');assert.equal(events[0].status,'SUCCESS');assert.equal(events[0].actualCost,3);assert.equal(events[0].requestId,'r');assert.equal(events[0].runId,'run-1');assert.equal(events[0].jobId,'job-1');assert.deepEqual(events[0].requestMetadata,{regionCode:'FR',relevanceLanguage:'fr'});assert.equal(events[0].attempt,2);assert.equal(JSON.stringify(events).includes('not logged'),false)});
 test('deadline aborts a fake provider and produces a retryable typed timeout',async()=>{const events:ProviderCallEvent[]=[];await assert.rejects(executeProviderCall({context:{provider:'fake',operation:'hang'},timeoutMs:10,call:signal=>new Promise((_r,reject)=>signal.addEventListener('abort',()=>reject(new Error('aborted')))),emit:async e=>{events.push(e)}}),(e:any)=>e instanceof ProviderCallError&&e.errorClass==='TIMEOUT'&&e.retryable);assert.equal(events[0].status,'TIMEOUT')});
@@ -375,4 +375,113 @@ test('an abandoned Gemini call that never settles releases the lease at the hard
   assert.equal(released, 1, 'lease must be released even if the SDK promise hangs forever');
   assert.equal(recorded, 0, 'no late completion exists to record');
   assert.ok(Date.now() - startedAt < 1000, 'hard bound must end the hold promptly');
+});
+
+test('failed initial Gemini timeout insert keeps the lock, records late completion on a fresh connection, and destroys the unsafe session', async () => {
+  const lockSession = {
+    queries: [] as string[],
+    releaseArgs: [] as Array<boolean | undefined>,
+    async query(input: any) {
+      const text = typeof input === 'string' ? input : String(input?.text || '');
+      this.queries.push(text);
+      if (text.includes('pg_try_advisory_lock')) return { rows: [{ acquired: true }] };
+      if (text.includes('pg_advisory_unlock')) return { rows: [] };
+      if (text.includes('INSERT INTO provider_call_events')) {
+        // Simulate the deadline aborting the initial timeout-event insert while
+        // its query may still be running on the lock-holding session.
+        const error = new Error('persistence deadline exceeded');
+        error.name = 'AbortError';
+        throw error;
+      }
+      return { rows: [] };
+    },
+    release(destroy?: boolean) { this.releaseArgs.push(destroy); },
+  };
+  const lateRows: unknown[][] = [];
+  const telemetrySession = {
+    releaseArgs: [] as Array<boolean | undefined>,
+    async query(input: any) {
+      const text = typeof input === 'string' ? input : String(input?.text || '');
+      if (text.includes('INSERT INTO provider_call_events')) {
+        lateRows.push(input?.values ?? []);
+        return { rows: [] };
+      }
+      return { rows: [] };
+    },
+    release(destroy?: boolean) { this.releaseArgs.push(destroy); },
+  };
+  const connections = [lockSession, telemetrySession];
+  const fakeDb = {
+    connect: async () => connections.shift(),
+  };
+  let resolveAbandoned!: (value: unknown) => void;
+  const events: ProviderCallEvent[] = [];
+  await assert.rejects(
+    executeProviderCall({
+      context: {
+        provider: 'gemini',
+        operation: 'multilingual-semantic-classification',
+        requestMetadata: { geminiOrg: 'proj-a' },
+      },
+      timeoutMs: 25,
+      capacityLeaseFactory: (context, signal, deadline) =>
+        acquireGeminiCapacity(context, signal, deadline, { getDb: async () => fakeDb }),
+      call: () => new Promise(resolve => { resolveAbandoned = resolve; }),
+      emit: async event => { events.push(event); },
+    }),
+    (error: any) => error instanceof ProviderCallError && error.errorClass === 'TIMEOUT',
+  );
+  assert.equal(events[0].status, 'TIMEOUT');
+  assert.equal(lockSession.releaseArgs.length, 0, 'the lock session must stay held while upstream is pending');
+  assert.equal(lateRows.length, 0, 'no late row exists until the abandoned call settles');
+  resolveAbandoned({ late: true });
+  const deadline = Date.now() + 1000;
+  while (lockSession.releaseArgs.length === 0 && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.equal(lateRows.length, 1, 'late completion must be recorded after the DB recovers');
+  assert.equal(lateRows[0][0], events[0].id);
+  assert.match(String(lateRows[0][6]), /"lateCompletion":"true"/);
+  assert.equal(telemetrySession.releaseArgs.length, 1);
+  assert.notEqual(telemetrySession.releaseArgs[0], true, 'the recovery connection is healthy and returned');
+  assert.deepEqual(lockSession.releaseArgs, [true], 'the unsafe lock-holding session must never return to the pool');
+  assert.ok(!lockSession.queries.some(text => text.includes('pg_advisory_unlock')),
+    'an unsafe session must be destroyed rather than reused for unlock');
+});
+
+test('abandoned Gemini timeout returns without awaiting a telemetry pool checkout while the lease is retained', async () => {
+  let released = 0;
+  let emitStarted = 0;
+  const blockedEmit = new Promise<void>(() => undefined);
+  let resolveAbandoned!: (value: unknown) => void;
+  const lease = {
+    persistOutcome: async () => undefined,
+    recordLateCompletion: async () => undefined,
+    release: async () => { released += 1; },
+  };
+  const started = Date.now();
+  await assert.rejects(
+    executeProviderCall({
+      context: {
+        provider: 'gemini',
+        operation: 'multilingual-semantic-classification',
+        requestMetadata: { geminiOrg: 'proj-a' },
+      },
+      timeoutMs: 25,
+      capacityLeaseFactory: async () => lease,
+      call: () => new Promise(resolve => { resolveAbandoned = resolve; }),
+      emit: () => { emitStarted += 1; return blockedEmit; },
+    }),
+    (error: any) => error instanceof ProviderCallError && error.errorClass === 'TIMEOUT',
+  );
+  assert.ok(Date.now() - started < 500,
+    'TIMEOUT must not wait for another DB checkout while the lease holds the pool');
+  assert.equal(emitStarted, 1, 'timeout telemetry is still dispatched in the background');
+  assert.equal(released, 0, 'the lease stays held until the abandoned call settles');
+  resolveAbandoned({ late: true });
+  const deadline = Date.now() + 1000;
+  while (released === 0 && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.equal(released, 1);
 });

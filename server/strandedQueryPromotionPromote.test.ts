@@ -5,8 +5,8 @@
  * serialize across processes, reuse one transaction client for every query,
  * atomically maintain its durable cap, fail closed on malformed policy or
  * counters, keep eligibility counts truthful on skipped inserts, reject
- * malformed-confidence rows in SQL, and bound duplicate history including
- * pending PROPOSED candidates while excluding the scan's own rows.
+ * malformed-confidence rows in SQL, and bound duplicate history without
+ * letting pending PROPOSED candidates permanently block one another.
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -50,6 +50,8 @@ class FakePromotionDb {
   proposals = new Map<string, { supportingEvidence: Row; params: unknown[] }>();
   logs: LoggedQuery[] = [];
   screenRejectedCalls: Array<{ batchId: string; rows: Row[] }> = [];
+  screenRejectedApplied: string[] = [];
+  onBeforeScreenRejected: (() => void) | null = null;
   promotedMemoryCalls: Array<{ batchId: string; rows: Row[] }> = [];
   memoryHistoryParams: unknown[] | null = null;
   rowsQueryParams: unknown[] | null = null;
@@ -145,7 +147,9 @@ class FakePromotionDb {
           && Number.isFinite(firstSeenMs)
           && firstSeenMs < cutoffMs;
       });
-      return { rows: screened, rowCount: screened.length };
+      const limit = Number(params[1]);
+      const bounded = Number.isFinite(limit) && limit >= 0 ? screened.slice(0, limit) : screened;
+      return { rows: bounded, rowCount: bounded.length };
     }
     if (sql.includes("SELECT country, query, intent FROM (")) {
       return { rows: this.libraryRows, rowCount: this.libraryRows.length };
@@ -153,10 +157,16 @@ class FakePromotionDb {
     if (sql.includes("COALESCE(supporting_evidence->>'nativeTerm', concept) AS query")) {
       return { rows: this.frontierRows, rowCount: this.frontierRows.length };
     }
-    if (sql.includes("status IN ('ADMITTED','REJECTED','DUPLICATE','PROPOSED')")) {
+    if (sql.includes("status IN ('ADMITTED','REJECTED','DUPLICATE')")) {
       this.memoryHistoryParams = params;
       const excluded = new Set((params[1] as unknown[]).map(value => String(value)));
-      const rows = this.memoryHistoryRows.filter(row => !excluded.has(String(row.id)));
+      const rows = this.memoryHistoryRows.filter(row => {
+        if (excluded.has(String(row.id))) return false;
+        if (row.status !== undefined) {
+          return ['ADMITTED', 'REJECTED', 'DUPLICATE'].includes(String(row.status));
+        }
+        return true;
+      });
       return { rows, rowCount: rows.length };
     }
     if (sql.includes('SELECT LOWER(ql.country) AS country_key')) {
@@ -165,7 +175,44 @@ class FakePromotionDb {
     if (sql.includes('UPDATE query_candidate_memory') && sql.includes("'strandedScreenRejected'")) {
       const rows = JSON.parse(String(params[3])) as Row[];
       this.screenRejectedCalls.push({ batchId: String(params[1]), rows });
-      return { rows: [], rowCount: rows.length };
+      this.onBeforeScreenRejected?.();
+      const stable = (value: unknown): string => {
+        if (Array.isArray(value)) return `[${value.map(stable).join(',')}]`;
+        if (value && typeof value === 'object') {
+          return `{${Object.keys(value as Row).sort().map(key =>
+            `${JSON.stringify(key)}:${stable((value as Row)[key])}`).join(',')}}`;
+        }
+        return JSON.stringify(value ?? null);
+      };
+      const applied = rows.filter(row => {
+        const current = this.memoryRows.find(memory => String(memory.id) === String(row.id));
+        if (!current) return false;
+        const metadata = (current.metadata || {}) as Row;
+        const status = current.status === undefined ? 'PROPOSED' : String(current.status);
+        return status === 'PROPOSED'
+          && String(current.source) === String(row.source)
+          && String(current.mode) === String(row.mode)
+          && (current.batch_key ?? null) === (row.batch_key ?? null)
+          && stable(metadata) === stable(row.metadata || {})
+          && !('strandedPromotion' in metadata)
+          && !('strandedScreenRejected' in metadata);
+      });
+      for (const row of applied) {
+        const current = this.memoryRows.find(memory => String(memory.id) === String(row.id));
+        this.screenRejectedApplied.push(String(row.id));
+        if (current) {
+          current.metadata = {
+            ...(current.metadata || {}),
+            strandedScreenRejected: {
+              cohort: params[0],
+              batchId: params[1],
+              at: params[2],
+              reasons: row.reasons,
+            },
+          };
+        }
+      }
+      return { rows: [], rowCount: applied.length };
     }
     if (sql.includes('UPDATE query_candidate_memory') && sql.includes("jsonb_build_object('strandedPromotion'")) {
       const rows = JSON.parse(String(params[3])) as Row[];
@@ -374,15 +421,18 @@ test('audit-all still applies same-batch surface screening instead of overstatin
   assert.equal(db.logs.some(log => log.sql.startsWith('INSERT INTO') || log.sql.startsWith('UPDATE ')), false);
 });
 
-test('stranded duplicate history includes bounded pending PROPOSED rows and excludes the current scan ids', async () => {
+test('stranded duplicate history excludes bounded pending PROPOSED rows and the current scan ids', async () => {
   const db = new FakePromotionDb();
   db.memoryHistoryRows = [
-    { id: 101, country: 'Australia', query: 'sydney session forex', intent: null },
-    { id: 777, country: 'Australia', query: 'melbourne shares trading', intent: null },
+    { id: 101, country: 'Australia', query: 'sydney session forex', intent: null, status: 'PROPOSED' },
+    { id: 777, country: 'Australia', query: 'melbourne shares trading', intent: null, status: 'ADMITTED' },
   ];
   const indexes = await loadDuplicateHistory(db as any, new Set(['australia']), { excludeMemoryIds: [101] });
   assert.ok(db.memoryHistoryParams);
-  const sqlLog = db.logs.find(log => log.sql.includes("status IN ('ADMITTED','REJECTED','DUPLICATE','PROPOSED')"))!;
+  const sqlLog = db.logs.find(log =>
+    log.sql.includes("status IN ('ADMITTED','REJECTED','DUPLICATE')"))!;
+  assert.ok(sqlLog, 'memory history query must exclude pending PROPOSED blockers');
+  assert.equal(sqlLog.sql.includes("'PROPOSED'"), false, 'pending rows must not be loaded as duplicate blockers');
   assert.match(sqlLog.sql, /NOT \(id = ANY\(\$2::bigint\[\]\)\)/);
   assert.deepEqual(db.memoryHistoryParams![1], [101]);
   assert.equal(db.memoryHistoryParams![2], STRANDED_DUPLICATE_HISTORY_LIMITS.memory);
@@ -392,7 +442,7 @@ test('stranded duplicate history includes bounded pending PROPOSED rows and excl
   const index = indexes.get('australia')!;
   assert.equal(classifyAgainstDuplicateIndex(index, 'melbourne shares trading', 'strategy').duplicate, true);
   assert.equal(classifyAgainstDuplicateIndex(index, 'sydney session forex', 'strategy').duplicate, false,
-    'the scan row itself must be excluded from its own duplicate history');
+    'pending PROPOSED rows must not block each other');
 });
 
 test('stranded country policy screen mirrors supported, excluded, scope, dormant, alias, and direct-target rules', () => {
@@ -640,5 +690,125 @@ test('promotion summary write failures propagate instead of being silently swall
     assert.equal(db.logs.some(log => log.sql === 'ROLLBACK'), true,
       'a failed summary write must roll back the promotion transaction');
     assert.equal(db.releaseCalls, db.connectCalls, 'transaction connections must always be released');
+  }
+});
+
+
+test('scanLimit=1 recovers one pending representative before rejecting its semantic duplicate', async () => {
+  const db = new FakePromotionDb();
+  const rowA = memoryRow({
+    id: 101,
+    normalized_query: 'sydney session forex',
+    metadata: { prefix: 'sydney session' },
+    batch_key: 'ac-batch-1',
+  });
+  const rowB = memoryRow({
+    id: 102,
+    normalized_query: 'forex sydney session',
+    metadata: { prefix: 'forex sydney' },
+    batch_key: 'ac-batch-2',
+  });
+  db.memoryRows = [rowA, rowB];
+  const policy = { vocabCountries: ['Australia'], excludedCountries: [], scope: 'GLOBAL' as const, selectedCountries: [] };
+  const first = await promoteStrandedProposedCandidates({
+    db: db as any,
+    approved: true,
+    scanLimit: 1,
+    now: NOW,
+    countryPolicy: policy,
+  });
+  assert.equal(first.scanned, 1);
+  assert.equal(first.rejected, 0, 'a pending sibling must not block the representative before persistence');
+  assert.equal(first.promoted, 1);
+  assert.equal(db.proposals.size, 1);
+  assert.equal(db.screenRejectedApplied.length, 0);
+
+  // Simulate the committed state from the first scan: representative marked
+  // strandedPromotion, and its frontier proposal now exists as history.
+  db.memoryRows = db.memoryRows.map(row => row.id === 101
+    ? { ...row, metadata: { ...row.metadata, strandedPromotion: { batchId: first.batchId } } }
+    : row);
+  db.frontierRows = [{ country: 'Australia', query: 'sydney session forex', intent: 'strategy' }];
+  db.screenRejectedApplied = [];
+  const second = await promoteStrandedProposedCandidates({
+    db: db as any,
+    approved: true,
+    scanLimit: 1,
+    now: NOW,
+    countryPolicy: policy,
+  });
+  assert.equal(second.scanned, 1);
+  assert.equal(second.promoted, 0);
+  assert.equal(second.rejected, 1);
+  assert.deepEqual(second.rejectedReasons, { DUPLICATE_SEMANTIC: 1 });
+  assert.deepEqual(db.screenRejectedApplied, ['102']);
+});
+
+test('a refreshed memory row is not marked with a stale screening rejection', async () => {
+  const db = new FakePromotionDb();
+  const staleRow = memoryRow({
+    id: 301,
+    normalized_query: 'sydney session forex',
+    metadata: { prefix: 'sydney session', confidence: 0.4 },
+    source: 'LLM',
+    batch_key: 'llm-batch-1',
+  });
+  const freshRow = memoryRow({
+    id: 302,
+    normalized_query: 'melbourne shares trading',
+    metadata: { prefix: 'melbourne shares', confidence: 0.4 },
+    source: 'LLM',
+    batch_key: 'llm-batch-2',
+  });
+  db.memoryRows = [staleRow, freshRow];
+  db.onBeforeScreenRejected = () => {
+    // Normal generation refreshes the first row while it remains PROPOSED;
+    // its source/batch/metadata changed after this scan evaluated it.
+    db.memoryRows = db.memoryRows.map(row => row.id === 301
+      ? {
+          ...row,
+          source: 'AUTOCOMPLETE',
+          batch_key: 'ac-refreshed-batch',
+          metadata: { prefix: 'sydney session', confidence: 0.9 },
+        }
+      : row);
+  };
+  const result = await promoteStrandedProposedCandidates({
+    db: db as any,
+    approved: true,
+    now: NOW,
+    countryPolicy: { vocabCountries: ['Australia'], excludedCountries: [], scope: 'GLOBAL' as const, selectedCountries: [] },
+  });
+  assert.equal(result.rejected, 2);
+  assert.deepEqual(db.screenRejectedApplied, ['302']);
+  const refreshed = db.memoryRows.find(row => row.id === 301)!;
+  assert.equal(refreshed.metadata.strandedScreenRejected, undefined,
+    'the stale screened version must not attach a rejection marker to the refreshed row');
+  assert.equal(refreshed.source, 'AUTOCOMPLETE');
+  const rejectionUpdate = db.logs.find(log =>
+    log.sql.startsWith('UPDATE query_candidate_memory') && log.sql.includes("'strandedScreenRejected'"))!;
+  assert.match(rejectionUpdate.sql, /AND m\.status = 'PROPOSED'/);
+  assert.match(rejectionUpdate.sql, /AND m\.source = v\.source/);
+  assert.match(rejectionUpdate.sql, /AND m\.mode = v\.mode/);
+  assert.match(rejectionUpdate.sql, /AND m\.batch_key IS NOT DISTINCT FROM v\.batch_key/);
+  assert.match(rejectionUpdate.sql, /AND m\.metadata = v\.metadata/);
+});
+
+test('noncanonical stored promotion totals use one canonical rule for admission and increment', async () => {
+  for (const rawTotal of ['650.0', ' 650 ', '+650', '0650x']) {
+    const db = new FakePromotionDb();
+    db.memoryRows = [memoryRow()];
+    db.settings.set(STRANDED_PROMOTION_TOTAL_SETTING, rawTotal);
+    db.settings.set(STRANDED_PROMOTION_TOTAL_LIMIT_SETTING, '1');
+    const result = await promoteStrandedProposedCandidates({
+      db: db as any,
+      approved: true,
+      now: NOW,
+      countryPolicy: { vocabCountries: ['Australia'], excludedCountries: [], scope: 'GLOBAL' as const, selectedCountries: [] },
+    });
+    assert.equal(result.totalPromoted, 1, `${JSON.stringify(rawTotal)} must read as 0, matching the increment rule`);
+    assert.equal(result.scanned, 1);
+    assert.equal(result.promoted, 1);
+    assert.equal(result.done, true);
   }
 });

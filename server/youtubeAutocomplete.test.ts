@@ -282,6 +282,11 @@ test('autocomplete advances through cached prefix suggestions across turns and s
         const normalized = String(row.query).normalize('NFKC').trim().replace(/\s+/gu, ' ').toLocaleLowerCase('en');
         const previous = memory.get(normalized);
         const status = previous && rank[previous.status] > rank[row.status] ? previous.status : row.status;
+        const metadata = { ...(previous?.metadata || {}), ...(row.metadata || {}) };
+        // Simulate the production materializer marking a successful frontier
+        // persistence after the generator turn completes. Duplicate-rejection
+        // rows below merge metadata and must not clear that marker.
+        if (status === 'PROPOSED') metadata.frontierPersistedAt ??= '2026-12-01T00:00:00.000Z';
         memory.set(normalized, {
           country: row.country,
           language: row.language,
@@ -292,7 +297,7 @@ test('autocomplete advances through cached prefix suggestions across turns and s
           status,
           reasonCodes: status === row.status ? (row.reasonCodes || []) : (previous?.reasonCodes || []),
           batchKey: row.batchKey,
-          metadata: row.metadata || {},
+          metadata,
           firstSeenAt: previous?.firstSeenAt || '2026-12-01T00:00:00.000Z',
           lastSeenAt: '2026-12-01T00:00:00.000Z',
         });
@@ -331,4 +336,168 @@ test('autocomplete advances through cached prefix suggestions across turns and s
   assert.equal(memory.size, 26);
   assert.equal([...memory.values()].filter(row => row.status === 'PROPOSED').length, 25);
   assert.ok([...memory.values()].filter(row => row.status === 'PROPOSED').every(row => row.batchKey), 'proposed rows keep their batch key');
+});
+
+
+test('unpersisted PROPOSED autocomplete memory does not suppress retries until frontier persistence is marked', async () => {
+  const settings = new Map<string, string>([
+    ['youtube_autocomplete_enabled', 'true'],
+    ['youtube_autocomplete_cursor:Australia', '0'],
+    ['youtube_autocomplete_last_attempt:Australia', ''],
+    ['youtube_autocomplete_interval_minutes', ''],
+    ['youtube_autocomplete_prefix_cursor:Australia:en', '0'],
+  ]);
+  const memory = new Map<string, Record<string, any>>();
+  const persisted: Array<Record<string, any>> = [];
+  const deps = {
+    assertCountryAllowed: async () => undefined,
+    getAppSetting: async (key: string, fallback: string) => settings.get(key) ?? fallback,
+    setAppSetting: async (key: string, value: string) => { settings.set(key, value); },
+    getQueriesByCountry: async () => [],
+    getCandidateMemory: async () => [...memory.values()],
+    getCountryVocabularies: async () => [{
+      country: 'Australia',
+      native_trading_terminology: ['forex'],
+      popular_instruments: [],
+      local_market_phrases: [],
+      common_content_format_names: [],
+    }],
+    getGenerationBatch: async () => ({
+      suggestions: ['forex breakout strategy'],
+      prefix: 'forex',
+      regionCode: 'AU',
+      generatedAt: '2026-12-01T00:00:00.000Z',
+    }),
+    upsertGenerationBatch: async () => undefined,
+    rememberQueryCandidates: async (rows: Array<Record<string, any>>) => {
+      for (const row of rows) {
+        if (row.status !== 'PROPOSED') continue;
+        persisted.push(row);
+        const normalized = String(row.query).normalize('NFKC').trim().replace(/\s+/gu, ' ').toLocaleLowerCase('en');
+        const previous = memory.get(normalized);
+        memory.set(normalized, {
+          country: row.country,
+          language: row.language,
+          source: row.source,
+          mode: row.mode,
+          normalizedQuery: normalized,
+          semanticKey: normalized,
+          status: 'PROPOSED',
+          reasonCodes: [],
+          batchKey: row.batchKey,
+          metadata: { ...(previous?.metadata || {}), ...(row.metadata || {}) },
+          firstSeenAt: previous?.firstSeenAt || '2026-12-01T00:00:00.000Z',
+          lastSeenAt: '2026-12-01T00:00:00.000Z',
+        });
+      }
+      return rows.length;
+    },
+  } as unknown as Parameters<typeof generateAutocompleteQueries>[1];
+  const runTurn = async () => {
+    settings.set('youtube_autocomplete_last_attempt:Australia', '');
+    return generateAutocompleteQueries({
+      country: 'Australia',
+      limit: 20,
+      fetchAutocomplete: (async () => { throw new Error('cached batch must be used'); }) as typeof fetchYouTubeAutocomplete,
+    }, deps);
+  };
+
+  const first = await runTurn();
+  assert.equal(first.candidates.length, 1, 'first turn proposes the candidate before frontier persistence');
+  assert.equal(persisted.length, 1);
+  // Frontier persistence failed/interrupted: no marker was written, so the
+  // PROPOSED memory row must not suppress its own retry on the next turn.
+  const retry = await runTurn();
+  assert.deepEqual(retry.candidates.map(candidate => candidate.query), ['forex breakout strategy'],
+    'an unmarked PROPOSED row must be retried');
+  assert.equal(persisted.length, 2);
+
+  // Once frontier persistence succeeds and marks the memory row, the same
+  // candidate is suppressed as already materialized.
+  memory.get('forex breakout strategy')!.metadata = {
+    ...(memory.get('forex breakout strategy')!.metadata || {}),
+    frontierPersistedAt: '2026-12-01T01:00:00.000Z',
+  };
+  const third = await runTurn();
+  assert.equal(third.candidates.length, 0, 'frontier-persisted PROPOSED memory must suppress duplicates');
+});
+
+test('suggestions after the request limit fills are not persisted as duplicate rejections', async () => {
+  const suggestions = ['forex breakout strategy', 'forex swing strategy', 'swing forex strategy'];
+  const settings = new Map<string, string>([
+    ['youtube_autocomplete_enabled', 'true'],
+    ['youtube_autocomplete_cursor:Australia', '0'],
+    ['youtube_autocomplete_last_attempt:Australia', ''],
+    ['youtube_autocomplete_interval_minutes', ''],
+    ['youtube_autocomplete_prefix_cursor:Australia:en', '0'],
+  ]);
+  const memory = new Map<string, Record<string, any>>();
+  const rank: Record<string, number> = { GENERATED: 0, DUPLICATE: 1, REJECTED: 2, PROPOSED: 3, ADMITTED: 4 };
+  const persistedRows: Array<Record<string, any>> = [];
+  const deps = {
+    assertCountryAllowed: async () => undefined,
+    getAppSetting: async (key: string, fallback: string) => settings.get(key) ?? fallback,
+    setAppSetting: async (key: string, value: string) => { settings.set(key, value); },
+    getQueriesByCountry: async () => [],
+    getCandidateMemory: async () => [...memory.values()],
+    getCountryVocabularies: async () => [{
+      country: 'Australia',
+      native_trading_terminology: ['forex'],
+      popular_instruments: [],
+      local_market_phrases: [],
+      common_content_format_names: [],
+    }],
+    getGenerationBatch: async () => ({
+      suggestions,
+      prefix: 'forex',
+      regionCode: 'AU',
+      generatedAt: '2026-12-01T00:00:00.000Z',
+    }),
+    upsertGenerationBatch: async () => undefined,
+    rememberQueryCandidates: async (rows: Array<Record<string, any>>) => {
+      persistedRows.push(...rows);
+      for (const row of rows) {
+        const normalized = String(row.query).normalize('NFKC').trim().replace(/\s+/gu, ' ').toLocaleLowerCase('en');
+        const previous = memory.get(normalized);
+        const status = previous && rank[previous.status] > rank[row.status] ? previous.status : row.status;
+        const metadata = { ...(previous?.metadata || {}), ...(row.metadata || {}) };
+        if (status === 'PROPOSED') metadata.frontierPersistedAt ??= '2026-12-01T00:00:00.000Z';
+        memory.set(normalized, {
+          country: row.country,
+          language: row.language,
+          source: row.source,
+          mode: row.mode,
+          normalizedQuery: normalized,
+          semanticKey: normalized,
+          status,
+          reasonCodes: status === row.status ? (row.reasonCodes || []) : (previous?.reasonCodes || []),
+          batchKey: row.batchKey,
+          metadata,
+          firstSeenAt: previous?.firstSeenAt || '2026-12-01T00:00:00.000Z',
+          lastSeenAt: '2026-12-01T00:00:00.000Z',
+        });
+      }
+      return rows.length;
+    },
+  } as unknown as Parameters<typeof generateAutocompleteQueries>[1];
+  const runTurn = async () => {
+    settings.set('youtube_autocomplete_last_attempt:Australia', '');
+    return generateAutocompleteQueries({
+      country: 'Australia',
+      limit: 1,
+      fetchAutocomplete: (async () => { throw new Error('cached batch must be used'); }) as typeof fetchYouTubeAutocomplete,
+    }, deps);
+  };
+
+  const first = await runTurn();
+  assert.deepEqual(first.candidates.map(candidate => candidate.query), ['forex breakout strategy']);
+  assert.equal(persistedRows.some(row => row.status === 'REJECTED'), false,
+    'rejections after the single available slot must not be persisted');
+  assert.deepEqual([...memory.values()].map(row => row.status), ['PROPOSED']);
+
+  const second = await runTurn();
+  assert.deepEqual(second.candidates.map(candidate => candidate.query), ['forex swing strategy'],
+    'the unconsumed representative must remain available on the next turn');
+  assert.equal(persistedRows.some(row => row.status === 'REJECTED' && row.query === 'swing forex strategy'), false,
+    'the duplicate of the newly consumed representative must not suppress it either');
 });
