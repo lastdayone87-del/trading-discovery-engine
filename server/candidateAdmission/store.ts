@@ -12,25 +12,43 @@ export function requiresStage1AssignmentBeforeClassification(sourceType:string):
  return sourceType==='manual_search'||sourceType==='automated_query'||sourceType==='automated_search';
 }
 
-export async function recordNomination(input:NominationInput,initialState:NominationState='OBSERVED'):Promise<{id:string;nominationKey:string;created:boolean;ledgerEnabled:boolean}>{
+export type NominationPhase = 'existingLookup' | 'stage1Observation' | 'ledgerSetting' | 'nominationWrite';
+export type NominationPhaseObserver = (phase: NominationPhase, elapsedMs: number) => void;
+
+export async function recordNomination(input:NominationInput,initialState:NominationState='OBSERVED',observePhase?:NominationPhaseObserver,options?:{ledgerEnabled?:boolean}):Promise<{id:string;nominationKey:string;created:boolean;ledgerEnabled:boolean}>{
  const identity=nominationIdentity(input),db=await getDb();
  // Stage 1 prospective evaluation capture must correspond to a channel that will
  // actually cross the automated classification boundary. Stable/terminal
  // duplicates are short-circuited by ingestion and therefore must not receive a
  // fresh assignment that can never acquire a post-assignment diagnostic.
+ // Always read the current row here: a page-start prefetch snapshot can be
+ // stale by the time this per-channel ordering gate runs, and trusting it
+ // could skip the required assignment for a reopened/eligible channel (or
+ // assign one ingestion will terminalize). The cheap indexed lookup is kept
+ // out of the larger channel-row prefetch cache path.
+ const existingLookupStart=Date.now();
  const existingChannel=await db.query('SELECT country_status,trading_status,scan_status FROM channels WHERE channel_id=$1',[input.channelId]);
+ observePhase?.('existingLookup',Date.now()-existingLookupStart);
  if(stage1ProspectiveNominationEligible(existingChannel.rows[0])){
-  const assignmentCapture=()=>observeRetrievalAssignmentReliably(buildStage1ProspectiveRetrievalAssignment(input,identity.observedAt));
+  const assignmentCapture=async()=>{const start=Date.now();try{return await observeRetrievalAssignmentReliably(buildStage1ProspectiveRetrievalAssignment(input,identity.observedAt));}finally{observePhase?.('stage1Observation',Date.now()-start);}};
   // Normal/manual production discovery classifies immediately after this call.
   // It must retry/fail before classification if the prospective assignment cannot
   // be persisted; nomination-only sources retain the historical fail-contained path.
   if(requiresStage1AssignmentBeforeClassification(input.sourceType))await assignmentCapture();
   else await assignmentCapture().catch(error=>console.warn(`[Stage1Prospective] Retrieval assignment capture failed for ${input.channelId}:`,error instanceof Error?error.message:error));
  }
- const ledgerEnabled=await getAppSetting('nomination_ledger_enabled','false')==='true';
+ let ledgerEnabled:boolean;
+ if(typeof options?.ledgerEnabled==='boolean'){
+  ledgerEnabled=options.ledgerEnabled;
+ }else{
+  const ledgerSettingStart=Date.now();
+  ledgerEnabled=await getAppSetting('nomination_ledger_enabled','false')==='true';
+  observePhase?.('ledgerSetting',Date.now()-ledgerSettingStart);
+ }
  // OFF controls nomination materialization for rollback. Prospective evaluation
  // capture above is measurement-only and remains independent of this serving flag.
  if(!ledgerEnabled)return {id:'',nominationKey:identity.key,created:false,ledgerEnabled:false};
+ const writeStart=Date.now();
  const client=await db.connect();
  try{await client.query('BEGIN');
   const existingSubject=await client.query('SELECT 1 FROM candidate_subjects WHERE channel_id=$1',[input.channelId]);const effectiveInitialState:NominationState=existingSubject.rowCount?'DUPLICATE_ENTITY':initialState;
@@ -43,7 +61,7 @@ export async function recordNomination(input:NominationInput,initialState:Nomina
    await client.query(`INSERT INTO candidate_subjects(channel_id,channel_entity_id,first_nomination_id,latest_nomination_id,nomination_count,nomination_state,last_event_id) VALUES($1,$2,$3,$3,1,'OBSERVED',$4)
     ON CONFLICT(channel_id) DO UPDATE SET channel_entity_id=COALESCE(candidate_subjects.channel_entity_id,excluded.channel_entity_id),latest_nomination_id=excluded.latest_nomination_id,nomination_count=candidate_subjects.nomination_count+1,nomination_state=$5,projection_version=candidate_subjects.projection_version+1,last_event_id=excluded.last_event_id,updated_at=now()`,[input.channelId,input.channelEntityId||null,nominationId,lastEventId,effectiveInitialState]);if(effectiveInitialState!=='OBSERVED')await client.query('UPDATE candidate_subjects SET nomination_state=$2 WHERE channel_id=$1',[input.channelId,effectiveInitialState]);}
   await client.query('COMMIT');return {id:nominationId,nominationKey:identity.key,created:!!inserted.rowCount,ledgerEnabled:true};
- }catch(error){await client.query('ROLLBACK');throw error;}finally{client.release();}
+ }catch(error){await client.query('ROLLBACK');throw error;}finally{client.release();observePhase?.('nominationWrite',Date.now()-writeStart);}
 }
 
 export async function transitionNomination(input:{nominationId:string;channelId:string;state:Exclude<NominationState,'OBSERVED'>;payload?:Record<string,unknown>}):Promise<void>{const db=await getDb(),client=await db.connect();try{await client.query('BEGIN');const eventKey=admissionChecksum({...input,policy:NOMINATION_POLICY_VERSION}),event=await client.query(`INSERT INTO nomination_events(event_key,nomination_id,channel_id,event_type,payload,policy_version) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(event_key) DO NOTHING RETURNING id`,[eventKey,input.nominationId,input.channelId,input.state,JSON.stringify(input.payload||{}),NOMINATION_POLICY_VERSION]);if(event.rowCount)await client.query(`UPDATE candidate_subjects SET nomination_state=$2,projection_version=projection_version+1,last_event_id=$3,updated_at=now() WHERE channel_id=$1`,[input.channelId,input.state,event.rows[0].id]);await client.query('COMMIT');}catch(error){await client.query('ROLLBACK');throw error;}finally{client.release();}}

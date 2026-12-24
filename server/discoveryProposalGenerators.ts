@@ -9,9 +9,12 @@ import { assertCountryAllowed } from './countryExclusion';
 import { countryDiscoveryLanguagesByWeight, countryDiscoveryRegionCode } from './countryDiscoveryProfile';
 import { generateNativeQueriesWithLlm, NATIVE_QUERY_BATCH_SIZE, type NativeQueryCandidate } from './nativeQueryGeneration';
 import { generateAutocompleteQueries, getCachedAutocompleteSuggestions } from './youtubeAutocomplete';
-import { getCandidateMemory, type CandidateMemoryRow } from './queryGenerationMemory';
+import { getCandidateMemory, markQueryCandidatesFrontierPersisted, type CandidateMemoryRow } from './queryGenerationMemory';
 import { dedupeCandidateBatch, type CandidateHistoryItem } from './queryDuplicateGuard';
 import { normalizeRotationCursor } from './rotationCursor';
+import { queryGenerationIntervalDue, resolveQueryGenerationIntervalMs } from './queryGenerationPacing';
+
+export const NATIVE_QUERY_GENERATION_INTERVAL_SETTING = 'native_query_generation_interval_minutes';
 
 export type ProposalFamily =
   | 'LEARNED'
@@ -806,8 +809,13 @@ export async function generateLlmNativeProposals(country: string, limit = 10): P
       languages[(cursor + index) % languages.length],
     );
     const lastAttemptKey = `native_query_generation_last_attempt:${canonicalC}`;
-    const lastAttempt = Date.parse(await getAppSetting(lastAttemptKey, ''));
-    if (Number.isFinite(lastAttempt) && Date.now() - lastAttempt < 6 * 60 * 60 * 1000) return { proposals: [], nextSelectionCursors: null };
+    const lastAttempt = await getAppSetting(lastAttemptKey, '');
+    const intervalMs = resolveQueryGenerationIntervalMs(
+      await getAppSetting(NATIVE_QUERY_GENERATION_INTERVAL_SETTING, ''),
+    );
+    if (!queryGenerationIntervalDue(lastAttempt, Date.now(), intervalMs)) {
+      return { proposals: [], nextSelectionCursors: null };
+    }
     // Advance the language turn only when generation is actually attempted.
     // Cooldown-only calls must not consume a language slot.
     await setAppSetting(cursorKey, String(cursor + selectedLanguages.length)).catch(() => undefined);
@@ -983,16 +991,19 @@ export async function generateAutocompleteProposals(
   try {
     const canonicalC = canonicalCountry(country);
     const generateAutocomplete = deps.generateAutocomplete || generateAutocompleteQueries;
-    const result = await generateAutocomplete({ country: canonicalC, limit: Math.max(boundedLimit * 3, 20) });
-    const language = result.candidates[0]?.language || 'und';
-    const selectionCursorKey = `youtube_autocomplete_proposal_cursor:${canonicalC}:${language}`;
-    const selectionCursor = normalizeRotationCursor(await getAppSetting(selectionCursorKey, '0'));
-    const rotation = rotateCachedSelection(result.candidates, selectionCursor, boundedLimit);
+    // The generator persists every accepted candidate it returns before the
+    // prefix cursor advances, so the proposal slice must be the actual
+    // consumption limit. Asking for a larger pool and slicing it here would
+    // strand the excess in query_candidate_memory with no proposal cursor to
+    // recover it.
+    const result = await generateAutocomplete({
+      country: canonicalC,
+      limit: boundedLimit,
+    });
+    const selected = result.candidates.slice(0, boundedLimit);
     return {
-      nextSelectionCursor: rotation.selected.length > 0
-        ? { key: selectionCursorKey, cursor: rotation.nextCursor }
-        : null,
-      proposals: rotation.selected.map(candidate => buildFrontierProposal({
+      nextSelectionCursor: null,
+      proposals: selected.map(candidate => buildFrontierProposal({
       proposalFamily: 'COUNTRY_NATIVE',
       country: canonicalC,
       preserveCountryIdentity: true,
@@ -1031,7 +1042,24 @@ const generatedQueryCountriesInFlight = new Set<string>();
  * provider cannot block the legacy query scheduler. The per-country cooldowns
  * in the generators keep this from repeating every cycle.
  */
-export async function materializeGeneratedQueryProposalsForCountry(country: string): Promise<{
+export type PersistFrontierProposalsResult = number | PersistFrontierProposalsAccountedResult;
+
+export async function materializeGeneratedQueryProposalsForCountry(
+  country: string,
+  deps: {
+    generateLlmNative?: typeof generateLlmNativeProposals;
+    generateAutocomplete?: typeof generateAutocompleteProposals;
+    loadGeneratedSurfaceHistory?: typeof loadGeneratedSurfaceHistory;
+    /** Numeric legacy seam or accounted result; production uses accounted persistence. */
+    persistFrontierProposals?: (
+      proposals: DiscoveryFrontierProposal[],
+      dbOverride?: any,
+      options?: PersistFrontierProposalOptions,
+    ) => Promise<PersistFrontierProposalsResult>;
+    markCandidatesFrontierPersisted?: typeof markQueryCandidatesFrontierPersisted;
+    setAppSetting?: typeof setAppSetting;
+  } = {},
+): Promise<{
   generated: number;
   persisted: number;
   proposals: DiscoveryFrontierProposal[];
@@ -1042,14 +1070,20 @@ export async function materializeGeneratedQueryProposalsForCountry(country: stri
   }
   generatedQueryCountriesInFlight.add(canonicalC);
   try {
+    const generateLlm = deps.generateLlmNative || generateLlmNativeProposals;
+    const generateAutocomplete = deps.generateAutocomplete || generateAutocompleteProposals;
+    const loadHistory = deps.loadGeneratedSurfaceHistory || loadGeneratedSurfaceHistory;
+    const persist = deps.persistFrontierProposals || persistFrontierProposalsAccounted;
+    const markPersisted = deps.markCandidatesFrontierPersisted || markQueryCandidatesFrontierPersisted;
+    const writeSetting = deps.setAppSetting || setAppSetting;
     const [llmBatch, autocompleteBatch] = await Promise.all([
-      generateLlmNativeProposals(canonicalC, 5).catch(() => ({ proposals: [], nextSelectionCursors: null })),
-      generateAutocompleteProposals(canonicalC, 5).catch(() => ({ proposals: [], nextSelectionCursor: null })),
+      generateLlm(canonicalC, 5).catch(() => ({ proposals: [], nextSelectionCursors: null })),
+      generateAutocomplete(canonicalC, 20).catch(() => ({ proposals: [], nextSelectionCursor: null })),
     ]);
     const proposals = [...llmBatch.proposals, ...autocompleteBatch.proposals];
     if (!proposals.length) return { generated: 0, persisted: 0, proposals: [] };
     const seen = new Set<string>();
-    const history = await loadGeneratedSurfaceHistory(canonicalC);
+    const history = await loadHistory(canonicalC);
     const batchSurfaces: string[] = [];
     const deduped = proposals.filter(proposal => {
       if (seen.has(proposal.dedupKey)) return false;
@@ -1060,19 +1094,92 @@ export async function materializeGeneratedQueryProposalsForCountry(country: stri
       batchSurfaces.push(text);
       return true;
     });
-    const persisted = await persistFrontierProposals(deduped);
-    // Advance the cached-batch selection cursor only after persistence
-    // completed without throwing. A failed write keeps the previous cursor so
-    // the next cycle retries the same candidates instead of skipping them.
+    const confirmedKeys = new Set<string>();
+    const markConfirmed = async () => {
+      const confirmedEntries = deduped.filter(proposal => confirmedKeys.has(proposal.dedupKey));
+      if (!confirmedEntries.length) return;
+      try {
+        await markPersisted(confirmedEntries.map(proposal => ({
+          country: canonicalC,
+          language: proposal.language || 'und',
+          query: String(proposal.supportingEvidence?.nativeTerm || proposal.concept || ''),
+        })));
+      } catch {
+        // Best-effort marker reconciliation; the frontier ledger is authoritative.
+      }
+    };
+    let persisted = 0;
+    let accountedResult: PersistFrontierProposalsAccountedResult | null = null;
+    try {
+      const persistResult = await persist(deduped, undefined, {
+        onConfirmed: proposal => {
+          if (proposal?.dedupKey) confirmedKeys.add(proposal.dedupKey);
+        },
+      });
+      if (persistResult && typeof persistResult === 'object' && Array.isArray(persistResult.confirmed)) {
+        accountedResult = persistResult as PersistFrontierProposalsAccountedResult;
+        for (const key of persistResult.confirmed) confirmedKeys.add(String(key));
+        persisted = persistResult.confirmed.length;
+      } else {
+        const count = typeof persistResult === 'number' ? persistResult : Number(persistResult);
+        persisted = Number.isFinite(count) ? count : 0;
+        // Legacy numeric seam: a full count confirms every entry; a partial
+        // count has no per-key accounting and therefore marks nothing.
+        if (deduped.length && persisted === deduped.length) {
+          for (const proposal of deduped) confirmedKeys.add(proposal.dedupKey);
+        }
+      }
+    } catch (error) {
+      // Persistence can confirm earlier proposals before a later row throws.
+      // Mark only those confirmed rows, best-effort, and leave the cursor
+      // settings unwritten so the retry replays the unconfirmed remainder.
+      if (confirmedKeys.size) await markConfirmed();
+      throw error;
+    }
+    // Only mark candidate-memory rows after the frontier insert completed and
+    // every proposal was accounted for. Unpersisted PROPOSED rows stay
+    // eligible for autocomplete retry instead of suppressing themselves.
+    if (deduped.length && confirmedKeys.size) await markConfirmed();
+    const skippedKeys = new Set<string>();
+    if (accountedResult) {
+      // A projection-validation skip is permanent for this cached batch: its
+      // precomputed projection revision/eligibility cannot become valid by
+      // replaying the identical batch. Treat it as accounted so the cursor can
+      // advance to fresh proposals instead of retrying it forever.
+      for (const key of (Array.isArray(accountedResult.skipped) ? accountedResult.skipped : [])) {
+        skippedKeys.add(String(key));
+      }
+    }
+    const unconfirmedKeys = new Set<string>();
+    if (accountedResult) {
+      for (const key of (Array.isArray(accountedResult.failed) ? accountedResult.failed : [])) {
+        unconfirmedKeys.add(String(key));
+      }
+    }
+    // Account in every deduped proposal that was neither confirmed nor
+    // permanently skipped (including legacy partial numeric persists) so its
+    // generator keeps its previous cached-batch cursor instead of rotating
+    // past a retryable candidate.
+    for (const proposal of deduped) {
+      if (!confirmedKeys.has(proposal.dedupKey) && !skippedKeys.has(proposal.dedupKey)) {
+        unconfirmedKeys.add(proposal.dedupKey);
+      }
+    }
+    const batchHasUnconfirmed = (batch: DiscoveryFrontierProposal[]) =>
+      batch.some(proposal => unconfirmedKeys.has(proposal.dedupKey));
+    // Advance each cached-batch selection cursor only after every proposal
+    // from that generator was confirmed, permanently projection-skipped, or
+    // filtered by the surface gate. Failed/unaccounted rows keep the previous
+    // cursor so the next cycle retries the same candidates instead of skipping them.
     if (proposals.length > 0) {
-      if (llmBatch.nextSelectionCursors) {
-        await setAppSetting(
+      if (llmBatch.nextSelectionCursors && !batchHasUnconfirmed(llmBatch.proposals)) {
+        await writeSetting(
           `native_query_generation_selection_cursor:${canonicalC}`,
           JSON.stringify(llmBatch.nextSelectionCursors),
         ).catch(() => undefined);
       }
-      if (autocompleteBatch.nextSelectionCursor) {
-        await setAppSetting(
+      if (autocompleteBatch.nextSelectionCursor && !batchHasUnconfirmed(autocompleteBatch.proposals)) {
+        await writeSetting(
           autocompleteBatch.nextSelectionCursor.key,
           String(autocompleteBatch.nextSelectionCursor.cursor),
         ).catch(() => undefined);
@@ -1144,23 +1251,62 @@ export async function generateTemporalProposals(country: string, limit = 10): Pr
  * when deterministic provenance precedence is stronger, or same-tier evidence
  * improves monotonically without losing an already persisted signal.
  */
-export async function persistFrontierProposals(
-  proposals: DiscoveryFrontierProposal[],
-  dbOverride?: any
-): Promise<number> {
-  if (!proposals.length) return 0;
-  const db = dbOverride || await getDb();
-  let inserted = 0;
+export interface PersistFrontierProposalOptions {
+  /** Insert new proposal rows only; never overwrite an existing proposal. */
+  skipExisting?: boolean;
+  /** `dbOverride` is an already-open client inside the caller's transaction. */
+  existingTransactionClient?: boolean;
+  /** Called once for each proposal confirmed present in the frontier ledger. */
+  onConfirmed?: (proposal: DiscoveryFrontierProposal, index: number) => void;
+}
 
-  for (const p of proposals) {
+export interface PersistFrontierProposalsAccountedResult {
+  inserted: string[];
+  confirmed: string[];
+  skipped: string[];
+  failed: string[];
+}
+
+/**
+ * Persist proposals while reporting per-key accounting. `rowCount>0` confirms
+ * the inserted/updated row immediately; `rowCount=0` candidates are verified
+ * with one batched dedup-key read so unchanged conflicts are still confirmed
+ * while genuinely missing rows remain retryable.
+ */
+export async function persistFrontierProposalsAccounted(
+  proposals: DiscoveryFrontierProposal[],
+  dbOverride?: any,
+  options: PersistFrontierProposalOptions = {},
+): Promise<PersistFrontierProposalsAccountedResult> {
+  const result: PersistFrontierProposalsAccountedResult = { inserted: [], confirmed: [], skipped: [], failed: [] };
+  if (!proposals.length) return result;
+  const db = dbOverride || await getDb();
+  const skipExisting = options.skipExisting === true;
+  const existingTransactionClient = options.existingTransactionClient === true;
+  const pendingConfirmation: Array<{ proposal: DiscoveryFrontierProposal; index: number }> = [];
+
+  for (let index = 0; index < proposals.length; index++) {
+    const p = proposals[index];
     let client: any = null;
     let runner: any = db;
+    let insertedThisIteration = false;
     try {
       const canonicalTermId = Number(p.supportingEvidence.canonicalTermId);
-      if (p.proposalFamily === 'COUNTRY_NATIVE' && Number.isSafeInteger(canonicalTermId) && canonicalTermId > 0) {
-        client = await db.connect();
-        runner = client;
-        await runner.query('BEGIN');
+      const needsProjectionValidation = p.proposalFamily === 'COUNTRY_NATIVE'
+        && Number.isSafeInteger(canonicalTermId) && canonicalTermId > 0;
+      if (needsProjectionValidation) {
+        if (existingTransactionClient) {
+          // The caller already owns the transaction and the connection; do not
+          // open a nested one or call connect() on an open client.
+          runner = db;
+        } else {
+          if (typeof db.connect !== 'function') {
+            throw new Error('persistFrontierProposals requires a connection pool to validate country-native projection evidence.');
+          }
+          client = await db.connect();
+          runner = client;
+          await runner.query('BEGIN');
+        }
         await runner.query('SELECT id FROM canonical_trading_terms WHERE id=$1 FOR SHARE', [canonicalTermId]);
         const authoritative = await runner.query(
           `SELECT native_evidence_status,source_provenance_family,source_provenance_families,
@@ -1171,7 +1317,9 @@ export async function persistFrontierProposals(
           [canonicalTermId]
         );
         if (!authoritative.rowCount) {
-          await runner.query('ROLLBACK'); client.release(); client = null; continue;
+          if (client) { await runner.query('ROLLBACK'); client.release(); client = null; }
+          result.skipped.push(p.dedupKey);
+          continue;
         }
         const row = authoritative.rows[0];
         const effective = effectiveProjectionProposalEvidence(row);
@@ -1182,7 +1330,9 @@ export async function persistFrontierProposals(
             String(p.supportingEvidence.evidenceRevision || '0') !== currentRevision ||
             p.supportingEvidence.nativeEvidenceStatus !== effective.nativeEvidenceStatus ||
             p.supportingEvidence.sourceProvenanceFamily !== effective.sourceProvenanceFamily) {
-          await runner.query('ROLLBACK'); client.release(); client = null; continue;
+          if (client) { await runner.query('ROLLBACK'); client.release(); client = null; }
+          result.skipped.push(p.dedupKey);
+          continue;
         }
       }
       if (p.targetNeighborhoodKey) {
@@ -1197,108 +1347,152 @@ export async function persistFrontierProposals(
           d.queryIntent, d.primaryTermFamily, d.retrievalLane, d.searchOrdering, d.instrumentOrTheme, d.sourceFamily]
       );
       }
-      const res = await runner.query(
-      `INSERT INTO frontier_discovery_proposals(
-         dedup_key, proposal_family, country, language, concept,
-         target_neighborhood_key, target_dimensions, source_provenance,
-         supporting_evidence, confidence, novelty_rationale, trial_status, expires_at
-       )
-       VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-       ON CONFLICT(dedup_key) DO UPDATE SET
-         country=excluded.country,
-         language=excluded.language,
-         target_neighborhood_key=excluded.target_neighborhood_key,
-         target_dimensions=excluded.target_dimensions,
-         source_provenance=excluded.source_provenance,
-         supporting_evidence=excluded.supporting_evidence,
-         confidence=excluded.confidence,
-         novelty_rationale=excluded.novelty_rationale,
-         trial_status=CASE
-           WHEN frontier_discovery_proposals.trial_status IN ('TRIED','EXPIRED') THEN frontier_discovery_proposals.trial_status
-           WHEN frontier_discovery_proposals.trial_status='DISABLED' THEN excluded.trial_status
-           ELSE frontier_discovery_proposals.trial_status
-         END,
-         expires_at=excluded.expires_at
-       WHERE frontier_discovery_proposals.proposal_family='COUNTRY_NATIVE'
-         AND excluded.proposal_family='COUNTRY_NATIVE'
-         AND ((CASE
-           WHEN excluded.supporting_evidence->>'nativeEvidenceStatus'='NATIVE_OBSERVED' THEN 400
-           WHEN excluded.supporting_evidence->>'sourceProvenanceFamily'='COUNTRY_VOCABULARY' THEN 300
-           WHEN excluded.supporting_evidence->>'nativeEvidenceStatus'='TRANSLATED_SEED' THEN 200
-           WHEN excluded.supporting_evidence->>'sourceProvenanceFamily'='STATIC_BOOTSTRAP' THEN 100
-           ELSE 0 END)
-         > (CASE
-           WHEN frontier_discovery_proposals.supporting_evidence->>'nativeEvidenceStatus'='NATIVE_OBSERVED' THEN 400
-           WHEN frontier_discovery_proposals.supporting_evidence->>'sourceProvenanceFamily'='COUNTRY_VOCABULARY' THEN 300
-           WHEN frontier_discovery_proposals.supporting_evidence->>'nativeEvidenceStatus'='TRANSLATED_SEED' THEN 200
-           WHEN frontier_discovery_proposals.supporting_evidence->>'sourceProvenanceFamily'='STATIC_BOOTSTRAP' THEN 100
-           ELSE 0 END)
-         OR (
-           (CASE
-             WHEN excluded.supporting_evidence->>'nativeEvidenceStatus'='NATIVE_OBSERVED' THEN 400
-             WHEN excluded.supporting_evidence->>'sourceProvenanceFamily'='COUNTRY_VOCABULARY' THEN 300
-             WHEN excluded.supporting_evidence->>'nativeEvidenceStatus'='TRANSLATED_SEED' THEN 200
-             WHEN excluded.supporting_evidence->>'sourceProvenanceFamily'='STATIC_BOOTSTRAP' THEN 100
-             ELSE 0 END)
-           = (CASE
-             WHEN frontier_discovery_proposals.supporting_evidence->>'nativeEvidenceStatus'='NATIVE_OBSERVED' THEN 400
-             WHEN frontier_discovery_proposals.supporting_evidence->>'sourceProvenanceFamily'='COUNTRY_VOCABULARY' THEN 300
-             WHEN frontier_discovery_proposals.supporting_evidence->>'nativeEvidenceStatus'='TRANSLATED_SEED' THEN 200
-             WHEN frontier_discovery_proposals.supporting_evidence->>'sourceProvenanceFamily'='STATIC_BOOTSTRAP' THEN 100
-             ELSE 0 END)
-           AND (
-             COALESCE((excluded.supporting_evidence->>'lastObservedAt')::timestamptz,'epoch'::timestamptz)
-               > COALESCE((frontier_discovery_proposals.supporting_evidence->>'lastObservedAt')::timestamptz,'epoch'::timestamptz)
+      const insertSql = skipExisting
+        ? `INSERT INTO frontier_discovery_proposals(
+             dedup_key, proposal_family, country, language, concept,
+             target_neighborhood_key, target_dimensions, source_provenance,
+             supporting_evidence, confidence, novelty_rationale, trial_status, expires_at
+           )
+           VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+           ON CONFLICT(dedup_key) DO NOTHING`
+        : `INSERT INTO frontier_discovery_proposals(
+             dedup_key, proposal_family, country, language, concept,
+             target_neighborhood_key, target_dimensions, source_provenance,
+             supporting_evidence, confidence, novelty_rationale, trial_status, expires_at
+           )
+           VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+           ON CONFLICT(dedup_key) DO UPDATE SET
+             country=excluded.country,
+             language=excluded.language,
+             target_neighborhood_key=excluded.target_neighborhood_key,
+             target_dimensions=excluded.target_dimensions,
+             source_provenance=excluded.source_provenance,
+             supporting_evidence=excluded.supporting_evidence,
+             confidence=excluded.confidence,
+             novelty_rationale=excluded.novelty_rationale,
+             trial_status=CASE
+               WHEN frontier_discovery_proposals.trial_status IN ('TRIED','EXPIRED') THEN frontier_discovery_proposals.trial_status
+               WHEN frontier_discovery_proposals.trial_status='DISABLED' THEN excluded.trial_status
+               ELSE frontier_discovery_proposals.trial_status
+             END,
+             expires_at=excluded.expires_at
+           WHERE frontier_discovery_proposals.proposal_family='COUNTRY_NATIVE'
+             AND excluded.proposal_family='COUNTRY_NATIVE'
+             AND ((CASE
+               WHEN excluded.supporting_evidence->>'nativeEvidenceStatus'='NATIVE_OBSERVED' THEN 400
+               WHEN excluded.supporting_evidence->>'sourceProvenanceFamily'='COUNTRY_VOCABULARY' THEN 300
+               WHEN excluded.supporting_evidence->>'nativeEvidenceStatus'='TRANSLATED_SEED' THEN 200
+               WHEN excluded.supporting_evidence->>'sourceProvenanceFamily'='STATIC_BOOTSTRAP' THEN 100
+               ELSE 0 END)
+             > (CASE
+               WHEN frontier_discovery_proposals.supporting_evidence->>'nativeEvidenceStatus'='NATIVE_OBSERVED' THEN 400
+               WHEN frontier_discovery_proposals.supporting_evidence->>'sourceProvenanceFamily'='COUNTRY_VOCABULARY' THEN 300
+               WHEN frontier_discovery_proposals.supporting_evidence->>'nativeEvidenceStatus'='TRANSLATED_SEED' THEN 200
+               WHEN frontier_discovery_proposals.supporting_evidence->>'sourceProvenanceFamily'='STATIC_BOOTSTRAP' THEN 100
+               ELSE 0 END)
              OR (
-               COALESCE((excluded.supporting_evidence->>'lastObservedAt')::timestamptz,'epoch'::timestamptz)
-                 = COALESCE((frontier_discovery_proposals.supporting_evidence->>'lastObservedAt')::timestamptz,'epoch'::timestamptz)
+               (CASE
+                 WHEN excluded.supporting_evidence->>'nativeEvidenceStatus'='NATIVE_OBSERVED' THEN 400
+                 WHEN excluded.supporting_evidence->>'sourceProvenanceFamily'='COUNTRY_VOCABULARY' THEN 300
+                 WHEN excluded.supporting_evidence->>'nativeEvidenceStatus'='TRANSLATED_SEED' THEN 200
+                 WHEN excluded.supporting_evidence->>'sourceProvenanceFamily'='STATIC_BOOTSTRAP' THEN 100
+                 ELSE 0 END)
+               = (CASE
+                 WHEN frontier_discovery_proposals.supporting_evidence->>'nativeEvidenceStatus'='NATIVE_OBSERVED' THEN 400
+                 WHEN frontier_discovery_proposals.supporting_evidence->>'sourceProvenanceFamily'='COUNTRY_VOCABULARY' THEN 300
+                 WHEN frontier_discovery_proposals.supporting_evidence->>'nativeEvidenceStatus'='TRANSLATED_SEED' THEN 200
+                 WHEN frontier_discovery_proposals.supporting_evidence->>'sourceProvenanceFamily'='STATIC_BOOTSTRAP' THEN 100
+                 ELSE 0 END)
                AND (
-                 COALESCE((excluded.supporting_evidence->>'evidenceRevision')::numeric,0)
-                   > COALESCE((frontier_discovery_proposals.supporting_evidence->>'evidenceRevision')::numeric,0)
+                 COALESCE((excluded.supporting_evidence->>'lastObservedAt')::timestamptz,'epoch'::timestamptz)
+                   > COALESCE((frontier_discovery_proposals.supporting_evidence->>'lastObservedAt')::timestamptz,'epoch'::timestamptz)
                  OR (
-                   COALESCE((excluded.supporting_evidence->>'evidenceRevision')::numeric,0)
-                     = COALESCE((frontier_discovery_proposals.supporting_evidence->>'evidenceRevision')::numeric,0)
-                   AND COALESCE((excluded.supporting_evidence->>'projectionRevision')::timestamptz,'epoch'::timestamptz)
-                     > COALESCE((frontier_discovery_proposals.supporting_evidence->>'projectionRevision')::timestamptz,'epoch'::timestamptz)
+                   COALESCE((excluded.supporting_evidence->>'lastObservedAt')::timestamptz,'epoch'::timestamptz)
+                     = COALESCE((frontier_discovery_proposals.supporting_evidence->>'lastObservedAt')::timestamptz,'epoch'::timestamptz)
+                   AND (
+                     COALESCE((excluded.supporting_evidence->>'evidenceRevision')::numeric,0)
+                       > COALESCE((frontier_discovery_proposals.supporting_evidence->>'evidenceRevision')::numeric,0)
+                     OR (
+                       COALESCE((excluded.supporting_evidence->>'evidenceRevision')::numeric,0)
+                         = COALESCE((frontier_discovery_proposals.supporting_evidence->>'evidenceRevision')::numeric,0)
+                       AND COALESCE((excluded.supporting_evidence->>'projectionRevision')::timestamptz,'epoch'::timestamptz)
+                         > COALESCE((frontier_discovery_proposals.supporting_evidence->>'projectionRevision')::timestamptz,'epoch'::timestamptz)
+                     )
+                   )
                  )
                )
              )
-           )
-         )
-         OR (
-           excluded.supporting_evidence ? 'projectionRevision'
-           AND excluded.supporting_evidence->>'canonicalTermId' = frontier_discovery_proposals.supporting_evidence->>'canonicalTermId'
-           AND excluded.supporting_evidence->>'nativeEvidenceStatus' IS DISTINCT FROM frontier_discovery_proposals.supporting_evidence->>'nativeEvidenceStatus'
-           AND COALESCE((excluded.supporting_evidence->>'projectionRevision')::timestamptz,'epoch'::timestamptz)
-             > COALESCE((frontier_discovery_proposals.supporting_evidence->>'projectionRevision')::timestamptz,'epoch'::timestamptz)
-         ))`,
-      [
-        p.dedupKey,
-        p.proposalFamily,
-        p.country,
-        p.language,
-        p.concept,
-        p.targetNeighborhoodKey,
-        JSON.stringify(p.targetDimensions),
-        p.sourceProvenance,
-        JSON.stringify(p.supportingEvidence),
-        p.confidence,
-        p.noveltyRationale,
-        p.trialStatus,
-        p.expiresAt
-      ]
-    );
-      if (res.rowCount) inserted++;
+             OR (
+               excluded.supporting_evidence ? 'projectionRevision'
+               AND excluded.supporting_evidence->>'canonicalTermId' = frontier_discovery_proposals.supporting_evidence->>'canonicalTermId'
+               AND excluded.supporting_evidence->>'nativeEvidenceStatus' IS DISTINCT FROM frontier_discovery_proposals.supporting_evidence->>'nativeEvidenceStatus'
+               AND COALESCE((excluded.supporting_evidence->>'projectionRevision')::timestamptz,'epoch'::timestamptz)
+                 > COALESCE((frontier_discovery_proposals.supporting_evidence->>'projectionRevision')::timestamptz,'epoch'::timestamptz)
+             ))`;
+      const res = await runner.query(
+        insertSql,
+        [
+          p.dedupKey,
+          p.proposalFamily,
+          p.country,
+          p.language,
+          p.concept,
+          p.targetNeighborhoodKey,
+          JSON.stringify(p.targetDimensions),
+          p.sourceProvenance,
+          JSON.stringify(p.supportingEvidence),
+          p.confidence,
+          p.noveltyRationale,
+          p.trialStatus,
+          p.expiresAt
+        ]
+      );
+      if (res.rowCount) {
+        insertedThisIteration = true;
+      } else {
+        pendingConfirmation.push({ proposal: p, index });
+      }
       if (client) await runner.query('COMMIT');
     } catch (error) {
-      if (client) await runner.query('ROLLBACK');
+      if (client) await runner.query('ROLLBACK').catch(() => undefined);
       throw error;
     } finally {
       if (client) client.release();
     }
+    if (insertedThisIteration) {
+      result.inserted.push(p.dedupKey);
+      result.confirmed.push(p.dedupKey);
+      options.onConfirmed?.(p, index);
+    }
   }
 
-  return inserted;
+  if (pendingConfirmation.length) {
+    const pendingKeys = [...new Set(pendingConfirmation.map(item => item.proposal.dedupKey))];
+    const existing = await db.query(
+      `SELECT dedup_key FROM frontier_discovery_proposals WHERE dedup_key = ANY($1::text[])`,
+      [pendingKeys],
+    );
+    const confirmedKeys = new Set((existing.rows || []).map((row: any) => String(row.dedup_key)));
+    for (const item of pendingConfirmation) {
+      if (confirmedKeys.has(item.proposal.dedupKey)) {
+        result.confirmed.push(item.proposal.dedupKey);
+        options.onConfirmed?.(item.proposal, item.index);
+      } else {
+        result.failed.push(item.proposal.dedupKey);
+      }
+    }
+  }
+
+  return result;
+}
+
+export async function persistFrontierProposals(
+  proposals: DiscoveryFrontierProposal[],
+  dbOverride?: any,
+  options: PersistFrontierProposalOptions = {},
+): Promise<number> {
+  const result = await persistFrontierProposalsAccounted(proposals, dbOverride, options);
+  return result.inserted.length;
 }
 
 /**

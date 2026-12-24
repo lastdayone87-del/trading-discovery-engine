@@ -584,8 +584,7 @@ export async function generateNativeQueriesWithLlm(input: {
   return result;
 }
 
-/** Exposed for tests and the autocomplete generator to use the same validator. */
-export function assessGeneratedNativeQuery(input: {
+export interface GeneratedNativeQueryAssessmentInput {
   query: string;
   country: string;
   language: string;
@@ -601,7 +600,15 @@ export function assessGeneratedNativeQuery(input: {
   prefix?: string | null;
   promptVersion?: string | null;
   generatedAt?: string | null;
-}): NativeQueryCandidate | null {
+}
+
+/**
+ * Same validation as assessGeneratedNativeQuery, retaining the rejection
+ * reasons for screening/audit callers that need a funnel breakdown.
+ */
+export function assessGeneratedNativeQueryDetailed(
+  input: GeneratedNativeQueryAssessmentInput,
+): { candidate: NativeQueryCandidate | null; reasons: string[] } {
   return assessCandidate({
     ...input,
     persona: input.persona || null,
@@ -609,7 +616,12 @@ export function assessGeneratedNativeQuery(input: {
     prefix: input.prefix || null,
     promptVersion: input.promptVersion || null,
     generatedAt: input.generatedAt || null,
-  }).candidate;
+  });
+}
+
+/** Exposed for tests and the autocomplete generator to use the same validator. */
+export function assessGeneratedNativeQuery(input: GeneratedNativeQueryAssessmentInput): NativeQueryCandidate | null {
+  return assessGeneratedNativeQueryDetailed(input).candidate;
 }
 
 /** Exposed for tests: pure duplicate check over generated candidates. */

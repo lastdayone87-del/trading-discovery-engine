@@ -248,7 +248,11 @@ const GEMINI_CAPACITY_LOCK_NAMESPACE = 741963285;
 const GEMINI_SEMANTIC_OPERATION = 'multilingual-semantic-classification';
 const GEMINI_VOCABULARY_OPERATION = 'vocabulary-extraction';
 const GEMINI_LOCK_POLL_MS = 100;
+const GEMINI_LOCK_MAX_POLL_MS = 1000;
 const GEMINI_OUTCOME_CLEANUP_TIMEOUT_MS = 1000;
+// Hard ceiling for holding a per-account lease after the caller timed out, so
+// an SDK request that never settles cannot pin the advisory lock forever.
+const GEMINI_ABANDONED_LEASE_MAX_MS = 60_000;
 
 export const DEFAULT_GEMINI_ROUTE_ID = 'gemini-1';
 
@@ -593,15 +597,47 @@ async function queryWithDeadline(client:any,text:string,values:any[],signal?:Abo
   if(remainingMs!=null&&remainingMs<=0)throw abortError();
   const query:any={text,values};
   if(remainingMs!=null)query.query_timeout=Math.max(1,remainingMs);
-  const result=await client.query(query);
-  if(signal?.aborted)throw abortError();
-  return result;
+  const pending=client.query(query);
+  // If an abort wins the race below, the underlying query may still reject
+  // later when its connection is destroyed. Observe it so that late failure
+  // is never reported as an unhandled rejection.
+  pending.catch(()=>undefined);
+  if(!signal){
+    const result=await pending;
+    if(signal?.aborted)throw abortError();
+    return result;
+  }
+  return await new Promise((resolve,reject)=>{
+    let settled=false;
+    let timer:ReturnType<typeof setTimeout>|undefined;
+    const cleanup=()=>{ if(timer)clearTimeout(timer); signal.removeEventListener('abort',onAbort); };
+    const onAbort=()=>{ if(settled)return; settled=true; cleanup(); reject(abortError()); };
+    if(signal.aborted)return onAbort();
+    signal.addEventListener('abort',onAbort,{once:true});
+    if(remainingMs!=null){
+      timer=setTimeout(()=>{ if(settled)return; settled=true; cleanup(); reject(abortError()); },Math.max(0,remainingMs));
+      timer.unref?.();
+    }
+    pending.then((result:any)=>{
+      if(settled)return; settled=true; cleanup(); resolve(result);
+    },(error:any)=>{
+      if(settled)return; settled=true; cleanup(); reject(error);
+    });
+  });
 }
 
 type GeminiPersistenceContext={signal?:AbortSignal;deadlineAtMs?:number};
-type GeminiCapacityLease={
+export type GeminiCapacityLease={
   persistOutcome:(event:ProviderCallEvent,persistenceContext?:GeminiPersistenceContext)=>Promise<void>;
+  /** Merge a late outcome (after the caller already timed out/cancelled) into the
+   * same ledger row while the account lock is still held. */
+  recordLateCompletion:(event:ProviderCallEvent,persistenceContext?:GeminiPersistenceContext)=>Promise<void>;
   release:()=>Promise<void>;
+};
+export type GeminiCapacityDeps={
+  getDb?:()=>Promise<any>;
+  /** Dedicated pool for late telemetry; must not checkpoint out of `getDb` while its lock session is held. */
+  getRecoveryDb?:()=>Promise<any>;
 };
 
 export function geminiCapacityDeferralError(operation:string, reasonCode?:string, retryAfterMs?:number):ProviderCallError {
@@ -635,28 +671,82 @@ async function connectWithAbort(db:any,signal?:AbortSignal):Promise<any>{
   });
 }
 
-async function acquireGeminiCapacity(context:ProviderCallContext,signal?:AbortSignal,deadlineAtMs?:number):Promise<GeminiCapacityLease|undefined>{
+/**
+ * Acquire the per-account Gemini advisory lock. Each poll checks out a pool
+ * connection only for the try-lock query and releases it before sleeping, so a
+ * queue of same-account waiters cannot pin the shared runtime pool's
+ * connections during exponential backoff. Returns the connection that holds
+ * the session-level lock.
+ */
+export async function acquireGeminiAccountLock(
+  db:{connect:()=>Promise<any>},
+  orgId:string,
+  signal?:AbortSignal,
+  deadlineAtMs?:number,
+  backoff:{pollMs?:number;maxPollMs?:number}={},
+):Promise<any>{
+  const pollMs=backoff.pollMs??GEMINI_LOCK_POLL_MS;
+  const maxPollMs=backoff.maxPollMs??GEMINI_LOCK_MAX_POLL_MS;
+  const releaseClient=(client:any,destroy=false)=>{
+    try{ client.release(destroy); }
+    catch{ if(!destroy){ try{ client.release(true); }catch{} } }
+  };
+  let pollAttempt=0;
+  while(true){
+    if(signal?.aborted)throw abortError();
+    const client=await connectWithAbort(db,signal);
+    try{
+      const lock=await queryWithDeadline(client,'SELECT pg_try_advisory_lock($1,hashtext($2)) AS acquired',[GEMINI_CAPACITY_LOCK_NAMESPACE,orgId],signal,deadlineAtMs);
+      if(lock.rows[0]?.acquired)return client;
+    }catch(error){
+      // A destroyed session (abort/deadline) also drops any conditional lock;
+      // ordinary errors release the idle connection normally.
+      releaseClient(client,signal?.aborted===true||(error as any)?.name==='AbortError');
+      throw error;
+    }
+    releaseClient(client,false);
+    const base=Math.min(maxPollMs,pollMs*Math.pow(2,Math.min(pollAttempt,4)));
+    pollAttempt+=1;
+    // Jitter avoids a thundering herd of workers retrying in lockstep.
+    await waitForCapacity(Math.max(1,Math.round(base*(0.5+Math.random()*0.5))),signal);
+  }
+}
+
+export async function acquireGeminiCapacity(context:ProviderCallContext,signal?:AbortSignal,deadlineAtMs?:number,deps:GeminiCapacityDeps={}):Promise<GeminiCapacityLease|undefined>{
   if(context.provider!=='gemini') return undefined;
   const routeId = resolveGeminiRouteId(context.requestMetadata?.geminiRoute);
   // Quota-fate identity: the serving account's org label when the caller
   // tags it, else the route id (same-account routes always share the label,
   // so the fallback only matters for untagged legacy callers).
   const orgId = String((context.requestMetadata as any)?.geminiOrg || routeId);
+  let db:any;
   let client:any;
+  let lockHeld=false;
+  // A persistence deadline/abort can stop waiting while its query is still
+  // running on the session. Keep that session (and its advisory lock) out of
+  // the pool and never reuse it; only lease release destroys it.
+  let connectionUnsafe=false;
+  const destroyClient=()=>{ lockHeld=false; if(!client)return; const leased=client; client=undefined; try{ leased.release(true); }catch{} };
+  const unlockAndRelease=async()=>{
+    if(!client)return;
+    const leased=client; client=undefined;
+    if(connectionUnsafe){ lockHeld=false; try{ leased.release(true); }catch{} return; }
+    if(!lockHeld){ try{ leased.release(); }catch{ try{ leased.release(true); }catch{} } return; }
+    lockHeld=false;
+    try{ await leased.query({text:'SELECT pg_advisory_unlock($1,hashtext($2))',values:[GEMINI_CAPACITY_LOCK_NAMESPACE,orgId],query_timeout:1000}); leased.release(); }
+    catch{ leased.release(true); }
+  };
   try{
-    const { getDb }=await import('./db');
-    const db=await getDb();
-    while(true){
-      if(signal?.aborted)throw abortError();
-      client=await connectWithAbort(db,signal);
-      // Per-account advisory lock: same account calls serialize; independent
-      // Google projects proceed in parallel. hashtext gives a stable int4
-      // object key without storing or exposing credentials.
-      const lock=await queryWithDeadline(client,'SELECT pg_try_advisory_lock($1,hashtext($2)) AS acquired',[GEMINI_CAPACITY_LOCK_NAMESPACE,orgId],signal,deadlineAtMs);
-      if(lock.rows[0]?.acquired)break;
-      client.release();client=undefined;
-      await waitForCapacity(GEMINI_LOCK_POLL_MS,signal);
-    }
+    const getDb=deps.getDb??(await import('./db')).getDb;
+    db=await getDb();
+    if(signal?.aborted)throw abortError();
+    // Per-account advisory lock: same account calls serialize; independent
+    // Google projects proceed in parallel. hashtext gives a stable int4
+    // object key without storing or exposing credentials. The poller checks
+    // out a connection only for each try-lock query and releases it during
+    // backoff, so contention cannot pin the shared runtime pool.
+    client=await acquireGeminiAccountLock(db,orgId,signal,deadlineAtMs);
+    lockHeld=true;
     if(signal?.aborted)throw abortError();
     const capacityConfig = geminiCapacityConfig();
     const [lastAny,lastRate,lastSemantic,lastVocabulary,orgWindowCalls]=await Promise.all([
@@ -688,15 +778,7 @@ async function acquireGeminiCapacity(context:ProviderCallContext,signal?:AbortSi
       const bucketRetryAfterMs=decision.reasonCode==='GEMINI_ORG_TOKEN_BUCKET_EMPTY'&&oldestMs!=null&&Number.isFinite(oldestMs)
         ? Math.max(1,oldestMs+(capacityConfig.orgRateLimitWindowMs??60000)-Date.now())
         : undefined;
-      try{
-        await client.query({text:'SELECT pg_advisory_unlock($1,hashtext($2))',values:[GEMINI_CAPACITY_LOCK_NAMESPACE,orgId],query_timeout:1000});
-        client.release();
-      }catch{
-        // If the unlock cannot be confirmed, destroy the session so its
-        // advisory lock cannot outlive the deferral.
-        client.release(true);
-      }
-      client=undefined;
+      await unlockAndRelease();
       // Carry the deferring account so retry scheduling can align run_after
       // with this account's cooldown instead of a global window. The route
       // id is kept alongside for ledger correlation.
@@ -704,15 +786,60 @@ async function acquireGeminiCapacity(context:ProviderCallContext,signal?:AbortSi
     }
     if(decision.waitMs>0) await waitForCapacity(decision.waitMs,signal);
     if(signal?.aborted)throw abortError();
+    const persistEvent=async(event:ProviderCallEvent,persistenceContext?:GeminiPersistenceContext,mergeLate=false)=>{
+      const pSignal=persistenceContext?.signal??signal;
+      const pDeadline=persistenceContext?.deadlineAtMs??deadlineAtMs;
+      const sql=mergeLate
+        ? `INSERT INTO provider_call_events(id,provider,operation,request_id,run_id,job_id,request_metadata,attempt,status,latency_ms,reserved_cost,actual_cost,error_class,policy_version,occurred_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) ON CONFLICT(id) DO UPDATE SET request_metadata=provider_call_events.request_metadata||EXCLUDED.request_metadata, latency_ms=GREATEST(provider_call_events.latency_ms,EXCLUDED.latency_ms), actual_cost=GREATEST(provider_call_events.actual_cost,EXCLUDED.actual_cost)`
+        : `INSERT INTO provider_call_events(id,provider,operation,request_id,run_id,job_id,request_metadata,attempt,status,latency_ms,reserved_cost,actual_cost,error_class,policy_version,occurred_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) ON CONFLICT(id) DO NOTHING`;
+      const values=[event.id,event.provider,event.operation,event.requestId||null,event.runId||null,event.jobId||null,JSON.stringify(event.requestMetadata||{}),event.attempt,event.status,event.latencyMs,event.reservedCost,event.actualCost,event.errorClass||null,event.policyVersion,event.occurredAt];
+      if(!connectionUnsafe&&client){
+        try{
+          await queryWithDeadline(client,sql,values,pSignal,pDeadline);
+          return;
+        }catch(persistError){
+          // The deadline/abort race may leave the query running on this
+          // session. Preserve lock ownership (upstream may still be pending)
+          // and never return that session to the pool: unlockAndRelease will
+          // destroy it. Late telemetry uses a dedicated recovery connection.
+          connectionUnsafe=true;
+          throw persistError;
+        }
+      }
+      if(!db)return;
+      // The lock-holding connection is unsafe or gone; record the outcome
+      // from a pool-independent recovery pool so a held lock session cannot
+      // exhaust the runtime pool (for example DATABASE_POOL_MAX=1). Route both
+      // immediate outcomes and late completions here so a later persistOutcome
+      // after an unsafe-session failure cannot silently drop its pacing row.
+      const recoveryDb=await (deps.getRecoveryDb??(async()=> (await import('./db')).getProviderRecoveryDb()))();
+      let telemetryClient:any;
+      try{
+        telemetryClient=await connectWithAbort(recoveryDb,pSignal);
+        await queryWithDeadline(telemetryClient,sql,values,pSignal,pDeadline);
+        telemetryClient.release();
+      }catch(lateError){
+        if(telemetryClient){ try{ telemetryClient.release(true); }catch{} }
+        throw lateError;
+      }
+    };
     return {
       persistOutcome:async(event:ProviderCallEvent,persistenceContext?:GeminiPersistenceContext)=>{
-        if(!client)return;
-        await queryWithDeadline(client,`INSERT INTO provider_call_events(id,provider,operation,request_id,run_id,job_id,request_metadata,attempt,status,latency_ms,reserved_cost,actual_cost,error_class,policy_version,occurred_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) ON CONFLICT(id) DO NOTHING`,[event.id,event.provider,event.operation,event.requestId||null,event.runId||null,event.jobId||null,JSON.stringify(event.requestMetadata||{}),event.attempt,event.status,event.latencyMs,event.reservedCost,event.actualCost,event.errorClass||null,event.policyVersion,event.occurredAt],persistenceContext?.signal??signal,persistenceContext?.deadlineAtMs??deadlineAtMs);
+        await persistEvent(event,persistenceContext,false);
       },
-      release:async()=>{if(!client)return;const leasedClient=client;client=undefined;try{await leasedClient.query({text:'SELECT pg_advisory_unlock($1,hashtext($2))',values:[GEMINI_CAPACITY_LOCK_NAMESPACE,orgId],query_timeout:1000});leasedClient.release();}catch{leasedClient.release(true);}}
+      recordLateCompletion:async(event:ProviderCallEvent,persistenceContext?:GeminiPersistenceContext)=>{
+        await persistEvent(event,persistenceContext,true);
+      },
+      release:unlockAndRelease
     };
   }catch(error){
-    if(client){const leasedClient=client;client=undefined;try{await leasedClient.query({text:'SELECT pg_advisory_unlock($1,hashtext($2))',values:[GEMINI_CAPACITY_LOCK_NAMESPACE,orgId],query_timeout:1000});leasedClient.release();}catch{leasedClient.release(true);}}
+    if(signal?.aborted||(error as any)?.name==='AbortError'){
+      // Destroy the session rather than returning a connection with an
+      // abandoned query to the pool; closing it also releases the advisory lock.
+      destroyClient();
+    } else if(client){
+      await unlockAndRelease();
+    }
     if(error instanceof ProviderCallError) throw error;
     if((error as any)?.name==='AbortError')throw error;
     if(context.operation===GEMINI_VOCABULARY_OPERATION) throw new ProviderCallError('Gemini vocabulary extraction deferred because capacity state is unavailable.','TRANSIENT',true,{cause:error,providerReasons:['VOCABULARY_CAPACITY_STATE_UNAVAILABLE']});
@@ -765,7 +892,88 @@ export function isGeminiScaleGateDeferral(
     reason === 'GEMINI_ORG_TOKEN_BUCKET_EMPTY' || reason.includes('DEFERRED'));
 }
 
-export async function executeProviderCall<T>(args:{context:ProviderCallContext; timeoutMs:number; enabled?:boolean; signal?:AbortSignal; call:(signal:AbortSignal)=>Promise<T>; emit:ProviderEventSink; trace?:(stage:string)=>void}):Promise<T>{
+type AbandonedLeaseRetention={
+  recordLateCompletion:(event:ProviderCallEvent,persistenceContext?:GeminiPersistenceContext)=>Promise<void>;
+  release:()=>Promise<void>;
+};
+
+/**
+ * Keep the Gemini account lease/lock until an abandoned provider promise
+ * settles, then merge its late outcome/usage into the already-recorded timeout
+ * row and release the lease. Exported so the timing can be tested without a
+ * live advisory lock.
+ */
+export async function settleAbandonedGeminiCall<T>(args:{
+  lease:AbandonedLeaseRetention;
+  abandoned:Promise<T>;
+  timeoutEvent:ProviderCallEvent;
+  startedAtMs:number;
+  provider:string;
+  actualCost:()=>number;
+  cleanupTimeoutMs?:number;
+  maxLeaseHoldMs?:number;
+}):Promise<void>{
+  const cleanupTimeoutMs=Math.max(1,args.cleanupTimeoutMs??GEMINI_OUTCOME_CLEANUP_TIMEOUT_MS);
+  const maxLeaseHoldMs=Math.max(1,args.maxLeaseHoldMs??GEMINI_ABANDONED_LEASE_MAX_MS);
+  const recordLate=async(event:ProviderCallEvent)=>{
+    const cleanupController=new AbortController();
+    const cleanupDeadlineAtMs=Date.now()+cleanupTimeoutMs;
+    const cleanupTimer=setTimeout(()=>cleanupController.abort(),cleanupTimeoutMs);
+    try{
+      await args.lease.recordLateCompletion(event,{signal:cleanupController.signal,deadlineAtMs:cleanupDeadlineAtMs});
+    }catch{
+      // Best-effort ledger update; releasing the lease still must happen.
+    }finally{
+      clearTimeout(cleanupTimer);
+    }
+  };
+  let holdTimer:ReturnType<typeof setTimeout>|undefined;
+  try{
+    // Wait for the abandoned call, but bound the hold so an upstream request
+    // that never settles cannot keep the per-account lock forever.
+    const outcome=await Promise.race([
+      args.abandoned.then(
+        value=>({kind:'resolved' as const,value}),
+        error=>({kind:'rejected' as const,error}),
+      ),
+      new Promise<{kind:'timeout'}>((resolve)=>{
+        holdTimer=setTimeout(()=>resolve({kind:'timeout'}),maxLeaseHoldMs);
+      }),
+    ]);
+    if(outcome.kind==='timeout')return;
+    if(outcome.kind==='resolved'){
+      await recordLate({
+        ...args.timeoutEvent,
+        latencyMs:Date.now()-args.startedAtMs,
+        actualCost:args.actualCost(),
+        requestMetadata:{
+          ...(args.timeoutEvent.requestMetadata||{}),
+          lateCompletion:'true',
+          lateOutcome:'SUCCESS',
+          lateCompletedAt:new Date().toISOString(),
+        },
+      });
+    }else{
+      const lateTyped=classifyProviderError(outcome.error,Date.now(),args.provider);
+      await recordLate({
+        ...args.timeoutEvent,
+        latencyMs:Date.now()-args.startedAtMs,
+        requestMetadata:{
+          ...(args.timeoutEvent.requestMetadata||{}),
+          lateCompletion:'true',
+          lateOutcome:'ERROR',
+          lateErrorClass:lateTyped.errorClass,
+          lateCompletedAt:new Date().toISOString(),
+        },
+      });
+    }
+  }finally{
+    if(holdTimer)clearTimeout(holdTimer);
+    await args.lease.release().catch(()=>undefined);
+  }
+}
+
+export async function executeProviderCall<T>(args:{context:ProviderCallContext; timeoutMs:number; enabled?:boolean; signal?:AbortSignal; call:(signal:AbortSignal)=>Promise<T>; emit:ProviderEventSink; trace?:(stage:string)=>void; capacityLeaseFactory?:(context:ProviderCallContext,signal?:AbortSignal,deadlineAtMs?:number)=>Promise<GeminiCapacityLease|undefined>}):Promise<T>{
   // An already-aborted caller must never start a billable request. Without
   // this check the abort listener is installed after the fact, so downstream
   // route failover can issue further calls for an abandoned evaluation.
@@ -774,6 +982,8 @@ export async function executeProviderCall<T>(args:{context:ProviderCallContext; 
   const base={id,provider:args.context.provider,operation:args.context.operation,requestId:args.context.requestId,runId:args.context.runId,jobId:args.context.jobId,requestMetadata:args.context.requestMetadata,attempt:args.context.attempt||1,reservedCost:args.context.reservedCost||0,policyVersion:args.context.policyVersion||'provider-resilience-v1'};
   let capacityLease:GeminiCapacityLease|undefined;
   let providerCallStarted=false;
+  let pendingCall:Promise<T>|undefined;
+  let pendingCallSettled=false;
   let timer:ReturnType<typeof setTimeout>|undefined; let timedOut=false;
   const abort=()=>controller.abort(args.signal?.reason); args.signal?.addEventListener('abort',abort,{once:true});
   const deadlineAtMs=args.enabled!==false&&args.timeoutMs>0?started+args.timeoutMs:undefined;
@@ -781,11 +991,27 @@ export async function executeProviderCall<T>(args:{context:ProviderCallContext; 
   const releaseCapacity=async()=>{if(!capacityLease)return;const lease=capacityLease;capacityLease=undefined;await lease.release();};
   const persistCapacityOutcome=async(event:ProviderCallEvent,persistenceContext?:GeminiPersistenceContext)=>{if(capacityLease)await capacityLease.persistOutcome(event,persistenceContext);};
   try{
-    capacityLease=await acquireGeminiCapacity(args.context,controller.signal,deadlineAtMs);
+    capacityLease=await (args.capacityLeaseFactory??acquireGeminiCapacity)(args.context,controller.signal,deadlineAtMs);
     if(controller.signal.aborted)throw abortError();
     args.trace?.('before provider-call at server/providerResilience.ts');
     providerCallStarted=true;
-    const value=await args.call(controller.signal);
+    // Race the provider call against the controller abort/deadline. Some SDKs
+    // accept abortSignal without promptly rejecting the pending promise; the
+    // race guarantees deadline-bound calls settle on time and the caller can
+    // move to its next route/fallback instead of occupying a worker past the
+    // attempt budget. Observe the abandoned promise so a late rejection is
+    // never unhandled.
+    const callPromise=Promise.resolve().then(()=>args.call(controller.signal));
+    pendingCall=callPromise;
+    callPromise.then(()=>{pendingCallSettled=true;},()=>{pendingCallSettled=true;});
+    callPromise.catch(()=>undefined);
+    const value=await new Promise<T>((resolve,reject)=>{
+      const signal=controller.signal;
+      if(signal.aborted)return reject(abortError());
+      const onAbort=()=>{ signal.removeEventListener('abort',onAbort); reject(abortError()); };
+      signal.addEventListener('abort',onAbort,{once:true});
+      callPromise.then(result=>{ signal.removeEventListener('abort',onAbort); resolve(result); },error=>{ signal.removeEventListener('abort',onAbort); reject(error); });
+    });
     args.trace?.('after provider-call at server/providerResilience.ts');
     const event:ProviderCallEvent={...base,status:'SUCCESS',latencyMs:Date.now()-started,actualCost:args.context.actualCost||0,occurredAt:new Date().toISOString()};
     try { await persistCapacityOutcome(event); } catch (pacingStateError) { console.warn('[Gemini Capacity Diagnostic] Failed to persist successful pacing outcome before unlock.',String((pacingStateError as any)?.message||pacingStateError)); }
@@ -873,6 +1099,12 @@ export async function executeProviderCall<T>(args:{context:ProviderCallContext; 
         Object.assign(typed,{retryAt:resumeAt,providerCapacityExhausted:true});
       }
     }
+    // Capture whether this timeout/cancel actually abandoned an in-flight
+    // provider call before awaiting the initial timeout-event persistence.
+    // The provider promise may settle during that await; it still needs a late
+    // completion merge and must still own lease release exactly once.
+    const abandonedCall=pendingCall;
+    const abandonedInFlight=Boolean(capacityLease&&providerCallStarted&&abandonedCall&&!pendingCallSettled);
     if(capacityLease&&(typed.errorClass==='TIMEOUT'||typed.errorClass==='CANCELLED')){
       const cleanupController=new AbortController();
       const cleanupDeadlineAtMs=Date.now()+GEMINI_OUTCOME_CLEANUP_TIMEOUT_MS;
@@ -880,6 +1112,30 @@ export async function executeProviderCall<T>(args:{context:ProviderCallContext; 
       try { await persistCapacityOutcome(event,{signal:cleanupController.signal,deadlineAtMs:cleanupDeadlineAtMs}); } catch {} finally { clearTimeout(cleanupTimer); }
     } else {
       await persistCapacityOutcome(event).catch(()=>undefined);
+    }
+    // If the caller deadline/cancellation won while the upstream request is
+    // still in flight, the abandoned call can continue consuming Google quota
+    // and eventually return token usage. Keep the per-account advisory lock
+    // and lease until that promise settles, while still failing the caller
+    // immediately. A fresh cleanup deadline is used because controller.signal
+    // is already aborted here.
+    if(abandonedInFlight&&capacityLease){
+      const lease=capacityLease;
+      const abandoned=abandonedCall!;
+      capacityLease=undefined;
+      void settleAbandonedGeminiCall({
+        lease,
+        abandoned,
+        timeoutEvent:event,
+        startedAtMs:started,
+        provider:args.context.provider,
+        actualCost:()=>args.context.actualCost||0,
+      }).catch(()=>undefined);
+      // Telemetry must not require another pool checkout while the lease
+      // retains the only client (e.g. DATABASE_POOL_MAX=1). The retained
+      // lease records the durable timeout row and late completion.
+      void args.emit(event).catch(()=>undefined);
+      throw typed;
     }
     await releaseCapacity();
     await args.emit(event).catch(()=>undefined);

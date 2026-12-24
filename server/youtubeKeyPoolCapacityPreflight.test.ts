@@ -65,7 +65,8 @@ test('locator resolution propagates the last filtered attempt failure', () => {
 
 test('enrichment gates mandatory stage units and degrades the optional details call', () => {
   const enrichment = block('export async function fetchYouTubeChannelEnrichment', '/** One-unit basic metadata hydration');
-  assert.match(enrichment, /enrichmentRequestUnits = stage >= 2 \? 102 : 2/);
+  assert.match(enrichment, /enrichmentRequestUnits = 2/);
+  assert.match(enrichment, /availableKeyIndexes\(keyPool, 100\)/);
   assert.match(enrichment, /if \(!isYouTubeKeyCapError\(error\)\) throw error;/);
 });
 

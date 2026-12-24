@@ -525,6 +525,7 @@ type InnertubeSession = {
   resumeSearch?: (continuationToken: string) => Promise<InnertubeFeedLike>;
   getChannel?: (channelId: string) => Promise<{
     getVideos?: () => Promise<{ videos?: unknown }>;
+    getPlaylists?: () => Promise<{ playlists?: unknown }>;
     getAbout?: () => Promise<unknown>;
   }>;
   getBasicInfo?: (videoId: string) => Promise<{ basic_info?: { short_description?: unknown } }>;
@@ -1051,6 +1052,205 @@ export interface InnertubeChannelDescriptions {
   videosListed: number;
   videosAttempted: number;
   listingNote?: string;
+}
+
+export interface InnertubeChannelPlaylist {
+  id?: string;
+  name: string;
+  description?: string;
+}
+
+export interface InnertubeChannelPlaylists {
+  status: InnertubeAcquisitionStatus;
+  items: InnertubeChannelPlaylist[];
+  reason?: string;
+}
+
+function innertubeNodeText(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (value && typeof value === 'object') {
+    const text = (value as { text?: unknown }).text;
+    if (typeof text === 'string') return text;
+    if (typeof (value as { toString?: unknown }).toString === 'function') {
+      const rendered = String(value);
+      if (rendered && rendered !== '[object Object]') return rendered;
+    }
+  }
+  return '';
+}
+
+/** Pure parser for InnerTube channel playlist nodes (GridPlaylist, Playlist, LockupView). */
+export function mapInnertubePlaylistsToEvidence(
+  nodes: unknown[],
+  maxPlaylists = 10,
+): InnertubeChannelPlaylist[] {
+  const out: InnertubeChannelPlaylist[] = [];
+  const seen = new Set<string>();
+  const limit = Math.min(20, Math.max(1, Math.floor(maxPlaylists || 10)));
+  for (const raw of Array.isArray(nodes) ? nodes : []) {
+    if (!raw || typeof raw !== 'object') continue;
+    const node = raw as Record<string, any>;
+    const contentType = String(node.content_type || '').toUpperCase();
+    if (contentType && !['PLAYLIST', 'ALBUM', 'PODCAST', 'UNSPECIFIED'].includes(contentType)) continue;
+    const id = String(node.id || node.content_id || '').trim();
+    const name = (
+      innertubeNodeText(node.title)
+      || innertubeNodeText(node.metadata?.title)
+      || innertubeNodeText(node.metadata?.title?.text)
+    ).trim();
+    if (!name) continue;
+    const dedupeKey = id || name.toLowerCase();
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    const description = (
+      innertubeNodeText(node.description)
+      || innertubeNodeText(node.description_snippet)
+      || innertubeNodeText(node.metadata?.description)
+    ).trim();
+    out.push({ ...(id ? { id } : {}), name, description });
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+/**
+ * Keyless channel playlist discovery used by enrichment before the legacy
+ * 100-unit search.list call. Returns a structured status so an authoritative
+ * empty playlist tab does not trigger a paid fallback, while transient
+ * failures remain distinguishable. Shares the module's cooldown/telemetry
+ * contract and never touches the official API quota pool.
+ */
+export async function fetchChannelPlaylistsViaInnertube(
+  channelId: string,
+  opts: { maxPlaylists?: number; jobId?: string } = {},
+): Promise<InnertubeChannelPlaylists> {
+  if (!channelId?.trim()) return { status: 'NOT_FOUND', items: [], reason: 'CHANNEL_ID_REQUIRED' };
+  const started = Date.now();
+  const base = {
+    id: randomUUID(),
+    provider: 'youtube-innertube',
+    operation: 'channel-playlists',
+    requestId: `adhoc:youtube-innertube:channel-playlists:${channelId}`,
+    runId: undefined,
+    jobId: opts.jobId,
+    requestMetadata: { channelId },
+    attempt: 1,
+    reservedCost: 0,
+    policyVersion: 'provider-resilience-v1',
+  };
+  const remainingMs = innertubeCooldownRemainingMs();
+  if (remainingMs > 0) {
+    await emit({
+      ...base,
+      status: 'RATE_LIMITED',
+      latencyMs: Date.now() - started,
+      actualCost: 0,
+      occurredAt: new Date().toISOString(),
+      errorClass: 'RATE_LIMIT' as const,
+      requestMetadata: { ...base.requestMetadata, errorClass: 'COOLDOWN' },
+    }).catch(() => undefined);
+    return { status: 'RATE_LIMITED', items: [], reason: `COOLDOWN_${remainingMs}MS` };
+  }
+  const deadlineAtMs = Date.now() + innertubeTimeoutMs();
+  const pacedCall = async <T>(work: () => Promise<T>): Promise<T> => {
+    await withInnertubeRemaining(paceInnertubeRequest(innertubeMinIntervalMs()), deadlineAtMs);
+    return withInnertubeRemaining(work(), deadlineAtMs);
+  };
+  try {
+    const sessionAttempt = getInnertubeSession();
+    let session: InnertubeSession;
+    try {
+      session = await withInnertubeRemaining(sessionAttempt, deadlineAtMs);
+    } catch (error) {
+      invalidateStuckSessionAttempt(sessionAttempt);
+      throw error;
+    }
+    if (typeof session.getChannel !== 'function') {
+      throw Object.assign(new Error('InnerTube session cannot list channel playlists.'), {
+        code: INNERTUBE_FAILURE_CODE,
+        retryable: false,
+      });
+    }
+    const channel = await pacedCall<any>(() => session.getChannel!.call(session, channelId) as Promise<any>);
+    if (!channel) {
+      await emit({
+        ...base,
+        status: 'SUCCESS',
+        latencyMs: Date.now() - started,
+        actualCost: 0,
+        occurredAt: new Date().toISOString(),
+        requestMetadata: { ...base.requestMetadata, acquisitionStatus: 'NOT_FOUND' },
+      }).catch(() => undefined);
+      return { status: 'NOT_FOUND', items: [], reason: 'CHANNEL_NOT_FOUND' };
+    }
+    if (typeof channel.getPlaylists !== 'function') {
+      throw Object.assign(new Error('InnerTube channel cannot list playlists.'), {
+        code: INNERTUBE_FAILURE_CODE,
+        retryable: false,
+      });
+    }
+    let nodes: unknown[] = [];
+    try {
+      const tab = await pacedCall<{ playlists?: unknown }>(() => channel.getPlaylists());
+      const raw = tab?.playlists;
+      if (!Array.isArray(raw)) {
+        // A response without a playlists array is incomplete, never an
+        // authoritative empty tab: enrichment must still try its fallback.
+        await emit({
+          ...base,
+          status: 'TRANSIENT_ERROR',
+          latencyMs: Date.now() - started,
+          actualCost: 0,
+          errorClass: 'TRANSIENT',
+          occurredAt: new Date().toISOString(),
+          requestMetadata: {
+            ...base.requestMetadata,
+            acquisitionStatus: 'INCOMPLETE_RESPONSE',
+            errorClass: 'PLAYLISTS_PAYLOAD_MISSING',
+          },
+        }).catch(() => undefined);
+        return { status: 'INCOMPLETE_RESPONSE', items: [], reason: 'PLAYLISTS_PAYLOAD_MISSING' };
+      }
+      nodes = raw;
+    } catch (error) {
+      // A channel with no playlists tab is authoritative empty, not an outage.
+      if (!/tab\s+"[^"]*"\s+not found/i.test(String((error as Error)?.message || ''))) throw error;
+      nodes = [];
+    }
+    const items = mapInnertubePlaylistsToEvidence(nodes, opts.maxPlaylists ?? 10);
+    const status: InnertubeAcquisitionStatus = items.length ? 'AVAILABLE' : 'AUTHORITATIVE_EMPTY';
+    await emit({
+      ...base,
+      status: 'SUCCESS',
+      latencyMs: Date.now() - started,
+      actualCost: 0,
+      occurredAt: new Date().toISOString(),
+      requestMetadata: { ...base.requestMetadata, acquisitionStatus: status, playlistsFound: String(items.length) },
+    });
+    return { status, items };
+  } catch (error) {
+    const typed = classifyInnertubeError(error);
+    if (typed.code === INNERTUBE_RATE_LIMITED_CODE && !String(typed.message).includes('cooling down')) {
+      innertubeCooldownUntilMs = Date.now() + innertubeCooldownMs();
+    }
+    const notFound = typed.code !== INNERTUBE_RATE_LIMITED_CODE && /not.?found|404/i.test(String(typed.message || ''));
+    await emit({
+      ...base,
+      status: typed.code === INNERTUBE_RATE_LIMITED_CODE ? 'RATE_LIMITED' : notFound ? 'SUCCESS' : 'TRANSIENT_ERROR',
+      latencyMs: Date.now() - started,
+      actualCost: 0,
+      ...(notFound ? {} : { errorClass: typed.code === INNERTUBE_RATE_LIMITED_CODE ? 'RATE_LIMIT' as const : 'TRANSIENT' as const }),
+      occurredAt: new Date().toISOString(),
+      requestMetadata: notFound
+        ? { ...base.requestMetadata, acquisitionStatus: 'NOT_FOUND', errorClass: typed.code }
+        : { ...base.requestMetadata, errorClass: typed.code },
+    }).catch(() => undefined);
+    return {
+      status: typed.code === INNERTUBE_RATE_LIMITED_CODE ? 'RATE_LIMITED' : notFound ? 'NOT_FOUND' : 'TEMPORARY_FAILURE',
+      items: [],
+      reason: typed.message,
+    };
+  }
 }
 
 function innertubeVideoText(value: unknown): string {

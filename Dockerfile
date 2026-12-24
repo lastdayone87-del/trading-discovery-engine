@@ -46,9 +46,23 @@ ENV NODE_ENV=production \
     MOLI_EGRESS_PROXY_PORT=18080
 
 WORKDIR /app
+RUN chown pwuser:pwuser /app
 
-COPY package.json package-lock.json ./
-RUN ONNXRUNTIME_NODE_INSTALL_CUDA=skip npm ci \
+# Install and build directly as pwuser to eliminate the expensive recursive
+# `chown -R pwuser:pwuser /app` (and duplicate node_modules layer).
+# Prefer IPv4-first DNS with bounded npm retries so `--network host` builds
+# survive IPv6 ECONNRESET bursts against npm.
+USER pwuser
+COPY --chown=pwuser:pwuser package.json package-lock.json ./
+RUN NODE_OPTIONS="--dns-result-order=ipv4first --max-old-space-size=3072" \
+    NPM_CONFIG_CACHE=/tmp/.npm \
+    ONNXRUNTIME_NODE_INSTALL_CUDA=skip \
+    npm ci \
+      --fetch-retries=8 \
+      --fetch-retry-mintimeout=2000 \
+      --fetch-retry-maxtimeout=30000 \
+      --maxsockets=8 \
+    && rm -rf /tmp/.npm \
     && arch="$(uname -m)" \
     && case "$arch" in x86_64|amd64) keep="x64" ;; aarch64|arm64) keep="arm64" ;; *) keep="" ;; esac \
     && if [ -n "$keep" ] && [ -d node_modules/onnxruntime-node/bin ]; then \
@@ -64,14 +78,13 @@ RUN ONNXRUNTIME_NODE_INSTALL_CUDA=skip npm ci \
 
 ARG CLASSIFIER_V13_MODEL_URL=""
 ARG CLASSIFIER_V13_ALLOW_MISSING_MODEL=""
-COPY . ./
+COPY --chown=pwuser:pwuser . ./
 RUN if [ "$CLASSIFIER_V13_ALLOW_MISSING_MODEL" = "1" ] || [ "$CLASSIFIER_V13_ALLOW_MISSING_MODEL" = "true" ]; then \
-      CLASSIFIER_V13_MODEL_URL="$CLASSIFIER_V13_MODEL_URL" node scripts/fetchClassifierV13Model.mjs --allow-missing; \
+      NODE_OPTIONS="--dns-result-order=ipv4first" CLASSIFIER_V13_MODEL_URL="$CLASSIFIER_V13_MODEL_URL" node scripts/fetchClassifierV13Model.mjs --allow-missing; \
     else \
-      CLASSIFIER_V13_MODEL_URL="$CLASSIFIER_V13_MODEL_URL" node scripts/fetchClassifierV13Model.mjs; \
+      NODE_OPTIONS="--dns-result-order=ipv4first" CLASSIFIER_V13_MODEL_URL="$CLASSIFIER_V13_MODEL_URL" node scripts/fetchClassifierV13Model.mjs; \
     fi
 RUN npm run build
-RUN chown -R pwuser:pwuser /app
 
 USER root
 RUN apt-get update \

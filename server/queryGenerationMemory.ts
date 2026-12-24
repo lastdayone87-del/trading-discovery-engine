@@ -75,6 +75,42 @@ function normalizeMemoryQuery(query: string): string {
   return query.normalize('NFKC').trim().replace(/\s+/gu, ' ').toLocaleLowerCase('en');
 }
 
+/**
+ * Mark accepted candidate-memory rows whose frontier proposal was actually
+ * persisted. Autocomplete only treats a PROPOSED memory row as duplicate
+ * history once this marker exists, so a failed/interrupted frontier write is
+ * retried instead of being suppressed by its own pre-persistence row.
+ */
+export async function markQueryCandidatesFrontierPersisted(
+  candidates: Array<{ country: string; language: string; query: string }>,
+  opts: { db?: { query: (text: string, values?: unknown[]) => Promise<{ rowCount?: number | null }> } } = {},
+): Promise<number> {
+  const unique = new Map<string, { country: string; language: string; normalized_query: string }>();
+  for (const candidate of candidates) {
+    const normalized = normalizeMemoryQuery(String(candidate.query || ''));
+    if (!normalized) continue;
+    const country = canonicalCountry(String(candidate.country || ''));
+    if (!country) continue;
+    const language = String(candidate.language || 'und');
+    const key = `${country.toLocaleLowerCase('en')}|${language}|${normalized}`;
+    unique.set(key, { country, language, normalized_query: normalized });
+  }
+  if (!unique.size) return 0;
+  const db = opts.db ?? await getDb();
+  const result = await db.query(
+    `UPDATE query_candidate_memory m
+     SET metadata = m.metadata || jsonb_build_object('frontierPersistedAt', now()::text)
+     FROM jsonb_to_recordset($1::jsonb) AS v(country text, language text, normalized_query text)
+     WHERE LOWER(m.country) = LOWER(v.country)
+       AND m.language = v.language
+       AND m.normalized_query = v.normalized_query
+       AND m.status = 'PROPOSED'
+       AND NOT (m.metadata ? 'frontierPersistedAt')`,
+    [JSON.stringify([...unique.values()])],
+  );
+  return result.rowCount || 0;
+}
+
 function mapMemory(row: any): CandidateMemoryRow {
   return {
     country: String(row.country || ''),

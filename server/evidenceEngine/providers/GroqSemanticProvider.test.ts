@@ -1185,6 +1185,31 @@ test('systemic 401s stop after a bounded number of organizations', async () => {
   resetGroqCooldownForTests();
 });
 
+test('expired keys ahead of the healthy route do not exhaust the semantic route budget', async () => {
+  resetGroqCooldownForTests();
+  const routes = [
+    { id: 'groq-1', key: 'dead-1', orgId: 'slot-1' },
+    { id: 'groq-2', key: 'dead-2', orgId: 'slot-2' },
+    { id: 'groq-3', key: 'dead-3', orgId: 'slot-3' },
+    { id: 'groq-4', key: 'dead-4', orgId: 'slot-4' },
+    { id: 'groq-5', key: 'dead-5', orgId: 'slot-5' },
+    { id: 'groq-6', key: 'live-key', orgId: 'slot-14' },
+  ];
+  const budget = { remaining: 3, limit: 3, providerAttempts: {} as Record<string, number> };
+  const order: string[] = [];
+  const result = await runGroqRouteFailover(routes, async route => {
+    order.push(route.id);
+    if (route.id !== 'groq-6') throw classifyGroqHttpError(401, '{"error":{"code":"expired_api_key"}}');
+    return { route: route.id };
+  }, { budget, classification: true });
+  assert.equal(result.route, 'groq-6');
+  assert.deepEqual(order, ['groq-1', 'groq-2', 'groq-3', 'groq-4', 'groq-5', 'groq-6']);
+  // Credential rejections refund their attempt slot; only the live route spent one.
+  assert.equal(budget.remaining, 2);
+  assert.equal(budget.providerAttempts.groq, 1);
+  resetGroqCooldownForTests();
+});
+
 test('JSON-validation content failures cap route attempts instead of burning the pool', async () => {
   let calls = 0;
   await assert.rejects(runGroqRouteFailover(

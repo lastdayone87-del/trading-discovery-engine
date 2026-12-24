@@ -64,7 +64,8 @@
     "stage0:promotion-readiness": "tsx scripts/stage0PromotionReadiness.ts",
     "classification:validate-routing": "tsx scripts/validateDeterministicRouting.ts",
     "classification:resolution-recovery": "tsx scripts/reconcileClassificationResolution.ts",
-    "classification:resolution-recovery:dry-run": "tsx scripts/reconcileClassificationResolution.ts --dry-run"
+    "classification:resolution-recovery:dry-run": "tsx scripts/reconcileClassificationResolution.ts --dry-run",
+    "query:stranded-audit": "tsx scripts/strandedQueryPromotion.ts --dry-run --audit-all"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
