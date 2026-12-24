@@ -28,6 +28,7 @@ export type EvidenceSourceType =
   | 'gemini_decision2'
   | 'glyph_cluster'
   | 'classifier_v12'
+  | 'classifier_v13'
   | 'glm_cascade'
   | 'glm_lane'
   | 'discord_metadata'
@@ -265,7 +266,7 @@ export interface VerificationDecision {
     reasonCodes: string[];
   };
   /** C3 honest reporting. All fields optional for replaying older fixtures. */
-  classificationMethod?: 'DETERMINISTIC_EVIDENCE' | 'SEMANTIC_GEMINI' | 'SEMANTIC_GROQ' | 'SEMANTIC_GEMINI_FREE' | 'SEMANTIC_ADMISSION' | 'QWEN_DIRECT' | 'CLASSIFIER_V12_DIRECT' | 'GLM_CASCADE_DIRECT' | 'GLM_BATCH_PENDING' | 'HUMAN_REVIEW_ADMISSION' | 'UNIFIED_DECISION_2' | 'UNIFIED_GLYPH_CLUSTER' | 'HEURISTIC_ONLY' | 'DEGRADED_HEURISTIC';
+  classificationMethod?: 'DETERMINISTIC_EVIDENCE' | 'SEMANTIC_GEMINI' | 'SEMANTIC_GROQ' | 'SEMANTIC_GEMINI_FREE' | 'SEMANTIC_ADMISSION' | 'QWEN_DIRECT' | 'CLASSIFIER_V12_DIRECT' | 'CLASSIFIER_V13_DIRECT' | 'GLM_CASCADE_DIRECT' | 'GLM_BATCH_PENDING' | 'HUMAN_REVIEW_ADMISSION' | 'UNIFIED_DECISION_2' | 'UNIFIED_GLYPH_CLUSTER' | 'HEURISTIC_ONLY' | 'DEGRADED_HEURISTIC';
   /** Count of providers whose availability is `AVAILABLE`. Not a 0-1 ratio. */
   providerCoverage?: number;
   evidenceCount?: number;

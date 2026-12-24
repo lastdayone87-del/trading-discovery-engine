@@ -1,4 +1,4 @@
-import { normalizeMatchToken } from './textMatching';
+import { hasCJK, normalizeMatchToken } from './textMatching';
 
 /**
  * Scoped claim polarity.
@@ -35,7 +35,8 @@ export interface ScopedTermMatch {
 
 type LanguageCode =
   | 'en' | 'de' | 'fr' | 'es' | 'it' | 'nl'
-  | 'da' | 'sv' | 'no' | 'ar' | 'zh' | 'ms' | 'ja';
+  | 'da' | 'sv' | 'no' | 'ar' | 'fa' | 'zh' | 'ms' | 'ja'
+  | 'th' | 'hi' | 'gu' | 'ta' | 'ko' | 'ru' | 'tr' | 'pt' | 'id';
 
 const NEGATION_CUES: Record<LanguageCode, string[]> = {
   en: ['no', 'not', 'never', 'without', 'zero', 'none', 'nobody', 'nothing', "don't", 'doesn\'t', 'didn\'t', "isn't", "aren't", "won't", "can't", 'cannot', 'neither', 'nor'],
@@ -48,9 +49,19 @@ const NEGATION_CUES: Record<LanguageCode, string[]> = {
   sv: ['ingen', 'inget', 'inte', 'aldrig', 'utan'],
   no: ['ingen', 'intet', 'ikke', 'aldri', 'uten'],
   ar: ['لا', 'ليس', 'ليست', 'بدون', 'أبدا', 'أبداً', 'لن'],
+  fa: ['نه', 'نیست', 'نمی', 'بدون', 'هرگز', 'هیچ'],
   zh: ['不是', '不', '没有', '無', '无', '从未', '從未', '绝不', '絕不'],
   ms: ['tidak', 'bukan', 'jangan', 'tanpa', 'tiada'],
   ja: ['ない', 'ません', 'なし', '無し', '決して', '绝不', 'ではない'],
+  th: ['ไม่', 'ไม่ได้', 'ไม่ใช่', 'ไม่มี', 'ห้าม', 'ปราศจาก'],
+  hi: ['नहीं', 'मत', 'बिना', 'कभी नहीं'],
+  gu: ['નહીં', 'નથી', 'વિના', 'ક્યારેય નહીં'],
+  ta: ['இல்லை', 'அல்ல', 'இல்லாமல்', 'வேண்டாம்', 'ஒருபோதும்'],
+  ko: ['아니다', '아닌', '않다', '않는', '없다', '없는', '절대', '금지'],
+  ru: ['не', 'нет', 'никогда', 'без', 'ничего', 'никто'],
+  tr: ['değil', 'yok', 'asla', 'hiç', 'olmadan', 'hayır'],
+  pt: ['não', 'sem', 'nunca', 'jamais', 'ninguém', 'nenhum', 'nenhuma', 'nada'],
+  id: ['tidak', 'bukan', 'jangan', 'tanpa', 'belum', 'tak pernah'],
 };
 
 const HYPOTHETICAL_CUES: Record<LanguageCode, string[]> = {
@@ -67,9 +78,19 @@ const HYPOTHETICAL_CUES: Record<LanguageCode, string[]> = {
   sv: ['föreställ dig', 'anta', 'skulle', 'kunde', 'kanske'],
   no: ['forestill deg', 'anta', 'ville', 'kunne', 'kanskje'],
   ar: ['إذا', 'لو', 'تخيل', 'قد', 'ربما'],
+  fa: ['اگر', 'تصور کنید', 'ممکن است', 'شاید', 'فرضا'],
   zh: ['如果', '假如', '想象', '可能', '也许', '也許'],
   ms: ['bayangkan', 'mungkin', 'andaikan'],
   ja: ['想像', 'かもしれない', 'だろう'],
+  th: ['สมมติ', 'ถ้าหาก', 'อาจจะ', 'บางที'],
+  hi: ['मान लीजिए', 'शायद', 'हो सकता है'],
+  gu: ['ધારો કે', 'કદાચ', 'હોઈ શકે'],
+  ta: ['கற்பனை', 'ஒருவேளை', 'இருக்கலாம்'],
+  ko: ['상상', '아마', '일지도'],
+  ru: ['представьте', 'допустим', 'может быть', 'возможно'],
+  tr: ['hayal et', 'diyelim ki', 'belki', 'olabilir'],
+  pt: ['imagine', 'suponha', 'poderia', 'seria', 'talvez'],
+  id: ['bayangkan', 'misalnya', 'mungkin', 'seandainya'],
 };
 
 const CRITICISM_CUE = /\b(?:scam(?:mers?|med)?|fake|fraud(?:ulent)?|beware|avoid|myth|debunk(?:ed|ing)?|so-called|snake\s*oil|too\s*good\s*to\s*be\s*true|misleading|lies?|red\s*flags?)\b/iu;
@@ -78,7 +99,7 @@ const ATTRIBUTION_CUE = /\b(?:they|these|those|gurus?|scammers?|courses?|sellers
 // fake breakouts with order flow" is asserted education, not a quoted hype
 // claim about order flow.
 const CLAIM_LIKE_TERM = /\b(?:guaranteed?|profits?|returns?|gains?|rich|wealth|money|gems?|moonshots?|100x|bitcoin|crypto|signals?|courses?|mentors?|hype|wins?)\b/iu;
-const POST_NEGATION = /^\s*(?:[?!.,:;\-–—]+\s*)?(?:no|nope|not|never|false|myth|wrong|incorrect|pas|non|nein|kein|inte|ikke|aldrig|nunca|mai)\b/iu;
+const POST_NEGATION = /^\s*(?:[?!.,:;\-–—]+\s*)?(?:(?:no(?!\.\s*\d)|nope|not|never|false|myth|wrong|incorrect|pas|non|nein|kein|inte|ikke|aldrig|nunca|mai)\b|(?:없다|없는|않다|않는|아니다|아닌)(?![\p{L}\p{M}\p{N}]))/iu;
 const POST_DENIAL = /\b(?:is|are|was|were)\s+(?:a\s+)?(?:myth|lie|false|not\s+true|incorrect|wrong)\b/iu;
 const ASSERTIVE_NEGATION_FRAME = /\b(?:no\s+(?:bs|b\.s\.|nonsense|fluff|hype|shortcuts?)|zero\s+to\s+(?:hero|pro|funded|profit))\b/iu;
 const POST_CRITICISM = /(?:\b(?:is|are|was|were|sounds?|seems?)\s+(?:a\s+|an\s+)?(?:scam|fraud(?:ulent)?|myth|lies?|red\s*flag|fake|misleading)\b|\b(?:red\s*flags?|too\s*good\s*to\s*be\s*true)\b)/iu;
@@ -153,26 +174,41 @@ function normalizeWithApostrophes(value: string): string {
     .replace(/[\u201C\u201D]/g, '"');
 }
 
-function hasCJK(value: string): boolean {
-  return /[\u3000-\u303f\u3040-\u309f\u30a0-\u30ff\uff00-\uffef\u4e00-\u9faf\u1100-\u11ff\u3130-\u318f]/u.test(value);
-}
-
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+const UNSPACED_SCRIPT_RE = /[\u3040-\u30ff\u4e00-\u9fff\u0e00-\u0e7f]/u;
+const ARABIC_SCRIPT_RE = /[\u0600-\u06ff]/u;
+const PREFIX_CUES = new Set(['نمی']);
+const SUFFIX_CUES = new Set(['않다', '않는', '없다', '없는']);
+
 function cueRegex(cues: string[]): RegExp | null {
   if (!cues.length) return null;
-  // CJK/Arabic cues are matched as literals; Latin phrase cues get word
-  // boundaries so "no" cannot match inside "notable".
+  // Truly unspaced scripts (CJK/Kana/Thai) and attached prefixes (French n',
+  // Persian نمی‌) match as literals. Korean is spaced, so Hangul cues require
+  // word boundaries (with trailing-only boundaries for verb-stem suffixes like
+  // 없다/없는/않다/않는). Space-delimited cues across Latin, Cyrillic, Devanagari,
+  // Gujarati, Tamil, and Arabic/Persian require Unicode word/combining-mark
+  // boundaries, with optional Arabic و/ف proclitics (ولا، وليس، فلا، وبدون).
   const sources = cues.map(cue => {
     const escaped = escapeRegExp(cue);
-    if (/^[\x00-\x7F\s'-]+$/.test(cue)) {
-      // French elision ("n'est") attaches the cue directly to a letter.
-      if (/['’]$/.test(cue)) return `(?<![\\p{L}\\p{N}])${escaped}(?=\\p{L})`;
-      return `(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`;
+    if (UNSPACED_SCRIPT_RE.test(cue) || PREFIX_CUES.has(cue)) {
+      return escaped;
     }
-    return escaped;
+    if (SUFFIX_CUES.has(cue)) {
+      return `${escaped}(?![\\p{L}\\p{M}\\p{N}])`;
+    }
+    if (/['’]$/.test(cue)) {
+      return `(?<![\\p{L}\\p{M}\\p{N}])${escaped}(?=\\p{L})`;
+    }
+    if (ARABIC_SCRIPT_RE.test(cue)) {
+      return `(?<![\\p{L}\\p{M}\\p{N}])[وف]?${escaped}(?![\\p{L}\\p{M}\\p{N}])`;
+    }
+    if (cue === 'no') {
+      return `(?<![\\p{L}\\p{M}\\p{N}])${escaped}(?!\\.\\s*\\d)(?![\\p{L}\\p{M}\\p{N}])`;
+    }
+    return `(?<![\\p{L}\\p{M}\\p{N}])${escaped}(?![\\p{L}\\p{M}\\p{N}])`;
   });
   return new RegExp(sources.join('|'), 'iu');
 }
@@ -180,13 +216,22 @@ function cueRegex(cues: string[]): RegExp | null {
 const CUE_REGEX_CACHE = new Map<string, RegExp | null>();
 
 function languageKeys(text: string, language?: string): LanguageCode[] {
+  const hasLatin = /[A-Za-z]/.test(text);
+  const withMixedLatin = (keys: LanguageCode[]): LanguageCode[] =>
+    hasLatin && !keys.includes('en') ? [...keys, 'en'] : keys;
   const explicit = String(language || '').toLowerCase().split(/[-_]/)[0] as LanguageCode;
-  if (explicit && NEGATION_CUES[explicit]) return [explicit];
-  if (/[\u0600-\u06ff]/u.test(text)) return ['ar'];
-  if (/[\u3040-\u30ff]/u.test(text)) return ['ja'];
-  if (/[\u4e00-\u9fff]/u.test(text)) return ['zh'];
+  if (explicit && NEGATION_CUES[explicit]) return withMixedLatin([explicit]);
+  if (/[\u0600-\u06ff]/u.test(text)) return withMixedLatin(/[پچژگکی]/u.test(text) ? ['fa', 'ar'] : ['ar', 'fa']);
+  if (/[\u0e00-\u0e7f]/u.test(text)) return withMixedLatin(['th']);
+  if (/[\u0900-\u097f]/u.test(text)) return withMixedLatin(['hi']);
+  if (/[\u0a80-\u0aff]/u.test(text)) return withMixedLatin(['gu']);
+  if (/[\u0b80-\u0bff]/u.test(text)) return withMixedLatin(['ta']);
+  if (/[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]/u.test(text)) return withMixedLatin(['ko']);
+  if (/[\u0400-\u04ff]/u.test(text)) return withMixedLatin(['ru']);
+  if (/[\u3040-\u30ff]/u.test(text)) return withMixedLatin(['ja']);
+  if (/[\u4e00-\u9fff]/u.test(text)) return withMixedLatin(['zh']);
   // Latin-script text without a language hint: check every Latin cue pack.
-  return ['en', 'de', 'fr', 'es', 'it', 'nl', 'da', 'sv', 'no', 'ms'];
+  return ['en', 'de', 'fr', 'es', 'it', 'nl', 'da', 'sv', 'no', 'ms', 'tr', 'pt', 'id'];
 }
 
 function combinedCueRegex(

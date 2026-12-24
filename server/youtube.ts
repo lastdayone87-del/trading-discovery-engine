@@ -231,7 +231,7 @@ export interface DiscoveredChannelRaw {
   admissionCitations?: Array<{ field: string; index?: number; quote: string; supports: string }>;
   admissionModel?: string;
   admissionProvider?: 'gemini_semantic' | 'groq_semantic' | 'gemini_free_semantic' | 'qwen_semantic' | 'gemini_decision2' | 'glyph_cluster' | 'glm_cascade';
-  admissionDecisionSource?: 'DETERMINISTIC' | 'SEMANTIC' | 'HUMAN' | 'CLASSIFIER_V12' | 'QWEN' | 'GEMINI_DECISION_2' | 'GLYPH_CLUSTER' | 'GLM';
+  admissionDecisionSource?: 'DETERMINISTIC' | 'SEMANTIC' | 'HUMAN' | 'CLASSIFIER_V12' | 'CLASSIFIER_V13' | 'QWEN' | 'GEMINI_DECISION_2' | 'GLYPH_CLUSTER' | 'GLM';
   admissionEvidenceHash?: string;
   admissionCategory?: string;
   /** True when this admission created the channel row; reporting must not call it known. */

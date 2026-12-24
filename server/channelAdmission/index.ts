@@ -10,8 +10,8 @@ import { ADMISSION_POLICY_VERSION, DEFAULT_AMBIGUOUS_RATE_CAP, independentCitati
 import { classifyTradingRelevanceDetailed } from '../tradingRelevanceClassifier';
 import { buildQwenDirectClassification } from '../qwenLane/directClassification';
 import { buildDirectLookupCandidates, directDecisionFromRow, dominantScriptLanguage, getLatestQwenResultRow } from '../qwenLane/worker';
-import { buildClassifierV12DirectClassification } from '../classifierV12/directClassification';
-import { ADMISSION_V12_TAU_T, admissionEvidenceToSnapshot, evaluatePreSemanticGate, withAdmissionEvidenceFields } from './preSemanticGate';
+import { buildClassifierV13DirectClassification } from '../classifierV13/directClassification';
+import { admissionEvidenceToSnapshot, evaluatePreSemanticGate, withAdmissionEvidenceFields } from './preSemanticGate';
 import { hasMeaningfulCreatorFields } from '../evidenceEngine/creatorText';
 import { recordProductionClassification } from '../classificationDiagnostics';
 import type { VerificationDecision } from '../evidenceEngine/types';
@@ -161,7 +161,7 @@ function admittedChannel(input: {
       step: 'BIO',
       title: 'Semantic admission',
       status: 'FOUND',
-      details: `Admitted by ${ADMISSION_POLICY_VERSION} (${input.status}); post-catalog classification rechecks the decision.`,
+      details: `Admitted by ${ADMISSION_POLICY_VERSION} (${input.status}); trading decision carries into the pipeline without re-running semantic classification.`,
       timestamp: input.now,
     }],
     subscriber_count: candidate.subscriberCount,
@@ -326,11 +326,10 @@ export function candidateFromAdmissionRow(row: AdmissionCandidateRow): Discovere
 export function resumeAdmissionDecisionSource(input: {
   decisionKey?: string | null;
   semanticOutput?: Record<string, any> | null;
-}): 'HUMAN' | 'DETERMINISTIC' | 'SEMANTIC' | 'CLASSIFIER_V12' | 'QWEN' | 'GEMINI_DECISION_2' | 'GLYPH_CLUSTER' | 'GLM' {
+}): 'HUMAN' | 'DETERMINISTIC' | 'SEMANTIC' | 'CLASSIFIER_V12' | 'CLASSIFIER_V13' | 'QWEN' | 'GEMINI_DECISION_2' | 'GLYPH_CLUSTER' | 'GLM' {
   if (String(input.decisionKey || '').includes(':HUMAN:')) return 'HUMAN';
   if (String(input.decisionKey || '').includes(':DETERMINISTIC_AMBIGUOUS:')) return 'DETERMINISTIC';
   if (input.semanticOutput?.model === 'deterministic-first-v1') return 'DETERMINISTIC';
-  if (input.semanticOutput?.model === 'classifier-v12') return 'CLASSIFIER_V12';
   // Persisted evaluator provenance wins over model-name substrings: model
   // names are env-overridable (DECISION_2_MODEL / GLYPH_MODEL), the recorded
   // provider/source are not. Model checks remain as legacy fallback.
@@ -339,6 +338,8 @@ export function resumeAdmissionDecisionSource(input: {
   if (recordedProvider === 'gemini_decision2' || recordedSource === 'GEMINI_DECISION_2') return 'GEMINI_DECISION_2';
   if (recordedProvider === 'glyph_cluster' || recordedSource === 'GLYPH_CLUSTER') return 'GLYPH_CLUSTER';
   if (recordedProvider === 'glm_cascade' || recordedSource === 'GLM') return 'GLM';
+  if (String(input.semanticOutput?.model || '').startsWith('classifier-v13')) return 'CLASSIFIER_V13';
+  if (input.semanticOutput?.model === 'classifier-v12') return 'CLASSIFIER_V12';
   const model = String(input.semanticOutput?.model || '').toLowerCase();
   if (model.includes('gemini-decision-2')) return 'GEMINI_DECISION_2';
   if (model.includes('glyph-cluster')) return 'GLYPH_CLUSTER';
@@ -977,7 +978,7 @@ export async function verifyAdmissionCandidate(
     };
   }
 
-  let decisionSource: 'DETERMINISTIC' | 'SEMANTIC' | 'CLASSIFIER_V12' | 'QWEN' | 'GEMINI_DECISION_2' | 'GLYPH_CLUSTER' | 'GLM' = 'SEMANTIC';
+  let decisionSource: 'DETERMINISTIC' | 'SEMANTIC' | 'CLASSIFIER_V12' | 'CLASSIFIER_V13' | 'QWEN' | 'GEMINI_DECISION_2' | 'GLYPH_CLUSTER' | 'GLM' = 'SEMANTIC';
   let deterministicRoute: string | null = null;
   let judgment: SemanticJudgment | undefined;
   let secondJudgment: SemanticJudgment | undefined;
@@ -1092,15 +1093,15 @@ export async function verifyAdmissionCandidate(
       runId: options.runId || input.queryRunId,
     });
     // Unified pre-semantic gate (same precedence as Gate-2): Qwen validated
-    // direct lookup (existing rows only, no inference) → v12 auto-T (local,
+    // direct lookup (existing rows only, no inference) → v13 auto-T (local,
     // evidence-floored) → semantic judge. Any gate failure falls through to
     // the judge unchanged; admission outcomes remain citation-backed below.
     let classified: Awaited<ReturnType<typeof classifyTradingRelevanceDetailed>> | null = null;
-    let preSemanticDecisionSource: 'CLASSIFIER_V12' | 'QWEN' | 'GLM' | null = null;
+    let preSemanticDecisionSource: 'CLASSIFIER_V13' | 'CLASSIFIER_V12' | 'QWEN' | 'GLM' | null = null;
     let unifiedHandled = false;
     const gateSnapshot = admissionEvidenceToSnapshot(evidence);
-    // Sequential admission routing (approved architecture):
-    // Country → Deterministic → Qwen row → v12 → Decision 2 → GLM → HOLD.
+    // Sequential admission routing:
+    // Country → Deterministic → Qwen row → v13 auto-T → Decision 2 → GLM → HOLD.
     // Guardrail 1: resolve Decision-2 capacity ONCE here, before any
     // semantic call. When exhausted the unified evaluator and the legacy
     // judge are both skipped (zero model calls — including Glyph, which
@@ -1126,6 +1127,7 @@ export async function verifyAdmissionCandidate(
       });
     try {
       const gate = await evaluatePreSemanticGate(gateSnapshot, {
+        evidence,
         lookupQwenDirect: async () => {
           const latest = await getLatestQwenResultRow(evidence.channelId);
           if (!latest) return null;
@@ -1153,12 +1155,12 @@ export async function verifyAdmissionCandidate(
         classified = built;
         preSemanticDecisionSource = 'QWEN';
         console.log(`[PreSemanticGate] Qwen validated direct applied for ${evidence.channelId} stratum=${gate.row.stratumKey}`);
-      } else if (gate.kind === 'V12_AUTO_T') {
-        const built = buildClassifierV12DirectClassification(admissionInput, gate.scores, ADMISSION_V12_TAU_T);
+      } else if (gate.kind === 'V13_AUTO_T') {
+        const built = buildClassifierV13DirectClassification(admissionInput, gate.scores, gate.threshold);
         built.decision = withAdmissionEvidenceFields(built.decision, evidence);
         classified = built;
-        preSemanticDecisionSource = 'CLASSIFIER_V12';
-        console.log(`[PreSemanticGate] v12 auto-T for ${evidence.channelId} pT=${gate.scores.pT.toFixed(4)}`);
+        preSemanticDecisionSource = 'CLASSIFIER_V13';
+        console.log(`[PreSemanticGate] v13 auto-T for ${evidence.channelId} pT=${gate.scores.pT.toFixed(4)} >= ${gate.threshold.toFixed(2)}`);
       }
     } catch (error) {
       console.warn(`[PreSemanticGate] gate failed for ${evidence.channelId}; falling through to semantic judge:`, error instanceof Error ? error.message : String(error));
@@ -1507,13 +1509,15 @@ export async function verifyAdmissionCandidate(
             : decision.classificationMethod === 'GLM_CASCADE_DIRECT'
               ? 'glm_cascade'
               : undefined;
-      const semanticModel = preSemanticDecisionSource === 'CLASSIFIER_V12'
-        ? 'classifier-v12'
-        : preSemanticDecisionSource === 'QWEN'
-          ? (decision.positiveEvidence[0]?.provenance?.semantic?.modelVersion || decision.negativeEvidence[0]?.provenance?.semantic?.modelVersion || 'qwen')
-          : preSemanticDecisionSource === 'GLM'
-            ? (decision.positiveEvidence[0]?.provenance?.semantic?.modelVersion || 'glm-4.7-flash')
-            : (decision.geminiSemanticSummary?.modelUsed || decision.versions?.geminiModelVersion || 'evidence-engine');
+      const semanticModel = preSemanticDecisionSource === 'CLASSIFIER_V13'
+        ? (decision.positiveEvidence[0]?.provenance?.semantic?.modelVersion || 'classifier-v13')
+        : preSemanticDecisionSource === 'CLASSIFIER_V12'
+          ? 'classifier-v12'
+          : preSemanticDecisionSource === 'QWEN'
+            ? (decision.positiveEvidence[0]?.provenance?.semantic?.modelVersion || decision.negativeEvidence[0]?.provenance?.semantic?.modelVersion || 'qwen')
+            : preSemanticDecisionSource === 'GLM'
+              ? (decision.positiveEvidence[0]?.provenance?.semantic?.modelVersion || 'glm-4.7-flash')
+              : (decision.geminiSemanticSummary?.modelUsed || decision.versions?.geminiModelVersion || 'evidence-engine');
       const positiveCitations = tradingCitations(evidence, decision);
       let negativeCitations = unrelatedCitations(evidence, decision);
       const pending = async (reasonCodes: string[]): Promise<AdmissionVerificationResult> => {

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { assessExtractedQueryAdmission, decideAdmission, hasStrongTradingSupport, validCitations } from './policy';
-import { categoryFallbackCitations, decisionTradingVideoIndexes, evaluateDeterministicAdmission, evaluateStrictRejection, hasDecisiveTradingShare, isFinanceAdjacentWithoutActiveTrading, unrelatedCitations } from './deterministic';
+import { categoryFallbackCitations, decisionTradingVideoIndexes, evaluateDeterministicAdmission, evaluateStrictRejection, extractRawUrlDomainsAndCommercialCues, hasActiveTradingEvidence, hasBioOnlyTradingMismatch, hasChannelFinanceAdjacentWithoutDecisiveActiveTrading, hasDecisiveTradingShare, isFinanceAdjacentWithoutActiveTrading, stripLexicalNoise, unrelatedCitations, videoStrongTradingShare } from './deterministic';
 import { isProviderEvidenceFailure } from './evidence';
 import { isSemanticDecisionFailure } from './semanticJudge';
 import { nextAdmissionVerificationAttempt } from './worker';
@@ -1438,6 +1438,10 @@ test('resume infers human provenance only from the explicit review key', () => {
   assert.equal(resumeAdmissionDecisionSource({ decisionKey: 'candidate:ADMIT:ABC', semanticOutput: { model: 'custom-decision-model', raw: { source: 'GEMINI_DECISION_2' } } }), 'GEMINI_DECISION_2');
   assert.equal(resumeAdmissionDecisionSource({ decisionKey: null, semanticOutput: null }), 'SEMANTIC');
   assert.equal(resumeAdmissionDecisionSource({}), 'SEMANTIC');
+  assert.equal(resumeAdmissionDecisionSource({ decisionKey: 'candidate:ADMIT:ABC', semanticOutput: { model: 'classifier-v13' } }), 'CLASSIFIER_V13');
+  assert.equal(resumeAdmissionDecisionSource({ decisionKey: 'candidate:ADMIT:ABC', semanticOutput: { model: 'classifier-v13-me5-int8-1' } }), 'CLASSIFIER_V13');
+  assert.equal(resumeAdmissionDecisionSource({ decisionKey: 'candidate:ADMIT:ABC', semanticOutput: { model: 'classifier-v13-future-2' } }), 'CLASSIFIER_V13');
+  assert.equal(resumeAdmissionDecisionSource({ decisionKey: 'candidate:ADMIT:ABC', semanticOutput: { model: 'classifier-v12' } }), 'CLASSIFIER_V12');
 });
 
 test('finance-adjacent evidence is held back from deterministic fast-pass without active trading anchors', () => {
@@ -1730,3 +1734,134 @@ test('diagnostics persist classificationMethod (structure)', () => {
   assert.match(diagnostics, /classificationMethod: diagnostic\.decision\.classificationMethod/);
   assert.match(diagnostics, /production-decision-envelope-v4/);
 });
+
+test('Step A: lexical stripping removes hashtags/URLs/disclaimers while preserving raw URL domains and commercial cues', () => {
+  const bio = 'Regulated broker affiliate — 50% deposit bonus! https://promo.example-broker.com/offer?aff=1 #tjrtrades #forex Disclaimer: trading involves significant risk of loss and is not financial advice.';
+  const stripped = stripLexicalNoise(bio);
+  assert.doesNotMatch(stripped, /#tjrtrades|https:\/\/|example-broker|trading involves significant risk/i);
+
+  const preserved = extractRawUrlDomainsAndCommercialCues({
+    channelName: 'Desk FX',
+    description: bio,
+    links: ['https://www.tradingview.com/u/deskfx'],
+  });
+  assert.deepEqual(preserved.urlDomains.sort(), ['promo.example-broker.com', 'tradingview.com']);
+  assert.equal(preserved.hasCommercialBioCue, true);
+  assert.ok(preserved.commercialCueMatches.some(m => /broker|deposit bonus|affiliate/i.test(m)));
+});
+
+test('Step A: expanded and multilingual active trading evidence unblocks non-English and core execution traders', () => {
+  assert.equal(hasActiveTradingEvidence('เทรดทอง วิเคราะห์กราฟทองคำ จุดเข้าเทรด'), true);
+  assert.equal(hasActiveTradingEvidence('इंट्राडे ट्रेडिंग स्टॉप लॉस और प्राइस एक्शन'), true);
+  assert.equal(hasActiveTradingEvidence('خطة التداول وإدارة المخاطر وقف الخسارة'), true);
+  assert.equal(hasActiveTradingEvidence('TradingView NAS100 US30 MT5 prop firm stop loss'), true);
+  // Hashtags alone must not count as active trading evidence.
+  assert.equal(hasActiveTradingEvidence('Cool gaming clips #tjrtrades #xauusd #trading'), false);
+  // Disclaimer mentioning investment/broker must not block genuine active trading.
+  assert.equal(
+    isFinanceAdjacentWithoutActiveTrading('Daily NAS100 stop loss and risk:reward review. Disclaimer: I am not a broker; investing involves risk.'),
+    false,
+  );
+  // Pure personal finance remains deferred.
+  assert.equal(isFinanceAdjacentWithoutActiveTrading('Long term ETF dividend portfolio and retirement savings tips.'), true);
+});
+
+test('Step A: v_strong_t_share bio-vs-video guard blocks bio-only trading spam like Chess with Saurabh', () => {
+  const chessWithTradingBio = evidence({
+    name: 'Chess with Saurabh',
+    bio: 'Daily forex trading, gold analysis, live market sessions, stop loss and risk management.',
+    videos: [
+      { title: 'Queen sacrifice and pawn checkmate #chess #trading' },
+      { title: 'Another day another story #forex #xauusd' },
+      { title: 'Losing streak continues #checkmate #gold' },
+      { title: 'Sicilian defense trap #chessgame' },
+      { title: 'Endgame puzzle #chess' },
+      { title: 'Blitz tournament recap #live' },
+      { title: 'Opening mistakes #chess' },
+      { title: 'Tactical motif #chess' },
+    ],
+  });
+  const stats = videoStrongTradingShare(chessWithTradingBio);
+  assert.equal(stats.strongCount, 0);
+  assert.equal(stats.strongShare, 0);
+  assert.equal(hasBioOnlyTradingMismatch(chessWithTradingBio, 2), true);
+  // Even if an upstream step cited 4 videos via hashtags/generic terms, the guard blocks fast-pass.
+  assert.equal(hasDecisiveTradingShare(chessWithTradingBio, [], new Set([0, 1, 2, 3])), false);
+});
+
+test('Step A review fixes: ambiguous English and multilingual terms no longer trigger active trading evidence', () => {
+  const falsePositives = [
+    'RR Ghost car review and luxury R&R weekend vlog',
+    'Hormone imbalance recovery tips and nutrition guide',
+    'Massive breakout game in Valorant with 60% win rate',
+    'Upper body pullback workout routine for beginners',
+    'Supply and demand economics lecture 101',
+    'Moving average statistics tutorial in Python',
+    'Three pips left on the dice roll',
+    'BOS airport lounge tour and travel vlog',
+    'RSI wrist pain stretches for desk workers',
+    'Mortgage drawdown schedule for first-time buyers',
+    'SMC college campus tour and dorm life',
+    'Выгодная сделка на рынке недвижимости и ликвидность активов',
+    '房地产流动性与企业交易系统开发教程',
+    'Piyasa likidite raporu ve borsa eğitimi temelleri',
+    'التحليل الاقتصادي والسيولة ومضاربة العقارات',
+  ];
+  for (const sample of falsePositives) {
+    assert.equal(hasActiveTradingEvidence(sample), false, `expected no active trading match for: ${sample}`);
+  }
+  // True positives still match cleanly.
+  assert.equal(hasActiveTradingEvidence('2:1 R:R setup with clear stop loss'), true);
+  assert.equal(hasActiveTradingEvidence('Testing a 3 R/R risk-to-reward entry'), true);
+  assert.equal(hasActiveTradingEvidence('آموزش تحلیل تکنیکال و لایف ترید با پرایس اکشن'), true);
+});
+
+test('Step A review fixes: period-less disclaimers and commercial leverage cues stay tightly scoped', () => {
+  const singleLineBio = 'NFA DYOR educational purposes only Live NAS100 order flow and stop loss reviews every morning';
+  const stripped = stripLexicalNoise(singleLineBio);
+  assert.match(stripped, /Live NAS100 order flow and stop loss reviews every morning/i);
+  assert.doesNotMatch(stripped, /\b(?:NFA|DYOR|educational purposes only)\b/i);
+
+  const nonTradingLeverage = extractRawUrlDomainsAndCommercialCues({
+    channelName: 'AI Builder Hub',
+    description: 'We leverage AI to automate workflows — connect on Telegram for Q&A',
+  });
+  assert.equal(nonTradingLeverage.hasCommercialBioCue, false);
+
+  const brokerLeverage = extractRawUrlDomainsAndCommercialCues({
+    channelName: 'Broker Desk',
+    description: 'Regulated broker offering 1:500 leverage and raw spreads — join our Telegram signals',
+  });
+  assert.equal(brokerLeverage.hasCommercialBioCue, true);
+});
+
+test('Step A review fixes: single stray active term does not clear channel-wide finance-adjacent deferral', () => {
+  const passiveWithOneStray = evidence({
+    name: 'Long Term Dividend Life',
+    bio: 'ETF portfolio, retirement planning, and dividend investing for beginners. Mentioned stop loss once.',
+    videos: [
+      { title: 'Best dividend ETFs for passive income in 2027' },
+      { title: 'How to build a retirement portfolio with index funds' },
+      { title: 'Dollar cost averaging explained for beginners' },
+      { title: 'Understanding bond yields and treasury funds' },
+      { title: 'Quick note on stop loss orders for long term investors' },
+      { title: 'Tax planning and savings account comparison' },
+    ],
+  });
+  assert.equal(hasChannelFinanceAdjacentWithoutDecisiveActiveTrading(passiveWithOneStray), true);
+
+  const realTraderWithInvestingDisclaimer = evidence({
+    name: 'Intraday Order Flow Lab',
+    bio: 'Personal finance investing is separate from our active trading education.',
+    videos: [
+      { title: 'NAS100 order flow scalp with stop loss and R:R plan' },
+      { title: 'XAUUSD fair value gap entry and take profit recap' },
+      { title: 'EURUSD market structure break of structure setup' },
+      { title: 'Futures day trading journal review on NinjaTrader' },
+      { title: 'Long term ETF thoughts for weekend Q&A' },
+    ],
+  });
+  assert.equal(hasChannelFinanceAdjacentWithoutDecisiveActiveTrading(realTraderWithInvestingDisclaimer), false);
+});
+
+

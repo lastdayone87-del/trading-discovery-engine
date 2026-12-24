@@ -25,6 +25,8 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm install
+        env:
+          ONNXRUNTIME_NODE_INSTALL_CUDA: skip
       - name: Root firewall and quota rollover tests
         run: node --import tsx --test server/autonomousRootFirewall.test.ts server/autonomousRetrievalSafety.test.ts server/queryPlanner.test.ts server/queryEvidenceIndependence.test.ts server/countryAwareRetrieval.test.ts server/quotaRolloverReconciliation.test.ts
       - name: TypeScript validation

@@ -799,6 +799,105 @@ test('pre-catalog semantic decisions are reused by the post-catalog handoff', ()
   assert.equal(admissionShortcutEligible({ ...base, admissionClassified: true }, 'ACTIVE'), true);
 });
 
+test('CLASSIFIER_V13 admission flow retains v13 provenance, non-semantic flags, CLASSIFIER_V13_AUTO_T, and DECISIVE_TRADING end-to-end', async () => {
+  const { buildClassifierV13DirectClassification } = await import('../classifierV13/directClassification.ts');
+  const { withAdmissionEvidenceFields } = await import('./preSemanticGate.ts');
+  const { tradingCitations } = await import('./deterministic.ts');
+  const { resumeAdmissionDecisionSource } = await import('./index.ts');
+
+  const evidence = {
+    channelId: 'UC-v13-resume',
+    channelName: 'NQ Orderflow Lab',
+    youtubeUrl: 'https://youtube.com/channel/UC-v13-resume',
+    description: 'Live NQ futures execution and order flow recaps',
+    links: [],
+    playlists: [],
+    videos: [{ id: 'v1', title: 'NQ live session recap', description: 'Stop loss and entry review' }],
+    country: 'US',
+  } as any;
+
+  const runEndToEnd = (pT: number) => {
+    const built = buildClassifierV13DirectClassification(
+      { channel_id: evidence.channelId, channel_name: evidence.channelName, description: evidence.description, videos: evidence.videos },
+      { pA: 0.04, pN: Math.max(0, 0.96 - pT), pT, version: 'classifier-v13-me5-int8-1', modelSha256: 'f5c0888fe75d7bd3' },
+      0.5,
+    );
+    const enriched = withAdmissionEvidenceFields(built.decision, evidence);
+    const citations = tradingCitations(evidence, enriched);
+    assert.ok(citations.length >= 1, 'v13 enriched decision must yield citations');
+
+    const persistedModel = enriched.positiveEvidence[0]?.provenance?.semantic?.modelVersion || 'classifier-v13';
+    const resumedSource = resumeAdmissionDecisionSource({
+      decisionKey: 'cand-1:v13',
+      semanticOutput: { model: persistedModel, tradingFocus: enriched.confidenceScore },
+    });
+    assert.equal(resumedSource, 'CLASSIFIER_V13');
+
+    return buildAdmissionConfirmedClassification(
+      { channel_name: evidence.channelName, description: evidence.description },
+      {
+        channelId: evidence.channelId,
+        channelName: evidence.channelName,
+        youtubeUrl: evidence.youtubeUrl,
+        description: evidence.description,
+        videoTitles: evidence.videos.map((v: any) => v.title),
+        admissionDecisionId: 'decision-v13-1',
+        admissionStatus: 'ADMITTED',
+        admissionDecisionSource: resumedSource,
+        admissionConfirmedTrading: true,
+        admissionTradingConfidence: enriched.confidenceScore,
+        admissionModel: persistedModel,
+        admissionCitations: citations,
+      },
+    );
+  };
+
+  const high = runEndToEnd(0.93);
+  assert.equal(high.result.status, 'TRADING_CONFIRMED');
+  assert.equal(high.result.breakdown.ai_reviewed, false);
+  assert.equal(high.result.breakdown.classification_method, 'CLASSIFIER_V13_DIRECT');
+  assert.equal(high.result.breakdown.ai_model, 'classifier-v13-me5-int8-1');
+  assert.equal(high.decision.deterministicRouting?.semanticUsed, false);
+  assert.equal(high.decision.deterministicRouting?.semanticAttempted, false);
+  assert.equal(high.decision.deterministicRouting?.humanReview, false);
+  assert.equal(high.decision.evidenceCollection.degraded, false);
+  assert.equal(high.decision.evidenceCollection.providers[0].provider, 'classifier_v13');
+  assert.deepEqual(high.decision.evidenceCollection.providers[0].reasonCodes, ['CLASSIFIER_V13_AUTO_T']);
+  assert.equal(high.decision.positiveEvidence[0].id, 'classifier-v13-admission-1');
+  assert.equal(high.decision.positiveEvidence[0].source, 'classifier_v13');
+  assert.equal(high.decision.positiveEvidence[0].provenance.provider, 'classifier_v13');
+  assert.equal(high.decision.positiveEvidence[0].provenance.type, 'classifier_v13_admission_citation');
+  assert.equal(high.decision.recognitionState, 'DECISIVE_TRADING');
+  assert.equal(high.decision.deterministicRouting?.recognitionState, 'DECISIVE_TRADING');
+
+  // Even if tauT were lowered below ADMISSION_CONFIRMATION_MIN_CONFIDENCE (80), v13 must not degrade.
+  const lowered = runEndToEnd(0.72);
+  assert.equal(lowered.result.status, 'TRADING_CONFIRMED');
+  assert.equal(lowered.decision.status, 'TRADING_CONFIRMED');
+  assert.equal(lowered.decision.evidenceCollection.degraded, false);
+  assert.equal(lowered.decision.deterministicRouting?.humanReview, false);
+  assert.equal(lowered.decision.recognitionState, 'DECISIVE_TRADING');
+  assert.equal(lowered.decision.deterministicRouting?.recognitionState, 'DECISIVE_TRADING');
+  assert.equal(lowered.result.breakdown.ai_reviewed, false);
+  assert.equal(lowered.decision.deterministicRouting?.semanticUsed, false);
+
+  // Provider provenance wins over env-overridden model name matching classifier-v13.
+  assert.equal(
+    resumeAdmissionDecisionSource({
+      decisionKey: 'cand-2:d2',
+      semanticOutput: { provider: 'gemini_decision2', model: 'classifier-v13-custom-override' },
+    }),
+    'GEMINI_DECISION_2',
+  );
+  assert.equal(
+    resumeAdmissionDecisionSource({
+      decisionKey: 'cand-3:glyph',
+      semanticOutput: { raw: { source: 'GLYPH_CLUSTER' }, model: 'classifier-v13-custom-override' },
+    }),
+    'GLYPH_CLUSTER',
+  );
+});
+
 test('semantic provider outages become provider-deferred instead of missing evidence', () => {
   const base = { evidenceCollection: { providers: [{ provider: 'gemini_semantic', availability: 'FAILED', outcome: 'FAILED_TIMEOUT' }] }, decisionPolicy: { reasonCodes: [] } } as any;
   assert.equal(isPreCatalogProviderDeferredDecision(base), true);

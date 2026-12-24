@@ -43,6 +43,8 @@ import { configurePlaylistCanary, enqueuePlaylistCanary, inspectEvidenceGraph, p
 import { allocateBestFirst, createPolicy, inspectPortfolio, transitionPolicy } from './server/portfolioAllocator';
 import { inspectAdaptiveClassifier } from './server/adaptiveTradingClassifier';
 import { inspectDecisionEvaluation, persistDecisionBenchmark, persistPromotionGate, recordEvaluationGroundTruth, sealEvaluationDataset } from './server/decisionEvaluation';
+import { classifierV13AdmissionEnabled } from './server/channelAdmission/preSemanticGate';
+import { warmupClassifierV13 } from './server/classifierV13/scorer';
 import { inspectVoiEvidenceController } from './server/voiEvidenceController';
 import { inspectInvestigations, repairInvestigationProjection } from './server/investigationWorkflow';
 import { inspectEntityResolution, moderateEntityBinding, proposeEntityBinding } from './server/entityResolution';
@@ -952,6 +954,24 @@ async function startServer() {
     startSearchWorkers();
     startAutonomousDiscoveryScheduler();
     startBrowserCapabilityMonitor();
+    if (classifierV13AdmissionEnabled()) {
+      setImmediate(() => {
+        void warmupClassifierV13()
+          .then((meta) => {
+            console.log(`[Startup][ClassifierV13] loaded ${meta.version} (modelSha256=${meta.modelSha256.slice(0, 12)}...).`);
+          })
+          .catch((error) => {
+            console.error(
+              JSON.stringify({
+                event: 'classifier_v13_startup_unavailable',
+                message: error instanceof Error ? error.message : String(error),
+                fallback: 'semantic_judge',
+                timestamp: new Date().toISOString(),
+              }),
+            );
+          });
+      });
+    }
     // Bind promptly for the platform, but do not advertise readiness or launch
     // database-backed maintenance until the configured PostgreSQL database has
     // been reached and fully migrated. Provider work remains outside readiness.

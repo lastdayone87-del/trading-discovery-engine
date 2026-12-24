@@ -56,14 +56,34 @@ USER pwuser
 COPY --chown=pwuser:pwuser package.json package-lock.json ./
 RUN NODE_OPTIONS="--dns-result-order=ipv4first --max-old-space-size=3072" \
     NPM_CONFIG_CACHE=/tmp/.npm \
+    ONNXRUNTIME_NODE_INSTALL_CUDA=skip \
     npm ci \
       --fetch-retries=8 \
       --fetch-retry-mintimeout=2000 \
       --fetch-retry-maxtimeout=30000 \
       --maxsockets=8 \
-    && rm -rf /tmp/.npm
+    && rm -rf /tmp/.npm \
+    && arch="$(uname -m)" \
+    && case "$arch" in x86_64|amd64) keep="x64" ;; aarch64|arm64) keep="arm64" ;; *) keep="" ;; esac \
+    && if [ -n "$keep" ] && [ -d node_modules/onnxruntime-node/bin ]; then \
+         rm -rf node_modules/onnxruntime-node/bin/napi-v*/darwin node_modules/onnxruntime-node/bin/napi-v*/win32; \
+         for d in node_modules/onnxruntime-node/bin/napi-v*/linux/*; do \
+           [ "$(basename "$d")" = "$keep" ] || rm -rf "$d"; \
+         done; \
+         rm -f node_modules/onnxruntime-node/bin/napi-v*/linux/*/libonnxruntime_providers_cuda* \
+               node_modules/onnxruntime-node/bin/napi-v*/linux/*/libonnxruntime_providers_tensorrt* \
+               node_modules/onnxruntime-node/bin/napi-v*/linux/*/libonnxruntime_providers_shared*; \
+         echo "ORT_PRUNED_KEEP=linux/$keep"; \
+       fi
 
+ARG CLASSIFIER_V13_MODEL_URL=""
+ARG CLASSIFIER_V13_ALLOW_MISSING_MODEL=""
 COPY --chown=pwuser:pwuser . ./
+RUN if [ "$CLASSIFIER_V13_ALLOW_MISSING_MODEL" = "1" ] || [ "$CLASSIFIER_V13_ALLOW_MISSING_MODEL" = "true" ]; then \
+      NODE_OPTIONS="--dns-result-order=ipv4first" CLASSIFIER_V13_MODEL_URL="$CLASSIFIER_V13_MODEL_URL" node scripts/fetchClassifierV13Model.mjs --allow-missing; \
+    else \
+      NODE_OPTIONS="--dns-result-order=ipv4first" CLASSIFIER_V13_MODEL_URL="$CLASSIFIER_V13_MODEL_URL" node scripts/fetchClassifierV13Model.mjs; \
+    fi
 RUN npm run build
 
 USER root

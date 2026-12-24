@@ -176,6 +176,7 @@ export function admissionShortcutEligible(
   // threshold for deterministic/human decisions.
   const sourceEligible = candidate.admissionDecisionSource === 'DETERMINISTIC'
     || candidate.admissionDecisionSource === 'CLASSIFIER_V12'
+    || candidate.admissionDecisionSource === 'CLASSIFIER_V13'
     || candidate.admissionDecisionSource === 'QWEN'
     || candidate.admissionDecisionSource === 'HUMAN'
     || ((candidate.admissionDecisionSource === 'GEMINI_DECISION_2'
