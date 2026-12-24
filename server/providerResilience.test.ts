@@ -465,6 +465,73 @@ test('failed initial Gemini timeout insert keeps the lock, records late completi
     'an unsafe session must be destroyed rather than reused for unlock');
 });
 
+test('a persistOutcome after an unsafe-session failure uses the recovery pool instead of silently dropping the row', async () => {
+  const lockSession = {
+    queries: [] as string[],
+    releaseArgs: [] as Array<boolean | undefined>,
+    async query(input: any) {
+      const text = typeof input === 'string' ? input : String(input?.text || '');
+      this.queries.push(text);
+      if (text.includes('pg_try_advisory_lock')) return { rows: [{ acquired: true }] };
+      if (text.includes('pg_advisory_unlock')) return { rows: [] };
+      if (text.includes('INSERT INTO provider_call_events')) {
+        const error = new Error('persistence deadline exceeded');
+        error.name = 'AbortError';
+        throw error;
+      }
+      return { rows: [] };
+    },
+    release(destroy?: boolean) { this.releaseArgs.push(destroy); },
+  };
+  const recoveryRows: unknown[][] = [];
+  const telemetrySession = {
+    releaseArgs: [] as Array<boolean | undefined>,
+    async query(input: any) {
+      const text = typeof input === 'string' ? input : String(input?.text || '');
+      if (text.includes('INSERT INTO provider_call_events')) {
+        recoveryRows.push(input?.values ?? []);
+        return { rows: [] };
+      }
+      return { rows: [] };
+    },
+    release(destroy?: boolean) { this.releaseArgs.push(destroy); },
+  };
+  let primaryConnects = 0;
+  let recoveryConnects = 0;
+  const primaryDb = { connect: async () => { primaryConnects += 1; return lockSession; } };
+  const recoveryDb = { connect: async () => { recoveryConnects += 1; return telemetrySession; } };
+  const lease = await acquireGeminiCapacity({
+    provider: 'gemini',
+    operation: 'multilingual-semantic-classification',
+    requestMetadata: { geminiOrg: 'proj-a' },
+  }, undefined, undefined, {
+    getDb: async () => primaryDb,
+    getRecoveryDb: async () => recoveryDb,
+  });
+  assert.ok(lease, 'capacity lease must be acquired');
+  const event = (id: string): ProviderCallEvent => ({
+    id, provider: 'gemini', operation: 'multilingual-semantic-classification', attempt: 1,
+    status: 'SUCCESS', latencyMs: 10, reservedCost: 0, actualCost: 0,
+    policyVersion: 'provider-resilience-v1', occurredAt: new Date().toISOString(),
+    requestMetadata: { geminiOrg: 'proj-a' },
+  });
+  const first = event('outcome-1');
+  const second = event('outcome-2');
+  await assert.rejects(lease!.persistOutcome(first));
+  await lease!.persistOutcome(second);
+  assert.equal(primaryConnects, 1);
+  assert.equal(recoveryConnects, 1, 'later non-late outcome must use the dedicated recovery pool');
+  assert.equal(recoveryRows.length, 1);
+  assert.equal(recoveryRows[0][0], second.id);
+  assert.equal(lockSession.queries.filter(query => query.includes('INSERT INTO provider_call_events')).length, 1,
+    'the unsafe lock session must not be reused for the second insert');
+  assert.equal(telemetrySession.releaseArgs.length, 1);
+  assert.notEqual(telemetrySession.releaseArgs[0], true, 'the healthy recovery connection is returned normally');
+  await lease!.release();
+  assert.deepEqual(lockSession.releaseArgs, [true], 'the unsafe lock session must be destroyed on release');
+  assert.ok(!lockSession.queries.some(query => query.includes('pg_advisory_unlock')));
+});
+
 test('a Gemini call that settles during timeout persistence still records late completion and releases once', async () => {
   let resolveCall!: (value: unknown) => void;
   let resolvePersist!: () => void;

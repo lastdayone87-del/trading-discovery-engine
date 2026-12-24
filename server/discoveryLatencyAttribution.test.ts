@@ -142,9 +142,11 @@ test('a strict replay failure after the page commits still saves completed timin
   const end = queue.indexOf('if (!queryResultHold && deferDecision)', start);
   assert.ok(start > 0 && end > start, 'page persistence block must be discoverable');
   const block = queue.slice(start, end);
-  assert.match(block, /const saveCompletedPageTimings = async \(\) => \{[\s\S]*?if \(pageTimingsSaved\) return;/);
-  assert.match(block, /try \{\s*await recordAutonomousPage\(pageObservation\);\s*pageWriteCompleted = true;[\s\S]*?await replayPageAdmissionOutcomesSafe\(queryRunId, pageNumber, true\);\s*\} catch \(error\) \{[\s\S]*?if \(pageWriteCompleted\) \{\s*try \{ await saveCompletedPageTimings\(\); \} catch \{\}\s*\}\s*throw error;\s*\}/);
+  assert.match(block, /const saveCompletedPageTimings = async \(\) => \{[\s\S]*?if \(pageTimingsSaved \|\| !pageWriteCompleted\) return;/);
+  assert.match(block, /try \{\s*pageWriteCompleted = await recordAutonomousPage\(pageObservation\);[\s\S]*?await replayPageAdmissionOutcomesSafe\(queryRunId, pageNumber, true\);\s*\} catch \(error\) \{[\s\S]*?if \(pageWriteCompleted\) \{\s*try \{ await saveCompletedPageTimings\(\); \} catch \{\}\s*\}\s*throw error;\s*\}/);
   assert.match(block, /await saveCompletedPageTimings\(\);\s*$/);
+  assert.match(block, /pageWriteCompleted = await recordAutonomousPage\(pageObservation\);/,
+    'duplicate page writers must not own or overwrite the durable timing sample');
 });
 
 test('recovered timing totals contain the persisted page-persistence phase', () => {

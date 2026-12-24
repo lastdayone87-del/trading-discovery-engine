@@ -190,10 +190,10 @@ class FakePromotionDb {
         const metadata = (current.metadata || {}) as Row;
         const status = current.status === undefined ? 'PROPOSED' : String(current.status);
         return status === 'PROPOSED'
-          && String(current.source) === String(row.source)
-          && String(current.mode) === String(row.mode)
+          && (current.source ?? null) === (row.source ?? null)
+          && (current.mode ?? null) === (row.mode ?? null)
           && (current.batch_key ?? null) === (row.batch_key ?? null)
-          && stable(metadata) === stable(row.metadata || {})
+          && stable(current.metadata ?? null) === stable(row.metadata ?? null)
           && !('strandedPromotion' in metadata)
           && !('strandedScreenRejected' in metadata);
       });
@@ -365,7 +365,7 @@ test('approved promotion serializes on one transaction client, skips conflicting
   // Rejected/skipped rows receive the rejection marker only if not already promoted.
   const rejectedUpdate = db.logs.find(log => log.sql.includes("'strandedScreenRejected'"));
   assert.ok(rejectedUpdate);
-  assert.match(rejectedUpdate!.sql, /AND NOT \(m\.metadata \? 'strandedPromotion'\)/);
+  assert.match(rejectedUpdate!.sql, /AND NOT \(COALESCE\(m\.metadata, '\{\}'::jsonb\) \? 'strandedPromotion'\)/);
   assert.equal(db.screenRejectedCalls.length, 1);
   assert.deepEqual(db.screenRejectedCalls[0].rows.map(row => String(row.id)), ['102']);
   assert.deepEqual(db.promotedMemoryCalls[0].rows.map(row => String(row.id)), ['101']);
@@ -377,13 +377,41 @@ test('approved promotion serializes on one transaction client, skips conflicting
   assert.equal((promotedRow.metadata.strandedPromotion as Row).batchId, db.promotedMemoryCalls[0].batchId);
   const skippedRow = db.memoryRows.find(row => row.id === 102)!;
   assert.equal(skippedRow.metadata.frontierPersistedAt, undefined,
-    'a skipped conflict must remain unmarked and retryable');
+    'a skipped conflict must not receive a promotion marker');
   assert.equal(skippedRow.metadata.strandedPromotion, undefined);
+  assert.ok(skippedRow.metadata.strandedScreenRejected,
+    'a skipped conflict is marked screened so the next scan excludes it');
   const summary = JSON.parse(db.settings.get(STRANDED_PROMOTION_LAST_RUN_SETTING)!);
   assert.equal(summary.eligible, 1);
   assert.equal(summary.rejected, 1);
   assert.equal(summary.promoted, 1);
   assert.equal(summary.totalPromoted, 1);
+});
+
+test('rejected rows with null identity fields still receive the strandedScreenRejected marker', async () => {
+  const db = new FakePromotionDb();
+  db.memoryRows = [
+    memoryRow({ id: 301, mode: null, normalized_query: 'legacy null mode row' }),
+    memoryRow({ id: 302, source: 'LLM', metadata: null, normalized_query: 'legacy null metadata row', batch_key: 'llm-batch-1' }),
+  ];
+  const result = await promoteStrandedProposedCandidates({
+    db: db as any,
+    approved: true,
+    now: NOW,
+    countryPolicy: { vocabCountries: ['Australia'], excludedCountries: [], scope: 'GLOBAL', selectedCountries: [] },
+  });
+  assert.equal(result.scanned, 2);
+  assert.equal(result.rejected, 2);
+  assert.deepEqual(result.rejectedReasons, { MODE_UNSUPPORTED: 1, LOW_CONFIDENCE: 1 });
+  assert.deepEqual(db.screenRejectedApplied, ['301', '302']);
+  for (const row of db.memoryRows) {
+    assert.ok(row.metadata.strandedScreenRejected, `row ${row.id} must be excluded from the next scan`);
+  }
+  const rejectedUpdate = db.logs.find(log =>
+    log.sql.startsWith('UPDATE query_candidate_memory') && log.sql.includes("'strandedScreenRejected'"))!;
+  assert.match(rejectedUpdate.sql, /AND m\.source IS NOT DISTINCT FROM v\.source/);
+  assert.match(rejectedUpdate.sql, /AND m\.mode IS NOT DISTINCT FROM v\.mode/);
+  assert.match(rejectedUpdate.sql, /AND m\.metadata IS NOT DISTINCT FROM v\.metadata/);
 });
 
 test('audit-all is forced read-only and scans the full bounded cohort without connection or write side effects', async () => {
@@ -553,8 +581,8 @@ test('stranded scan SQL ranks malformed confidence safely and selects only pre-c
   const scanLog = db.logs.find(log => log.sql.startsWith('WITH ranked AS'))!;
   assert.match(scanLog.sql, /CASE WHEN jsonb_typeof\(m\.metadata->'confidence'\) = 'number' THEN \(m\.metadata->>'confidence'\)::numeric END/);
   assert.match(scanLog.sql, /WHERE m\.status='PROPOSED'/);
-  assert.match(scanLog.sql, /AND NOT \(m\.metadata \? 'strandedPromotion'\)/);
-  assert.match(scanLog.sql, /AND NOT \(m\.metadata \? 'strandedScreenRejected'\)/);
+  assert.match(scanLog.sql, /AND NOT \(COALESCE\(m\.metadata, '\{\}'::jsonb\) \? 'strandedPromotion'\)/);
+  assert.match(scanLog.sql, /AND NOT \(COALESCE\(m\.metadata, '\{\}'::jsonb\) \? 'strandedScreenRejected'\)/);
   assert.match(scanLog.sql, /AND m\.first_seen_at < \$1::timestamptz/);
   assert.equal(scanLog.params[0], NOW.toISOString());
 });
@@ -812,10 +840,10 @@ test('a refreshed memory row is not marked with a stale screening rejection', as
   const rejectionUpdate = db.logs.find(log =>
     log.sql.startsWith('UPDATE query_candidate_memory') && log.sql.includes("'strandedScreenRejected'"))!;
   assert.match(rejectionUpdate.sql, /AND m\.status = 'PROPOSED'/);
-  assert.match(rejectionUpdate.sql, /AND m\.source = v\.source/);
-  assert.match(rejectionUpdate.sql, /AND m\.mode = v\.mode/);
+  assert.match(rejectionUpdate.sql, /AND m\.source IS NOT DISTINCT FROM v\.source/);
+  assert.match(rejectionUpdate.sql, /AND m\.mode IS NOT DISTINCT FROM v\.mode/);
   assert.match(rejectionUpdate.sql, /AND m\.batch_key IS NOT DISTINCT FROM v\.batch_key/);
-  assert.match(rejectionUpdate.sql, /AND m\.metadata = v\.metadata/);
+  assert.match(rejectionUpdate.sql, /AND m\.metadata IS NOT DISTINCT FROM v\.metadata/);
 });
 
 test('noncanonical stored promotion totals use one canonical rule for admission and increment', async () => {

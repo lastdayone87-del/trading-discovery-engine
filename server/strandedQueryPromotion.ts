@@ -53,8 +53,8 @@ export interface StrandedMemoryRow {
   id: number;
   country: string;
   language: string;
-  source: string;
-  mode: string;
+  source: string | null;
+  mode: string | null;
   normalized_query: string;
   metadata?: Record<string, unknown> | null;
   batch_key?: string | null;
@@ -732,8 +732,8 @@ async function runStrandedPromotion(
        WHERE m.status='PROPOSED'
          AND m.source IN ('LLM','AUTOCOMPLETE')
          AND m.first_seen_at < $1::timestamptz
-         AND NOT (m.metadata ? 'strandedPromotion')
-         AND NOT (m.metadata ? 'strandedScreenRejected')
+         AND NOT (COALESCE(m.metadata, '{}'::jsonb) ? 'strandedPromotion')
+         AND NOT (COALESCE(m.metadata, '{}'::jsonb) ? 'strandedScreenRejected')
      )
      SELECT * FROM ranked
      ORDER BY bucket_rank ASC, LOWER(country) ASC, source ASC, id ASC
@@ -744,11 +744,14 @@ async function runStrandedPromotion(
     id: Number(row.id),
     country: String(row.country || ''),
     language: String(row.language || ''),
-    source: String(row.source || ''),
-    mode: String(row.mode || ''),
+    // Preserve identity columns exactly as stored: the rejection UPDATE compares
+    // these against the scanned row with IS NOT DISTINCT FROM, so coercing a
+    // null or empty value to a default would make the guard miss forever.
+    source: row.source === null || row.source === undefined ? null : String(row.source),
+    mode: row.mode === null || row.mode === undefined ? null : String(row.mode),
     normalized_query: String(row.normalized_query || ''),
-    metadata: row.metadata && typeof row.metadata === 'object' ? row.metadata : {},
-    batch_key: row.batch_key ? String(row.batch_key) : null,
+    metadata: row.metadata === null || row.metadata === undefined ? null : row.metadata,
+    batch_key: row.batch_key === null || row.batch_key === undefined ? null : String(row.batch_key),
     provider: row.provider ? String(row.provider) : null,
     model: row.model ? String(row.model) : null,
     prompt_version: row.prompt_version ? String(row.prompt_version) : null,
@@ -820,7 +823,7 @@ async function runStrandedPromotion(
     if (!rejectedRows.length) return;
     await db.query(
       `UPDATE query_candidate_memory m
-       SET metadata = m.metadata || jsonb_build_object('strandedScreenRejected', jsonb_build_object(
+       SET metadata = COALESCE(m.metadata, '{}'::jsonb) || jsonb_build_object('strandedScreenRejected', jsonb_build_object(
          'cohort', $1::text,
          'batchId', $2::text,
          'at', $3::timestamptz,
@@ -831,12 +834,12 @@ async function runStrandedPromotion(
        )
        WHERE m.id = v.id
          AND m.status = 'PROPOSED'
-         AND m.source = v.source
-         AND m.mode = v.mode
+         AND m.source IS NOT DISTINCT FROM v.source
+         AND m.mode IS NOT DISTINCT FROM v.mode
          AND m.batch_key IS NOT DISTINCT FROM v.batch_key
-         AND m.metadata = v.metadata
-         AND NOT (m.metadata ? 'strandedPromotion')
-         AND NOT (m.metadata ? 'strandedScreenRejected')`,
+         AND m.metadata IS NOT DISTINCT FROM v.metadata
+         AND NOT (COALESCE(m.metadata, '{}'::jsonb) ? 'strandedPromotion')
+         AND NOT (COALESCE(m.metadata, '{}'::jsonb) ? 'strandedScreenRejected')`,
       [
         STRANDED_PROMOTION_COHORT,
         batchId,

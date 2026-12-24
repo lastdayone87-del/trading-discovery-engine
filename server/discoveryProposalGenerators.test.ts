@@ -336,6 +336,62 @@ test('materializeGeneratedQueryProposalsForCountry on partial persistence failur
   assert.equal(settingsCalls, 0, 'a partially failed frontier write must not advance selection cursors');
 });
 
+test('materializeGeneratedQueryProposalsForCountry keeps a failed batch cursor while advancing past permanently skipped projection rows', async () => {
+  const llmConfirmed = proposalFor('Australia', 'sydney session forex', 'llm_native_query:test:batch');
+  const llmUnconfirmed = proposalFor('Australia', 'gold breakout london', 'llm_native_query:test:batch');
+  const autoConfirmed = proposalFor('Australia', 'melbourne shares trading', 'youtube_autocomplete:melbourne:batch');
+  const llmCursors = { 'OPEN_WORLD:en': { batch: 'llm-batch', cursor: 2 } };
+  for (const bucket of ['failed', 'skipped'] as const) {
+    const settings: unknown[][] = [];
+    const result = await materializeGeneratedQueryProposalsForCountry('Australia', {
+      generateLlmNative: async () => ({ proposals: [llmConfirmed, llmUnconfirmed], nextSelectionCursors: llmCursors }),
+      generateAutocomplete: async () => ({
+        proposals: [autoConfirmed],
+        nextSelectionCursor: { key: 'youtube_autocomplete_prefix_cursor:Australia:en', cursor: 4 },
+      }),
+      loadGeneratedSurfaceHistory: async () => [],
+      persistFrontierProposals: async (proposals, _db, options) => {
+        assert.equal(proposals.length, 3);
+        options?.onConfirmed?.(proposals[0], 0);
+        options?.onConfirmed?.(proposals[2], 2);
+        return {
+          inserted: [proposals[0].dedupKey, proposals[2].dedupKey],
+          confirmed: [proposals[0].dedupKey, proposals[2].dedupKey],
+          skipped: bucket === 'skipped' ? [proposals[1].dedupKey] : [],
+          failed: bucket === 'failed' ? [proposals[1].dedupKey] : [],
+        };
+      },
+      markCandidatesFrontierPersisted: async entries => entries.length,
+      setAppSetting: async (...args: unknown[]) => { settings.push(args); },
+    });
+    assert.equal(result.persisted, 2);
+    if (bucket === 'failed') {
+      assert.deepEqual(settings, [
+        ['youtube_autocomplete_prefix_cursor:Australia:en', '4'],
+      ], 'failed LLM rows must keep the cached-batch cursor while the fully confirmed autocomplete batch advances');
+    } else {
+      assert.deepEqual(settings, [
+        ['native_query_generation_selection_cursor:Australia', JSON.stringify(llmCursors)],
+        ['youtube_autocomplete_prefix_cursor:Australia:en', '4'],
+      ], 'permanently skipped projection rows are accounted for so both cursors advance instead of retrying the identical batch forever');
+    }
+  }
+
+  const partialSettings: unknown[][] = [];
+  await materializeGeneratedQueryProposalsForCountry('Australia', {
+    generateLlmNative: async () => ({ proposals: [llmConfirmed, llmUnconfirmed], nextSelectionCursors: llmCursors }),
+    generateAutocomplete: async () => ({
+      proposals: [autoConfirmed],
+      nextSelectionCursor: { key: 'youtube_autocomplete_prefix_cursor:Australia:en', cursor: 4 },
+    }),
+    loadGeneratedSurfaceHistory: async () => [],
+    persistFrontierProposals: async () => 1,
+    markCandidatesFrontierPersisted: async entries => entries.length,
+    setAppSetting: async (...args: unknown[]) => { partialSettings.push(args); },
+  });
+  assert.equal(partialSettings.length, 0, 'a legacy partial numeric persistence result has no per-key ownership and must not advance cursors');
+});
+
 test('persistFrontierProposalsAccounted reports per-key confirmation, skips invalid projection rows, and leaves missing rows failed', async () => {
   const inserted = proposalFor('Australia', 'sydney session forex');
   const existingConflict = proposalFor('Australia', 'gold breakout london');

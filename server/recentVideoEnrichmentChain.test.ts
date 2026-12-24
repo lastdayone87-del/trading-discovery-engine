@@ -354,3 +354,87 @@ test('chain: successful fallback search cooldown suppresses repeat fallback unti
   assert.equal(afterCooldown.method, 'rss');
   assert.equal(searchCalls, 2, 'the cooldown expires after ten minutes');
 });
+
+test('chain: concurrent fallback requests for one channel share a single in-flight search dispatch', async () => {
+  let searchCalls = 0;
+  let releaseSearch!: () => void;
+  const searchGate = new Promise<void>(resolve => { releaseSearch = resolve; });
+  const cooldownState = new Map<string, number>();
+  const inFlightState = new Map<string, Promise<Array<{ videoId: string; description: string }>>>();
+  const nowMs = Date.parse('2026-12-22T10:00:00Z');
+  const run = () => runWithOfficialYouTubeQuotaOrigin('NORMAL', 'chain-test', () =>
+    fetchRecentVideoDescriptionsDetailed('UCtestchaininflight', {
+      quarantineCheck: noQuarantine,
+      rssEntries: async () => [],
+      uploadsEntries: async () => [],
+      innertubeEntries: async () => [],
+      cachedDescriptions: async () => new Map(),
+      assessCoverage: () => ({ withDescription: 0, metadataAcquired: 0, coverageOk: false }),
+      recentSearchFallbackState: cooldownState,
+      recentSearchFallbackInFlightState: inFlightState,
+      nowMs: () => nowMs,
+      searchFallback: async () => {
+        searchCalls++;
+        await searchGate;
+        return [{ videoId: 's1', description: desc('search') }];
+      },
+    }));
+  const first = run();
+  while (searchCalls === 0) await new Promise(resolve => setImmediate(resolve));
+  const second = run();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(searchCalls, 1, 'the second request must join the in-flight fallback instead of dispatching again');
+  releaseSearch();
+  const results = await Promise.all([first, second]);
+  assert.equal(searchCalls, 1);
+  assert.equal(results[0].method, 'search');
+  assert.equal(results[1].method, 'search');
+  assert.equal(results[1].items.length, 1);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(inFlightState.size, 0);
+  assert.equal(cooldownState.get('UCtestchaininflight'), nowMs);
+});
+
+test('chain: a rejected in-flight fallback clears the reservation without starting cooldown', async () => {
+  let searchCalls = 0;
+  let rejectSearch!: (error: Error) => void;
+  const searchFailure = new Error('search provider down');
+  const cooldownState = new Map<string, number>();
+  const inFlightState = new Map<string, Promise<Array<{ videoId: string; description: string }>>>();
+  const nowMs = Date.parse('2026-12-22T10:00:00Z');
+  const run = () => runWithOfficialYouTubeQuotaOrigin('NORMAL', 'chain-test', () =>
+    fetchRecentVideoDescriptionsDetailed('UCtestchaininflightfail', {
+      quarantineCheck: noQuarantine,
+      rssEntries: async () => [],
+      uploadsEntries: async () => [],
+      innertubeEntries: async () => [],
+      cachedDescriptions: async () => new Map(),
+      assessCoverage: () => ({ withDescription: 0, metadataAcquired: 0, coverageOk: false }),
+      recentSearchFallbackState: cooldownState,
+      recentSearchFallbackInFlightState: inFlightState,
+      nowMs: () => nowMs,
+      searchFallback: async () => {
+        searchCalls++;
+        if (searchCalls === 1) {
+          await new Promise<void>((_resolve, reject) => { rejectSearch = reject; });
+        }
+        return [{ videoId: 's2', description: desc('search') }];
+      },
+    }));
+  const first = run();
+  while (searchCalls === 0) await new Promise(resolve => setImmediate(resolve));
+  const second = run();
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(searchCalls, 1);
+  rejectSearch(searchFailure);
+  await assert.rejects(first, /search provider down/);
+  await assert.rejects(second, /search provider down/);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(inFlightState.size, 0, 'a failed dispatch must clear the in-flight reservation');
+  assert.equal(cooldownState.has('UCtestchaininflightfail'), false);
+  const retry = await run();
+  assert.equal(retry.method, 'search');
+  assert.equal(searchCalls, 2, 'a failure without cooldown must allow the next retry to dispatch');
+  assert.equal(cooldownState.get('UCtestchaininflightfail'), nowMs);
+});

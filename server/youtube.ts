@@ -1712,6 +1712,8 @@ export interface RecentDescriptionsDeps {
   assessCoverage?: typeof assessRecentDescriptionsCoverage;
   /** Optional per-channel fallback cooldown state/clock seam. */
   recentSearchFallbackState?: Map<string, number>;
+  /** Optional per-channel in-flight fallback seam (tests use an isolated map). */
+  recentSearchFallbackInFlightState?: Map<string, Promise<RecentVideoDescription[]>>;
   nowMs?: () => number;
 }
 
@@ -1765,6 +1767,12 @@ async function resolveRecentDescriptions(
 
 /** Last-resort search.list attempts per channel (cooldown bound, see detailed). */
 const recentSearchFallbackAt = new Map<string, number>();
+/**
+ * One in-flight last-resort search per channel. Concurrent requests for the
+ * same channel share this promise instead of each dispatching another 101-unit
+ * official search before the first one records the cooldown timestamp.
+ */
+const recentSearchFallbackInFlight = new Map<string, Promise<RecentVideoDescription[]>>();
 const RECENT_SEARCH_FALLBACK_COOLDOWN_MS = 10 * 60_000;
 
 function recentSearchFallbackCoolingDown(
@@ -2087,17 +2095,32 @@ export async function fetchRecentVideoDescriptionsDetailed(
   // day inside the official fetch so repeated incomplete cheap attempts do not
   // pay 100 units per inspection; a failed or capped search propagates instead
   // of returning the partial sample as a completed acquisition.
-  if (best && best.items.length && recentSearchFallbackCoolingDown(channelId, cooldownState, nowMs())) {
+  const inFlightState = deps.recentSearchFallbackInFlightState || recentSearchFallbackInFlight;
+  const existingFallback = inFlightState.get(channelId);
+  if (best && best.items.length && (
+    recentSearchFallbackCoolingDown(channelId, cooldownState, nowMs()) || existingFallback
+  )) {
     const { _coverage, ...result } = best;
     return result;
   }
-  const searchItems = deps.searchFallback
-    ? await deps.searchFallback(channelId)
-    : await fetchRecentViaSearchListWithIds(channelId);
-  // Start the per-channel cooldown only after a validated search acquisition
-  // actually ran. A cap refusal or provider failure before acquisition must
-  // not suppress the next inspection's fallback attempt.
-  recordRecentSearchFallback(channelId, cooldownState, nowMs());
+  let fallbackPromise = existingFallback;
+  if (!fallbackPromise) {
+    fallbackPromise = (async () => {
+      const items = deps.searchFallback
+        ? await deps.searchFallback(channelId)
+        : await fetchRecentViaSearchListWithIds(channelId);
+      // Start the per-channel cooldown only after a validated search acquisition
+      // actually ran. A cap refusal or provider failure before acquisition must
+      // not suppress the next inspection's fallback attempt.
+      recordRecentSearchFallback(channelId, cooldownState, nowMs());
+      return items;
+    })();
+    inFlightState.set(channelId, fallbackPromise);
+    void fallbackPromise.finally(() => {
+      if (inFlightState.get(channelId) === fallbackPromise) inFlightState.delete(channelId);
+    }).catch(() => undefined);
+  }
+  const searchItems = await fallbackPromise;
   if (searchItems.length) return { items: searchItems, method: 'search', cacheHits: 0, fetchedVideoIds: 0 };
   if (best) {
     const { _coverage, ...result } = best;

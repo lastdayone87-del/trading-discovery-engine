@@ -1109,6 +1109,7 @@ export async function materializeGeneratedQueryProposalsForCountry(
       }
     };
     let persisted = 0;
+    let accountedResult: PersistFrontierProposalsAccountedResult | null = null;
     try {
       const persistResult = await persist(deduped, undefined, {
         onConfirmed: proposal => {
@@ -1116,6 +1117,7 @@ export async function materializeGeneratedQueryProposalsForCountry(
         },
       });
       if (persistResult && typeof persistResult === 'object' && Array.isArray(persistResult.confirmed)) {
+        accountedResult = persistResult as PersistFrontierProposalsAccountedResult;
         for (const key of persistResult.confirmed) confirmedKeys.add(String(key));
         persisted = persistResult.confirmed.length;
       } else {
@@ -1138,17 +1140,45 @@ export async function materializeGeneratedQueryProposalsForCountry(
     // every proposal was accounted for. Unpersisted PROPOSED rows stay
     // eligible for autocomplete retry instead of suppressing themselves.
     if (deduped.length && confirmedKeys.size) await markConfirmed();
-    // Advance the cached-batch selection cursor only after persistence
-    // completed without throwing. A failed write keeps the previous cursor so
-    // the next cycle retries the same candidates instead of skipping them.
+    const skippedKeys = new Set<string>();
+    if (accountedResult) {
+      // A projection-validation skip is permanent for this cached batch: its
+      // precomputed projection revision/eligibility cannot become valid by
+      // replaying the identical batch. Treat it as accounted so the cursor can
+      // advance to fresh proposals instead of retrying it forever.
+      for (const key of (Array.isArray(accountedResult.skipped) ? accountedResult.skipped : [])) {
+        skippedKeys.add(String(key));
+      }
+    }
+    const unconfirmedKeys = new Set<string>();
+    if (accountedResult) {
+      for (const key of (Array.isArray(accountedResult.failed) ? accountedResult.failed : [])) {
+        unconfirmedKeys.add(String(key));
+      }
+    }
+    // Account in every deduped proposal that was neither confirmed nor
+    // permanently skipped (including legacy partial numeric persists) so its
+    // generator keeps its previous cached-batch cursor instead of rotating
+    // past a retryable candidate.
+    for (const proposal of deduped) {
+      if (!confirmedKeys.has(proposal.dedupKey) && !skippedKeys.has(proposal.dedupKey)) {
+        unconfirmedKeys.add(proposal.dedupKey);
+      }
+    }
+    const batchHasUnconfirmed = (batch: DiscoveryFrontierProposal[]) =>
+      batch.some(proposal => unconfirmedKeys.has(proposal.dedupKey));
+    // Advance each cached-batch selection cursor only after every proposal
+    // from that generator was confirmed, permanently projection-skipped, or
+    // filtered by the surface gate. Failed/unaccounted rows keep the previous
+    // cursor so the next cycle retries the same candidates instead of skipping them.
     if (proposals.length > 0) {
-      if (llmBatch.nextSelectionCursors) {
+      if (llmBatch.nextSelectionCursors && !batchHasUnconfirmed(llmBatch.proposals)) {
         await writeSetting(
           `native_query_generation_selection_cursor:${canonicalC}`,
           JSON.stringify(llmBatch.nextSelectionCursors),
         ).catch(() => undefined);
       }
-      if (autocompleteBatch.nextSelectionCursor) {
+      if (autocompleteBatch.nextSelectionCursor && !batchHasUnconfirmed(autocompleteBatch.proposals)) {
         await writeSetting(
           autocompleteBatch.nextSelectionCursor.key,
           String(autocompleteBatch.nextSelectionCursor.cursor),

@@ -3728,7 +3728,7 @@ export async function processNextSearchJob(
       let pageTimingsSaved = false;
       let pageWriteCompleted = false;
       const saveCompletedPageTimings = async () => {
-        if (pageTimingsSaved) return;
+        if (pageTimingsSaved || !pageWriteCompleted) return;
         pageTimingsSaved = true;
         const completedAt = Date.now();
         searchPhaseTimingsMs.pagePersistMs += completedAt - pagePersistStartedAt;
@@ -3747,9 +3747,11 @@ export async function processNextSearchJob(
           timestamp: new Date().toISOString(),
         })));
       };
+      // Only the worker whose insert actually committed owns the timing
+      // sample. A duplicate writer whose ON CONFLICT DO NOTHING insert was
+      // rejected must not overwrite the durable elapsed/phase snapshot.
       try {
-        await recordAutonomousPage(pageObservation);
-        pageWriteCompleted = true;
+        pageWriteCompleted = await recordAutonomousPage(pageObservation);
         // The page is now durable. A strict replay failure retries from the saved
         // page through recovery, without buying the provider page again.
         await replayPageAdmissionOutcomesSafe(queryRunId, pageNumber, true);

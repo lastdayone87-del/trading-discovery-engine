@@ -806,10 +806,12 @@ export async function acquireGeminiCapacity(context:ProviderCallContext,signal?:
           throw persistError;
         }
       }
-      if(!mergeLate||!db)return;
-      // The lock-holding connection is unsafe or gone; record the late outcome
+      if(!db)return;
+      // The lock-holding connection is unsafe or gone; record the outcome
       // from a pool-independent recovery pool so a held lock session cannot
-      // exhaust the runtime pool (for example DATABASE_POOL_MAX=1).
+      // exhaust the runtime pool (for example DATABASE_POOL_MAX=1). Route both
+      // immediate outcomes and late completions here so a later persistOutcome
+      // after an unsafe-session failure cannot silently drop its pacing row.
       const recoveryDb=await (deps.getRecoveryDb??(async()=> (await import('./db')).getProviderRecoveryDb()))();
       let telemetryClient:any;
       try{
