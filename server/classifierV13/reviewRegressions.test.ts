@@ -209,4 +209,18 @@ test('claimPolarity detects negation in newly added languages without intra-word
   assert.equal(arWaLaysa[0]?.polarity, 'NEGATED');
   const arFaLa = findScopedTermMatches('فلا توصيات مجانية هنا', ['توصيات مجانية'], 'ar');
   assert.equal(arFaLa[0]?.polarity, 'NEGATED');
+  // Korean words containing 못 (잘못/못생긴) must NOT trigger negation.
+  const koJalmot = findScopedTermMatches('개미들이 잘못 알고 있는 손절 타이밍', ['손절 타이밍'], 'ko');
+  assert.equal(koJalmot[0]?.polarity, 'ASSERTED');
+  const koUgly = findScopedTermMatches('못생긴 차트분석 강의', ['차트분석'], 'ko');
+  assert.equal(koUgly[0]?.polarity, 'ASSERTED');
+  // Mixed-script Hinglish must still apply English negation cues.
+  const hiEnNeg = findScopedTermMatches('हिंदी में | never use stop loss', ['stop loss'], 'hi');
+  assert.equal(hiEnNeg[0]?.polarity, 'NEGATED');
+});
+
+test('sampleLivePrevalence ledger CTE includes undecided PENDING candidates', async () => {
+  const { LATEST_ADMISSION_CTE } = await import('../../scripts/sampleLivePrevalence.ts');
+  assert.match(LATEST_ADMISSION_CTE, /'PENDING'/);
+  assert.match(LATEST_ADMISSION_CTE, /NOT EXISTS\s*\(/i);
 });

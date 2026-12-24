@@ -57,7 +57,7 @@ const NEGATION_CUES: Record<LanguageCode, string[]> = {
   hi: ['नहीं', 'मत', 'बिना', 'कभी नहीं'],
   gu: ['નહીં', 'નથી', 'વિના', 'ક્યારેય નહીં'],
   ta: ['இல்லை', 'அல்ல', 'இல்லாமல்', 'வேண்டாம்', 'ஒருபோதும்'],
-  ko: ['아니다', '아닌', '아니', '않다', '않는', '없다', '없는', '못', '절대', '금지'],
+  ko: ['아니다', '아닌', '않다', '않는', '없다', '없는', '절대', '금지'],
   ru: ['не', 'нет', 'никогда', 'без', 'ничего', 'никто'],
   tr: ['değil', 'yok', 'asla', 'hiç', 'olmadan', 'hayır'],
   pt: ['não', 'sem', 'nunca', 'jamais', 'ninguém', 'nenhum', 'nenhuma', 'nada'],
@@ -86,7 +86,7 @@ const HYPOTHETICAL_CUES: Record<LanguageCode, string[]> = {
   hi: ['मान लीजिए', 'शायद', 'हो सकता है'],
   gu: ['ધારો કે', 'કદાચ', 'હોઈ શકે'],
   ta: ['கற்பனை', 'ஒருவேளை', 'இருக்கலாம்'],
-  ko: ['상상', '가정', '아마', '일지도'],
+  ko: ['상상', '아마', '일지도'],
   ru: ['представьте', 'допустим', 'может быть', 'возможно'],
   tr: ['hayal et', 'diyelim ki', 'belki', 'olabilir'],
   pt: ['imagine', 'suponha', 'poderia', 'seria', 'talvez'],
@@ -178,22 +178,26 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-const UNSPACED_SCRIPT_RE = /[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af\u1100-\u11ff\u3130-\u318f\u0e00-\u0e7f]/u;
+const UNSPACED_SCRIPT_RE = /[\u3040-\u30ff\u4e00-\u9fff\u0e00-\u0e7f]/u;
 const ARABIC_SCRIPT_RE = /[\u0600-\u06ff]/u;
 const PREFIX_CUES = new Set(['نمی']);
+const SUFFIX_CUES = new Set(['않다', '않는', '없다', '없는']);
 
 function cueRegex(cues: string[]): RegExp | null {
   if (!cues.length) return null;
-  // Unspaced scripts (CJK/Kana/Hangul/Thai) and attached prefixes (French n',
-  // Persian نمی‌) match as literals. Space-delimited cues across Latin, Latin-
-  // extended, Cyrillic, Devanagari, Gujarati, Tamil, and Arabic/Persian require
-  // Unicode word/combining-mark boundaries so "не" cannot match inside "бизнес".
-  // Arabic/Persian cues also allow the standard proclitic conjunctions و/ف
-  // (e.g. ولا، وليس، فلا، وبدون).
+  // Truly unspaced scripts (CJK/Kana/Thai) and attached prefixes (French n',
+  // Persian نمی‌) match as literals. Korean is spaced, so Hangul cues require
+  // word boundaries (with trailing-only boundaries for verb-stem suffixes like
+  // 없다/없는/않다/않는). Space-delimited cues across Latin, Cyrillic, Devanagari,
+  // Gujarati, Tamil, and Arabic/Persian require Unicode word/combining-mark
+  // boundaries, with optional Arabic و/ف proclitics (ولا، وليس، فلا، وبدون).
   const sources = cues.map(cue => {
     const escaped = escapeRegExp(cue);
     if (UNSPACED_SCRIPT_RE.test(cue) || PREFIX_CUES.has(cue)) {
       return escaped;
+    }
+    if (SUFFIX_CUES.has(cue)) {
+      return `${escaped}(?![\\p{L}\\p{M}\\p{N}])`;
     }
     if (/['’]$/.test(cue)) {
       return `(?<![\\p{L}\\p{M}\\p{N}])${escaped}(?=\\p{L})`;
@@ -209,17 +213,20 @@ function cueRegex(cues: string[]): RegExp | null {
 const CUE_REGEX_CACHE = new Map<string, RegExp | null>();
 
 function languageKeys(text: string, language?: string): LanguageCode[] {
+  const hasLatin = /[A-Za-z]/.test(text);
+  const withMixedLatin = (keys: LanguageCode[]): LanguageCode[] =>
+    hasLatin && !keys.includes('en') ? [...keys, 'en'] : keys;
   const explicit = String(language || '').toLowerCase().split(/[-_]/)[0] as LanguageCode;
-  if (explicit && NEGATION_CUES[explicit]) return [explicit];
-  if (/[\u0600-\u06ff]/u.test(text)) return /[پچژگکی]/u.test(text) ? ['fa', 'ar'] : ['ar', 'fa'];
-  if (/[\u0e00-\u0e7f]/u.test(text)) return ['th'];
-  if (/[\u0900-\u097f]/u.test(text)) return ['hi'];
-  if (/[\u0a80-\u0aff]/u.test(text)) return ['gu'];
-  if (/[\u0b80-\u0bff]/u.test(text)) return ['ta'];
-  if (/[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]/u.test(text)) return ['ko'];
-  if (/[\u0400-\u04ff]/u.test(text)) return ['ru'];
-  if (/[\u3040-\u30ff]/u.test(text)) return ['ja'];
-  if (/[\u4e00-\u9fff]/u.test(text)) return ['zh'];
+  if (explicit && NEGATION_CUES[explicit]) return withMixedLatin([explicit]);
+  if (/[\u0600-\u06ff]/u.test(text)) return withMixedLatin(/[پچژگکی]/u.test(text) ? ['fa', 'ar'] : ['ar', 'fa']);
+  if (/[\u0e00-\u0e7f]/u.test(text)) return withMixedLatin(['th']);
+  if (/[\u0900-\u097f]/u.test(text)) return withMixedLatin(['hi']);
+  if (/[\u0a80-\u0aff]/u.test(text)) return withMixedLatin(['gu']);
+  if (/[\u0b80-\u0bff]/u.test(text)) return withMixedLatin(['ta']);
+  if (/[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]/u.test(text)) return withMixedLatin(['ko']);
+  if (/[\u0400-\u04ff]/u.test(text)) return withMixedLatin(['ru']);
+  if (/[\u3040-\u30ff]/u.test(text)) return withMixedLatin(['ja']);
+  if (/[\u4e00-\u9fff]/u.test(text)) return withMixedLatin(['zh']);
   // Latin-script text without a language hint: check every Latin cue pack.
   return ['en', 'de', 'fr', 'es', 'it', 'nl', 'da', 'sv', 'no', 'ms', 'tr', 'pt', 'id'];
 }

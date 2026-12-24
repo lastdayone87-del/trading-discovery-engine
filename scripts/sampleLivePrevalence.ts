@@ -324,7 +324,7 @@ async function runOffline(path: string): Promise<void> {
 //   - Local CLASSIFIER_V13 (V13_AUTO_T) & DETERMINISTIC fast-passes
 //   - Qwen, GLM, Gemini Decision 2, Glyph, legacy semantic decisions
 //   - Undecided candidate holds (PENDING/WAITING_EVIDENCE/PROVIDER_DEFERRED/EXPIRED_MISSING_EVIDENCE)
-const LATEST_ADMISSION_CTE = `
+export const LATEST_ADMISSION_CTE = `
   WITH ledger AS (
     SELECT
       d.id AS record_id,
@@ -361,7 +361,7 @@ const LATEST_ADMISSION_CTE = `
       c.evidence_snapshot
     FROM semantic_admission_candidates c
     WHERE c.created_at >= NOW() - ($1::int || ' days')::interval
-      AND c.status IN ('WAITING_EVIDENCE', 'PROVIDER_DEFERRED', 'EXPIRED_MISSING_EVIDENCE', 'NEEDS_REVIEW')
+      AND c.status IN ('PENDING', 'WAITING_EVIDENCE', 'PROVIDER_DEFERRED', 'EXPIRED_MISSING_EVIDENCE', 'NEEDS_REVIEW')
       AND NOT EXISTS (
         SELECT 1 FROM semantic_admission_decisions d2
         WHERE d2.candidate_id = c.id
@@ -424,6 +424,22 @@ async function runReadOnlySample(): Promise<void> {
     }
 
     const lines: string[] = [];
+    const sampledRows: Array<{
+      kind: 'sample_row';
+      channelId: string;
+      channelName: string;
+      stratum: string;
+      decisionSource: string | null;
+      upstreamModel: string | null;
+      upstreamProbability: number | null;
+      evaluatedAt: string;
+      description: string;
+      bioExcerpt: string;
+      videos: Array<{ title?: string; description?: string }>;
+      links: string[];
+      v13Score: number | null;
+      label: AuditLabel | null;
+    }> = [];
     for (const s of strataTotals) {
       lines.push(JSON.stringify({ kind: 'stratum_total', stratum: s.stratum, populationN: s.populationN }));
       const take = customAlloc.has(s.stratum)
@@ -456,27 +472,54 @@ async function runReadOnlySample(): Promise<void> {
         videos_json: unknown;
         links_json: unknown;
       }>) {
-        lines.push(
-          JSON.stringify({
-            kind: 'sample_row',
-            channelId: row.channel_id,
-            channelName: row.channel_name || '',
-            stratum: row.decision,
-            decisionSource: row.decision_source || null,
-            upstreamModel: row.model || null,
-            upstreamProbability: row.probability === null ? null : Number(row.probability),
-            evaluatedAt: row.created_at,
-            description: row.description || '',
-            bioExcerpt: row.bio_excerpt || '',
-            videos: row.videos_json || [],
-            links: row.links_json || [],
-            v13Score: row.decision_source === 'CLASSIFIER_V13' && row.probability !== null ? Number(row.probability) : null,
-            label: null, // Fill in during human audit: 'T' | 'A' | 'N' | 'AMBIGUOUS'
-          }),
-        );
+        sampledRows.push({
+          kind: 'sample_row',
+          channelId: row.channel_id,
+          channelName: row.channel_name || '',
+          stratum: row.decision,
+          decisionSource: row.decision_source || null,
+          upstreamModel: row.model || null,
+          upstreamProbability: row.probability === null ? null : Number(row.probability),
+          evaluatedAt: row.created_at,
+          description: row.description || '',
+          bioExcerpt: row.bio_excerpt || '',
+          videos: Array.isArray(row.videos_json) ? row.videos_json : [],
+          links: Array.isArray(row.links_json) ? row.links_json : [],
+          v13Score: null,
+          label: null, // Fill in during human audit: 'T' | 'A' | 'N' | 'AMBIGUOUS'
+        });
       }
     }
     await client.query('ROLLBACK');
+
+    // Score every sampled row across ALL strata (ADMIT/REJECT/UNCERTAIN/HOLD)
+    // locally with v13 outside the DB transaction so TPR/FPR/precision
+    // projections are unbiased and not truncated to admitted v13 rows only.
+    const skipScoring = process.argv.includes('--no-score-v13');
+    if (!skipScoring && sampledRows.length > 0) {
+      const { hasLocalClassifierV13Model, scoreClassifierV13Snapshot } = await import('../server/classifierV13/scorer');
+      if (hasLocalClassifierV13Model()) {
+        for (const r of sampledRows) {
+          const videos = r.videos as Array<{ title?: string; description?: string }>;
+          const links = r.links as string[];
+          const scored = await scoreClassifierV13Snapshot(
+            {
+              channelName: r.channelName,
+              description: r.description,
+              titles: videos.map((v) => String(v?.title || '')),
+              descriptions: videos.map((v) => String(v?.description || '')),
+              playlists: [],
+              languages: [],
+            },
+            links,
+          );
+          r.v13Score = Number(scored.pT);
+        }
+      } else {
+        console.warn('[sampleLivePrevalence] model.int8.onnx not present locally; v13Score left null (fetch model or score offline before threshold projection).');
+      }
+    }
+    for (const r of sampledRows) lines.push(JSON.stringify(r));
     const output = lines.join('\n') + '\n';
     if (outPath) {
       writeFileSync(outPath, output, 'utf8');
