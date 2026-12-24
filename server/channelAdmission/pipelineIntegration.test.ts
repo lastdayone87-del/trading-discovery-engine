@@ -140,6 +140,8 @@ test('confirmed admission branch precedes the legacy classifier in the pipeline 
   const v13 = slice.indexOf('evaluateGate2V13Direct(scoringInput');
   const unified = slice.indexOf('findUnifiedEvaluation(candidate.channelId');
   assert.ok(qwen > -1 && v13 > qwen && unified > v13, 'validated Qwen and v13 must precede unified re-evaluation');
+  assert.match(slice, /qwenLookupFailed = true/, 'Qwen lookup failure must be distinguished from an absent row');
+  assert.match(slice, /!qwenDirect && !qwenLookupFailed && cascadeV13Enabled/, 'Gate-2 v13 must not run when higher-priority Qwen lookup failed');
   assert.match(slice, /buildAdmissionConfirmedClassification/);
   assert.match(slice, /classifyTradingRelevanceDetailed\(enrichedInput\)/, 'legacy engine still invoked after RSS enrichment');
   assert.match(slice, /admissionShortcutEligible\(candidate, await getAdmissionMode\(\)\)/);

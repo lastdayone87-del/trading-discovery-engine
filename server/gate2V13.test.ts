@@ -88,12 +88,22 @@ test('Projet Dividendes with dividend-investing videos stays below v13 auto-T th
     videoDescriptionsAuthoritative: true,
   });
 
+  let capturedScore: Awaited<ReturnType<typeof scoreClassifierV13Snapshot>> | null = null;
   const direct = await evaluateGate2V13Direct(input, {
     channelId: input.channel_id,
     channelName: input.channel_name,
     env: {},
-    scoreSnapshot: scoreClassifierV13Snapshot,
+    scoreSnapshot: async (snapshot, links) => {
+      capturedScore = await scoreClassifierV13Snapshot(snapshot, links);
+      return capturedScore;
+    },
   });
+  assert.ok(capturedScore, 'local v13 scorer must run and return scores instead of failing silently');
+  assert.ok(Number.isFinite(capturedScore.pT), `expected finite pT, got ${capturedScore.pT}`);
+  assert.ok(
+    capturedScore.pT < ADMISSION_V13_TAU_T,
+    `expected dividend-investing channel pT < ${ADMISSION_V13_TAU_T}, got ${capturedScore.pT}`,
+  );
   assert.equal(direct, null, 'dividend-investing channel must not be auto-admitted by v13');
 });
 

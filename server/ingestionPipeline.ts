@@ -1626,20 +1626,26 @@ async function processChannelThroughPipelineInContext(
   // classification stands through the decision policy with no cloud call.
   // Lookup is per-tier against the LIVE candidate snapshot: canonical
   // checksums must match the content the stored verdict actually classified.
+  let qwenLookupFailed = false;
   const qwenDirect = !admissionShortcutWillUse && String(process.env.QWEN_DIRECT_APPLY_ENABLED || '').trim().toLowerCase() === 'true'
     ? await (async () => {
       const liveSnapshot = snapshotFromRawInput(classifierInput);
       const latestRow = await getLatestQwenResultRow(candidate.channelId);
       return directDecisionFromRow(latestRow, buildDirectLookupCandidates(liveSnapshot));
-    })().catch(error => { console.warn(`[QwenLane] direct decision lookup failed for ${candidate.channelId}:`, error instanceof Error ? error.message : String(error)); return null; })
+    })().catch(error => {
+      qwenLookupFailed = true;
+      console.warn(`[QwenLane] direct decision lookup failed for ${candidate.channelId}:`, error instanceof Error ? error.message : String(error));
+      return null;
+    })
     : null;
   // Tier 2 (v13 local classifier, shared Stage 1 kill switch/threshold/floor)
   // keeps admission precedence over the unified semantic re-evaluation: score
   // the candidate evidence as hydrated for this pass, BEFORE any cascade RSS
   // enrichment (RSS titles are merged only in the Tier-4 engine branch below,
   // so they can never change a v13 result). pT >= tau is TRADING_CONFIRMED
-  // only; auto-N stays disabled. Any scorer/model failure falls through.
-  const classifierV13Direct = (!admissionShortcutWillUse && !qwenDirect && cascadeV13Enabled)
+  // only; auto-N stays disabled. Any scorer/model failure — or a failed
+  // higher-priority Qwen lookup — falls through instead of authorizing v13.
+  const classifierV13Direct = (!admissionShortcutWillUse && !qwenDirect && !qwenLookupFailed && cascadeV13Enabled)
     ? await evaluateGate2V13Direct(scoringInput, {
       channelId: candidate.channelId,
       channelName: candidate.channelName,
