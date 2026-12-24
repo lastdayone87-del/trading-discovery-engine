@@ -28,8 +28,9 @@ test('production runtime pins the Playwright image and runs the app as the crawl
   assert.match(dockerfile, /RUN chown pwuser:pwuser \/app/);
   assert.match(dockerfile, /COPY --chown=pwuser:pwuser package\.json package-lock\.json \.\//);
   assert.match(dockerfile, /COPY --chown=pwuser:pwuser \. \.\//);
-  assert.match(dockerfile, /USER pwuser/);
-  assert.match(dockerfile, /CMD \["bash", "scripts\/containerStart\.sh"\]/);
+  const buildAsPwuser = dockerfile.match(/^USER pwuser\s*\n([\s\S]*?)^RUN npm run build/m);
+  assert.ok(buildAsPwuser && /\bnpm ci\b/.test(buildAsPwuser[1]) && !/^USER\s+(?!pwuser\b)/m.test(buildAsPwuser[1]));
+  assert.match(dockerfile, /^USER pwuser\s*\n(?:(?!^USER\s)[\s\S])*^CMD \["bash", "scripts\/containerStart\.sh"\]/m);
   assert.doesNotMatch(dockerfile, /npm run migrate && npm run start/);
 });
 
