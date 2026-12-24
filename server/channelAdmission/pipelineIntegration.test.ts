@@ -799,6 +799,56 @@ test('pre-catalog semantic decisions are reused by the post-catalog handoff', ()
   assert.equal(admissionShortcutEligible({ ...base, admissionClassified: true }, 'ACTIVE'), true);
 });
 
+test('CLASSIFIER_V13 admission retains v13 provenance, non-semantic flags, and DECISIVE_TRADING even below 80', () => {
+  const buildAt = (confidence: number) => buildAdmissionConfirmedClassification(
+    { channel_name: 'NQ Orderflow Lab', description: 'Live NQ futures execution' },
+    {
+      channelId: 'UC-v13-resume',
+      channelName: 'NQ Orderflow Lab',
+      youtubeUrl: 'https://youtube.com/channel/UC-v13-resume',
+      description: 'Live NQ futures execution',
+      videoTitles: ['NQ live session recap'],
+      admissionDecisionId: 'decision-v13-1',
+      admissionStatus: 'ADMITTED',
+      admissionDecisionSource: 'CLASSIFIER_V13',
+      admissionConfirmedTrading: true,
+      admissionTradingConfidence: confidence,
+      admissionModel: 'classifier-v13-me5-int8-1',
+      admissionCitations: [
+        { field: 'video_title', index: 0, quote: 'NQ live session recap', supports: 'TRADING' },
+      ],
+    },
+  );
+
+  const high = buildAt(93);
+  assert.equal(high.result.status, 'TRADING_CONFIRMED');
+  assert.equal(high.result.breakdown.ai_reviewed, false);
+  assert.equal(high.result.breakdown.classification_method, 'CLASSIFIER_V13_DIRECT');
+  assert.equal(high.result.breakdown.ai_model, 'classifier-v13-me5-int8-1');
+  assert.equal(high.decision.deterministicRouting?.semanticUsed, false);
+  assert.equal(high.decision.deterministicRouting?.semanticAttempted, false);
+  assert.equal(high.decision.deterministicRouting?.humanReview, false);
+  assert.equal(high.decision.evidenceCollection.degraded, false);
+  assert.equal(high.decision.evidenceCollection.providers[0].provider, 'classifier_v13');
+  assert.equal(high.decision.positiveEvidence[0].id, 'classifier-v13-admission-1');
+  assert.equal(high.decision.positiveEvidence[0].source, 'classifier_v13');
+  assert.equal(high.decision.positiveEvidence[0].provenance.provider, 'classifier_v13');
+  assert.equal(high.decision.positiveEvidence[0].provenance.type, 'classifier_v13_admission_citation');
+  assert.equal(high.decision.recognitionState, 'DECISIVE_TRADING');
+  assert.equal(high.decision.deterministicRouting?.recognitionState, 'DECISIVE_TRADING');
+
+  // Even if tauT were lowered below ADMISSION_CONFIRMATION_MIN_CONFIDENCE (80), v13 must not degrade.
+  const lowered = buildAt(72);
+  assert.equal(lowered.result.status, 'TRADING_CONFIRMED');
+  assert.equal(lowered.decision.status, 'TRADING_CONFIRMED');
+  assert.equal(lowered.decision.evidenceCollection.degraded, false);
+  assert.equal(lowered.decision.deterministicRouting?.humanReview, false);
+  assert.equal(lowered.decision.recognitionState, 'DECISIVE_TRADING');
+  assert.equal(lowered.decision.deterministicRouting?.recognitionState, 'DECISIVE_TRADING');
+  assert.equal(lowered.result.breakdown.ai_reviewed, false);
+  assert.equal(lowered.decision.deterministicRouting?.semanticUsed, false);
+});
+
 test('semantic provider outages become provider-deferred instead of missing evidence', () => {
   const base = { evidenceCollection: { providers: [{ provider: 'gemini_semantic', availability: 'FAILED', outcome: 'FAILED_TIMEOUT' }] }, decisionPolicy: { reasonCodes: [] } } as any;
   assert.equal(isPreCatalogProviderDeferredDecision(base), true);

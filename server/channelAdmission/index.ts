@@ -161,7 +161,7 @@ function admittedChannel(input: {
       step: 'BIO',
       title: 'Semantic admission',
       status: 'FOUND',
-      details: `Admitted by ${ADMISSION_POLICY_VERSION} (${input.status}); post-catalog classification rechecks the decision.`,
+      details: `Admitted by ${ADMISSION_POLICY_VERSION} (${input.status}); trading decision carries into the pipeline without re-running semantic classification.`,
       timestamp: input.now,
     }],
     subscriber_count: candidate.subscriberCount,
@@ -330,7 +330,7 @@ export function resumeAdmissionDecisionSource(input: {
   if (String(input.decisionKey || '').includes(':HUMAN:')) return 'HUMAN';
   if (String(input.decisionKey || '').includes(':DETERMINISTIC_AMBIGUOUS:')) return 'DETERMINISTIC';
   if (input.semanticOutput?.model === 'deterministic-first-v1') return 'DETERMINISTIC';
-  if (input.semanticOutput?.model === 'classifier-v13') return 'CLASSIFIER_V13';
+  if (String(input.semanticOutput?.model || '').startsWith('classifier-v13')) return 'CLASSIFIER_V13';
   if (input.semanticOutput?.model === 'classifier-v12') return 'CLASSIFIER_V12';
   // Persisted evaluator provenance wins over model-name substrings: model
   // names are env-overridable (DECISION_2_MODEL / GLYPH_MODEL), the recorded

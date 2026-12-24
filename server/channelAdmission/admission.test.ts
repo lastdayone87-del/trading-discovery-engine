@@ -1438,6 +1438,10 @@ test('resume infers human provenance only from the explicit review key', () => {
   assert.equal(resumeAdmissionDecisionSource({ decisionKey: 'candidate:ADMIT:ABC', semanticOutput: { model: 'custom-decision-model', raw: { source: 'GEMINI_DECISION_2' } } }), 'GEMINI_DECISION_2');
   assert.equal(resumeAdmissionDecisionSource({ decisionKey: null, semanticOutput: null }), 'SEMANTIC');
   assert.equal(resumeAdmissionDecisionSource({}), 'SEMANTIC');
+  assert.equal(resumeAdmissionDecisionSource({ decisionKey: 'candidate:ADMIT:ABC', semanticOutput: { model: 'classifier-v13' } }), 'CLASSIFIER_V13');
+  assert.equal(resumeAdmissionDecisionSource({ decisionKey: 'candidate:ADMIT:ABC', semanticOutput: { model: 'classifier-v13-me5-int8-1' } }), 'CLASSIFIER_V13');
+  assert.equal(resumeAdmissionDecisionSource({ decisionKey: 'candidate:ADMIT:ABC', semanticOutput: { model: 'classifier-v13-future-2' } }), 'CLASSIFIER_V13');
+  assert.equal(resumeAdmissionDecisionSource({ decisionKey: 'candidate:ADMIT:ABC', semanticOutput: { model: 'classifier-v12' } }), 'CLASSIFIER_V12');
 });
 
 test('finance-adjacent evidence is held back from deterministic fast-pass without active trading anchors', () => {

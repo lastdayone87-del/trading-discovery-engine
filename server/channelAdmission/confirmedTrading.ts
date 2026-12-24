@@ -136,24 +136,26 @@ export function buildAdmissionConfirmedClassification(
   const usableCitations = nonSemantic ? citations : semanticCreatorCitations;
   const hasTradingCitation = usableCitations.some(citation => citation.supports === 'TRADING');
   const confidence = confirmedAdmissionConfidence(candidate, hasTradingCitation);
-  const evidenceProvider = classifierV12
-    ? 'classifier_v12' as const
-    : qwen
-      ? 'qwen_semantic' as const
-      : glm
-        ? 'glm_cascade' as const
-        : unified
-        // The durable admission decision is the honest evidence source. The
-        // actual model is recorded separately in ai_model/admission_model.
-        ? 'admission_decision' as const
-        : nonSemantic
-          ? 'channel_metadata' as const
-          : (candidate.admissionProvider || (admissionConfirmed && usableCitations.length > 0 ? 'admission_decision' as const : undefined));
+  const evidenceProvider = classifierV13
+    ? 'classifier_v13' as const
+    : classifierV12
+      ? 'classifier_v12' as const
+      : qwen
+        ? 'qwen_semantic' as const
+        : glm
+          ? 'glm_cascade' as const
+          : unified
+          // The durable admission decision is the honest evidence source. The
+          // actual model is recorded separately in ai_model/admission_model.
+          ? 'admission_decision' as const
+          : nonSemantic
+            ? 'channel_metadata' as const
+            : (candidate.admissionProvider || (admissionConfirmed && usableCitations.length > 0 ? 'admission_decision' as const : undefined));
   const timestamp = new Date().toISOString();
   const positiveEvidence: EvidenceItem[] = evidenceProvider ? usableCitations.map((citation, index) => {
     const mappedField = admissionCitationField(citation.field);
     return {
-      id: `${human ? 'human-review' : deterministic ? 'deterministic' : classifierV12 ? 'classifier-v12' : qwen ? 'qwen' : glm ? 'glm' : unifiedDecision2 ? 'gemini-decision-2' : unifiedGlyph ? 'glyph-cluster' : 'semantic'}-admission-${index + 1}`,
+      id: `${human ? 'human-review' : deterministic ? 'deterministic' : classifierV13 ? 'classifier-v13' : classifierV12 ? 'classifier-v12' : qwen ? 'qwen' : glm ? 'glm' : unifiedDecision2 ? 'gemini-decision-2' : unifiedGlyph ? 'glyph-cluster' : 'semantic'}-admission-${index + 1}`,
       source: evidenceProvider,
       polarity: 'POSITIVE',
       category: 'METHODOLOGY_CONCEPT',
@@ -168,12 +170,13 @@ export function buildAdmissionConfirmedClassification(
         provider: evidenceProvider,
         type: human ? 'human_review_admission_citation'
           : deterministic ? 'deterministic_admission_citation'
-            : classifierV12 ? 'classifier_v12_admission_citation'
-              : qwen ? 'qwen_admission_citation'
-                : glm ? 'glm_admission_citation'
-                  : unifiedDecision2 ? 'gemini_decision_2_admission_citation'
-                    : unifiedGlyph ? 'glyph_cluster_admission_citation'
-                      : 'semantic_admission_citation',
+            : classifierV13 ? 'classifier_v13_admission_citation'
+              : classifierV12 ? 'classifier_v12_admission_citation'
+                : qwen ? 'qwen_admission_citation'
+                  : glm ? 'glm_admission_citation'
+                    : unifiedDecision2 ? 'gemini_decision_2_admission_citation'
+                      : unifiedGlyph ? 'glyph_cluster_admission_citation'
+                        : 'semantic_admission_citation',
         matchedTerm: citation.quote,
         sourceRef: `${citation.field}${citation.index == null ? '' : `:${citation.index}`}`,
         ...(mappedField ? { fields: [{ field: mappedField, index: citation.index }] } : {}),
@@ -229,7 +232,7 @@ export function buildAdmissionConfirmedClassification(
   const evidenceSufficiency = nonSemantic || (positiveEvidence.length > 0 && hasTradingCitation)
     ? 'SUFFICIENT' as const
     : 'INSUFFICIENT' as const;
-  const degraded = human || deterministic || classifierV12 || qwen
+  const degraded = human || deterministic || classifierV13 || classifierV12 || qwen
     ? false
     : confidence < ADMISSION_CONFIRMATION_MIN_CONFIDENCE || evidenceSufficiency !== 'SUFFICIENT';
   const humanReview = degraded;
@@ -336,7 +339,7 @@ export function buildAdmissionConfirmedClassification(
                 : unifiedDecision2 ? 'UNIFIED_DECISION_2'
                   : unifiedGlyph ? 'UNIFIED_GLYPH_CLUSTER'
                     : 'SEMANTIC_ADMISSION',
-    recognitionState: human || deterministic || (confidence >= ADMISSION_CONFIRMATION_MIN_CONFIDENCE && evidenceSufficiency === 'SUFFICIENT') ? 'DECISIVE_TRADING' : 'AMBIGUOUS_THIN',
+    recognitionState: human || deterministic || classifierV13 || (confidence >= ADMISSION_CONFIRMATION_MIN_CONFIDENCE && evidenceSufficiency === 'SUFFICIENT') ? 'DECISIVE_TRADING' : 'AMBIGUOUS_THIN',
     semanticPolicy: nonSemantic ? 'NONE' : 'SKIP',
     providerCoverage: 1,
     evidenceCount: positiveEvidence.length,
@@ -350,7 +353,7 @@ export function buildAdmissionConfirmedClassification(
       enrich: false,
       confidence,
       evidenceSufficiency,
-      recognitionState: human || deterministic || (confidence >= ADMISSION_CONFIRMATION_MIN_CONFIDENCE && evidenceSufficiency === 'SUFFICIENT') ? 'DECISIVE_TRADING' : 'AMBIGUOUS_THIN',
+      recognitionState: human || deterministic || classifierV13 || (confidence >= ADMISSION_CONFIRMATION_MIN_CONFIDENCE && evidenceSufficiency === 'SUFFICIENT') ? 'DECISIVE_TRADING' : 'AMBIGUOUS_THIN',
       semanticPolicy: nonSemantic ? 'NONE' : 'SKIP',
       fallbackReason: evidenceSufficiency === 'SUFFICIENT'
         ? null
