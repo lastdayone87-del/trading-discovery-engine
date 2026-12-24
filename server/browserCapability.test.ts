@@ -25,7 +25,9 @@ test('production runtime pins the Playwright image and runs the app as the crawl
   assert.match(dockerfile, /^FROM mcr\.microsoft\.com\/playwright:v1\.62\.1-noble/m);
   assert.match(dockerfile, /PLAYWRIGHT_BROWSERS_PATH=\/ms-playwright/);
   assert.match(dockerfile, /PLAYWRIGHT_SKIP_BROWSER_GC=1/);
-  assert.match(dockerfile, /RUN chown -R pwuser:pwuser \/app/);
+  assert.match(dockerfile, /RUN chown pwuser:pwuser \/app/);
+  assert.match(dockerfile, /COPY --chown=pwuser:pwuser package\.json package-lock\.json \.\//);
+  assert.match(dockerfile, /COPY --chown=pwuser:pwuser \. \.\//);
   assert.match(dockerfile, /USER pwuser/);
   assert.match(dockerfile, /CMD \["bash", "scripts\/containerStart\.sh"\]/);
   assert.doesNotMatch(dockerfile, /npm run migrate && npm run start/);

@@ -51,7 +51,7 @@ RUN chown pwuser:pwuser /app
 # Install and build directly as pwuser to eliminate the expensive recursive
 # `chown -R pwuser:pwuser /app` (and duplicate node_modules layer).
 # Prefer IPv4-first DNS with bounded npm retries so `--network host` builds
-# survive IPv6 ECONNRESET bursts against npm/MCR.
+# survive IPv6 ECONNRESET bursts against npm.
 USER pwuser
 COPY --chown=pwuser:pwuser package.json package-lock.json ./
 RUN NODE_OPTIONS="--dns-result-order=ipv4first --max-old-space-size=3072" \
