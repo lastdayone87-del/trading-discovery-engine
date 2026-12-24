@@ -13,8 +13,10 @@ import {
   failJob,
   recoverStaleJobs,
   getChannelById,
+  getChannelsByIds,
   getQueriesByCountry,
   upsertChannel,
+  upsertChannelWithResult,
   getCountryVocabularies,
   getQueueStatus,
   getQueryById,
@@ -102,7 +104,7 @@ import { resolveScopeEligibility } from './scopeEligibility';
 import { processChannelThroughPipeline, isTerminalState, applyGate1CountryRejectionToExisting, type PipelineExecutionOptions } from './ingestionPipeline';
 import { evaluateLowAudienceGate, shouldReclassifyPreservedCompletedChannel } from './lowAudienceGate';
 import { applyPublicAboutToCandidate, fetchLiveYouTubeChannelData } from './youtubePublicAbout';
-import { shouldBypassPreservationForDiscordEvidence, shouldPreserveExistingChannel, shouldRevalidateConfirmedCountry, terminalScanStatusForConfirmedRediscovery } from './terminalPreservationPolicy';
+import { countryPolicySnapshotFromRow, shouldBypassPreservationForDiscordEvidence, shouldPreserveExistingChannel, shouldRevalidateConfirmedCountry, terminalScanStatusForConfirmedRediscovery } from './terminalPreservationPolicy';
 import { discoveryEvidenceChecksum } from './unifiedAdmission';
 import { shouldEnqueueDiscordEvidenceReclassification, validatedDiscordEvidenceInvite } from './discordEvidence';
 import { resolveTerminalEnrichmentFailure } from './enrichmentLifecycle';
@@ -152,6 +154,7 @@ import {
   markAutonomousPageDeferredForAdmission,
   markAutonomousPageDeferredForAdmissionReview,
   recordAutonomousPage,
+  updateAutonomousPagePhaseTimings,
   settleAutonomousPageAdmissionDeferral,
 } from './autonomousPageStore';
 import { recordPassivePage, recordShadowFailure } from './passiveExploration';
@@ -176,7 +179,7 @@ import {
   type ClassificationJobPayload,
 } from './classificationDecoupling';
 import { enqueueAdmissionRediscoveryVerification, enqueueAdmissionVerification, getAdmissionMode, hasActiveAdmissionJob, upsertAdmissionCandidate } from './channelAdmission/store';
-import { admissionRediscoveryDisposition } from './channelAdmission/types';
+import { admissionRediscoveryDisposition, type AdmissionMode } from './channelAdmission/types';
 import { ADMISSION_VERIFICATION_JOB_TYPE, processAdmissionVerificationJob } from './channelAdmission/worker';
 import { startQwenLane, stopQwenLane } from './qwenLane/worker';
 import { startGlmLane, stopGlmLane } from './glmLane/worker';
@@ -784,12 +787,95 @@ export async function drainOrphanDiscordCandidates(
  * retrieval vs per-channel processing vs total worker time. Persisted in
  * query-run performance_details; never affects scoring or behavior.
  */
-export function buildSearchLatencyBreakdownMs(searchWorkerStartMs: number, searchQuotaWaitMs: number, searchRetrievalGrossMs: number, searchTopUpWaitMs: number, channelLoopStartMs: number, channelLoopEndMs: number, nowMs = Date.now()): { workerTotalMs: number; quotaWaitMs: number; retrievalMs: number; channelProcessingMs: number } {
+export type SearchPhaseTimingsMs = {
+  nominationMs: number;
+  nominationLookupMs: number;
+  nominationStage1Ms: number;
+  nominationSettingMs: number;
+  nominationWriteMs: number;
+  routingMs: number;
+  channelPrefetchMs: number;
+  channelLookupMs: number;
+  admissionModeMs: number;
+  admissionPersistMs: number;
+  admissionEnqueueMs: number;
+  backpressureMs: number;
+  inlineProcessingMs: number;
+  channelLoopOtherMs: number;
+  sightingsPersistMs: number;
+  pageInputsMs: number;
+  pagePersistMs: number;
+  finalizeMs: number;
+  workerOtherMs: number;
+};
+
+export type SearchLatencyBreakdownMs = {
+  workerTotalMs: number;
+  quotaWaitMs: number;
+  retrievalMs: number;
+  channelProcessingMs: number;
+  phases?: Record<string, number>;
+};
+
+export function createSearchPhaseTimingsMs(): SearchPhaseTimingsMs {
+  return {
+    nominationMs: 0,
+    nominationLookupMs: 0,
+    nominationStage1Ms: 0,
+    nominationSettingMs: 0,
+    nominationWriteMs: 0,
+    routingMs: 0,
+    channelPrefetchMs: 0,
+    channelLookupMs: 0,
+    admissionModeMs: 0,
+    admissionPersistMs: 0,
+    admissionEnqueueMs: 0,
+    backpressureMs: 0,
+    inlineProcessingMs: 0,
+    channelLoopOtherMs: 0,
+    sightingsPersistMs: 0,
+    pageInputsMs: 0,
+    pagePersistMs: 0,
+    finalizeMs: 0,
+    workerOtherMs: 0,
+  };
+}
+
+/**
+ * Fill the two residual buckets after the main spans are known. Residuals are
+ * clamped at zero because Date.now() sampling can overlap by a millisecond at
+ * phase boundaries.
+ */
+export function completeSearchPhaseTimingsMs(
+  phases: Record<string, number>,
+  breakdown: { workerTotalMs: number; quotaWaitMs: number; retrievalMs: number; channelProcessingMs: number },
+): SearchPhaseTimingsMs {
+  const base = createSearchPhaseTimingsMs();
+  for (const key of Object.keys(base) as Array<keyof SearchPhaseTimingsMs>) {
+    const value = Number(phases[key]);
+    if (Number.isFinite(value)) base[key] = Math.max(0, Math.round(value));
+  }
+  const knownPostLoopMs = base.sightingsPersistMs + base.pageInputsMs + base.pagePersistMs + base.finalizeMs;
+  return {
+    ...base,
+    channelLoopOtherMs: Math.max(0, Math.round(breakdown.channelProcessingMs - base.nominationMs - base.routingMs - base.channelPrefetchMs)),
+    workerOtherMs: Math.max(0, Math.round(
+      breakdown.workerTotalMs
+      - breakdown.quotaWaitMs
+      - breakdown.retrievalMs
+      - breakdown.channelProcessingMs
+      - knownPostLoopMs,
+    )),
+  };
+}
+
+export function buildSearchLatencyBreakdownMs(searchWorkerStartMs: number, searchQuotaWaitMs: number, searchRetrievalGrossMs: number, searchTopUpWaitMs: number, channelLoopStartMs: number, channelLoopEndMs: number, nowMs = Date.now(), phases?: Record<string, number>): SearchLatencyBreakdownMs {
   return {
     workerTotalMs: nowMs - searchWorkerStartMs,
     quotaWaitMs: searchQuotaWaitMs + searchTopUpWaitMs,
     retrievalMs: Math.max(0, searchRetrievalGrossMs - searchTopUpWaitMs),
     channelProcessingMs: channelLoopEndMs - channelLoopStartMs,
+    ...(phases ? { phases } : {}),
   };
 }
 
@@ -827,6 +913,8 @@ interface AutonomousRunFinalizationArgs {
   /** Provider override for the continuation handoff (quota fallback). */
   childProviderOverride?: ProviderAllocation;
   childMetadataPatch?: Record<string, unknown>;
+  /** Observability only: per-phase wall-time breakdown captured by the worker/page. */
+  phaseTimingsMs?: Record<string, number> | null;
 }
 
 /**
@@ -836,6 +924,7 @@ interface AutonomousRunFinalizationArgs {
  * drift between the two entry points.
  */
 async function finalizeAutonomousSearchRun(args: AutonomousRunFinalizationArgs): Promise<void> {
+  const finalizeWorkStartedMs = Date.now();
   const finalMetrics = await getAutonomousRunMetrics(args.queryRunId);
   let providerCostUsd = Math.max(0, Number(args.providerCostUsd) || 0);
   let providerRequestsAttempted = 0;
@@ -911,6 +1000,13 @@ async function finalizeAutonomousSearchRun(args: AutonomousRunFinalizationArgs):
     args.searchWorkerStartMs, args.searchQuotaWaitMs, args.searchRetrievalGrossMs,
     args.searchTopUpWaitMs, args.channelLoopStartMs, args.channelLoopEndMs, Date.now(),
   );
+  if (args.phaseTimingsMs) {
+    // Include the work this finalizer has done up to the point the breakdown
+    // is persisted, so finalizeMs is real rather than always zero.
+    args.phaseTimingsMs.finalizeMs = Math.max(0, Number(args.phaseTimingsMs.finalizeMs) || 0)
+      + Math.max(0, Date.now() - finalizeWorkStartedMs);
+    latencyBreakdownMs.phases = completeSearchPhaseTimingsMs(args.phaseTimingsMs, latencyBreakdownMs);
+  }
   if (args.createContinuation && args.nextPageToken) {
     // The child is a new run: it computes and persists its own fair-share
     // quota budget on its first page. Passing the parent's full budget here
@@ -1054,6 +1150,7 @@ async function finalizeLinkedAutonomousParent(run: {
     searchTopUpWaitMs: 0,
     channelLoopStartMs: Date.now() - (observation?.processingMs || 0),
     channelLoopEndMs: Date.now(),
+    phaseTimingsMs: observation?.phaseTimingsMs || null,
     trial,
     nextPageToken: run.nextPageToken,
     createContinuation: false,
@@ -1189,6 +1286,7 @@ async function recoverPersistedAutonomousPage(args: PersistedPageRecoveryArgs): 
     searchTopUpWaitMs: 0,
     channelLoopStartMs: Date.now() - (observation?.processingMs || 0),
     channelLoopEndMs: Date.now(),
+    phaseTimingsMs: observation?.phaseTimingsMs || null,
     trial: args.job.payload.trial || null,
     nextPageToken,
     createContinuation,
@@ -1570,6 +1668,46 @@ function admissionPendingOutcome(raw: DiscoveredChannelRaw): ProcessDiscoveredCh
   };
 }
 
+export type AdmissionPhase = 'existingLookup' | 'admissionMode' | 'admissionPersist' | 'admissionEnqueue' | 'inlineProcessing';
+export type AdmissionPhaseObserver = (phase: AdmissionPhase, elapsedMs: number) => void;
+
+export type RefreshExistingChannel = (
+  channelId: string,
+  options?: { fresh?: boolean },
+) => Promise<ChannelRecord | null>;
+
+/**
+ * Page-scoped channel refresh shared by the preserved-row reconciliation path.
+ * One batched read serves the whole page; a write conflict or a failed batch
+ * read falls back to a single authoritative lookup for that row.
+ */
+export function createPageChannelRefresh(
+  channelIds: string[],
+  deps: {
+    getChannelsByIds?: typeof getChannelsByIds;
+    getChannelById?: typeof getChannelById;
+    onBatchError?: (error: unknown) => void;
+  } = {},
+): RefreshExistingChannel {
+  const batchLoad = deps.getChannelsByIds || getChannelsByIds;
+  const singleLoad = deps.getChannelById || getChannelById;
+  let batchPromise: Promise<Map<string, ChannelRecord>> | null = null;
+  let batchErrorReported = false;
+  return async (channelId, options) => {
+    if (options?.fresh) return singleLoad(channelId);
+    if (!batchPromise) batchPromise = batchLoad(channelIds);
+    try {
+      return (await batchPromise).get(channelId) ?? null;
+    } catch (error) {
+      if (!batchErrorReported) {
+        batchErrorReported = true;
+        deps.onBatchError?.(error);
+      }
+      return singleLoad(channelId);
+    }
+  };
+}
+
 export async function admitDiscoveredChannel(input: {
   raw: DiscoveredChannelRaw;
   targetCountry: string;
@@ -1584,13 +1722,29 @@ export async function admitDiscoveredChannel(input: {
   resultRank?: number;
   backpressure: ClassificationBackpressureState;
   existing?: ChannelRecord | null;
+  /** Optional phase-scoped refresh seam; omitted callers re-read the row directly. */
+  refreshExistingChannel?: RefreshExistingChannel;
+  /** Optional seam; production omits it so the live admission mode is read per channel. */
+  admissionMode?: AdmissionMode;
+  /** Observability only: wall time of serial admission phases. */
+  observePhase?: AdmissionPhaseObserver;
 }): Promise<{ outcome: ProcessDiscoveredChannelOutcome | null; pending: boolean }> {
-  const { raw, targetCountry, source, backpressure } = input;
-  const existing = input.existing === undefined ? await getChannelById(raw.channelId) : input.existing;
+  const { raw, targetCountry, source, backpressure, observePhase } = input;
+  const existingLookupStart = Date.now();
+  let existing = input.existing === undefined ? await getChannelById(raw.channelId) : input.existing;
+  if (input.existing === undefined) observePhase?.('existingLookup', Date.now() - existingLookupStart);
   // New creators are admitted by the semantic gate before any channels row is
   // written. Existing rows keep their normal preservation/recheck path.
-  if (!existing && (await getAdmissionMode()) === 'ACTIVE') {
+  if (!existing) {
+    let admissionMode = input.admissionMode;
+    if (admissionMode === undefined) {
+      const modeStart = Date.now();
+      admissionMode = await getAdmissionMode();
+      observePhase?.('admissionMode', Date.now() - modeStart);
+    }
+    if (admissionMode === 'ACTIVE') {
     try {
+      const persistStart = Date.now();
       const row = await upsertAdmissionCandidate({
         candidate: raw,
         targetCountry,
@@ -1602,7 +1756,11 @@ export async function admitDiscoveredChannel(input: {
         pageNumber: input.pageNumber,
         resultRank: input.resultRank,
       });
-      const disposition = admissionRediscoveryDisposition(row.status, await hasActiveAdmissionJob(raw.channelId));
+      observePhase?.('admissionPersist', Date.now() - persistStart);
+      const activeLookupStart = Date.now();
+      const activeAdmissionJob = await hasActiveAdmissionJob(raw.channelId);
+      observePhase?.('admissionEnqueue', Date.now() - activeLookupStart);
+      const disposition = admissionRediscoveryDisposition(row.status, activeAdmissionJob);
       if (disposition === 'TERMINAL') {
         return { outcome: admissionPendingOutcome(raw), pending: false };
       }
@@ -1624,16 +1782,20 @@ export async function admitDiscoveredChannel(input: {
         // The admission decision exists but the channel write was interrupted.
         // Resume the admission lifecycle; never fall through to the ungated
         // legacy path.
+        const enqueueStart = Date.now();
         await enqueueAdmissionVerification({
           candidate: candidateInput,
           attempt: Math.max(2, Number(row.attempts || 0) + 1),
         });
+        observePhase?.('admissionEnqueue', Date.now() - enqueueStart);
         return { outcome: admissionPendingOutcome(raw), pending: true };
       }
+      const enqueueStart = Date.now();
       await enqueueAdmissionRediscoveryVerification({
         candidate: candidateInput,
         row,
       });
+      observePhase?.('admissionEnqueue', Date.now() - enqueueStart);
       return { outcome: admissionPendingOutcome(raw), pending: true };
     } catch (error) {
       if (!isMissingAdmissionSchemaError(error)) throw error;
@@ -1644,20 +1806,20 @@ export async function admitDiscoveredChannel(input: {
         timestamp: new Date().toISOString(),
       }));
     }
+    }
   }
   // A confirmed trading row must not be classified again, but an unresolved
   // creator country still gets the deterministic Gate-1 pass through the
   // normal pipeline. This keeps country policy current without semantic spend.
   if (existing && shouldRevalidateConfirmedCountry(existing, false)) {
+    const revalidateStart = Date.now();
     try {
-      return {
-        outcome: await processDiscoveredChannelContained(raw, targetCountry, source, {
-          forceExtraction: input.forceExtraction,
-          jobId: input.discoveryJobId,
-          runId: input.queryRunId,
-        }),
-        pending: false,
-      };
+      const outcome = await processDiscoveredChannelContained(raw, targetCountry, source, {
+        forceExtraction: input.forceExtraction,
+        jobId: input.discoveryJobId,
+        runId: input.queryRunId,
+      });
+      return { outcome, pending: false };
     } catch (error) {
       // Quota policy and accounting failures are retryable infrastructure
       // signals, not evidence. Do not convert them into a successful
@@ -1670,11 +1832,13 @@ export async function admitDiscoveredChannel(input: {
         throw error;
       }
       console.warn(`[TerminalPreservation] confirmed country revalidation failed for ${raw.channelId}; preserving confirmed row:`, error instanceof Error ? error.message : error);
+    } finally {
+      observePhase?.('inlineProcessing', Date.now() - revalidateStart);
     }
   }
-  if (
-    existing
-    && shouldPreserveExistingChannel(existing, source, false, Date.now(), {
+  const isPreservedDiscoveryState = (row: ChannelRecord | null | undefined): row is ChannelRecord => Boolean(
+    row
+    && shouldPreserveExistingChannel(row, source, false, Date.now(), {
       currentEvidenceChecksum: discoveryEvidenceChecksum({
         channelName: raw.channelName,
         description: raw.description,
@@ -1684,8 +1848,13 @@ export async function admitDiscoveredChannel(input: {
         description: raw.description,
       },
     })
-    && !shouldReclassifyPreservedCompletedChannel(existing.scan_status, evaluateLowAudienceGate(raw.subscriberCount), existing.trading_status)
-  ) {
+    && !shouldReclassifyPreservedCompletedChannel(row.scan_status, evaluateLowAudienceGate(raw.subscriberCount), row.trading_status),
+  );
+  if (existing && isPreservedDiscoveryState(existing)) {
+    // Capture the policy snapshot this pass read before the repair pass and
+    // mutations below. The guarded write must not overwrite a concurrent
+    // country decision committed while this branch was running.
+    const countryPolicySnapshot = countryPolicySnapshotFromRow(existing);
     // Preserved rows still need the legacy repair pass: a retried search job
     // may be repairing vocabulary that failed after its observation committed,
     // and fresh provider metadata must not be stranded behind the early return.
@@ -1710,15 +1879,39 @@ export async function admitDiscoveredChannel(input: {
       existing.scan_status = confirmedScanStatus;
       metadataUpdated = true;
     }
-    if (metadataUpdated) await upsertChannel(existing);
-    return { outcome: preservedChannelOutcome(existing), pending: false };
+    let writeConflict = false;
+    if (metadataUpdated) {
+      const written = await upsertChannelWithResult(existing, countryPolicySnapshot
+        ? { requireCountrySnapshot: countryPolicySnapshot }
+        : undefined);
+      if (written) return { outcome: preservedChannelOutcome(existing), pending: false };
+      // Another pass changed the authoritative row (for example rejected,
+      // rescanned, or confirmed the country) while this branch was running.
+      // Do not report the refused snapshot; reconcile below with a fresh read
+      // because the page-scoped refresh snapshot may predate the conflict.
+      writeConflict = true;
+    }
+    // Even when no metadata write was needed, a concurrent review action may
+    // have replaced the prefetched row (for example HUMAN_REJECTED or a review
+    // rescan). Reconcile with the page-scoped batched refresh and re-evaluate
+    // preservation, including unresolved country policy, before returning; if
+    // the row now needs normal processing, fall through with the authoritative row.
+    const refreshed = input.refreshExistingChannel
+      ? await input.refreshExistingChannel(existing.channel_id, writeConflict ? { fresh: true } : undefined)
+      : await getChannelById(existing.channel_id);
+    if (refreshed
+      && isPreservedDiscoveryState(refreshed)
+      && !shouldRevalidateConfirmedCountry(refreshed, false)) {
+      return { outcome: preservedChannelOutcome(refreshed), pending: false };
+    }
+    existing = refreshed;
   }
   const inline = () => processDiscoveredChannelContained(raw, targetCountry, source, {
     forceExtraction: input.forceExtraction,
     jobId: input.discoveryJobId,
     runId: input.queryRunId,
     admissionBypass: true,
-  });
+  }, (elapsedMs) => observePhase?.('inlineProcessing', elapsedMs));
   // A durable job already owns this channel. Check it before the backpressure
   // decision: at a cap, rediscovery must reuse the in-flight work instead of
   // running a second inline pipeline that races the job's writes.
@@ -2823,6 +3016,7 @@ export async function processNextSearchJob(
     let searchQuotaWaitMs = 0;
     let searchRetrievalGrossMs = 0;
     let searchTopUpWaitMs = 0;
+    const searchPhaseTimingsMs = createSearchPhaseTimingsMs();
 
     // Execution-time query authority revalidation: every non-manual search job
     // must satisfy the current retrieval-policy before YouTube quota is spent.
@@ -3168,25 +3362,75 @@ export async function processNextSearchJob(
     // worker.
     const classificationDecoupling = resolveClassificationDecouplingConfig();
     let classificationBackpressure: ClassificationBackpressureState | null = null;
-    for (const [index, raw] of (queryResultHold ? [] : distinctExtracted).entries()) {
+    const loopChannels = queryResultHold ? [] : distinctExtracted;
+    // One query for all known channels on the page. Unknown ids stay undefined
+    // so they still take the fresh per-channel lookup / admission path.
+    let prefetchedChannels: Map<string, ChannelRecord> | null = null;
+    let refreshExistingChannel: RefreshExistingChannel | undefined;
+    if (loopChannels.length) {
+      refreshExistingChannel = createPageChannelRefresh(loopChannels.map(channel => channel.channelId), {
+        onBatchError: (error) => {
+          console.warn(JSON.stringify({
+            event: 'search_page_channel_refresh_failed',
+            jobId: job.id,
+            queryRunId: queryRunId || null,
+            reason: String(error instanceof Error ? error.message : error).slice(0, 300),
+            timestamp: new Date().toISOString(),
+          }));
+        },
+      });
+      const prefetchStart = Date.now();
+      try {
+        prefetchedChannels = await getChannelsByIds(loopChannels.map(channel => channel.channelId));
+      } catch (error) {
+        prefetchedChannels = null;
+        console.warn(JSON.stringify({
+          event: 'search_page_channel_prefetch_failed',
+          jobId: job.id,
+          queryRunId: queryRunId || null,
+          reason: String(error instanceof Error ? error.message : error).slice(0, 300),
+          timestamp: new Date().toISOString(),
+        }));
+      } finally {
+        searchPhaseTimingsMs.channelPrefetchMs += Date.now() - prefetchStart;
+      }
+    }
+    for (const [index, raw] of loopChannels.entries()) {
+      const prefetchedExisting = prefetchedChannels?.get(raw.channelId);
       // A durable nomination is written before channel processing. When the
       // ledger is OFF, legacy channel_sightings remain the compatibility path.
+      const nominationStartedAt = Date.now();
       const nomination=await recordNomination({channelId:raw.channelId,sourceType:source,queryId,queryRunId,jobId:job.id,
         queryCatalogVersion:typeof job.payload.catalogPin?.checksum==='string'?job.payload.catalogPin.checksum:undefined,
         query,querySemanticClasses:queryRecord?.intent?[queryRecord.intent]:[],queryGenerationMode:queryRecord?.generation_mode,
         country,declaredLanguage:raw.detectedLanguages?.[0]?.language,retrievalLane,searchOrdering,pageNumber,resultRank:index+1,
-        matchedDocument:raw.matchedDocument||{type:'UNKNOWN'},rawObservation:{channelName:raw.channelName,youtubeUrl:raw.youtubeUrl,locationTag:raw.locationTag||null}},'INVESTIGATION_QUEUED');
+        matchedDocument:raw.matchedDocument||{type:'UNKNOWN'},rawObservation:{channelName:raw.channelName,youtubeUrl:raw.youtubeUrl,locationTag:raw.locationTag||null}},'INVESTIGATION_QUEUED',
+        (phase, elapsedMs) => {
+          if (phase === 'existingLookup') searchPhaseTimingsMs.nominationLookupMs += elapsedMs;
+          else if (phase === 'stage1Observation') searchPhaseTimingsMs.nominationStage1Ms += elapsedMs;
+          else if (phase === 'ledgerSetting') searchPhaseTimingsMs.nominationSettingMs += elapsedMs;
+          else if (phase === 'nominationWrite') searchPhaseTimingsMs.nominationWriteMs += elapsedMs;
+        });
+      searchPhaseTimingsMs.nominationMs += Date.now() - nominationStartedAt;
       raw.nominationId=nomination.id||undefined;raw.queryRunId=queryRunId;raw.queryPageNumber=pageNumber;raw.discoveryJobId=job.id;
       let outcome: ProcessDiscoveredChannelOutcome | null;
       let classificationPending = false;
+      const routingStartedAt = Date.now();
       const routed = await routeSearchPageChannel({
         decouplingEnabled: classificationDecoupling.enabled,
-        inline: () => processDiscoveredChannelContained(raw, country, source, { forceExtraction: isRepairEligibleRetry(job) }),
+        inline: () => processDiscoveredChannelContained(raw, country, source, { forceExtraction: isRepairEligibleRetry(job) }, (elapsedMs) => {
+          searchPhaseTimingsMs.inlineProcessingMs += elapsedMs;
+        }),
         admit: async () => {
           if (!classificationBackpressure) {
-            classificationBackpressure = await getClassificationBackpressureState(
-              classificationQueryScopeKey({ queryRunId, queryId, query, country }),
-            );
+            const backpressureStartedAt = Date.now();
+            try {
+              classificationBackpressure = await getClassificationBackpressureState(
+                classificationQueryScopeKey({ queryRunId, queryId, query, country }),
+              );
+            } finally {
+              searchPhaseTimingsMs.backpressureMs += Date.now() - backpressureStartedAt;
+            }
           }
           return admitDiscoveredChannel({
             raw,
@@ -3201,9 +3445,19 @@ export async function processNextSearchJob(
             pageNumber,
             resultRank: index + 1,
             backpressure: classificationBackpressure,
+            existing: prefetchedExisting,
+            refreshExistingChannel,
+            observePhase: (phase, elapsedMs) => {
+              if (phase === 'existingLookup') searchPhaseTimingsMs.channelLookupMs += elapsedMs;
+              else if (phase === 'admissionMode') searchPhaseTimingsMs.admissionModeMs += elapsedMs;
+              else if (phase === 'admissionPersist') searchPhaseTimingsMs.admissionPersistMs += elapsedMs;
+              else if (phase === 'admissionEnqueue') searchPhaseTimingsMs.admissionEnqueueMs += elapsedMs;
+              else if (phase === 'inlineProcessing') searchPhaseTimingsMs.inlineProcessingMs += elapsedMs;
+            },
           });
         },
       });
+      searchPhaseTimingsMs.routingMs += Date.now() - routingStartedAt;
       outcome = routed.outcome;
       classificationPending = routed.pending;
       // A sticky-PROBE channel refused by its own allocation is deferred for
@@ -3240,6 +3494,12 @@ export async function processNextSearchJob(
       });
     }
     const channelLoopEndMs = Date.now();
+    searchPhaseTimingsMs.channelLoopOtherMs = Math.max(0, Math.round(
+      (channelLoopEndMs - channelLoopStartMs)
+      - searchPhaseTimingsMs.nominationMs
+      - searchPhaseTimingsMs.routingMs
+      - searchPhaseTimingsMs.channelPrefetchMs,
+    ));
     const deferredResults = countDeferredRawResults(
       extracted.map(channel => channel.channelId),
       deferredChannelIds,
@@ -3248,6 +3508,7 @@ export async function processNextSearchJob(
       const queryRecord = await getQueryById(queryId);
       if (!queryRecord) throw new Error(`Query ${queryId} no longer exists for run ${queryRunId}.`);
       const metrics = calculateQueryFunnel(searchPage?.rawResultCount ?? extracted.length, observations, deferredResults);
+      const sightingsPersistStartedAt = Date.now();
       if (sightings.length) {
         await recordQueryRunSightings(queryRunId, queryId, sightings.map(s=>({...s,pageNumber})));
         // Admission verification can finish while this page is still being
@@ -3255,6 +3516,8 @@ export async function processNextSearchJob(
         // so an early verdict cannot leave a stale persisted=false row.
         await replayPageAdmissionOutcomesSafe(queryRunId, pageNumber);
       }
+      searchPhaseTimingsMs.sightingsPersistMs += Date.now() - sightingsPersistStartedAt;
+      const pageInputsStartedAt = Date.now();
       const configuredMaxPages = Number(await getAppSetting('autonomous_pagination_max_pages', '50'));
       // A malformed setting must not become an unbounded (or NaN) page
       // ceiling. Fall back to the same 50-page default the migration seeds;
@@ -3421,6 +3684,7 @@ export async function processNextSearchJob(
       const stoppingReason = deferDecision
         ? decisionV2.primaryReason
         : decision.shouldContinue ? null : decision.primaryReason;
+      searchPhaseTimingsMs.pageInputsMs += Date.now() - pageInputsStartedAt;
       const pageObservation = {
         queryRunId, pageNumber, inputPageToken: pageToken, nextPageToken: searchPage?.nextPageToken || null,
         retrievalLane, searchOrdering, rawResultCount: metrics.rawResults,
@@ -3458,12 +3722,50 @@ export async function processNextSearchJob(
         continuationDecisionV2: usingV2 ? decisionV2 : null,
         resumeMode: resumeModeForProvider(providerKey),
         deferredReason: usingV2 ? decisionV2.deferReason : null,
+        phaseTimingsMs: { ...searchPhaseTimingsMs },
       };
-      await recordAutonomousPage(pageObservation);
-      // The page is now durable. A strict replay failure retries from the saved
-      // page through recovery, without buying the provider page again.
-      await replayPageAdmissionOutcomesSafe(queryRunId, pageNumber, true);
+      const pagePersistStartedAt = Date.now();
+      let pageTimingsSaved = false;
+      let pageWriteCompleted = false;
+      const saveCompletedPageTimings = async () => {
+        if (pageTimingsSaved || !pageWriteCompleted) return;
+        pageTimingsSaved = true;
+        const completedAt = Date.now();
+        searchPhaseTimingsMs.pagePersistMs += completedAt - pagePersistStartedAt;
+        pageObservation.elapsedMs = completedAt - searchWorkerStartMs;
+        pageObservation.phaseTimingsMs = { ...searchPhaseTimingsMs };
+        await updateAutonomousPagePhaseTimings(
+          queryRunId,
+          pageNumber,
+          pageObservation.phaseTimingsMs,
+          pageObservation.elapsedMs,
+        ).catch(error => console.warn(JSON.stringify({
+          event: 'autonomous_page_phase_timings_update_failed',
+          queryRunId,
+          pageNumber,
+          reason: error instanceof Error ? error.message : String(error),
+          timestamp: new Date().toISOString(),
+        })));
+      };
+      // Only the worker whose insert actually committed owns the timing
+      // sample. A duplicate writer whose ON CONFLICT DO NOTHING insert was
+      // rejected must not overwrite the durable elapsed/phase snapshot.
+      try {
+        pageWriteCompleted = await recordAutonomousPage(pageObservation);
+        // The page is now durable. A strict replay failure retries from the saved
+        // page through recovery, without buying the provider page again.
+        await replayPageAdmissionOutcomesSafe(queryRunId, pageNumber, true);
+      } catch (error) {
+        // The page row may already be committed even though replay failed.
+        // Persist the completed phase/elapsed snapshot best-effort so recovery
+        // sees the same boundary, but never mask the replay error.
+        if (pageWriteCompleted) {
+          try { await saveCompletedPageTimings(); } catch {}
+        }
+        throw error;
+      }
       try{await recordPassivePage({query,jobId:job.id,observation:pageObservation});}catch(shadowError){console.error('[Phase 5 shadow] Passive page write failed.',shadowError);await recordShadowFailure({queryRunId,jobId:job.id,stage:'PAGE_OUTCOME',error:shadowError}).catch(()=>undefined);}
+      await saveCompletedPageTimings();
       if (!queryResultHold && deferDecision) {
         if (decisionV2.deferReason === 'QUOTA') await deferAutonomousRunForQuota(queryRunId, decisionV2.primaryReason);
         else await deferAutonomousRunForTime(queryRunId, decisionV2.primaryReason);
@@ -3692,6 +3994,7 @@ export async function processNextSearchJob(
         searchTopUpWaitMs,
         channelLoopStartMs,
         channelLoopEndMs,
+        phaseTimingsMs: searchPhaseTimingsMs,
         trial,
         nextPageToken: queryResultHold ? null : (searchPage?.nextPageToken || null),
         createContinuation: queryResultHold ? false : shouldCreateContinuationSegment({
@@ -4809,7 +5112,9 @@ export async function processDiscoveredChannelContained(
   targetCountry: string,
   source: DiscoverySource,
   options?: PipelineExecutionOptions,
+  observeMs?: (elapsedMs: number) => void,
 ): Promise<ProcessDiscoveredChannelOutcome | null> {
+  const startedAt = Date.now();
   try {
     return await processDiscoveredChannel(raw, targetCountry, source, options);
   } catch (error) {
@@ -4853,6 +5158,8 @@ export async function processDiscoveredChannelContained(
       timestamp: new Date().toISOString(),
     }));
     return null;
+  } finally {
+    observeMs?.(Math.max(0, Date.now() - startedAt));
   }
 }
 

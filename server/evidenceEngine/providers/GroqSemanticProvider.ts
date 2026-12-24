@@ -209,7 +209,11 @@ const groqOrgDisabledUntilMs = new Map<string, number>();
  * classification. Kept separate from the org quota cooldown.
  */
 const groqRouteUnauthorizedUntilMs = new Map<string, number>();
-const GROQ_UNAUTHORIZED_COOLDOWN_MS = 15 * 60_000;
+export const DEFAULT_GROQ_UNAUTHORIZED_COOLDOWN_MS = 60 * 60_000;
+function groqUnauthorizedCooldownMs(env: NodeJS.ProcessEnv = process.env): number {
+  const parsed = Number(String(env.GROQ_UNAUTHORIZED_TTL_MS ?? '').trim());
+  return Number.isFinite(parsed) && parsed > 0 ? clampTimeoutMs(parsed, DEFAULT_GROQ_UNAUTHORIZED_COOLDOWN_MS) : DEFAULT_GROQ_UNAUTHORIZED_COOLDOWN_MS;
+}
 function groqRouteCredentialKey(route: GroqRoute): string {
   // Route ids are positional and can be reassigned when keys are added or
   // removed; bind the credential cache to the key fingerprint instead.
@@ -220,7 +224,7 @@ function groqRouteUnauthorizedRemainingMs(routeId: string, nowMs: number = Date.
   return until && until > nowMs ? until - nowMs : 0;
 }
 function markGroqRouteUnauthorized(routeId: string, nowMs: number = Date.now()): number {
-  const until = nowMs + GROQ_UNAUTHORIZED_COOLDOWN_MS;
+  const until = nowMs + groqUnauthorizedCooldownMs();
   groqRouteUnauthorizedUntilMs.set(routeId, until);
   return until;
 }
@@ -366,7 +370,10 @@ export async function runGroqRouteFailover<T>(
   let contentFailures = 0;
   let unauthorizedFailures = 0;
   const maxContentFailures = Math.max(1, Math.floor(opts?.maxContentFailures ?? DEFAULT_GROQ_MAX_CONTENT_FAILURES));
-  const maxUnauthorizedFailures = Math.max(1, Math.floor(opts?.maxUnauthorizedFailures ?? 3));
+  // Default spans the configured pool so leading dead/expired keys cannot
+  // starve a healthy key behind them. Explicit caps remain honored for
+  // callers that want a tighter systemic-revocation fuse.
+  const maxUnauthorizedFailures = Math.max(1, Math.floor(opts?.maxUnauthorizedFailures ?? Math.max(3, routes.length)));
   const tried = new Set<GroqRoute>();
   // Stable order, healthy orgs first: configured order is preserved within
   // each group, so single-org deployments behave exactly as before.
@@ -473,6 +480,13 @@ export async function runGroqRouteFailover<T>(
         } else if (reasons.includes('PROVIDER_ROUTE_UNAUTHORIZED')) {
           markGroqRouteUnauthorized(groqRouteCredentialKey(route), nowMs());
           unauthorizedFailures++;
+          // A 401/403 never spent model/token capacity. Refund the attempt
+          // slot so expired keys ahead of the healthy route cannot exhaust
+          // the small semantic route budget; maxUnauthorizedFailures still
+          // bounds systemic revocation across the pool.
+          attemptsMade -= 1;
+          refundProviderAttempt(opts?.budget, 'groq');
+          if (opts?.budget) opts.budget.remaining += 1;
           if (unauthorizedFailures >= maxUnauthorizedFailures) throw error;
         }
         if (!ordered.some(candidate => !tried.has(candidate))) throw error;
@@ -968,7 +982,7 @@ export function classifyGroqHttpError(status: number, bodyText: string): Provide
       status, providerReasons: ['GROQ_JSON_VALIDATION_FAILED'], routeScoped: true,
     });
   }
-  return classifyProviderError(Object.assign(new Error(`Groq HTTP ${status}: ${body}`), { status, code: status }));
+  return classifyProviderError(Object.assign(new Error(`Groq HTTP ${status}: ${body}`), { status, code: status }), Date.now(), 'groq');
 }
 
 export const DEFAULT_GROQ_MAX_PROMPT_CHARS = 24_000;
@@ -1380,7 +1394,7 @@ export function defaultClient(
             ? (deadlineExpired || callerTimedOut)
               ? new ProviderCallError(`Groq call exceeded ${timeoutMs}ms deadline.`, 'TIMEOUT', true, { cause: error })
               : groqFailoverCancelled(signal)
-            : classifyProviderError(error);
+            : classifyProviderError(error, Date.now(), 'groq');
         if (!aborted && typed.errorClass === 'RATE_LIMIT' && (error as { groqCooldownDeferred?: unknown })?.groqCooldownDeferred !== true) {
           // Genuine provider 429: arm only this organization's cooldown. The
           // deferred sentinel above is excluded so short-circuits never

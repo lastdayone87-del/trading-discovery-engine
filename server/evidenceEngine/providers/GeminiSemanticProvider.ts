@@ -352,6 +352,11 @@ export async function runGeminiRouteFailover<T>(
   const isCooling = opts?.isOrgCooling ?? (() => false);
   let lastError: unknown;
   let unauthorizedFailures = 0;
+  // Count tried routes by outcome instead of comparing cumulative credential
+  // failures to the refunded attempt counter: a pool with dead keys plus
+  // transient/timeout failures must not look "all unauthorized" just because
+  // credential failures return their attempt slot.
+  let nonUnauthorizedFailures = 0;
   const tried = new Set<GeminiRoute>();
   // Healthy accounts first; independent jobs start at different healthy
   // quota organizations so one project cannot absorb every call and hit the
@@ -383,10 +388,10 @@ export async function runGeminiRouteFailover<T>(
     if (attemptsMade >= maxAttempts || providerAttemptsUsed(opts?.budget, 'gemini') >= maxAttempts) {
       const globalExhausted = !!(opts?.budget && opts.budget.remaining <= 0);
       const budgetError = semanticAttemptBudgetError(globalExhausted ? 'global' : 'provider', lastError);
-      // Every tried route was credential-rejected: park briefly for retry
-      // scheduling. allRoutesUnauthorized (pool block) is only armed by the
-      // classify-level handler when every configured route was tested.
-      if (attemptsMade > 0 && unauthorizedFailures >= attemptsMade) {
+      // Every route actually tried was credential-rejected: park briefly for
+      // retry scheduling. Mixed dead-key and transient/timeout failures are
+      // ordinary provider exhaustion and must not arm the credential park.
+      if (unauthorizedFailures > 0 && nonUnauthorizedFailures === 0) {
         Object.assign(budgetError, { providerCapacityExhausted: true, retryAt: Date.now() + 90_000 });
       }
       throw budgetError;
@@ -410,6 +415,14 @@ export async function runGeminiRouteFailover<T>(
       return await call(route);
     } catch (error) {
       lastError = error;
+      const routeScopedReasons = error instanceof ProviderCallError && Array.isArray(error.providerReasons)
+        ? error.providerReasons
+        : [];
+      const routeUnauthorized = error instanceof ProviderCallError
+        && error.routeScoped === true
+        && routeScopedReasons.includes('PROVIDER_ROUTE_UNAUTHORIZED');
+      if (routeUnauthorized) unauthorizedFailures += 1;
+      else nonUnauthorizedFailures += 1;
       // Local deferrals never reached upstream: refund the attempt slot.
       if (isLocalProviderDeferral(error)) {
         attemptsMade -= 1;
@@ -435,8 +448,14 @@ export async function runGeminiRouteFailover<T>(
         // A rejected credential belongs to one key/project, not to every key
         // that shares its quota label: sibling keys may still serve. Only the
         // failing route is marked tried.
-        const reasons = Array.isArray(error.providerReasons) ? error.providerReasons : [];
-        if (reasons.includes('PROVIDER_ROUTE_UNAUTHORIZED')) unauthorizedFailures++;
+        if (routeUnauthorized) {
+          // Credential rejection never spent model/token capacity. Refund
+          // the attempt slot so a pool with dead keys cannot exhaust the
+          // small route budget before reaching a healthy key.
+          attemptsMade -= 1;
+          refundProviderAttempt(opts?.budget, 'gemini');
+          if (opts?.budget) opts.budget.remaining += 1;
+        }
         if (!ordered.some(candidate => !tried.has(candidate))) {
           // One rejected key must not block its siblings, but a pool where
           // every configured route rejected its credential cannot recover

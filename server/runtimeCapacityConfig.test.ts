@@ -59,6 +59,7 @@ test('runtime wiring uses the dedicated heartbeat pool and avoids per-tick stale
   assert.match(db, /idle_in_transaction_session_timeout=/);
   assert.match(db, /logPoolErrors\(new Pool\([\s\S]{0,500}?'read_only_pool_error'\)/);
   assert.match(db, /if \(!heartbeatPool\) \{\s*heartbeatPool = logPoolErrors/);
+  assert.match(db, /export function getProviderRecoveryDb\(\)[\s\S]{0,500}runtimePoolConfig\(requireDatabaseUrl\(\), 2, 'trading-discovery-provider-recovery'\)/);
   assert.match(db, /databasePoolMax\(\)/);
   assert.match(queue, /const CLAIM_STALE_RECOVERY_INTERVAL_MS =/);
   assert.match(queue, /claimStaleRecoveryInFlight/);

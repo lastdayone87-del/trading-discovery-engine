@@ -71,6 +71,9 @@ test('normal production discovery sources require the Stage 1 assignment before 
 test('recordNomination guards Stage 1 capture with current channel state and fails closed for production search ordering', () => {
   const source = readFileSync(new URL('./store.ts', import.meta.url), 'utf8');
   assert.match(source, /SELECT country_status,trading_status,scan_status FROM channels/);
+  // Never trust a caller-supplied/prefetched channel snapshot for this gate.
+  assert.doesNotMatch(source, /existingChannelState/);
+  assert.equal((source.match(/SELECT country_status,trading_status,scan_status FROM channels/g) || []).length, 1);
   assert.match(source, /stage1ProspectiveNominationEligible\(existingChannel\.rows\[0\]\)/);
   assert.match(source, /observeRetrievalAssignmentReliably\(buildStage1ProspectiveRetrievalAssignment/);
   assert.match(source, /if\(requiresStage1AssignmentBeforeClassification\(input\.sourceType\)\)await assignmentCapture\(\)/);

@@ -1270,9 +1270,10 @@ Return ONLY a valid JSON object with format:
           const response = await callGeminiSafe(() => {
             attemptedProvider = 'GEMINI';
             if (aiRun) aiRun.attempts += 1;
-            return executeProviderCall({context:{provider:'gemini',operation:'vocabulary-extraction',requestMetadata:{geminiRoute:resolveGeminiRouteId('gemini-1'),geminiOrg:geminiOrgIdForSlot(process.env,1)}},timeoutMs:Number(process.env.GEMINI_PROVIDER_TIMEOUT_MS||'45000'),enabled:process.env.PROVIDER_DEADLINES_ENABLED==='true',emit:appendProviderCallEvent,call:() => ai.models.generateContent({
+            return executeProviderCall({context:{provider:'gemini',operation:'vocabulary-extraction',requestMetadata:{geminiRoute:resolveGeminiRouteId('gemini-1'),geminiOrg:geminiOrgIdForSlot(process.env,1)}},timeoutMs:Number(process.env.GEMINI_PROVIDER_TIMEOUT_MS||'45000'),enabled:process.env.PROVIDER_DEADLINES_ENABLED==='true',emit:appendProviderCallEvent,call:(signal) => ai.models.generateContent({
               model: 'gemini-3.6-flash',
-              contents: prompt
+              contents: prompt,
+              config: { abortSignal: signal }
             })});
           });
 

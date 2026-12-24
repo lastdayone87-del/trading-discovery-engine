@@ -68,10 +68,16 @@ window from `provider_call_events`.
   event so operators and other replicas can see it.
 - **Route-scoped failover.** HTTP 400 `organization_restricted` quarantines the
   organization, so its sibling routes are skipped. A 401/403 credential
-  rejection skips only the rejected key: sibling keys and independent orgs may
-  still serve. JSON-validation failures are capped by attempted route count
-  (below) and may retry a same-org sibling. An error carrying an explicit org
-  still advances even when the failing route differs.
+  rejection skips only the rejected key and does not spend an attempt slot, so
+  expired keys ahead of a healthy route cannot exhaust the semantic route
+  budget. Rejected credentials are cached in-process for
+  `GROQ_UNAUTHORIZED_TTL_MS` (default one hour). Sibling keys and independent
+  orgs may still serve. JSON-validation failures are capped by attempted route
+  count (below) and may retry a same-org sibling. An error carrying an explicit
+  org still advances even when the failing route differs.
+- **Bounded route failures.** The default credential-rejection fuse spans the
+  configured pool; an explicit `maxUnauthorizedFailures` cap is still honored
+  for callers that need a tighter systemic-revocation fuse.
 - **Content-failure cap.** Invalid or missing model JSON repeats across accounts
   at temperature 0, so failover stops after
   `GROQ_JSON_VALIDATION_MAX_ROUTES` (default 2) and lets the caller use its
@@ -94,7 +100,14 @@ window from `provider_call_events`.
 ### Gemini
 
 - A rejected credential (401/403) is route-scoped: only the rejected key is
-  skipped; sibling keys and independent projects still serve.
+  skipped and the attempt slot is refunded, so dead keys cannot exhaust the
+  route budget before a healthy project; sibling keys and independent projects
+  still serve.
+- Provider calls are raced against the attempt deadline/abort signal even when
+  an SDK accepts the abort signal without promptly rejecting its pending
+  promise. Capacity-lock polling reuses one connection with jittered
+  exponential backoff instead of reconnecting every 100 ms, and aborted
+  sessions are destroyed (releasing any advisory lock).
 - Daily-quota cooldowns are authoritative. Capacity decisions, the in-process
   free-tier gate, and the persisted cooldown resolvers use `cooldownUntilMs`
   when present, so a daily 429 is not retried every 90 seconds. A daily window

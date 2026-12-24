@@ -90,6 +90,12 @@ let initPromise: Promise<InstanceType<typeof Pool>> | null = null;
  * a healthy long-running job from being misclassified as stale.
  */
 let heartbeatPool: InstanceType<typeof Pool> | null = null;
+/**
+ * Dedicated provider-outcome recovery pool. Late Gemini telemetry must not
+ * queue behind the general-purpose pool when its only connection is retained
+ * as an unsafe lock-holding lock session (DATABASE_POOL_MAX=1).
+ */
+let providerRecoveryPool: InstanceType<typeof Pool> | null = null;
 
 const TRANSIENT_PG_STARTUP_CODES = new Set(['57P03','57P01','53300','08000','08001','08003','08006']);
 const TRANSIENT_PG_NETWORK_CODES = new Set(['ECONNREFUSED','ECONNRESET','ETIMEDOUT','EAI_AGAIN','ENETUNREACH','EHOSTUNREACH']);
@@ -205,6 +211,16 @@ function getHeartbeatDb(): InstanceType<typeof Pool> {
     }), 'heartbeat_pool_error');
   }
   return heartbeatPool;
+}
+
+export function getProviderRecoveryDb(): InstanceType<typeof Pool> {
+  if (!providerRecoveryPool) {
+    providerRecoveryPool = logPoolErrors(new Pool({
+      ...runtimePoolConfig(requireDatabaseUrl(), 2, 'trading-discovery-provider-recovery'),
+      connectionTimeoutMillis: 5_000,
+    }), 'provider_recovery_pool_error');
+  }
+  return providerRecoveryPool;
 }
 
 export async function getDb(): Promise<InstanceType<typeof Pool>> {
@@ -729,32 +745,90 @@ export async function backfillPhase0JobClocks(
 }
 
 /**
+ * Expected structural definition for a hot-table index. PostgreSQL has no
+ * built-in index-definition equality operator, so both the migration runner
+ * and the SQL migrations verify the same catalog facts: target table, access
+ * method, uniqueness, key/include attributes, ordered column/expression
+ * definitions, and the full partial predicate. A same-named index with a
+ * different definition cannot serve the intended query and is never adopted.
+ */
+export interface ExpectedConcurrentIndex {
+  keyAttributes: number;
+  columns: readonly string[];
+  predicate: string | null;
+  unique?: boolean;
+  accessMethod?: string;
+}
+
+export function concurrentIndexDefinitionMatches(
+  row: Record<string, any> | undefined,
+  expected: ExpectedConcurrentIndex,
+): boolean {
+  if (!row || row.indisvalid !== true || row.indisready !== true || row.correct_table !== true) return false;
+  const normalize = (value: unknown) => String(value ?? '').replace(/\s+/g, ' ').trim();
+  const actualColumns = Array.isArray(row.columns) ? row.columns.map(normalize) : [];
+  const expectedColumns = expected.columns.map(normalize);
+  const expectedPredicate = expected.predicate === null ? null : normalize(expected.predicate);
+  const actualPredicate = row.predicate == null ? null : normalize(row.predicate);
+  return row.indisunique === Boolean(expected.unique)
+    && normalize(row.amname) === normalize(expected.accessMethod || 'btree')
+    && Number(row.indnkeyatts) === expected.keyAttributes
+    && Number(row.indnatts) === expectedColumns.length
+    && actualColumns.length === expectedColumns.length
+    && actualColumns.every((column, index) => column === expectedColumns[index])
+    && actualPredicate === expectedPredicate;
+}
+
+export async function loadConcurrentIndexState(
+  client: { query: (text: string, values?: unknown[]) => Promise<{ rows: any[] }> },
+  name: string,
+  table: string,
+): Promise<Record<string, any> | undefined> {
+  const index = await client.query(`
+    SELECT c.oid, i.indisvalid, i.indisready, i.indisunique,
+           i.indnatts, i.indnkeyatts, am.amname,
+           CASE WHEN i.indrelid = to_regclass($2) THEN true ELSE false END AS correct_table,
+           pg_get_expr(i.indpred, i.indrelid) AS predicate,
+           ARRAY(
+             SELECT pg_get_indexdef(i.indexrelid, k, true)
+               FROM generate_series(1, i.indnatts) AS k
+              ORDER BY k
+           ) AS columns
+      FROM pg_class c
+      JOIN pg_index i ON i.indexrelid = c.oid
+      JOIN pg_am am ON am.oid = c.relam
+     WHERE c.oid = to_regclass($1)
+  `, [`public.${name}`, `public.${table}`]);
+  return index.rows[0];
+}
+
+/**
  * Adopt or build one hot-table index concurrently. A failed concurrent build
- * can leave an invalid/not-ready catalog entry that cannot serve queries, so
- * name existence alone is never treated as success. No populated check is
- * used: a writer can race the check, and CREATE INDEX CONCURRENTLY is safe on
- * both empty and populated tables.
+ * can leave an invalid/not-ready catalog entry that cannot serve queries, and
+ * a valid same-named index with different columns or predicate is equally
+ * unusable; name existence alone is never treated as success. No populated
+ * check is used: a writer can race the check, and CREATE INDEX CONCURRENTLY
+ * is safe on both empty and populated tables.
  */
 async function ensureConcurrentIndex(
   client: { query: (text: string, values?: unknown[]) => Promise<{ rows: any[]; rowCount?: number | null }> },
   name: string,
   table: string,
   createSql: string,
+  expected: ExpectedConcurrentIndex,
 ): Promise<void> {
-  const index = await client.query(`
-    SELECT c.oid, i.indisvalid, i.indisready
-      FROM pg_class c
-      JOIN pg_index i ON i.indexrelid = c.oid
-     WHERE c.oid = to_regclass('public.${name}')
-  `);
-  const existing = index.rows[0];
-  if (existing?.indisvalid && existing?.indisready) return;
+  const existing = await loadConcurrentIndexState(client, name, table);
+  if (concurrentIndexDefinitionMatches(existing, expected)) return;
   if (existing?.oid) {
     await client.query(`DROP INDEX CONCURRENTLY IF EXISTS public.${name}`);
   }
-  const target = await client.query(`SELECT to_regclass('public.${table}') AS oid`);
+  const target = await client.query(`SELECT to_regclass($1) AS oid`, [`public.${table}`]);
   if (!target.rows[0]?.oid) return;
   await client.query(createSql);
+  const built = await loadConcurrentIndexState(client, name, table);
+  if (!concurrentIndexDefinitionMatches(built, expected)) {
+    throw new Error(`Index ${name} on public.${table} does not match its expected definition after concurrent build.`);
+  }
 }
 
 /**
@@ -1085,9 +1159,13 @@ export async function ensureProviderEventIndexes(client: { query: (text: string,
  */
 async function ensureQuerySaturationIndexes(client: { query: (text: string, values?: unknown[]) => Promise<{ rows: any[]; rowCount?: number | null }> }): Promise<void> {
   await ensureConcurrentIndex(client, 'idx_query_runs_saturation_mature', 'query_runs',
-    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_query_runs_saturation_mature ON public.query_runs(status, completed_at, query_id) WHERE query_id IS NOT NULL`);
+    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_query_runs_saturation_mature ON public.query_runs(status, completed_at, query_id) WHERE query_id IS NOT NULL`,
+    { keyAttributes: 3, columns: ['status', 'completed_at', 'query_id'], predicate: '(query_id IS NOT NULL)' },
+  );
   await ensureConcurrentIndex(client, 'idx_channel_sightings_query_run_funnel', 'channel_sightings',
-    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_channel_sightings_query_run_funnel ON public.channel_sightings(query_run_id, funnel_outcome)`);
+    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_channel_sightings_query_run_funnel ON public.channel_sightings(query_run_id, funnel_outcome)`,
+    { keyAttributes: 2, columns: ['query_run_id', 'funnel_outcome'], predicate: null },
+  );
 }
 
 /**
@@ -1099,11 +1177,17 @@ async function ensureQuerySaturationIndexes(client: { query: (text: string, valu
  */
 async function ensureAcquisitionReliabilityIndexes(client: { query: (text: string, values?: unknown[]) => Promise<{ rows: any[]; rowCount?: number | null }> }): Promise<void> {
   await ensureConcurrentIndex(client, 'idx_jobs_retry_fair_claim', 'jobs',
-    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_jobs_retry_fair_claim ON public.jobs (priority DESC, updated_at ASC, id ASC) WHERE status='PENDING' AND type='RETRY_COMMUNITY_ACQUISITION'`);
+    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_jobs_retry_fair_claim ON public.jobs (priority DESC, updated_at ASC, id ASC) WHERE status='PENDING' AND type='RETRY_COMMUNITY_ACQUISITION'`,
+    { keyAttributes: 3, columns: ['priority', 'updated_at', 'id'], predicate: "((status = 'PENDING'::text) AND (type = 'RETRY_COMMUNITY_ACQUISITION'::text))" },
+  );
   await ensureConcurrentIndex(client, 'idx_jobs_retry_channel_active', 'jobs',
-    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_jobs_retry_channel_active ON public.jobs ((payload->>'channelId')) WHERE type='RETRY_COMMUNITY_ACQUISITION' AND status IN ('PENDING','PROCESSING')`);
+    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_jobs_retry_channel_active ON public.jobs ((payload->>'channelId')) WHERE type='RETRY_COMMUNITY_ACQUISITION' AND status IN ('PENDING','PROCESSING')`,
+    { keyAttributes: 1, columns: ["(payload ->> 'channelId'::text)"], predicate: "((type = 'RETRY_COMMUNITY_ACQUISITION'::text) AND (status = ANY (ARRAY['PENDING'::text, 'PROCESSING'::text])))" },
+  );
   await ensureConcurrentIndex(client, 'idx_community_url_state_claim_v2', 'community_acquisition_url_state',
-    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_community_url_state_claim_v2 ON public.community_acquisition_url_state (channel_id, priority DESC, never_executed DESC, first_observed_at ASC, work_key) WHERE state='PENDING'`);
+    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_community_url_state_claim_v2 ON public.community_acquisition_url_state (channel_id, priority DESC, never_executed DESC, first_observed_at ASC, work_key) WHERE state='PENDING'`,
+    { keyAttributes: 5, columns: ['channel_id', 'priority', 'never_executed', 'first_observed_at', 'work_key'], predicate: "(state = 'PENDING'::text)" },
+  );
 }
 
 async function ensurePhase4ScaleIndexes(client: { query: (text: string, values?: unknown[]) => Promise<{ rows: any[]; rowCount?: number | null }> }): Promise<void> {
@@ -1111,16 +1195,19 @@ async function ensurePhase4ScaleIndexes(client: { query: (text: string, values?:
     'idx_jobs_enrich_created_at',
     'jobs',
     `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_jobs_enrich_created_at ON public.jobs (created_at) WHERE type='ENRICH_CHANNEL'`,
+    { keyAttributes: 1, columns: ['created_at'], predicate: "(type = 'ENRICH_CHANNEL'::text)" },
   );
   await ensureConcurrentIndex(client,
     'idx_jobs_enrich_completed_at',
     'jobs',
     `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_jobs_enrich_completed_at ON public.jobs (completed_at) WHERE type='ENRICH_CHANNEL' AND completed_at IS NOT NULL`,
+    { keyAttributes: 1, columns: ['completed_at'], predicate: "((type = 'ENRICH_CHANNEL'::text) AND (completed_at IS NOT NULL))" },
   );
   await ensureConcurrentIndex(client,
     'idx_semantic_cache_retention',
     'semantic_classification_cache',
     `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_semantic_cache_retention ON public.semantic_classification_cache ((COALESCE(last_hit_at, created_at)))`,
+    { keyAttributes: 1, columns: ['COALESCE(last_hit_at, created_at)'], predicate: null },
   );
   // Migration 169 pre-created this index before the retention query was
   // finalized. Drop it concurrently so the migration transaction does not
@@ -1129,14 +1216,52 @@ async function ensurePhase4ScaleIndexes(client: { query: (text: string, values?:
 }
 
 /**
- * Terminal-jobs retention index (migration 215): supports the batched
- * 30-day prune of COMPLETED/FAILED jobs without scanning the hot queue.
+ * Live search-run key index (migration 222): lets getActiveQueryRunQueryIds
+ * collect live search page jobs once instead of rescanning the whole pending
+ * queue per active run.
+ */
+async function ensureLiveSearchRunKeyIndex(client: { query: (text: string, values?: unknown[]) => Promise<{ rows: any[]; rowCount?: number | null }> }): Promise<void> {
+  await ensureConcurrentIndex(client,
+    'idx_jobs_live_search_run_keys',
+    'jobs',
+    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_jobs_live_search_run_keys ON public.jobs (split_part(idempotency_key, ':', 2), id) INCLUDE (idempotency_key) WHERE status IN ('PENDING','PROCESSING') AND idempotency_key LIKE 'search-run:%'`,
+    {
+      keyAttributes: 2,
+      columns: ["split_part(idempotency_key, ':'::text, 2)", 'id', 'idempotency_key'],
+      predicate: "((status = ANY (ARRAY['PENDING'::text, 'PROCESSING'::text])) AND (idempotency_key ~~ 'search-run:%'::text))",
+    },
+  );
+}
+
+/**
+ * Confirmed-sighting reward index (migration 223): the selector and reward
+ * queries count distinct confirmed channels per run. The partial covering
+ * predicate turns the per-run lookup into a tiny index; rows outside the
+ * confirmed set are never indexed.
+ */
+async function ensureConfirmedSightingRewardIndex(client: { query: (text: string, values?: unknown[]) => Promise<{ rows: any[]; rowCount?: number | null }> }): Promise<void> {
+  await ensureConcurrentIndex(client,
+    'idx_channel_sightings_confirmed_reward',
+    'channel_sightings',
+    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_channel_sightings_confirmed_reward ON public.channel_sightings (query_run_id, channel_id) WHERE persisted AND NOT was_known AND country_outcome IN ('CONFIRMED','LIKELY') AND funnel_outcome='TRADING_CONFIRMED'`,
+    {
+      keyAttributes: 2,
+      columns: ['query_run_id', 'channel_id'],
+      predicate: "(persisted AND (NOT was_known) AND (country_outcome = ANY (ARRAY['CONFIRMED'::text, 'LIKELY'::text])) AND (funnel_outcome = 'TRADING_CONFIRMED'::text))",
+    },
+  );
+}
+
+/**
+ * Migration 215: terminal-jobs retention index (built concurrently before the
+ * transactional migration loop; the SQL migration only adopts/verifies).
  */
 async function ensureTerminalJobsRetentionIndex(client: { query: (text: string, values?: unknown[]) => Promise<{ rows: any[]; rowCount?: number | null }> }): Promise<void> {
   await ensureConcurrentIndex(client,
     'idx_jobs_terminal_completed_at',
     'jobs',
     `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_jobs_terminal_completed_at ON public.jobs ((COALESCE(completed_at, updated_at))) WHERE status IN ('COMPLETED','FAILED')`,
+    { keyAttributes: 1, columns: ['COALESCE(completed_at, updated_at)'], predicate: "(status = ANY (ARRAY['COMPLETED'::text, 'FAILED'::text]))" },
   );
   // Child-side job_id indexes so the retention prune's RESTRICT-reference
   // exclusions are index lookups, not per-batch child-table scans.
@@ -1155,16 +1280,21 @@ async function ensureTerminalJobsRetentionIndex(client: { query: (text: string, 
     ['idx_classification_diagnostics_job', 'production_classification_diagnostics'],
   ] as const) {
     await ensureConcurrentIndex(client, name, table,
-      `CREATE INDEX CONCURRENTLY IF NOT EXISTS ${name} ON public.${table} (job_id)`);
+      `CREATE INDEX CONCURRENTLY IF NOT EXISTS ${name} ON public.${table} (job_id)`,
+      { keyAttributes: 1, columns: ['job_id'], predicate: null });
   }
   await ensureConcurrentIndex(client, 'idx_frontier_actions_source_job', 'frontier_actions',
-    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_frontier_actions_source_job ON public.frontier_actions (source_job_id)`);
+    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_frontier_actions_source_job ON public.frontier_actions (source_job_id)`,
+    { keyAttributes: 1, columns: ['source_job_id'], predicate: null });
   await ensureConcurrentIndex(client, 'idx_frontier_action_attempts_source_job', 'frontier_action_attempts',
-    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_frontier_action_attempts_source_job ON public.frontier_action_attempts (source_job_id)`);
+    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_frontier_action_attempts_source_job ON public.frontier_action_attempts (source_job_id)`,
+    { keyAttributes: 1, columns: ['source_job_id'], predicate: null });
   await ensureConcurrentIndex(client, 'idx_research_shadow_failures_source_job', 'research_shadow_write_failures',
-    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_research_shadow_failures_source_job ON public.research_shadow_write_failures (source_job_id)`);
+    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_research_shadow_failures_source_job ON public.research_shadow_write_failures (source_job_id)`,
+    { keyAttributes: 1, columns: ['source_job_id'], predicate: null });
   await ensureConcurrentIndex(client, 'idx_candidate_staging_resolution_job', 'discovery_candidate_staging',
-    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_candidate_staging_resolution_job ON public.discovery_candidate_staging (resolution_job_id)`);
+    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_candidate_staging_resolution_job ON public.discovery_candidate_staging (resolution_job_id)`,
+    { keyAttributes: 1, columns: ['resolution_job_id'], predicate: null });
 }
 
 /**
@@ -1177,16 +1307,19 @@ async function ensureSearchCapacityIndexes(client: { query: (text: string, value
     'idx_jobs_search_completed_at',
     'jobs',
     `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_jobs_search_completed_at ON public.jobs (completed_at) WHERE type='SEARCH_YOUTUBE' AND status='COMPLETED'`,
+    { keyAttributes: 1, columns: ['completed_at'], predicate: "((type = 'SEARCH_YOUTUBE'::text) AND (status = 'COMPLETED'::text))" },
   );
   await ensureConcurrentIndex(client,
     'idx_jobs_pending_type',
     'jobs',
     `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_jobs_pending_type ON public.jobs (type) WHERE status='PENDING'`,
+    { keyAttributes: 1, columns: ['type'], predicate: "(status = 'PENDING'::text)" },
   );
   await ensureConcurrentIndex(client,
     'idx_evidence_docs_video_native',
     'evidence_documents',
     `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_evidence_docs_video_native ON public.evidence_documents (channel_id, provider_native_id, observed_at DESC) WHERE document_type='VIDEO_DESCRIPTION'`,
+    { keyAttributes: 3, columns: ['channel_id', 'provider_native_id', 'observed_at'], predicate: "(document_type = 'VIDEO_DESCRIPTION'::text)" },
   );
 }
 
@@ -1227,6 +1360,10 @@ export async function runMigrations(): Promise<Array<{ version: number; name: st
     // migration runners on shared test databases (deadlock detected).
     const migration215 = await client.query('SELECT 1 FROM schema_migrations WHERE version=215');
     if (!migration215.rowCount) await ensureTerminalJobsRetentionIndex(client);
+    const migration222 = await client.query('SELECT 1 FROM schema_migrations WHERE version=222');
+    if (!migration222.rowCount) await ensureLiveSearchRunKeyIndex(client);
+    const migration223 = await client.query('SELECT 1 FROM schema_migrations WHERE version=223');
+    if (!migration223.rowCount) await ensureConfirmedSightingRewardIndex(client);
     const migration185 = await client.query('SELECT 1 FROM schema_migrations WHERE version=185');
     if (!migration185.rowCount) await ensureQuerySaturationIndexes(client);
     const migration206 = await client.query('SELECT 1 FROM schema_migrations WHERE version=206');
@@ -1794,6 +1931,29 @@ export async function getChannelById(channelId: string): Promise<ChannelRecord |
     FROM channels c WHERE c.channel_id=$1`, [channelId]);
   if (!res.rows[0]) return null;
   return rowToChannelWithDiscoveryVisibility(res.rows[0]);
+}
+
+/**
+ * Batched variant of getChannelById for search pages: one round-trip for all
+ * already-known creators instead of one correlated query per channel.
+ * Missing ids are simply absent from the returned map.
+ */
+export async function getChannelsByIds(channelIds: string[]): Promise<Map<string, ChannelRecord>> {
+  const ids = [...new Set(channelIds.filter(id => typeof id === 'string' && id.length > 0))];
+  const out = new Map<string, ChannelRecord>();
+  if (!ids.length) return out;
+  const db = await getDb();
+  const res = await db.query(`SELECT c.*,
+    ${DISCORD_SELECTED_INVITE_CONFLICT_SQL} AS discord_selected_invite_conflict,
+    ${discordInviteLastVerifiedSql('c')} AS discord_invite_last_verified_at,
+    (SELECT owner.channel_name FROM channels owner WHERE owner.channel_id=c.discord_duplicate_owner_channel_id) discord_duplicate_owner_channel_name,
+    (SELECT COUNT(*)::int FROM discord_candidates dc WHERE dc.channel_id=c.channel_id) candidate_count
+    FROM channels c WHERE c.channel_id = ANY($1::text[])`, [ids]);
+  for (const row of res.rows) {
+    const channel = rowToChannelWithDiscoveryVisibility(row);
+    if (channel.channel_id) out.set(channel.channel_id, channel);
+  }
+  return out;
 }
 
 const DISCORD_PROJECTION_WRITE_COLUMNS=[
@@ -3061,7 +3221,7 @@ export async function persistQueryTerminologyDigest(queryId:number,expectedTermI
 /** Q5 per-run reward rows. Global newness and quality are read from
  * sighting-level truth, never from query_library cumulative counters. */
 export interface QueryQualityRunRow{queryId:number;confirmed:number;quality:number;quotaUnits:number;ageDays:number;}
-export async function getQueryQualityRunRows(country?:string):Promise<QueryQualityRunRow[]>{const db=await getDb();const res=await db.query(`SELECT qr.query_id,EXTRACT(EPOCH FROM (now()-qr.completed_at))/86400.0 AS age_days,COALESCE(s.confirmed,0)::int AS confirmed,COALESCE(s.quality,0)::int AS quality,GREATEST(0,qr.quota_used)::float/100.0 AS quota_units FROM query_runs qr LEFT JOIN LATERAL (SELECT COUNT(DISTINCT cs.channel_id) FILTER (WHERE cs.persisted AND NOT cs.was_known AND cs.country_outcome IN ('CONFIRMED','LIKELY') AND cs.funnel_outcome='TRADING_CONFIRMED')::int AS confirmed,COUNT(DISTINCT cs.channel_id) FILTER (WHERE cs.persisted AND NOT cs.was_known AND cs.country_outcome IN ('CONFIRMED','LIKELY') AND cs.funnel_outcome='TRADING_CONFIRMED' AND c.quality_score>=${QUALITY_CREATOR_SCORE_THRESHOLD})::int AS quality FROM channel_sightings cs LEFT JOIN channels c ON c.channel_id=cs.channel_id WHERE cs.query_run_id=qr.id) s ON true WHERE qr.status='COMPLETED' AND qr.query_id IS NOT NULL AND qr.completed_at IS NOT NULL AND qr.completed_at>now()-interval '180 days' AND COALESCE((qr.performance_details->>'providerRequestsFailed')::int,0)=0 AND COALESCE((qr.performance_details->>'providerRateLimited')::int,0)=0 AND (COALESCE(qr.performance_details->>'providerRunOutcome','') = '' OR qr.performance_details->>'providerRunOutcome' LIKE 'SUCCESS%') AND ($1::text IS NULL OR LOWER(qr.country)=LOWER($1)) ORDER BY qr.completed_at DESC`,[country||null]);return res.rows.map((r:any)=>({queryId:Number(r.query_id),confirmed:Number(r.confirmed||0),quality:Number(r.quality||0),quotaUnits:Number(r.quota_units||0),ageDays:Number(r.age_days||0)}));}
+export async function getQueryQualityRunRows(country?:string):Promise<QueryQualityRunRow[]>{const db=await getDb();const res=await db.query(`SELECT qr.query_id,EXTRACT(EPOCH FROM (now()-qr.completed_at))/86400.0 AS age_days,COALESCE(s.confirmed,0)::int AS confirmed,COALESCE(s.quality,0)::int AS quality,GREATEST(0,qr.quota_used)::float/100.0 AS quota_units FROM query_runs qr LEFT JOIN LATERAL (SELECT COUNT(DISTINCT cs.channel_id)::int AS confirmed,COUNT(DISTINCT cs.channel_id) FILTER (WHERE c.quality_score>=${QUALITY_CREATOR_SCORE_THRESHOLD})::int AS quality FROM channel_sightings cs LEFT JOIN channels c ON c.channel_id=cs.channel_id WHERE cs.query_run_id=qr.id AND cs.persisted AND NOT cs.was_known AND cs.country_outcome IN ('CONFIRMED','LIKELY') AND cs.funnel_outcome='TRADING_CONFIRMED') s ON true WHERE qr.status='COMPLETED' AND qr.query_id IS NOT NULL AND qr.completed_at IS NOT NULL AND qr.completed_at>now()-interval '180 days' AND COALESCE((qr.performance_details->>'providerRequestsFailed')::int,0)=0 AND COALESCE((qr.performance_details->>'providerRateLimited')::int,0)=0 AND (COALESCE(qr.performance_details->>'providerRunOutcome','') = '' OR qr.performance_details->>'providerRunOutcome' LIKE 'SUCCESS%') AND ($1::text IS NULL OR LOWER(qr.country)=LOWER($1)) ORDER BY qr.completed_at DESC`,[country||null]);return res.rows.map((r:any)=>({queryId:Number(r.query_id),confirmed:Number(r.confirmed||0),quality:Number(r.quality||0),quotaUnits:Number(r.quota_units||0),ageDays:Number(r.age_days||0)}));}
 /**
  * Decayed reward counts aggregated in SQL. Selection runs on the scheduler hot
  * path, so reading one row per completed run over 180 days (each with a
@@ -3074,7 +3234,7 @@ export interface QueryQualityDecayedCounts{queryId:number;counts:{confirmed:numb
 export async function getQueryQualityDecayedCounts(country?:string,queryId?:number,halfLifeDays=30):Promise<QueryQualityDecayedCounts[]>{
   const db=await getDb();
   const halfLife=Number.isFinite(halfLifeDays)&&halfLifeDays>0?halfLifeDays:30;
-  const res=await db.query(`SELECT qr.query_id,SUM(COALESCE(s.confirmed,0)*power(0.5::float8,GREATEST(0,EXTRACT(EPOCH FROM (now()-qr.completed_at))/86400.0)/$2::float8))::float8 AS confirmed,SUM(COALESCE(s.quality,0)*power(0.5::float8,GREATEST(0,EXTRACT(EPOCH FROM (now()-qr.completed_at))/86400.0)/$2::float8))::float8 AS quality,SUM((GREATEST(0,qr.quota_used)::float8/100.0)*power(0.5::float8,GREATEST(0,EXTRACT(EPOCH FROM (now()-qr.completed_at))/86400.0)/$2::float8))::float8 AS quota_units,COUNT(*)::int AS runs FROM query_runs qr LEFT JOIN LATERAL (SELECT COUNT(DISTINCT cs.channel_id) FILTER (WHERE cs.persisted AND NOT cs.was_known AND cs.country_outcome IN ('CONFIRMED','LIKELY') AND cs.funnel_outcome='TRADING_CONFIRMED')::int AS confirmed,COUNT(DISTINCT cs.channel_id) FILTER (WHERE cs.persisted AND NOT cs.was_known AND cs.country_outcome IN ('CONFIRMED','LIKELY') AND cs.funnel_outcome='TRADING_CONFIRMED' AND c.quality_score>=${QUALITY_CREATOR_SCORE_THRESHOLD})::int AS quality FROM channel_sightings cs LEFT JOIN channels c ON c.channel_id=cs.channel_id WHERE cs.query_run_id=qr.id) s ON true WHERE qr.status='COMPLETED' AND qr.query_id IS NOT NULL AND qr.completed_at IS NOT NULL AND qr.completed_at>now()-interval '180 days' AND COALESCE((qr.performance_details->>'providerRequestsFailed')::int,0)=0 AND COALESCE((qr.performance_details->>'providerRateLimited')::int,0)=0 AND (COALESCE(qr.performance_details->>'providerRunOutcome','') = '' OR qr.performance_details->>'providerRunOutcome' LIKE 'SUCCESS%') AND GREATEST(0,qr.quota_used)>0 AND ($1::text IS NULL OR LOWER(qr.country)=LOWER($1)) AND ($3::int IS NULL OR qr.query_id=$3) GROUP BY qr.query_id`,[country||null,halfLife,queryId??null]);
+  const res=await db.query(`SELECT qr.query_id,SUM(COALESCE(s.confirmed,0)*power(0.5::float8,GREATEST(0,EXTRACT(EPOCH FROM (now()-qr.completed_at))/86400.0)/$2::float8))::float8 AS confirmed,SUM(COALESCE(s.quality,0)*power(0.5::float8,GREATEST(0,EXTRACT(EPOCH FROM (now()-qr.completed_at))/86400.0)/$2::float8))::float8 AS quality,SUM((GREATEST(0,qr.quota_used)::float8/100.0)*power(0.5::float8,GREATEST(0,EXTRACT(EPOCH FROM (now()-qr.completed_at))/86400.0)/$2::float8))::float8 AS quota_units,COUNT(*)::int AS runs FROM query_runs qr LEFT JOIN LATERAL (SELECT COUNT(DISTINCT cs.channel_id)::int AS confirmed,COUNT(DISTINCT cs.channel_id) FILTER (WHERE c.quality_score>=${QUALITY_CREATOR_SCORE_THRESHOLD})::int AS quality FROM channel_sightings cs LEFT JOIN channels c ON c.channel_id=cs.channel_id WHERE cs.query_run_id=qr.id AND cs.persisted AND NOT cs.was_known AND cs.country_outcome IN ('CONFIRMED','LIKELY') AND cs.funnel_outcome='TRADING_CONFIRMED') s ON true WHERE qr.status='COMPLETED' AND qr.query_id IS NOT NULL AND qr.completed_at IS NOT NULL AND qr.completed_at>now()-interval '180 days' AND COALESCE((qr.performance_details->>'providerRequestsFailed')::int,0)=0 AND COALESCE((qr.performance_details->>'providerRateLimited')::int,0)=0 AND (COALESCE(qr.performance_details->>'providerRunOutcome','') = '' OR qr.performance_details->>'providerRunOutcome' LIKE 'SUCCESS%') AND GREATEST(0,qr.quota_used)>0 AND ($1::text IS NULL OR LOWER(qr.country)=LOWER($1)) AND ($3::int IS NULL OR qr.query_id=$3) GROUP BY qr.query_id`,[country||null,halfLife,queryId??null]);
   return res.rows.map((r:any)=>({queryId:Number(r.query_id),counts:{confirmed:Number(r.confirmed||0),quality:Number(r.quality||0),quotaUnits:Number(r.quota_units||0),runs:Number(r.runs||0)}}));
 }
 /**
@@ -3108,7 +3268,17 @@ export async function getActiveQueryRunQueryIds(country?:string,completedJobGrac
   // query reach lifecycle reconciliation; otherwise the active-run gate hides
   // the only path that can close the orphan. A deferred run stays in this set:
   // the resume sweep owns it and its saved cursor.
-  const res=await db.query(`SELECT DISTINCT qr.query_id
+  // Materialize the live search-page keys once. Probing the pending queue
+  // per active run rescanned every pending community job and took 15s+ on
+  // production. The partial jobs index (migration 222) keeps this to the
+  // handful of live search-run keys.
+  const res=await db.query(`WITH live_search_jobs AS MATERIALIZED (
+      SELECT id, idempotency_key, split_part(idempotency_key, ':', 2) AS run_id
+      FROM jobs
+      WHERE status IN ('PENDING','PROCESSING')
+        AND idempotency_key LIKE 'search-run:%'
+    )
+    SELECT DISTINCT qr.query_id
     FROM query_runs qr
     LEFT JOIN jobs j ON j.id=qr.job_id
     WHERE qr.query_id IS NOT NULL
@@ -3117,9 +3287,9 @@ export async function getActiveQueryRunQueryIds(country?:string,completedJobGrac
       AND NOT (
         COALESCE(qr.continuation_status,'') NOT LIKE 'DEFERRED_%'
         AND NOT EXISTS (
-          SELECT 1 FROM jobs live
-          WHERE live.status IN ('PENDING','PROCESSING')
-            AND live.id <> qr.job_id
+          SELECT 1 FROM live_search_jobs live
+          WHERE live.id <> qr.job_id
+            AND live.run_id = qr.id::text
             AND (
               live.idempotency_key = 'search-run:' || qr.id::text
               OR live.idempotency_key LIKE 'search-run:' || qr.id::text || ':page:%'
@@ -3153,7 +3323,7 @@ export async function getQueryFailureStates(country?:string):Promise<QueryFailur
 /** Current-run reward truth, matching getQueryQualityRunRows' sighting definition. */
 export async function getQueryRunReward(runId:string):Promise<{confirmed:number;quality:number}>{
   const db=await getDb();
-  const res=await db.query(`SELECT COUNT(DISTINCT cs.channel_id) FILTER (WHERE cs.persisted AND NOT cs.was_known AND cs.country_outcome IN ('CONFIRMED','LIKELY') AND cs.funnel_outcome='TRADING_CONFIRMED')::int AS confirmed,COUNT(DISTINCT cs.channel_id) FILTER (WHERE cs.persisted AND NOT cs.was_known AND cs.country_outcome IN ('CONFIRMED','LIKELY') AND cs.funnel_outcome='TRADING_CONFIRMED' AND c.quality_score>=${QUALITY_CREATOR_SCORE_THRESHOLD})::int AS quality FROM channel_sightings cs LEFT JOIN channels c ON c.channel_id=cs.channel_id WHERE cs.query_run_id=$1`,[runId]);
+  const res=await db.query(`SELECT COUNT(DISTINCT cs.channel_id)::int AS confirmed,COUNT(DISTINCT cs.channel_id) FILTER (WHERE c.quality_score>=${QUALITY_CREATOR_SCORE_THRESHOLD})::int AS quality FROM channel_sightings cs LEFT JOIN channels c ON c.channel_id=cs.channel_id WHERE cs.query_run_id=$1 AND cs.persisted AND NOT cs.was_known AND cs.country_outcome IN ('CONFIRMED','LIKELY') AND cs.funnel_outcome='TRADING_CONFIRMED'`,[runId]);
   return {confirmed:Number(res.rows[0]?.confirmed||0),quality:Number(res.rows[0]?.quality||0)};
 }
 // Continuation pages increment quota_reserved on a run that may have been
@@ -6394,7 +6564,8 @@ export async function completeQueryRun(runId: string, metrics: {
    * per-channel processing vs total worker time. Persisted inside
    * performance_details via the metrics JSON; never affects scoring.
    */
-  latencyBreakdownMs?: { workerTotalMs: number; quotaWaitMs: number; retrievalMs: number; channelProcessingMs: number };
+  /** Observability only: quota-wait vs retrieval vs per-channel processing vs total worker time. */
+  latencyBreakdownMs?: { workerTotalMs: number; quotaWaitMs: number; retrievalMs: number; channelProcessingMs: number; phases?: Record<string, number> };
   /** Post-retrieval consistency hold, persisted atomically with completion. */
   queryHold?: { hold?: boolean } | null;
 }): Promise<void> {

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { queryGenerationBatchKey } from './queryGenerationMemory';
+import { markQueryCandidatesFrontierPersisted, queryGenerationBatchKey } from './queryGenerationMemory';
 
 test('query generation cache keys are deterministic and context-sensitive', () => {
   const base = {
@@ -42,4 +42,32 @@ test('generation memory migration is additive and does not touch query_library',
   assert.match(stripped, /jsonb_typeof\(reason_codes\)\s*=\s*'array'/i);
   assert.match(stripped, /jsonb_typeof\(metadata\)\s*=\s*'object'/i);
   assert.match(stripped, /jsonb_typeof\(payload\)\s*=\s*'object'/i);
+});
+
+
+test('markQueryCandidatesFrontierPersisted normalizes entries and updates only PROPOSED rows', async () => {
+  const calls: Array<{ sql: string; values: unknown[] }> = [];
+  const db = {
+    query: async (sql: string, values: unknown[] = []) => {
+      calls.push({ sql, values });
+      return { rowCount: 1 };
+    },
+  };
+  const applied = await markQueryCandidatesFrontierPersisted([
+    { country: ' australia ', language: 'en', query: '  SYDNEY   Session FOREX ' },
+    { country: 'Australia', language: 'en', query: 'sydney session forex' },
+  ], { db });
+  assert.equal(applied, 1);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].sql, /frontierPersistedAt/);
+  assert.match(calls[0].sql, /m\.status = 'PROPOSED'/);
+  assert.match(calls[0].sql, /LOWER\(m\.country\) = LOWER\(v\.country\)/);
+  assert.match(calls[0].sql, /m\.normalized_query = v\.normalized_query/);
+  const entries = JSON.parse(String(calls[0].values[0]));
+  assert.equal(entries.length, 1, 'duplicate normalized candidates must be collapsed');
+  assert.equal(entries[0].normalized_query, 'sydney session forex');
+  assert.equal(entries[0].language, 'en');
+  // Nothing to update must not touch the database.
+  assert.equal(await markQueryCandidatesFrontierPersisted([], { db }), 0);
+  assert.equal(calls.length, 1);
 });
