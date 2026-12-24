@@ -179,6 +179,7 @@ function escapeRegExp(value: string): string {
 }
 
 const UNSPACED_SCRIPT_RE = /[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af\u1100-\u11ff\u3130-\u318f\u0e00-\u0e7f]/u;
+const ARABIC_SCRIPT_RE = /[\u0600-\u06ff]/u;
 const PREFIX_CUES = new Set(['نمی']);
 
 function cueRegex(cues: string[]): RegExp | null {
@@ -187,6 +188,8 @@ function cueRegex(cues: string[]): RegExp | null {
   // Persian نمی‌) match as literals. Space-delimited cues across Latin, Latin-
   // extended, Cyrillic, Devanagari, Gujarati, Tamil, and Arabic/Persian require
   // Unicode word/combining-mark boundaries so "не" cannot match inside "бизнес".
+  // Arabic/Persian cues also allow the standard proclitic conjunctions و/ف
+  // (e.g. ولا، وليس، فلا، وبدون).
   const sources = cues.map(cue => {
     const escaped = escapeRegExp(cue);
     if (UNSPACED_SCRIPT_RE.test(cue) || PREFIX_CUES.has(cue)) {
@@ -194,6 +197,9 @@ function cueRegex(cues: string[]): RegExp | null {
     }
     if (/['’]$/.test(cue)) {
       return `(?<![\\p{L}\\p{M}\\p{N}])${escaped}(?=\\p{L})`;
+    }
+    if (ARABIC_SCRIPT_RE.test(cue)) {
+      return `(?<![\\p{L}\\p{M}\\p{N}])[وف]?${escaped}(?![\\p{L}\\p{M}\\p{N}])`;
     }
     return `(?<![\\p{L}\\p{M}\\p{N}])${escaped}(?![\\p{L}\\p{M}\\p{N}])`;
   });

@@ -202,4 +202,11 @@ test('claimPolarity detects negation in newly added languages without intra-word
   assert.equal(hiAssert[0]?.polarity, 'ASSERTED');
   const ruAssert = findScopedTermMatches('бизнес трейдинг канал', ['трейдинг'], 'ru');
   assert.equal(ruAssert[0]?.polarity, 'ASSERTED');
+  // Arabic proclitic conjunctions (و/ف) attached to negation cues must still negate.
+  const arWaLa = findScopedTermMatches('ولا ربح مضمون في السوق', ['ربح مضمون'], 'ar');
+  assert.equal(arWaLa[0]?.polarity, 'NEGATED');
+  const arWaLaysa = findScopedTermMatches('وليس تداول الأسهم للجميع', ['تداول الأسهم'], 'ar');
+  assert.equal(arWaLaysa[0]?.polarity, 'NEGATED');
+  const arFaLa = findScopedTermMatches('فلا توصيات مجانية هنا', ['توصيات مجانية'], 'ar');
+  assert.equal(arFaLa[0]?.polarity, 'NEGATED');
 });
