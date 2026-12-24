@@ -50,10 +50,13 @@ test('fetchClassifierV13Model fails on corrupt existing model even with --allow-
   try {
     const outPath = join(dir, 'model.int8.onnx');
     writeFileSync(outPath, 'corrupt-bytes');
+    const env = { ...process.env };
+    delete env.CLASSIFIER_V13_MODEL_URL;
+    delete env.CLASSIFIER_V13_MODEL_LOCAL_PATH;
     const res = spawnSync(
       process.execPath,
       [fetcherPath, '--out', outPath, '--allow-missing'],
-      { encoding: 'utf8' },
+      { encoding: 'utf8', env },
     );
     assert.notEqual(res.status, 0);
     assert.match(`${res.stdout}\n${res.stderr}`, /CLASSIFIER_V13_MODEL_HASH_MISMATCH/);
@@ -137,7 +140,7 @@ test('buildClassifierV13DirectClassification preserves honest probabilities belo
   assert.equal(built.decision.positiveEvidence[0].confidence, 50);
 });
 
-test('deterministic finance guard includes playlists and strict rejection preserves raw disclaimer finance terms', () => {
+test('deterministic finance guard includes playlists and strict rejection preserves raw disclaimer finance terms without hashtag/URL noise', () => {
   const playlistFinAdj = {
     channelId: 'UC_PL_FIN',
     channelName: 'Market Helper',
@@ -153,6 +156,9 @@ test('deterministic finance guard includes playlists and strict rejection preser
   } as any;
   assert.equal(hasChannelFinanceAdjacentWithoutDecisiveActiveTrading(playlistFinAdj), true);
 
+  // Weak hashtag/URL/email tokens must not trigger finance-adjacent deferral.
+  assert.equal(isFinanceAdjacentWithoutActiveTrading('Pasta recipes #investing https://broker.example tax@example.com'), false);
+  // Explicit disclaimer finance clause still protects from strict unrelated rejection.
   assert.equal(isFinanceAdjacentWithoutActiveTrading('Disclaimer: licensed insurance agent.'), true);
   const strict = evaluateStrictRejection({
     channelId: 'UC_INS_DISC',
@@ -169,9 +175,10 @@ test('deterministic finance guard includes playlists and strict rejection preser
   assert.equal(strict, null);
 });
 
-test('Korean slang 손절 does not trigger active trading, while Hangul terms match in shared matcher', () => {
+test('Korean slang 손절 does not trigger active trading, while spaced and unspaced Hangul trading terms match', () => {
   assert.equal(hasActiveTradingEvidence('친구 손절했다 정말 힘들었어'), false);
   assert.equal(hasActiveTradingEvidence('오늘 손절가 설정과 스캘핑 매매기법 정리'), true);
+  assert.equal(hasActiveTradingEvidence('정확한 손절라인과 손절타이밍 잡기'), true);
   assert.equal(textMatchesTerm('익절 단타 매매', '익절'), true);
   assert.equal(textMatchesTerm('익절 단타 매매', '단타'), true);
   const packs = contentLanguagePacks(
@@ -181,14 +188,18 @@ test('Korean slang 손절 does not trigger active trading, while Hangul terms ma
   assert.ok(packs.some((p) => p.languageCode === 'ko'));
 });
 
-test('claimPolarity detects negation in newly added languages', () => {
-  const koNeg = findScopedTermMatches('수익보장 절대 없다', ['수익보장'], 'ko');
-  // Pre-negation case ("절대 수익보장 없다") and post-negation in Russian/Persian.
-  assert.equal(koNeg.length, 1);
+test('claimPolarity detects negation in newly added languages without intra-word false positives', () => {
+  const koNeg = findScopedTermMatches('절대 수익보장 없다', ['수익보장'], 'ko');
+  assert.equal(koNeg[0]?.polarity, 'NEGATED');
   const faNeg = findScopedTermMatches('بدون سود تضمینی در بازار', ['سود تضمینی'], 'fa');
   assert.equal(faNeg[0]?.polarity, 'NEGATED');
   const ruNeg = findScopedTermMatches('нет гарантированная прибыль здесь', ['гарантированная прибыль'], 'ru');
   assert.equal(ruNeg[0]?.polarity, 'NEGATED');
   const thNeg = findScopedTermMatches('ไม่มี กำไรการันตี ในการลงทุน', ['กำไรการันตี'], 'th');
   assert.equal(thNeg[0]?.polarity, 'NEGATED');
+  // Ordinary Devanagari ("चैनल") and Cyrillic ("бизнес") words must NOT trigger negation.
+  const hiAssert = findScopedTermMatches('यह चैनल ट्रेडिंग', ['ट्रेडिंग'], 'hi');
+  assert.equal(hiAssert[0]?.polarity, 'ASSERTED');
+  const ruAssert = findScopedTermMatches('бизнес трейдинг канал', ['трейдинг'], 'ru');
+  assert.equal(ruAssert[0]?.polarity, 'ASSERTED');
 });

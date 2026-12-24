@@ -172,7 +172,7 @@ export const MULTILINGUAL_CLASSIFICATION_PACKS: Record<MultilingualClassificatio
   },
   ko: {
     languageCode: 'ko',
-    executionTerms: ['매매기법', '손절매', '손절가', '손절 라인', '손절 타이밍', '익절', '단타', '스캘핑', '실전매매', '거래일지', '돌파매매', '리테스트', '선물거래'],
+    executionTerms: ['매매기법', '손절매', '손절가', '손절 라인', '손절라인', '손절 타이밍', '손절타이밍', '익절', '단타', '스캘핑', '실전매매', '거래일지', '돌파매매', '리테스트', '선물거래'],
     educationalTerms: ['차트분석', '기술적분석', '매매강의', '트레이딩 강의', '프라이스액션'],
     businessNewsTerms: ['경제뉴스', '증시뉴스', '시장뉴스'],
     genericFinanceTerms: ['재테크', '배당주', '장기투자', '적립식 투자', '노후준비'],

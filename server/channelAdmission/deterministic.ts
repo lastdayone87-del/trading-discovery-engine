@@ -131,7 +131,11 @@ export function hasActiveTradingEvidence(text: string): boolean {
 }
 
 export function isFinanceAdjacentWithoutActiveTrading(text: string): boolean {
-  return FINANCE_ADJACENT_EVIDENCE.test(String(text || '')) && !hasActiveTradingEvidence(text);
+  const financeText = String(text || '')
+    .replace(RAW_URL_RE, ' ')
+    .replace(EMAIL_RE, ' ')
+    .replace(HASHTAG_RE, ' ');
+  return FINANCE_ADJACENT_EVIDENCE.test(financeText) && !hasActiveTradingEvidence(text);
 }
 
 /**

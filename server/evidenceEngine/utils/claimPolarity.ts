@@ -54,7 +54,7 @@ const NEGATION_CUES: Record<LanguageCode, string[]> = {
   ms: ['tidak', 'bukan', 'jangan', 'tanpa', 'tiada'],
   ja: ['ない', 'ません', 'なし', '無し', '決して', '绝不', 'ではない'],
   th: ['ไม่', 'ไม่ได้', 'ไม่ใช่', 'ไม่มี', 'ห้าม', 'ปราศจาก'],
-  hi: ['नहीं', 'न', 'मत', 'बिना', 'कभी नहीं'],
+  hi: ['नहीं', 'मत', 'बिना', 'कभी नहीं'],
   gu: ['નહીં', 'નથી', 'વિના', 'ક્યારેય નહીં'],
   ta: ['இல்லை', 'அல்ல', 'இல்லாமல்', 'வேண்டாம்', 'ஒருபோதும்'],
   ko: ['아니다', '아닌', '아니', '않다', '않는', '없다', '없는', '못', '절대', '금지'],
@@ -178,18 +178,24 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+const UNSPACED_SCRIPT_RE = /[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af\u1100-\u11ff\u3130-\u318f\u0e00-\u0e7f]/u;
+const PREFIX_CUES = new Set(['نمی']);
+
 function cueRegex(cues: string[]): RegExp | null {
   if (!cues.length) return null;
-  // CJK/Arabic cues are matched as literals; Latin phrase cues get word
-  // boundaries so "no" cannot match inside "notable".
+  // Unspaced scripts (CJK/Kana/Hangul/Thai) and attached prefixes (French n',
+  // Persian نمی‌) match as literals. Space-delimited cues across Latin, Latin-
+  // extended, Cyrillic, Devanagari, Gujarati, Tamil, and Arabic/Persian require
+  // Unicode word/combining-mark boundaries so "не" cannot match inside "бизнес".
   const sources = cues.map(cue => {
     const escaped = escapeRegExp(cue);
-    if (/^[\x00-\x7F\s'-]+$/.test(cue)) {
-      // French elision ("n'est") attaches the cue directly to a letter.
-      if (/['’]$/.test(cue)) return `(?<![\\p{L}\\p{N}])${escaped}(?=\\p{L})`;
-      return `(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`;
+    if (UNSPACED_SCRIPT_RE.test(cue) || PREFIX_CUES.has(cue)) {
+      return escaped;
     }
-    return escaped;
+    if (/['’]$/.test(cue)) {
+      return `(?<![\\p{L}\\p{M}\\p{N}])${escaped}(?=\\p{L})`;
+    }
+    return `(?<![\\p{L}\\p{M}\\p{N}])${escaped}(?![\\p{L}\\p{M}\\p{N}])`;
   });
   return new RegExp(sources.join('|'), 'iu');
 }
