@@ -48,9 +48,23 @@ ENV NODE_ENV=production \
 WORKDIR /app
 
 COPY package.json package-lock.json ./
-RUN npm ci
+RUN ONNXRUNTIME_NODE_INSTALL_CUDA=skip npm ci \
+    && arch="$(uname -m)" \
+    && case "$arch" in x86_64|amd64) keep="x64" ;; aarch64|arm64) keep="arm64" ;; *) keep="" ;; esac \
+    && if [ -n "$keep" ] && [ -d node_modules/onnxruntime-node/bin ]; then \
+         rm -rf node_modules/onnxruntime-node/bin/napi-v*/darwin node_modules/onnxruntime-node/bin/napi-v*/win32; \
+         for d in node_modules/onnxruntime-node/bin/napi-v*/linux/*; do \
+           [ "$(basename "$d")" = "$keep" ] || rm -rf "$d"; \
+         done; \
+         rm -f node_modules/onnxruntime-node/bin/napi-v*/linux/*/libonnxruntime_providers_cuda* \
+               node_modules/onnxruntime-node/bin/napi-v*/linux/*/libonnxruntime_providers_tensorrt* \
+               node_modules/onnxruntime-node/bin/napi-v*/linux/*/libonnxruntime_providers_shared*; \
+         echo "ORT_PRUNED_KEEP=linux/$keep"; \
+       fi
 
+ARG CLASSIFIER_V13_MODEL_URL=""
 COPY . ./
+RUN CLASSIFIER_V13_MODEL_URL="$CLASSIFIER_V13_MODEL_URL" node scripts/fetchClassifierV13Model.mjs --allow-missing
 RUN npm run build
 RUN chown -R pwuser:pwuser /app
 

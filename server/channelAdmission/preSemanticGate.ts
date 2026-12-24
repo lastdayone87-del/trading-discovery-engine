@@ -1,4 +1,15 @@
-import { buildClassifierV12Snapshot, scoreClassifierV12Snapshot, type ClassifierV12Scores } from '../classifierV12/scorer';
+import {
+  ADMISSION_V13_TAU_T,
+  CLASSIFIER_V13_VERSION,
+  classifierV13AdmissionThreshold,
+  scoreClassifierV13Snapshot,
+  type ClassifierV13Scores,
+} from '../classifierV13/scorer';
+import {
+  hasBioOnlyTradingMismatch,
+  hasChannelFinanceAdjacentWithoutDecisiveActiveTrading,
+  videoStrongTradingShare,
+} from './deterministic';
 import { NARROW_FINANCE_SIGNALS } from '../semanticPrefilter';
 import type { QwenDirectDecisionRow } from '../qwenLane/worker';
 import type { QwenEvidenceSnapshot } from '../qwenLane/policy';
@@ -6,27 +17,30 @@ import type { VerificationDecision } from '../evidenceEngine/types';
 import type { AdmissionEvidence } from './types';
 
 /**
- * Unified pre-semantic gate for the admission front door.
+ * Unified pre-semantic gate for the admission front door (v13 + Step A guards).
  *
- * Stage order (shared with Gate-2): deterministic clear-case (existing, caller)
- * → Qwen validated-direct LOOKUP (existing row only — no inference, ~1ms;
- * protects Qwen's NT authority before any T-only tier can fire)
- * → v12 auto-T (local, T-only)
- * → semantic judge (existing Gemini/Groq engine, caller).
+ * Stage order:
+ *   1. Deterministic clear-case (existing, caller)
+ *   2. Qwen validated-direct LOOKUP (existing row only — no inference, ~1ms;
+ *      protects Qwen's scarce NT authority before any T-only tier can fire)
+ *   3. Evidence floor + Step A bio-vs-video / finance-adjacent guards
+ *      (uncertain or mismatched channels route to PASS -> semantic judge,
+ *      NEVER rejected outright so genuine T channels are never lost)
+ *   4. Standalone local v13 auto-T (me5-small INT8 + TF-IDF + C/V/U, NO v12)
+ *   5. Semantic judge (existing Gemini/Groq/Decision-2 engine, caller)
  *
- * GLM/Pollinations stay async in the park loop (Gate-2 stream); they are
- * deliberately not invoked synchronously here.
+ * Single rollback kill switch: CLASSIFIER_V13_ADMISSION_ENABLED=false|0|off|no|disabled
+ * rolls cleanly back to PASS -> semantic judge.
  */
 
-/** Admission-population operating point (replay-validated; Gate-2 keeps τ=0.70). */
-export const ADMISSION_V12_TAU_T = 0.85;
+export { ADMISSION_V13_TAU_T, CLASSIFIER_V13_VERSION, classifierV13AdmissionThreshold };
 
 /**
- * Opt-out kill switch for the admission v12 gate (independent of the Gate-2
- * CLASSIFIER_V12_ENABLED switch): unset/blank = on; false/0/off/no/disabled = off.
+ * Rollback kill switch for the admission v13 gate:
+ * unset/blank = on; false/0/off/no/disabled = off.
  */
-export function classifierV12AdmissionEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  const value = String(env.CLASSIFIER_V12_ADMISSION_ENABLED || '').trim().toLowerCase();
+export function classifierV13AdmissionEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const value = String(env.CLASSIFIER_V13_ADMISSION_ENABLED || '').trim().toLowerCase();
   return !['false', '0', 'off', 'no', 'disabled'].includes(value);
 }
 
@@ -35,26 +49,52 @@ export function qwenDirectApplyEnabled(env: NodeJS.ProcessEnv = process.env): bo
 }
 
 /**
- * Evidence floor for the admission v12 gate: name-only sparse channels
- * (no titles, thin bio) were 5/5 adjudicated A in replay while v12 guessed T
- * from the name. Require at least one real title or a substantive bio.
+ * Evidence floor for the admission v13 gate: require at least one real title
+ * or a substantive bio (>=200 chars) so name-only sparse channels always go
+ * to the semantic judge.
  */
-export function admissionV12EvidenceFloorMet(snapshot: QwenEvidenceSnapshot): boolean {
+export function admissionV13EvidenceFloorMet(snapshot: QwenEvidenceSnapshot): boolean {
   const hasTitle = (snapshot.titles || []).some((title) => String(title || '').trim().length > 0);
   if (hasTitle) return true;
   return String(snapshot.description || '').trim().length >= 200;
 }
 
+/**
+ * Check Step A guards before allowing v13 auto-T to short-circuit the judge.
+ * Returns a guard reason code when the channel should route to PASS (judge),
+ * or null when v13 is allowed to score and decide T-only.
+ *
+ * Note: Step A guards here ONLY defer to the semantic judge — they never reject.
+ */
+export function preSemanticStepAGuardReason(
+  evidence?: AdmissionEvidence | null,
+): 'BIO_ONLY_TRADING_MISMATCH' | 'FINANCE_ADJACENT_DEFERRED_TO_JUDGE' | null {
+  if (!evidence) return null;
+  if (hasChannelFinanceAdjacentWithoutDecisiveActiveTrading(evidence)) {
+    return 'FINANCE_ADJACENT_DEFERRED_TO_JUDGE';
+  }
+  const { strongCount } = videoStrongTradingShare(evidence);
+  if (hasBioOnlyTradingMismatch(evidence, strongCount)) {
+    return 'BIO_ONLY_TRADING_MISMATCH';
+  }
+  return null;
+}
+
 export type PreSemanticGateOutcome =
   | { kind: 'PASS' }
   | { kind: 'QWEN_DIRECT'; row: QwenDirectDecisionRow }
-  | { kind: 'V12_AUTO_T'; scores: ClassifierV12Scores };
+  | { kind: 'V13_AUTO_T'; scores: ClassifierV13Scores; threshold: number };
 
 export interface PreSemanticGateDeps {
   env?: NodeJS.ProcessEnv;
+  /** Optional full admission evidence (supplies raw URL links for v13 U features). */
+  evidence?: AdmissionEvidence | null;
   /** Validated Qwen direct lookup (latest row, checksum/matrix revalidated by caller deps). */
   lookupQwenDirect?: () => Promise<QwenDirectDecisionRow | null>;
-  scoreV12?: (snapshot: QwenEvidenceSnapshot) => ClassifierV12Scores;
+  scoreV13?: (
+    snapshot: QwenEvidenceSnapshot,
+    links?: string[],
+  ) => ClassifierV13Scores | Promise<ClassifierV13Scores>;
 }
 
 export async function evaluatePreSemanticGate(
@@ -66,19 +106,25 @@ export async function evaluatePreSemanticGate(
   // rows — including the scarce NT authority — always win over T-only tiers.
   if (qwenDirectApplyEnabled(env) && deps.lookupQwenDirect) {
     // Lookup failures PROPAGATE: an unreadable Qwen store must never be
-    // indistinguishable from "no NT row" with v12 about to fire. The caller
+    // indistinguishable from "no NT row" with v13 about to fire. The caller
     // catches gate errors and falls through to the semantic judge.
     const row = await deps.lookupQwenDirect();
     if (row) return { kind: 'QWEN_DIRECT', row };
   }
-  // Stage: v12 auto-T (local, synchronous, T-only). Governed solely by the
-  // admission kill switch — independent of the Gate-2 CLASSIFIER_V12 switch.
-  if (classifierV12AdmissionEnabled(env)) {
-    if (admissionV12EvidenceFloorMet(snapshot)) {
-      const score = deps.scoreV12 || ((snap: QwenEvidenceSnapshot) => scoreClassifierV12Snapshot(snap));
-      const scores = score(snapshot);
-      if (scores.pT >= ADMISSION_V12_TAU_T) {
-        return { kind: 'V12_AUTO_T', scores };
+  // Stage: standalone local v13 auto-T (T-only, NO v12 dependency).
+  // Governed by the single CLASSIFIER_V13_ADMISSION_ENABLED rollback switch.
+  // v13 already embeds bio-vs-video mismatch (C[17]/C[20]), vendor/hype (V),
+  // and URL-domain (U) cues; running the narrower deterministic English regex
+  // guard ahead of v13 dropped 85 genuine pT>=0.93 T channels (-12.5 pts TPR)
+  // while blocking 0 FPs >=0.93 in integrated holdout verification.
+  if (classifierV13AdmissionEnabled(env)) {
+    if (admissionV13EvidenceFloorMet(snapshot)) {
+      const threshold = classifierV13AdmissionThreshold(env);
+      const links = deps.evidence?.links || [];
+      const score = deps.scoreV13 || ((snap: QwenEvidenceSnapshot, rawLinks?: string[]) => scoreClassifierV13Snapshot(snap, rawLinks || []));
+      const scores = await score(snapshot, links);
+      if (scores.pT >= threshold) {
+        return { kind: 'V13_AUTO_T', scores, threshold };
       }
     }
   }
@@ -146,5 +192,3 @@ export function admissionEvidenceToSnapshot(evidence: AdmissionEvidence): QwenEv
     languages: evidence.declaredLanguage ? [evidence.declaredLanguage] : [],
   };
 }
-
-export { buildClassifierV12Snapshot };

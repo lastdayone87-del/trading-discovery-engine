@@ -7,6 +7,7 @@
 const METHOD_LABELS: Record<string, string> = {
   DETERMINISTIC_EVIDENCE: 'Deterministic',
   CLASSIFIER_V12_DIRECT: 'v12',
+  CLASSIFIER_V13_DIRECT: 'v13',
   QWEN_DIRECT: 'Qwen',
   GLM_CASCADE_DIRECT: 'GLM',
   GLM_BATCH_PENDING: 'GLM pending',
@@ -27,6 +28,7 @@ const METHOD_LABELS: Record<string, string> = {
 /** Methods whose persisted ai_model actually denotes the deciding model. */
 const MODEL_BACKED_METHODS = new Set([
   'CLASSIFIER_V12_DIRECT',
+  'CLASSIFIER_V13_DIRECT',
   'QWEN_DIRECT',
   'GLM_CASCADE_DIRECT',
   'POLLINATIONS_OVERFLOW_DIRECT',

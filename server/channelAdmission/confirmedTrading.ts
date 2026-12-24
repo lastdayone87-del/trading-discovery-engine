@@ -82,14 +82,15 @@ export function buildAdmissionConfirmedClassification(
   const human = candidate.admissionDecisionSource === 'HUMAN';
   const deterministic = candidate.admissionDecisionSource === 'DETERMINISTIC';
   const classifierV12 = candidate.admissionDecisionSource === 'CLASSIFIER_V12';
+  const classifierV13 = candidate.admissionDecisionSource === 'CLASSIFIER_V13';
   const qwen = candidate.admissionDecisionSource === 'QWEN';
   const unifiedDecision2 = candidate.admissionDecisionSource === 'GEMINI_DECISION_2';
   const unifiedGlyph = candidate.admissionDecisionSource === 'GLYPH_CLUSTER';
   const glm = candidate.admissionDecisionSource === 'GLM';
   const unified = unifiedDecision2 || unifiedGlyph;
-  // v12 is local/no-cloud like deterministic; Qwen is a model verdict but
-  // not a Gemini/Groq semantic call — neither is reported as semantic usage.
-  const nonSemantic = deterministic || human || classifierV12 || qwen;
+  // v12/v13 are local/no-cloud like deterministic; Qwen is a model verdict but
+  // not a Gemini/Groq semantic call — none is reported as semantic usage.
+  const nonSemantic = deterministic || human || classifierV12 || classifierV13 || qwen;
   // One effective model identity used consistently for citation provenance
   // and the breakdown ai_model/admission_model fields. The recorded source
   // implies the evaluator default when a legacy payload lost its model, so
@@ -102,12 +103,13 @@ export function buildAdmissionConfirmedClassification(
           : undefined);
   const sourceLabel = human ? 'Human review admission'
     : deterministic ? 'Deterministic admission'
-      : classifierV12 ? 'Classifier v12 admission'
-        : qwen ? 'Qwen admission'
-          : unifiedDecision2 ? 'Gemini Decision 2 admission'
-            : unifiedGlyph ? 'Glyph Cluster admission'
-              : glm ? 'GLM admission'
-                : 'Semantic admission';
+      : classifierV13 ? 'Classifier v13 admission'
+        : classifierV12 ? 'Classifier v12 admission'
+          : qwen ? 'Qwen admission'
+            : unifiedDecision2 ? 'Gemini Decision 2 admission'
+              : unifiedGlyph ? 'Glyph Cluster admission'
+                : glm ? 'GLM admission'
+                  : 'Semantic admission';
   const admissionConfirmed = candidate.admissionConfirmedTrading === true;
   // Semantic confirmation still needs creator-owned, non-title evidence. A
   // confirmed admission with only a title citation is not enough to stand on
@@ -242,28 +244,31 @@ export function buildAdmissionConfirmedClassification(
           : 'SEMANTIC_ADMISSION_CITATIONS_MISSING';
   const reasonCode = human ? 'HUMAN_REVIEW_ADMISSION_CONFIRMED'
     : deterministic ? 'DETERMINISTIC_ADMISSION_CONFIRMED'
-      : classifierV12 ? 'CLASSIFIER_V12_ADMISSION_CONFIRMED'
-        : qwen ? 'QWEN_ADMISSION_CONFIRMED'
-          : glm ? 'GLM_ADMISSION_CONFIRMED'
-            : unifiedDecision2 ? 'UNIFIED_DECISION_2_ADMISSION_CONFIRMED'
-              : unifiedGlyph ? 'UNIFIED_GLYPH_CLUSTER_ADMISSION_CONFIRMED'
-                : 'SEMANTIC_ADMISSION_CONFIRMED';
+      : classifierV13 ? 'CLASSIFIER_V13_ADMISSION_CONFIRMED'
+        : classifierV12 ? 'CLASSIFIER_V12_ADMISSION_CONFIRMED'
+          : qwen ? 'QWEN_ADMISSION_CONFIRMED'
+            : glm ? 'GLM_ADMISSION_CONFIRMED'
+              : unifiedDecision2 ? 'UNIFIED_DECISION_2_ADMISSION_CONFIRMED'
+                : unifiedGlyph ? 'UNIFIED_GLYPH_CLUSTER_ADMISSION_CONFIRMED'
+                  : 'SEMANTIC_ADMISSION_CONFIRMED';
   const provenanceLabel = human ? 'HUMAN_REVIEW_ADMISSION'
     : deterministic ? 'DETERMINISTIC_ADMISSION'
-      : classifierV12 ? 'CLASSIFIER_V12_ADMISSION'
-        : qwen ? 'QWEN_ADMISSION'
-          : glm ? 'GLM_ADMISSION'
-            : unifiedDecision2 ? 'GEMINI_DECISION_2_ADMISSION'
-              : unifiedGlyph ? 'GLYPH_CLUSTER_ADMISSION'
-                : 'SEMANTIC_ADMISSION';
+      : classifierV13 ? 'CLASSIFIER_V13_ADMISSION'
+        : classifierV12 ? 'CLASSIFIER_V12_ADMISSION'
+          : qwen ? 'QWEN_ADMISSION'
+            : glm ? 'GLM_ADMISSION'
+              : unifiedDecision2 ? 'GEMINI_DECISION_2_ADMISSION'
+                : unifiedGlyph ? 'GLYPH_CLUSTER_ADMISSION'
+                  : 'SEMANTIC_ADMISSION';
   const versionTag = human ? 'human-review-admission-v1'
     : deterministic ? 'deterministic-admission-v1'
-      : classifierV12 ? 'classifier-v12-admission-v1'
-        : qwen ? 'qwen-admission-v1'
-          : glm ? 'glm-cascade-direct-v1'
-            : unifiedDecision2 ? 'unified-decision-2-v1'
-              : unifiedGlyph ? 'unified-glyph-cluster-v1'
-                : 'semantic-admission-v1';
+      : classifierV13 ? 'classifier-v13-admission-v1'
+        : classifierV12 ? 'classifier-v12-admission-v1'
+          : qwen ? 'qwen-admission-v1'
+            : glm ? 'glm-cascade-direct-v1'
+              : unifiedDecision2 ? 'unified-decision-2-v1'
+                : unifiedGlyph ? 'unified-glyph-cluster-v1'
+                  : 'semantic-admission-v1';
   const decision: VerificationDecision = {
     status: degraded ? 'UNCERTAIN' : 'TRADING_CONFIRMED',
     confidenceScore: confidence,
@@ -324,12 +329,13 @@ export function buildAdmissionConfirmedClassification(
     },
     classificationMethod: human ? 'HUMAN_REVIEW_ADMISSION'
       : deterministic ? 'DETERMINISTIC_EVIDENCE'
-        : classifierV12 ? 'CLASSIFIER_V12_DIRECT'
-          : qwen ? 'QWEN_DIRECT'
-            : glm ? 'GLM_CASCADE_DIRECT'
-              : unifiedDecision2 ? 'UNIFIED_DECISION_2'
-                : unifiedGlyph ? 'UNIFIED_GLYPH_CLUSTER'
-                  : 'SEMANTIC_ADMISSION',
+        : classifierV13 ? 'CLASSIFIER_V13_DIRECT'
+          : classifierV12 ? 'CLASSIFIER_V12_DIRECT'
+            : qwen ? 'QWEN_DIRECT'
+              : glm ? 'GLM_CASCADE_DIRECT'
+                : unifiedDecision2 ? 'UNIFIED_DECISION_2'
+                  : unifiedGlyph ? 'UNIFIED_GLYPH_CLUSTER'
+                    : 'SEMANTIC_ADMISSION',
     recognitionState: human || deterministic || (confidence >= ADMISSION_CONFIRMATION_MIN_CONFIDENCE && evidenceSufficiency === 'SUFFICIENT') ? 'DECISIVE_TRADING' : 'AMBIGUOUS_THIN',
     semanticPolicy: nonSemantic ? 'NONE' : 'SKIP',
     providerCoverage: 1,
@@ -364,17 +370,19 @@ export function buildAdmissionConfirmedClassification(
       ai_reviewed: !nonSemantic,
       classification_method: human ? 'HUMAN_REVIEW_ADMISSION'
         : deterministic ? 'DETERMINISTIC_EVIDENCE'
-          : classifierV12 ? 'CLASSIFIER_V12_DIRECT'
-            : qwen ? 'QWEN_DIRECT'
-              : glm ? 'GLM_CASCADE_DIRECT'
-                : unifiedDecision2 ? 'UNIFIED_DECISION_2'
-                  : unifiedGlyph ? 'UNIFIED_GLYPH_CLUSTER'
-                    : 'SEMANTIC_ADMISSION',
-      ai_model: classifierV12 ? 'classifier-v12-artifact-1'
-        : qwen ? (candidate.admissionModel || 'qwen')
-          : glm ? effectiveAdmissionModel
-            : unified ? effectiveAdmissionModel
-              : undefined,
+          : classifierV13 ? 'CLASSIFIER_V13_DIRECT'
+            : classifierV12 ? 'CLASSIFIER_V12_DIRECT'
+              : qwen ? 'QWEN_DIRECT'
+                : glm ? 'GLM_CASCADE_DIRECT'
+                  : unifiedDecision2 ? 'UNIFIED_DECISION_2'
+                    : unifiedGlyph ? 'UNIFIED_GLYPH_CLUSTER'
+                      : 'SEMANTIC_ADMISSION',
+      ai_model: classifierV13 ? (candidate.admissionModel || 'classifier-v13-me5-int8-1')
+        : classifierV12 ? 'classifier-v12-artifact-1'
+          : qwen ? (candidate.admissionModel || 'qwen')
+            : glm ? effectiveAdmissionModel
+              : unified ? effectiveAdmissionModel
+                : undefined,
       admission_decision: 'ADMIT',
       admission_source: candidate.admissionDecisionSource,
       admission_model: (unified || glm) ? effectiveAdmissionModel : candidate.admissionModel,
