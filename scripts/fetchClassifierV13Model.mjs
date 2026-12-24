@@ -55,15 +55,66 @@ function readExpectedSha256(headPath) {
   return expected;
 }
 
+function sanitizeUrlForLog(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return '<invalid-url>';
+  }
+}
+
+function assertHttpsUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error('CLASSIFIER_V13_MODEL_URL_INVALID');
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error(`CLASSIFIER_V13_MODEL_URL_MUST_USE_HTTPS: ${parsed.protocol}`);
+  }
+  return parsed;
+}
+
+const MAX_REDIRECTS = 5;
+
+async function fetchWithSafeRedirects(initialUrl, bearerToken, signal) {
+  let current = assertHttpsUrl(initialUrl);
+  const headers = bearerToken ? { Authorization: `Bearer ${bearerToken}` } : {};
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+    // Authenticated requests never follow redirects so bearer tokens cannot leak
+    // across hosts or downgrade schemes. Unauthenticated public release assets
+    // (e.g. GitHub Releases 302 -> release-assets.githubusercontent.com) follow
+    // redirects manually while enforcing https: on every hop.
+    const res = await fetch(current, {
+      headers,
+      redirect: bearerToken ? 'error' : 'manual',
+      signal,
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location');
+      if (!location) {
+        throw new Error(`Download redirect missing Location: HTTP ${res.status} from ${sanitizeUrlForLog(current.href)}`);
+      }
+      if (hop === MAX_REDIRECTS) {
+        throw new Error(`Download exceeded max redirects (${MAX_REDIRECTS}) from ${sanitizeUrlForLog(initialUrl)}`);
+      }
+      current = assertHttpsUrl(new URL(location, current).href);
+      continue;
+    }
+    return { res, finalUrl: current.href };
+  }
+  throw new Error(`Download exceeded max redirects (${MAX_REDIRECTS})`);
+}
+
 async function downloadToFile(url, destPath, bearerToken) {
-  const headers = {};
-  if (bearerToken) headers.Authorization = `Bearer ${bearerToken}`;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 5 * 60 * 1000);
   try {
-    const res = await fetch(url, { headers, redirect: 'follow', signal: controller.signal });
+    const { res, finalUrl } = await fetchWithSafeRedirects(url, bearerToken, controller.signal);
     if (!res.ok || !res.body) {
-      throw new Error(`Download failed: HTTP ${res.status} ${res.statusText} from ${url}`);
+      throw new Error(`Download failed: HTTP ${res.status} ${res.statusText} from ${sanitizeUrlForLog(finalUrl)}`);
     }
     const ws = createWriteStream(destPath);
     await pipeline(Readable.fromWeb(res.body), ws);
@@ -90,7 +141,7 @@ async function main() {
       console.log(`[v13-fetch] OK existing ${outPath} (${mb} MiB, sha256=${actualSha.slice(0, 12)}...)`);
       return;
     }
-    if (verifyOnly) {
+    if (verifyOnly || (!localSrc && !url)) {
       throw new Error(`CLASSIFIER_V13_MODEL_HASH_MISMATCH: expected ${expectedSha}, got ${actualSha}`);
     }
     console.warn(`[v13-fetch] existing file sha256 mismatch (${actualSha.slice(0, 12)} != ${expectedSha.slice(0, 12)}); refreshing...`);
@@ -121,7 +172,8 @@ async function main() {
       console.log(`[v13-fetch] copying ${localSrc} -> ${tmpPath}`);
       copyFileSync(localSrc, tmpPath);
     } else {
-      console.log(`[v13-fetch] downloading ${url} -> ${tmpPath}`);
+      assertHttpsUrl(url);
+      console.log(`[v13-fetch] downloading ${sanitizeUrlForLog(url)} -> ${tmpPath}`);
       await downloadToFile(url, tmpPath, bearerToken);
     }
     const gotSha = sha256File(tmpPath);

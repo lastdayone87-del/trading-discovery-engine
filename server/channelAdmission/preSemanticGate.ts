@@ -17,17 +17,19 @@ import type { VerificationDecision } from '../evidenceEngine/types';
 import type { AdmissionEvidence } from './types';
 
 /**
- * Unified pre-semantic gate for the admission front door (v13 + Step A guards).
+ * Unified pre-semantic gate for the admission front door (local v13 auto-T).
  *
  * Stage order:
  *   1. Deterministic clear-case (existing, caller)
  *   2. Qwen validated-direct LOOKUP (existing row only — no inference, ~1ms;
  *      protects Qwen's scarce NT authority before any T-only tier can fire)
- *   3. Evidence floor + Step A bio-vs-video / finance-adjacent guards
- *      (uncertain or mismatched channels route to PASS -> semantic judge,
- *      NEVER rejected outright so genuine T channels are never lost)
- *   4. Standalone local v13 auto-T (me5-small INT8 + TF-IDF + C/V/U, NO v12)
- *   5. Semantic judge (existing Gemini/Groq/Decision-2 engine, caller)
+ *   3. Evidence floor + standalone local v13 auto-T (me5-small INT8 + TF-IDF
+ *      + C/V/U, NO v12). v13 already embeds bio-vs-video mismatch (C[17]/C[20]),
+ *      vendor/hype (V), and URL-domain (U) cues; the narrower English Step A
+ *      pre-block is intentionally NOT run ahead of v13 (it dropped 85 genuine
+ *      pT>=0.93 T channels, -12.5 pts TPR, while blocking 0 FPs >=0.93 on
+ *      holdouts).
+ *   4. Semantic judge (existing Gemini/Groq/Decision-2 engine, caller)
  *
  * Single rollback kill switch: CLASSIFIER_V13_ADMISSION_ENABLED=false|0|off|no|disabled
  * rolls cleanly back to PASS -> semantic judge.
@@ -60,11 +62,9 @@ export function admissionV13EvidenceFloorMet(snapshot: QwenEvidenceSnapshot): bo
 }
 
 /**
- * Check Step A guards before allowing v13 auto-T to short-circuit the judge.
- * Returns a guard reason code when the channel should route to PASS (judge),
- * or null when v13 is allowed to score and decide T-only.
- *
- * Note: Step A guards here ONLY defer to the semantic judge — they never reject.
+ * Diagnostic/test helper for Step A bio-vs-video and finance-adjacent checks.
+ * Intentionally NOT invoked by `evaluatePreSemanticGate` ahead of v13 (see
+ * module header comment for empirical holdout rationale).
  */
 export function preSemanticStepAGuardReason(
   evidence?: AdmissionEvidence | null,

@@ -140,6 +140,16 @@ function resolveArtifactDir(): string {
   );
 }
 
+/** True when all local v13 artifacts (incl. gitignored model.int8.onnx) exist on disk. */
+export function hasLocalClassifierV13Model(): boolean {
+  try {
+    resolveArtifactDir();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function sha256Hex(buf: Buffer): string {
   return createHash('sha256').update(buf).digest('hex');
 }
@@ -217,6 +227,7 @@ export async function loadClassifierV13Runtime(): Promise<LoadedV13Runtime> {
     .catch((err) => {
       const message = err instanceof Error ? err.message : String(err);
       cachedLoadFailure = { atMs: Date.now(), message };
+      console.error(`[ClassifierV13] runtime load failed (retrying after ${LOAD_FAILURE_RETRY_COOLDOWN_MS / 1000}s): ${message}`);
       throw err;
     })
     .finally(() => {

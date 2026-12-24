@@ -62,11 +62,12 @@ const rows = capacityFull ? { rows: [] as Array<Record<string, any>> } : await d
      join semantic_admission_candidates cand on cand.id = s.candidate_id
     where s.decision in ('ADMIT', 'ADMIT_AMBIGUOUS')
       and (c.admission_status = 'ADMITTED' or c.admission_status = 'ADMITTED_AMBIGUOUS')
-      -- Semantic admission only. Deterministic and human admissions are
-      -- legitimate first-class decisions and keep their fast path.
+      -- Semantic admission only. Deterministic, local v13, and human
+      -- admissions are legitimate first-class decisions and keep their fast path.
       -- Missing model provenance is still semantic (legacy rows); only the
-      -- deterministic fast path and explicit human review are excluded.
+      -- deterministic/v13 fast paths and explicit human review are excluded.
       and coalesce(s.semantic_output->>'model', '') <> 'deterministic-first-v1'
+      and coalesce(s.semantic_output->>'model', '') not like 'classifier-v13%'
       and coalesce(s.decision_key, '') not like '%:HUMAN:%'
       and ($2::boolean or c.trading_status in ('NEEDS_REVIEW', 'UNCERTAIN'))
       and not exists (

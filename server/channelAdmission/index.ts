@@ -330,8 +330,6 @@ export function resumeAdmissionDecisionSource(input: {
   if (String(input.decisionKey || '').includes(':HUMAN:')) return 'HUMAN';
   if (String(input.decisionKey || '').includes(':DETERMINISTIC_AMBIGUOUS:')) return 'DETERMINISTIC';
   if (input.semanticOutput?.model === 'deterministic-first-v1') return 'DETERMINISTIC';
-  if (String(input.semanticOutput?.model || '').startsWith('classifier-v13')) return 'CLASSIFIER_V13';
-  if (input.semanticOutput?.model === 'classifier-v12') return 'CLASSIFIER_V12';
   // Persisted evaluator provenance wins over model-name substrings: model
   // names are env-overridable (DECISION_2_MODEL / GLYPH_MODEL), the recorded
   // provider/source are not. Model checks remain as legacy fallback.
@@ -340,6 +338,8 @@ export function resumeAdmissionDecisionSource(input: {
   if (recordedProvider === 'gemini_decision2' || recordedSource === 'GEMINI_DECISION_2') return 'GEMINI_DECISION_2';
   if (recordedProvider === 'glyph_cluster' || recordedSource === 'GLYPH_CLUSTER') return 'GLYPH_CLUSTER';
   if (recordedProvider === 'glm_cascade' || recordedSource === 'GLM') return 'GLM';
+  if (String(input.semanticOutput?.model || '').startsWith('classifier-v13')) return 'CLASSIFIER_V13';
+  if (input.semanticOutput?.model === 'classifier-v12') return 'CLASSIFIER_V12';
   const model = String(input.semanticOutput?.model || '').toLowerCase();
   if (model.includes('gemini-decision-2')) return 'GEMINI_DECISION_2';
   if (model.includes('glyph-cluster')) return 'GLYPH_CLUSTER';
@@ -1093,7 +1093,7 @@ export async function verifyAdmissionCandidate(
       runId: options.runId || input.queryRunId,
     });
     // Unified pre-semantic gate (same precedence as Gate-2): Qwen validated
-    // direct lookup (existing rows only, no inference) → v12 auto-T (local,
+    // direct lookup (existing rows only, no inference) → v13 auto-T (local,
     // evidence-floored) → semantic judge. Any gate failure falls through to
     // the judge unchanged; admission outcomes remain citation-backed below.
     let classified: Awaited<ReturnType<typeof classifyTradingRelevanceDetailed>> | null = null;
@@ -1101,7 +1101,7 @@ export async function verifyAdmissionCandidate(
     let unifiedHandled = false;
     const gateSnapshot = admissionEvidenceToSnapshot(evidence);
     // Sequential admission routing:
-    // Country → Deterministic → Qwen row → Step A guards + v13 → Decision 2 → GLM → HOLD.
+    // Country → Deterministic → Qwen row → v13 auto-T → Decision 2 → GLM → HOLD.
     // Guardrail 1: resolve Decision-2 capacity ONCE here, before any
     // semantic call. When exhausted the unified evaluator and the legacy
     // judge are both skipped (zero model calls — including Glyph, which

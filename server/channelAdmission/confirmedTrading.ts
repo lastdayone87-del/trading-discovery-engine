@@ -310,7 +310,10 @@ export function buildAdmissionConfirmedClassification(
         outcome: positiveEvidence.length > 0 ? 'EXECUTED_WITH_EVIDENCE' : 'EXECUTED_NO_MATCH',
         reasonCodes: [evidenceProvider === 'admission_decision'
           ? 'ADMISSION_DECISION_CONFIRMED'
-          : human ? 'HUMAN_REVIEW_ADMISSION' : deterministic ? 'DETERMINISTIC_ADMISSION' : 'SEMANTIC_ADMISSION'],
+          : human ? 'HUMAN_REVIEW_ADMISSION'
+            : deterministic ? 'DETERMINISTIC_ADMISSION'
+              : classifierV13 ? 'CLASSIFIER_V13_AUTO_T'
+                : 'SEMANTIC_ADMISSION'],
       }] : [],
       terminalNegativeSufficiency: {
         status: 'INSUFFICIENT',

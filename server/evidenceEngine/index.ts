@@ -338,7 +338,7 @@ export class EvidenceBasedTradingEngine {
     const country = input.country || 'UNKNOWN';
     const knowledgeContext = getLayeredKnowledgeContext(country);
     const routedCodes=contentLanguagePacks(input,knowledgeContext).map(pack=>pack.languageCode);
-    knowledgeContext.languageKnowledgePacks=[...new Map([...(knowledgeContext.languageKnowledgePacks||[]),...routedCodes.map(code=>LANGUAGE_KNOWLEDGE_PACKS[code]).filter(Boolean)].map(pack=>[pack.languageCode,pack])).values()];
+    knowledgeContext.languageKnowledgePacks=[...new Map([...(knowledgeContext.languageKnowledgePacks||[]),...routedCodes.map(code=>LANGUAGE_KNOWLEDGE_PACKS[code]||{languageCode:code,languageName:code,positiveTerms:[],negativeTerms:[],commonPhrases:[]})].map(pack=>[pack.languageCode,pack])).values()];
 
     // C5 composition is deterministic and computed before any provider runs,
     // so C6 can skip semantic work for decisive/query-only candidates.

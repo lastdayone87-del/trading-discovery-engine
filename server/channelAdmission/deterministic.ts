@@ -131,19 +131,21 @@ export function hasActiveTradingEvidence(text: string): boolean {
 }
 
 export function isFinanceAdjacentWithoutActiveTrading(text: string): boolean {
-  const cleaned = stripLexicalNoise(text);
-  return FINANCE_ADJACENT_EVIDENCE.test(cleaned) && !hasActiveTradingEvidence(cleaned);
+  return FINANCE_ADJACENT_EVIDENCE.test(String(text || '')) && !hasActiveTradingEvidence(text);
 }
 
 /**
  * Channel-level finance-adjacent guard: when finance-adjacent vocabulary appears
- * anywhere in cleaned channel evidence, do not let a single stray active-trading
- * mention in the bio or one video clear the deferral. Require substantive
- * active-trading evidence across recent videos (or unambiguous bio evidence when
- * no videos exist).
+ * anywhere in cleaned channel evidence (including playlists), do not let a single
+ * stray active-trading mention in the bio or one video clear the deferral. Require
+ * substantive active-trading evidence across recent videos (or unambiguous bio
+ * evidence when no videos exist).
  */
 export function hasChannelFinanceAdjacentWithoutDecisiveActiveTrading(evidence: AdmissionEvidence): boolean {
-  const fullEvidenceText = `${evidence.channelName}\n${evidence.description}\n${evidence.links.join('\n')}\n${evidence.videos.map(video => `${video.title}\n${video.description}`).join('\n')}`;
+  const playlistText = (evidence.playlists || [])
+    .flatMap(playlist => [playlist.name, playlist.description || ''])
+    .join('\n');
+  const fullEvidenceText = `${evidence.channelName}\n${evidence.description}\n${evidence.links.join('\n')}\n${playlistText}\n${evidence.videos.map(video => `${video.title}\n${video.description}`).join('\n')}`;
   const cleaned = stripLexicalNoise(fullEvidenceText);
   if (!FINANCE_ADJACENT_EVIDENCE.test(cleaned)) return false;
   if (evidence.videos.length === 0) {

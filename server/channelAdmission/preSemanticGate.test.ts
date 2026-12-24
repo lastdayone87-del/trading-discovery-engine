@@ -159,74 +159,113 @@ test('Step A diagnostic guard remains intact while v13 handles bio-mismatch, bro
     country: 'US',
   } as unknown as AdmissionEvidence;
   assert.equal(preSemanticStepAGuardReason(finAdj), 'FINANCE_ADJACENT_DEFERRED_TO_JUDGE');
-
-  // End-to-end with REAL local v13 ONNX INT8 scorer (no mock):
-  const runReal = async (ev: AdmissionEvidence) =>
-    evaluatePreSemanticGate(
-      {
-        channelName: ev.channelName,
-        description: ev.description,
-        titles: ev.videos.map((v) => v.title),
-        descriptions: ev.videos.map((v) => v.description || ''),
-        playlists: [],
-        languages: [],
-      },
-      { env: {} as NodeJS.ProcessEnv, evidence: ev },
-    );
-
-  // Bio-mismatch & dividend channels naturally route to PASS (judge), never auto-admitted:
-  assert.equal((await runReal(bioMismatch)).kind, 'PASS');
-  assert.equal((await runReal(finAdj)).kind, 'PASS');
-
-  // Genuine binary-options & Thai trading channels are NOT falsely blocked by narrow English regex:
-  const binaryT = {
-    channelId: 'UC_BIN',
-    channelName: 'Pocket Option Live Signals',
-    description: 'Daily Quotex and Pocket Option binary options strategies, 1-minute setups and automated trading bot tutorials.',
-    videos: [
-      { id: '1', title: 'Quotex 1 Min Strategy Live Trades', description: '' },
-      { id: '2', title: 'Pocket Option Bot Setup Guide', description: '' },
-      { id: '3', title: 'Deriv Boom and Crash Entry Rules', description: '' },
-    ],
-    links: ['https://t.me/bin_signals'],
-    playlists: [],
-    country: 'GB',
-  } as unknown as AdmissionEvidence;
-  const binOut = await runReal(binaryT);
-  assert.equal(binOut.kind, 'V13_AUTO_T');
-
-  const thaiT = {
-    channelId: 'UC_TH',
-    channelName: 'เทรดทอง XAUUSD',
-    description: 'สอนเทรดทองคำ วิเคราะห์กราฟรายวัน จุดเข้า SL TP บริหารความเสี่ยง และแบ็คเทสต์กลยุทธ์',
-    videos: [
-      { id: '1', title: 'วางแผนเทรดทอง XAUUSD รอบเช้า', description: '' },
-      { id: '2', title: 'Elliott Wave ทองคำ จุดเข้า R:R 1:3', description: '' },
-      { id: '3', title: 'ตั้ง SL และคำนวณล็อตไซส์อย่างถูกต้อง', description: '' },
-    ],
-    links: [],
-    playlists: [],
-    country: 'TH',
-  } as unknown as AdmissionEvidence;
-  const thOut = await runReal(thaiT);
-  assert.equal(thOut.kind, 'V13_AUTO_T');
-
-  // Verify broker, crypto-macro, and memecoin channels route to PASS (judge), never auto-admitted:
-  const brokerA = {
-    channelId: 'UC_BRK',
-    channelName: 'Exness Official',
-    description: 'Official YouTube channel of Exness, a regulated multi-asset broker offering raw spreads, 1:2000 leverage, and same day withdrawal.',
-    videos: [
-      { id: '1', title: 'How to Verify Your Account and Deposit', description: '' },
-      { id: '2', title: 'Raw Spreads vs Zero Account Explained', description: '' },
-      { id: '3', title: 'Welcome to Our New Client Portal', description: '' },
-    ],
-    links: ['https://www.exness.com/?aff=123'],
-    playlists: [],
-    country: 'CY',
-  } as unknown as AdmissionEvidence;
-  assert.equal((await runReal(brokerA)).kind, 'PASS');
 });
+
+test(
+  'real local v13 ONNX INT8 scorer handles bio-mismatch, dividend, binary-options, Thai, and broker fixtures end-to-end',
+  async (t) => {
+    const { hasLocalClassifierV13Model } = await import('../classifierV13/scorer.ts');
+    const requireModel = process.env.CLASSIFIER_V13_REQUIRE_MODEL === '1';
+    if (!hasLocalClassifierV13Model() && !requireModel) {
+      t.skip('model.int8.onnx not present (set CLASSIFIER_V13_REQUIRE_MODEL=1 to require)');
+      return;
+    }
+
+    const bioMismatch = {
+      channelId: 'UC_CHESS',
+      channelName: 'Chess with Saurabh',
+      description: 'Trading psychology and swing trading expert. Learn forex price action with me!',
+      videos: [
+        { id: '1', title: 'Top 5 Chess Openings', description: 'Sicilian Defense' },
+        { id: '2', title: 'Grandmaster Blitz Game', description: 'Checkmate in 12' },
+        { id: '3', title: 'How to solve tactics', description: 'Endgame puzzles' },
+      ],
+      links: [],
+      playlists: [],
+      country: 'IN',
+    } as unknown as AdmissionEvidence;
+
+    const finAdj = {
+      channelId: 'UC_ETF',
+      channelName: 'Dividend Investor Hub',
+      description: 'Long term ETF investing and retirement portfolio.',
+      videos: [
+        { id: '1', title: 'Best Dividend ETFs', description: 'Buy and hold portfolio' },
+        { id: '2', title: 'Index funds explained', description: 'Passive income' },
+        { id: '3', title: 'My Roth IRA update', description: 'Tax planning' },
+      ],
+      links: [],
+      playlists: [],
+      country: 'US',
+    } as unknown as AdmissionEvidence;
+
+    const runReal = async (ev: AdmissionEvidence) =>
+      evaluatePreSemanticGate(
+        {
+          channelName: ev.channelName,
+          description: ev.description,
+          titles: ev.videos.map((v) => v.title),
+          descriptions: ev.videos.map((v) => v.description || ''),
+          playlists: [],
+          languages: [],
+        },
+        { env: {} as NodeJS.ProcessEnv, evidence: ev },
+      );
+
+    // Bio-mismatch & dividend channels naturally route to PASS (judge), never auto-admitted:
+    assert.equal((await runReal(bioMismatch)).kind, 'PASS');
+    assert.equal((await runReal(finAdj)).kind, 'PASS');
+
+    // Genuine binary-options & Thai trading channels are NOT falsely blocked by narrow English regex:
+    const binaryT = {
+      channelId: 'UC_BIN',
+      channelName: 'Pocket Option Live Signals',
+      description: 'Daily Quotex and Pocket Option binary options strategies, 1-minute setups and automated trading bot tutorials.',
+      videos: [
+        { id: '1', title: 'Quotex 1 Min Strategy Live Trades', description: '' },
+        { id: '2', title: 'Pocket Option Bot Setup Guide', description: '' },
+        { id: '3', title: 'Deriv Boom and Crash Entry Rules', description: '' },
+      ],
+      links: ['https://t.me/bin_signals'],
+      playlists: [],
+      country: 'GB',
+    } as unknown as AdmissionEvidence;
+    const binOut = await runReal(binaryT);
+    assert.equal(binOut.kind, 'V13_AUTO_T');
+
+    const thaiT = {
+      channelId: 'UC_TH',
+      channelName: 'เทรดทอง XAUUSD',
+      description: 'สอนเทรดทองคำ วิเคราะห์กราฟรายวัน จุดเข้า SL TP บริหารความเสี่ยง และแบ็คเทสต์กลยุทธ์',
+      videos: [
+        { id: '1', title: 'วางแผนเทรดทอง XAUUSD รอบเช้า', description: '' },
+        { id: '2', title: 'Elliott Wave ทองคำ จุดเข้า R:R 1:3', description: '' },
+        { id: '3', title: 'ตั้ง SL และคำนวณล็อตไซส์อย่างถูกต้อง', description: '' },
+      ],
+      links: [],
+      playlists: [],
+      country: 'TH',
+    } as unknown as AdmissionEvidence;
+    const thOut = await runReal(thaiT);
+    assert.equal(thOut.kind, 'V13_AUTO_T');
+
+    // Verify broker, crypto-macro, and memecoin channels route to PASS (judge), never auto-admitted:
+    const brokerA = {
+      channelId: 'UC_BRK',
+      channelName: 'Exness Official',
+      description: 'Official YouTube channel of Exness, a regulated multi-asset broker offering raw spreads, 1:2000 leverage, and same day withdrawal.',
+      videos: [
+        { id: '1', title: 'How to Verify Your Account and Deposit', description: '' },
+        { id: '2', title: 'Raw Spreads vs Zero Account Explained', description: '' },
+        { id: '3', title: 'Welcome to Our New Client Portal', description: '' },
+      ],
+      links: ['https://www.exness.com/?aff=123'],
+      playlists: [],
+      country: 'CY',
+    } as unknown as AdmissionEvidence;
+    assert.equal((await runReal(brokerA)).kind, 'PASS');
+  },
+);
 
 test('CLASSIFIER_V13_ADMISSION_ENABLED rollback switch skips v13 and honors Qwen lookup', async () => {
   let scored = false;

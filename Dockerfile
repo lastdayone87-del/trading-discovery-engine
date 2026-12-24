@@ -63,8 +63,13 @@ RUN ONNXRUNTIME_NODE_INSTALL_CUDA=skip npm ci \
        fi
 
 ARG CLASSIFIER_V13_MODEL_URL=""
+ARG CLASSIFIER_V13_ALLOW_MISSING_MODEL=""
 COPY . ./
-RUN CLASSIFIER_V13_MODEL_URL="$CLASSIFIER_V13_MODEL_URL" node scripts/fetchClassifierV13Model.mjs --allow-missing
+RUN if [ "$CLASSIFIER_V13_ALLOW_MISSING_MODEL" = "1" ] || [ "$CLASSIFIER_V13_ALLOW_MISSING_MODEL" = "true" ]; then \
+      CLASSIFIER_V13_MODEL_URL="$CLASSIFIER_V13_MODEL_URL" node scripts/fetchClassifierV13Model.mjs --allow-missing; \
+    else \
+      CLASSIFIER_V13_MODEL_URL="$CLASSIFIER_V13_MODEL_URL" node scripts/fetchClassifierV13Model.mjs; \
+    fi
 RUN npm run build
 RUN chown -R pwuser:pwuser /app
 

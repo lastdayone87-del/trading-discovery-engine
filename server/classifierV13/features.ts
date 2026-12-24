@@ -219,8 +219,8 @@ const RX_VENDOR_BROKER_STR =
   'schulungszentrum|pirated|all\\s+paid\\s+courses\\s+in\\s+free|1000x|8712|apy|' +
   'สั่งซื้ออินดี้|บอทเทรด|โบรกเกอร์|بونص|بدون\\s+عمولة|منصة\\s+تداول|توصيات\\s+مجانية|私信加|官方|衍生品交易所)';
 
-const RX_VENDOR_BROKER_G = new RegExp(RX_VENDOR_BROKER_STR, 'giu');
-const RX_VENDOR_BROKER_1 = new RegExp(RX_VENDOR_BROKER_STR, 'iu');
+const RX_VENDOR_BROKER_G = new RegExp(unicodeWordBounds(RX_VENDOR_BROKER_STR), 'giu');
+const RX_VENDOR_BROKER_1 = new RegExp(unicodeWordBounds(RX_VENDOR_BROKER_STR), 'iu');
 const RX_COMM_URL_G = /(?:t\.me\/|telegram|whatsapp|whop\.com|skool\.com|affiliate|af_siteid|ref=|promo|bonus|discount|pricing|checkout|free-demo)/gi;
 const RX_TG_WA_BIO = /t\.me\/|telegram|whatsapp|line:\s*@|@[\w]+fx\b/i;
 const RX_BROKER_WORDS = /\b(?:broker|leverage|spreads?|regulated|official channel|prop firm review|olymp|quotex|pocket option|deriv|weltrade|betfair|weex)\b|โบรกเกอร์|交易所/i;

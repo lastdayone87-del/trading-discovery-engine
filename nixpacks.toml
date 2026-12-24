@@ -9,8 +9,11 @@ cmds = [
 ]
 
 [phases.build]
+# Note: Dockerfile is the primary production builder (see railway.json).
+# Set CLASSIFIER_V13_MODEL_URL in Nixpacks environments to bundle model.int8.onnx.
 cmds = [
   "PLAYWRIGHT_BROWSERS_PATH=0 npx playwright install --list",
+  "node scripts/fetchClassifierV13Model.mjs --allow-missing",
   "npm run build"
 ]
 

@@ -22,7 +22,7 @@ export function buildClassifierV13DirectClassification(
     ? `classifier_v13:${scores.modelSha256.slice(0, 12)}`
     : `classifier_v13:${modelVersion}`;
   const timestamp = new Date().toISOString();
-  const confidence = Math.max(70, Math.min(99, Math.round(scores.pT * 100)));
+  const confidence = Math.max(0, Math.min(100, Math.round(scores.pT * 100)));
   const evidence: EvidenceItem[] = [{
     id: 'classifier-v13-direct-1',
     source: 'classifier_v13',

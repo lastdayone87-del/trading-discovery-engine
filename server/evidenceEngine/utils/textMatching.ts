@@ -31,9 +31,9 @@ export function pushUniqueMatch(list: string[], value: string): boolean {
   return true;
 }
 
-// Check if string contains CJK (Chinese, Japanese, Korean) characters
-function hasCJK(text: string): boolean {
-  return /[\u3000-\u303f\u3040-\u309f\u30a0-\u30ff\uff00-\uffef\u4e00-\u9faf\u1100-\u11ff\u3130-\u318f\ua960-\ua97f\ud7b0-\ud7ff]/.test(text);
+// Check if string contains CJK (Chinese, Japanese, Korean incl. Hangul syllables) characters
+export function hasCJK(text: string): boolean {
+  return /[\u3000-\u303f\u3040-\u309f\u30a0-\u30ff\uff00-\uffef\u4e00-\u9faf\u1100-\u11ff\u3130-\u318f\ua960-\ua97f\uac00-\ud7af\ud7b0-\ud7ff]/.test(text);
 }
 
 /**
