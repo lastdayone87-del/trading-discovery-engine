@@ -44,18 +44,34 @@ const FINANCE_ADJACENT_EVIDENCE = /\b(?:personal finance|invest(?:ing|ment|or|me
  * requires at least one of these anchors (English patterns + shared
  * multilingual classification packs).
  */
-const ACTIVE_TRADING_EVIDENCE = /\b(?:live[\s-]+trad(?:e|ing)|day[\s-]+trad(?:e|ing)|swing[\s-]+trad(?:e|ing)|scalp(?:er|ing)?|intraday|price action|technical analysis|market structure|order[\s-]*flow|order block|fair value gap|fvg|volume profile|support and resistance|risk management|stop[\s-]*loss|take[\s-]*profit|r[\s:/-]?r|win[\s-]*rate|drawdown|lot\s+size|pips?|trade[\s-]+(?:setup|recap|idea|execution|journal|plan|breakdown)|trading\s+(?:strategy|education|course|system|journal|psychology|bot|ea)|stock\s+trading|crypto\s+trading|liquidity[\s-]*(?:pool|sweep)|imbalance|supply\s+and\s+demand|breakout|pullback|moving\s+average|rsi|macd|bos|choch|back[\s-]*test(?:ing)?|backtest(?:ing)?|paper\s+trad(?:e|ing)|tape\s+reading|bookmap|futures?\s*(?:trading|analysis|market|setup)|forex\s*(?:trading|analysis|strategy)|nifty\s*(?:analysis|trading|view|setup|outlook|forecast)|bank\s*nifty|sensex\s*(?:analysis|trading|view)|nas100|us30|us100|us500|spx500|dxy|nq\s*(?:futures|analysis|trading|setup)|gold\s*(?:trading|analysis|forecast|setup)|bitcoin\s*(?:trading|analysis)|btc\s*(?:trading|analysis)|ethereum\s*(?:trading|analysis)|xauusd|xagusd|eurusd|gbpusd|usdjpy|audusd|usdcad|usdchf|nzdusd|candlestick|fibonacci|elliott(?:\s+wave)?|wyckoff|vwap|footprint|chart[\s-]+(?:analysis|setup|pattern|breakdown)|(?:ict|smc)\s+(?:trading|concepts?|model|strategy|trader|analysis)|smart\s+money(?:\s+concepts?)?|prop[\s-]*firm|funded\s+(?:account|challenge|trader)|mt4|mt5|metatrader|tradingview|ninjatrader|tradovate|ftmo|topstep|apex\s+trader)\b/iu;
+const ACTIVE_TRADING_EVIDENCE = /\b(?:live[\s-]+trad(?:e|ing)|day[\s-]+trad(?:e|ing)|swing[\s-]+trad(?:e|ing)|scalp(?:er|ing)?|intraday|price action|technical analysis|market structure|order[\s-]*flow|order block|fair value gap|fvg|volume profile|support and resistance|risk management|stop[\s-]*loss|take[\s-]*profit|r\s*:\s*r|r\/r|risk[\s-]+to[\s-]+reward|lot\s+size|trade[\s-]+(?:setup|recap|idea|execution|journal|plan|breakdown)|trading\s+(?:strategy|education|course|system|journal|psychology|bot|ea)|stock\s+trading|crypto\s+trading|liquidity[\s-]*(?:pool|sweep)|macd|break\s+of\s+structure|change\s+of\s+character|back[\s-]*test(?:ing)?|backtest(?:ing)?|paper\s+trad(?:e|ing)|tape\s+reading|bookmap|futures?\s*(?:trading|analysis|market|setup)|forex\s*(?:trading|analysis|strategy)|nifty\s*(?:analysis|trading|view|setup|outlook|forecast)|bank\s*nifty|sensex\s*(?:analysis|trading|view)|nas100|us30|us100|us500|spx500|dxy|nq\s*(?:futures|analysis|trading|setup)|gold\s*(?:trading|analysis|forecast|setup)|bitcoin\s*(?:trading|analysis)|btc\s*(?:trading|analysis)|ethereum\s*(?:trading|analysis)|xauusd|xagusd|eurusd|gbpusd|usdjpy|audusd|usdcad|usdchf|nzdusd|candlestick|fibonacci|elliott(?:\s+wave)?|wyckoff|vwap|footprint|chart[\s-]+(?:analysis|setup|pattern|breakdown)|(?:ict|smc)\s+(?:trading|concepts?|model|strategy|trader|analysis)|smart\s+money(?:\s+concepts?)?|prop[\s-]*firm|funded\s+(?:account|challenge|trader)|mt4|mt5|metatrader|tradingview|ninjatrader|tradovate|ftmo|topstep|apex\s+trader)\b/iu;
 
-const MULTILINGUAL_ACTIVE_TERMS: string[] = Object.values(MULTILINGUAL_CLASSIFICATION_PACKS)
-  .flatMap(pack => [...pack.executionTerms, ...pack.educationalTerms])
-  .map(term => term.trim().toLocaleLowerCase('und'))
-  .filter(term => term.length >= 2);
+const LATIN_ONLY_TERM_RE = /^[a-z0-9\s'’./-]+$/i;
+
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+type ActiveTermMatcher = { kind: 'regex'; regex: RegExp } | { kind: 'substring'; term: string };
+
+const MULTILINGUAL_ACTIVE_MATCHERS: ActiveTermMatcher[] = [...new Set(
+  Object.values(MULTILINGUAL_CLASSIFICATION_PACKS)
+    .flatMap(pack => [...pack.executionTerms, ...pack.educationalTerms])
+    .map(term => term.trim().toLocaleLowerCase('und'))
+    .filter(term => term.length >= 2),
+)].map(term => (
+  LATIN_ONLY_TERM_RE.test(term)
+    ? { kind: 'regex', regex: new RegExp(`(?<![\\p{L}\\p{N}_])${escapeRegex(term)}(?![\\p{L}\\p{N}_])`, 'iu') }
+    : { kind: 'substring', term }
+));
 
 const RAW_URL_RE = /(?:https?:\/\/|www\.)\S+/giu;
 const EMAIL_RE = /\b[\w.+-]+@[\w.-]+\.\w+\b/giu;
 const HASHTAG_RE = /#[^\s#]+/gu;
-const DISCLAIMER_NOISE_RE = /(?:disclaimer|risk\s*warning|not\s+financial\s+advice|\bnfa\b|\bdyor\b|educational\s+purposes?\s+only|for\s+informational\s+purposes|trading\s+(?:involves?|carries?)\s+(?:significant\s+|substantial\s+|high\s+)?risk|past\s+performance\s+(?:is\s+not|does\s+not)|ceci\s+n['’]est\s+pas\s+un\s+conseil|avertissement\s+(?:sur\s+les\s+)?risques|risikohinweis|keine\s+anlageberatung|no\s+es\s+asesor[ií]a\s+financiera|aviso\s+de\s+riesgo|免责声明|投資は自己責任|免責事項|إخلاء\s+المسؤولية|تحذير\s+المخاطر)[^.\n]{0,280}/giu;
-const COMMERCIAL_BIO_CUE_RE = /\b(?:official\s+(?:youtube\s+)?channel|regulated\s+\w*\s*broker|raw\s+spreads?|leverage|deposit\s+bonus|discount\s+code|use\s+code|affiliate|af_siteid|funding\s+up\s+to|prop\s*firm\s+reviews?|broker(?:age)?|signal\s+provider|vip\s+(?:group|signals?|telegram)|free\s+signals?|guaranteed\s+profit|no\s+loss|zero\s+loss|flipping\s+\$?\d+)\b|t\.me\/|telegram|whatsapp/iu;
+// Strip only explicit disclaimer clauses/phrases so period-less single-line bios
+// containing "NFA", "DYOR", or "educational purposes only" keep surrounding text.
+const DISCLAIMER_NOISE_RE = /(?:(?:disclaimer|risk\s*warning|avertissement\s+(?:sur\s+les\s+)?risques|risikohinweis|aviso\s+de\s+riesgo)\s*:\s*[^.;!?\n]{0,120}(?:[.;!?]|$)|(?:免责声明|免責事項|إخلاء\s+المسؤولية|تحذير\s+المخاطر)\s*[:：]?\s*[^。.;!?\n]{0,80}(?:[。.;!?]|$)|\bnot\s+financial\s+advice\b|\bnfa\b|\bdyor\b|\b(?:for\s+)?educational\s+purposes?\s+only\b|\bfor\s+informational\s+purposes(?:\s+only)?\b|\btrading\s+(?:involves?|carries?)\s+(?:significant\s+|substantial\s+|high\s+)?risk(?:\s+of\s+(?:loss|losing\s+money))?\b|\bpast\s+performance\s+(?:is\s+not|does\s+not)(?:\s+(?:indicative|a\s+guarantee)\s+of\s+future\s+results?)?\b|ceci\s+n['’]est\s+pas\s+un\s+conseil(?:\s+financier)?|keine\s+anlageberatung|no\s+es\s+asesor[ií]a\s+financiera|投資は自己責任)/giu;
+const COMMERCIAL_BIO_CUE_RE = /\b(?:official\s+(?:youtube\s+)?channel|regulated\s+\w*\s*broker|raw\s+spreads?|1:\d{2,4}\s+leverage|high\s+leverage|trading\s+leverage|up\s+to\s+\d+x\s+leverage|margin\s+and\s+leverage|deposit\s+bonus|discount\s+code|use\s+code|affiliate|af_siteid|funding\s+up\s+to|prop\s*firm\s+reviews?|broker(?:age)?|signal\s+provider|vip\s+(?:group|signals?|telegram)|free\s+signals?|guaranteed\s+profit|no\s+loss|zero\s+loss|flipping\s+\$?\d+|telegram\s+(?:channel|group|vip|signals?)|whatsapp\s+(?:group|vip|signals?|channel)|join\s+(?:our\s+)?(?:free\s+)?(?:telegram|whatsapp))\b|t\.me\/|wa\.me\//iu;
 
 /**
  * Strip hashtags, URLs, emails, and multilingual disclaimer/risk-warning blocks
@@ -109,21 +125,32 @@ export function hasActiveTradingEvidence(text: string): boolean {
   if (!cleaned) return false;
   if (ACTIVE_TRADING_EVIDENCE.test(cleaned)) return true;
   const lowered = cleaned.toLocaleLowerCase('und');
-  return MULTILINGUAL_ACTIVE_TERMS.some(term => {
-    // Require Latin-script terms >= 4 chars (or exact word boundary for short tokens like fvg/smc/ict/bos).
-    if (/^[a-z0-9\s-]+$/i.test(term)) {
-      if (term.length < 4) {
-        return new RegExp(`\\b${term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'iu').test(cleaned);
-      }
-      return lowered.includes(term);
-    }
-    return lowered.includes(term);
-  });
+  return MULTILINGUAL_ACTIVE_MATCHERS.some(matcher => (
+    matcher.kind === 'regex' ? matcher.regex.test(cleaned) : lowered.includes(matcher.term)
+  ));
 }
 
 export function isFinanceAdjacentWithoutActiveTrading(text: string): boolean {
   const cleaned = stripLexicalNoise(text);
   return FINANCE_ADJACENT_EVIDENCE.test(cleaned) && !hasActiveTradingEvidence(cleaned);
+}
+
+/**
+ * Channel-level finance-adjacent guard: when finance-adjacent vocabulary appears
+ * anywhere in cleaned channel evidence, do not let a single stray active-trading
+ * mention in the bio or one video clear the deferral. Require substantive
+ * active-trading evidence across recent videos (or unambiguous bio evidence when
+ * no videos exist).
+ */
+export function hasChannelFinanceAdjacentWithoutDecisiveActiveTrading(evidence: AdmissionEvidence): boolean {
+  const fullEvidenceText = `${evidence.channelName}\n${evidence.description}\n${evidence.links.join('\n')}\n${evidence.videos.map(video => `${video.title}\n${video.description}`).join('\n')}`;
+  const cleaned = stripLexicalNoise(fullEvidenceText);
+  if (!FINANCE_ADJACENT_EVIDENCE.test(cleaned)) return false;
+  if (evidence.videos.length === 0) {
+    return !hasActiveTradingEvidence(`${evidence.channelName}\n${evidence.description}`);
+  }
+  const { strongCount, strongShare } = videoStrongTradingShare(evidence);
+  return strongCount < 2 || strongShare < 0.35;
 }
 
 export function evidenceToInput(
@@ -571,8 +598,7 @@ export async function evaluateDeterministicAdmission(evidence: AdmissionEvidence
   let passBlockedByFinanceAdjacency = false;
   let passBlockedByMinorityTrading = false;
   let passBlockedByBioOnlyMismatch = false;
-  const fullEvidenceText = `${evidence.channelName}\n${evidence.description}\n${evidence.links.join('\n')}\n${evidence.videos.map(video => `${video.title}\n${video.description}`).join('\n')}`;
-  const financeAdjacentOnly = isFinanceAdjacentWithoutActiveTrading(fullEvidenceText);
+  const financeAdjacentOnly = hasChannelFinanceAdjacentWithoutDecisiveActiveTrading(evidence);
   if (routing.route === 'DETERMINISTIC_TRADING'
     && decision.status === 'TRADING_CONFIRMED'
     && decision.evidenceCollection.sufficiency === 'SUFFICIENT') {

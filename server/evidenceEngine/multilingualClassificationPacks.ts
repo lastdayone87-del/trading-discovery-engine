@@ -9,8 +9,8 @@
 
 export interface MultilingualClassificationPack {
   languageCode:
-    | 'en' | 'de' | 'fr' | 'es' | 'it' | 'nl' | 'ja' | 'da' | 'sv' | 'no' | 'ar' | 'zh' | 'ms'
-    | 'th' | 'hi' | 'gu' | 'ta' | 'ko' | 'ru' | 'tr' | 'vi' | 'pt' | 'id';
+    | 'en' | 'de' | 'fr' | 'es' | 'it' | 'nl' | 'ja' | 'da' | 'sv' | 'no' | 'ar' | 'fa' | 'zh' | 'ms'
+    | 'th' | 'hi' | 'gu' | 'ta' | 'ko' | 'ru' | 'tr' | 'pt' | 'id';
   executionTerms: string[];
   educationalTerms: string[];
   businessNewsTerms: string[];
@@ -25,15 +25,15 @@ export const MULTILINGUAL_CLASSIFICATION_PACKS: Record<MultilingualClassificatio
     executionTerms: [
       'trade setup', 'entry and stop loss', 'position sizing', 'risk per trade', 'order flow',
       'market structure', 'backtesting', 'trade review', 'trading journal', 'fair value gap', 'fvg',
-      'order block', 'liquidity sweep', 'supply and demand', 'vwap', 'elliott wave', 'prop firm',
+      'order block', 'liquidity sweep', 'vwap', 'elliott wave', 'prop firm',
       'funded account', 'funded trader', 'scalping', 'swing trading', 'day trading', 'stop loss',
-      'take profit', 'win rate', 'drawdown', 'lot size', 'tradingview', 'metatrader', 'ninjatrader',
+      'take profit', 'lot size', 'tradingview', 'metatrader', 'ninjatrader',
       'tradovate', 'ftmo', 'topstep', 'apex trader', 'break of structure', 'change of character',
       'paper trading', 'tape reading', 'bookmap', 'footprint chart', 'volume profile',
     ],
     educationalTerms: [
       'step by step trading', 'trading lesson', 'strategy breakdown', 'how i manage risk',
-      'chart analysis', 'live execution', 'smc', 'ict concepts', 'smart money concepts',
+      'chart analysis', 'live execution', 'ict concepts', 'smart money concepts',
       'candlestick pattern', 'support and resistance', 'price action', 'technical analysis',
     ],
     businessNewsTerms: ['business news', 'company earnings news', 'economic headlines', 'market news bulletin'],
@@ -97,17 +97,26 @@ export const MULTILINGUAL_CLASSIFICATION_PACKS: Record<MultilingualClassificatio
   },
   ar: {
     languageCode: 'ar',
-    executionTerms: ['خطة التداول', 'إدارة المخاطر', 'نقطة الدخول', 'وقف الخسارة', 'تداول الأسهم', 'حركة السعر', 'سكالبينج', 'مضاربة', 'صفقات لايف', 'وقف الخسارة المتحرك', 'السيولة', 'لایف ترید'],
-    educationalTerms: ['تعليم التداول', 'تحليل فني', 'استراتيجية التداول', 'كورس تداول', 'تعلم التداول', 'تحلیل تکنیکال'],
+    executionTerms: ['خطة التداول', 'إدارة المخاطر', 'نقطة الدخول', 'وقف الخسارة', 'تداول الأسهم', 'حركة السعر', 'سكالبينج', 'صفقات لايف', 'وقف الخسارة المتحرك'],
+    educationalTerms: ['تعليم التداول', 'تحليل فني', 'استراتيجية التداول', 'كورس تداول', 'تعلم التداول'],
     businessNewsTerms: ['أخبار اقتصادية', 'أخبار السوق'],
     genericFinanceTerms: ['التمويل الشخصي', 'دخل سلبي', 'استثمار طويل الأجل', 'توزيعات الأرباح'],
     hypeTerms: ['ربح مضمون', 'ثراء سريع', 'توصيات مجانية'],
     motivationTerms: ['عقلية المليونير']
   },
+  fa: {
+    languageCode: 'fa',
+    executionTerms: ['لایف ترید', 'پرایس اکشن', 'حد ضرر', 'استراتژی معاملاتی', 'مدیریت سرمایه', 'اسکالپ'],
+    educationalTerms: ['تحلیل تکنیکال', 'آموزش ترید'],
+    businessNewsTerms: ['اخبار اقتصادی', 'اخبار بازار'],
+    genericFinanceTerms: ['سرمایه گذاری بلندمدت', 'درآمد غیرفعال', 'سود تقسیمی'],
+    hypeTerms: ['سود تضمینی', 'سیگنال رایگان'],
+    motivationTerms: ['انگیزه موفقیت']
+  },
   zh: {
     languageCode: 'zh',
-    executionTerms: ['交易计划', '风险管理', '入场点', '止损', '股票交易', '策略回测', '回测', '价格行为', '订单流', '流动性', '实盘交易', '日内交易', '波段交易', '短线交易', '交易系统', '做多', '做空', '停損', '停利', '盤面解析'],
-    educationalTerms: ['交易教学', '技术分析', '交易策略', '技術分析教學', '交易課程', '均线', '布林带'],
+    executionTerms: ['交易计划', '风险管理', '入场点', '止损', '股票交易', '策略回测', '价格行为', '订单流', '实盘交易', '日内交易', '波段交易', '短线交易', '停損', '停利', '盤面解析'],
+    educationalTerms: ['交易教学', '技术分析', '交易策略', '技術分析教學', '交易課程', '布林带'],
     businessNewsTerms: ['财经新闻', '市场新闻', '经济新闻'],
     genericFinanceTerms: ['个人理财', '被动收入', '长期投资', '价值投资', '股息', '指数基金'],
     hypeTerms: ['保证盈利', '快速致富', '百倍币', '1000x潜力币'],
@@ -172,7 +181,7 @@ export const MULTILINGUAL_CLASSIFICATION_PACKS: Record<MultilingualClassificatio
   },
   ru: {
     languageCode: 'ru',
-    executionTerms: ['торговая стратегия', 'риск-менеджмент', 'стоп-лосс', 'тейк-профит', 'точка входа', 'скальпинг', 'интрадей', 'бэктест', 'ордер блок', 'ликвидность', 'трейдинг', 'сделка'],
+    executionTerms: ['торговая стратегия', 'риск-менеджмент', 'стоп-лосс', 'тейк-профит', 'точка входа', 'скальпинг', 'интрадей', 'бэктест', 'ордер блок', 'трейдинг'],
     educationalTerms: ['обучение трейдингу', 'технический анализ', 'анализ графика', 'кластерный анализ', 'свечной анализ'],
     businessNewsTerms: ['экономические новости', 'новости рынка', 'деловые новости'],
     genericFinanceTerms: ['личные финансы', 'пассивный доход', 'долгосрочные инвестиции', 'дивидендный портфель'],
@@ -181,21 +190,12 @@ export const MULTILINGUAL_CLASSIFICATION_PACKS: Record<MultilingualClassificatio
   },
   tr: {
     languageCode: 'tr',
-    executionTerms: ['işlem planı', 'risk yönetimi', 'zarar durdur', 'stop loss', 'likidite', 'order block', 'scalping', 'day trading', 'giriş noktası', 'piyasa yapısı'],
-    educationalTerms: ['teknik analiz', 'price action', 'mum formasyonları', 'grafik analizi', 'borsa eğitimi', 'trade eğitimi'],
+    executionTerms: ['işlem planı', 'risk yönetimi', 'zarar durdur', 'stop loss', 'order block', 'scalping', 'day trading', 'giriş noktası', 'piyasa yapısı'],
+    educationalTerms: ['teknik analiz', 'price action', 'mum formasyonları', 'grafik analizi', 'trade eğitimi'],
     businessNewsTerms: ['ekonomi haberleri', 'piyasa haberleri'],
     genericFinanceTerms: ['kişisel finans', 'temettü', 'uzun vadeli yatırım', 'pasif gelir'],
     hypeTerms: ['garanti kazanç', 'hızlı zenginlik', 'ücretsiz sinyal'],
     motivationTerms: ['milyoner zihniyeti', 'başarı motivasyonu']
-  },
-  vi: {
-    languageCode: 'vi',
-    executionTerms: ['kế hoạch giao dịch', 'quản lý rủi ro', 'cắt lỗ', 'chốt lời', 'điểm vào lệnh', 'hành động giá', 'cấu trúc thị trường', 'thanh khoản', 'backtest'],
-    educationalTerms: ['phân tích kỹ thuật', 'học trading', 'mô hình nến', 'chiến lược giao dịch', 'khóa học trading'],
-    businessNewsTerms: ['tin kinh tế', 'tin thị trường', 'tin tài chính'],
-    genericFinanceTerms: ['tài chính cá nhân', 'đầu tư dài hạn', 'thu nhập thụ động', 'cổ tức'],
-    hypeTerms: ['lợi nhuận đảm bảo', 'làm giàu nhanh', 'tín hiệu miễn phí'],
-    motivationTerms: ['tư duy triệu phú', 'động lực thành công']
   },
   pt: {
     languageCode: 'pt',
@@ -208,7 +208,7 @@ export const MULTILINGUAL_CLASSIFICATION_PACKS: Record<MultilingualClassificatio
   },
   id: {
     languageCode: 'id',
-    executionTerms: ['rencana trading', 'manajemen risiko', 'titik masuk', 'stop loss', 'jurnal trading', 'price action', 'struktur pasar', 'likuiditas', 'scalping', 'swing trading'],
+    executionTerms: ['rencana trading', 'manajemen risiko', 'titik masuk', 'stop loss', 'jurnal trading', 'price action', 'struktur pasar', 'scalping', 'swing trading'],
     educationalTerms: ['belajar trading', 'analisis teknikal', 'pola candlestick', 'strategi trading', 'kelas trading'],
     businessNewsTerms: ['berita ekonomi', 'berita pasar', 'berita bisnis'],
     genericFinanceTerms: ['keuangan pribadi', 'pendapatan pasif', 'investasi jangka panjang', 'dividen'],
