@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { assessExtractedQueryAdmission, decideAdmission, hasStrongTradingSupport, validCitations } from './policy';
-import { categoryFallbackCitations, decisionTradingVideoIndexes, evaluateDeterministicAdmission, evaluateStrictRejection, hasDecisiveTradingShare, isFinanceAdjacentWithoutActiveTrading, unrelatedCitations } from './deterministic';
+import { categoryFallbackCitations, decisionTradingVideoIndexes, evaluateDeterministicAdmission, evaluateStrictRejection, extractRawUrlDomainsAndCommercialCues, hasActiveTradingEvidence, hasBioOnlyTradingMismatch, hasDecisiveTradingShare, isFinanceAdjacentWithoutActiveTrading, stripLexicalNoise, unrelatedCitations, videoStrongTradingShare } from './deterministic';
 import { isProviderEvidenceFailure } from './evidence';
 import { isSemanticDecisionFailure } from './semanticJudge';
 import { nextAdmissionVerificationAttempt } from './worker';
@@ -1730,3 +1730,58 @@ test('diagnostics persist classificationMethod (structure)', () => {
   assert.match(diagnostics, /classificationMethod: diagnostic\.decision\.classificationMethod/);
   assert.match(diagnostics, /production-decision-envelope-v4/);
 });
+
+test('Step A: lexical stripping removes hashtags/URLs/disclaimers while preserving raw URL domains and commercial cues', () => {
+  const bio = 'Regulated broker affiliate — 50% deposit bonus! https://promo.example-broker.com/offer?aff=1 #tjrtrades #forex Disclaimer: trading involves significant risk of loss and is not financial advice.';
+  const stripped = stripLexicalNoise(bio);
+  assert.doesNotMatch(stripped, /#tjrtrades|https:\/\/|example-broker|trading involves significant risk/i);
+
+  const preserved = extractRawUrlDomainsAndCommercialCues({
+    channelName: 'Desk FX',
+    description: bio,
+    links: ['https://www.tradingview.com/u/deskfx'],
+  });
+  assert.deepEqual(preserved.urlDomains.sort(), ['promo.example-broker.com', 'tradingview.com']);
+  assert.equal(preserved.hasCommercialBioCue, true);
+  assert.ok(preserved.commercialCueMatches.some(m => /broker|deposit bonus|affiliate/i.test(m)));
+});
+
+test('Step A: expanded and multilingual active trading evidence unblocks non-English and core execution traders', () => {
+  assert.equal(hasActiveTradingEvidence('เทรดทอง วิเคราะห์กราฟทองคำ จุดเข้าเทรด'), true);
+  assert.equal(hasActiveTradingEvidence('इंट्राडे ट्रेडिंग स्टॉप लॉस और प्राइस एक्शन'), true);
+  assert.equal(hasActiveTradingEvidence('خطة التداول وإدارة المخاطر وقف الخسارة'), true);
+  assert.equal(hasActiveTradingEvidence('TradingView NAS100 US30 MT5 prop firm drawdown win rate'), true);
+  // Hashtags alone must not count as active trading evidence.
+  assert.equal(hasActiveTradingEvidence('Cool gaming clips #tjrtrades #xauusd #trading'), false);
+  // Disclaimer mentioning investment/broker must not block genuine active trading.
+  assert.equal(
+    isFinanceAdjacentWithoutActiveTrading('Daily NAS100 stop loss and win rate review. Disclaimer: I am not a broker; investing involves risk.'),
+    false,
+  );
+  // Pure personal finance remains deferred.
+  assert.equal(isFinanceAdjacentWithoutActiveTrading('Long term ETF dividend portfolio and retirement savings tips.'), true);
+});
+
+test('Step A: v_strong_t_share bio-vs-video guard blocks bio-only trading spam like Chess with Saurabh', () => {
+  const chessWithTradingBio = evidence({
+    name: 'Chess with Saurabh',
+    bio: 'Daily forex trading, gold analysis, live market sessions, stop loss and risk management.',
+    videos: [
+      { title: 'Queen sacrifice and pawn checkmate #chess #trading' },
+      { title: 'Another day another story #forex #xauusd' },
+      { title: 'Losing streak continues #checkmate #gold' },
+      { title: 'Sicilian defense trap #chessgame' },
+      { title: 'Endgame puzzle #chess' },
+      { title: 'Blitz tournament recap #live' },
+      { title: 'Opening mistakes #chess' },
+      { title: 'Tactical motif #chess' },
+    ],
+  });
+  const stats = videoStrongTradingShare(chessWithTradingBio);
+  assert.equal(stats.strongCount, 0);
+  assert.equal(stats.strongShare, 0);
+  assert.equal(hasBioOnlyTradingMismatch(chessWithTradingBio, 2), true);
+  // Even if an upstream step cited 4 videos via hashtags/generic terms, the guard blocks fast-pass.
+  assert.equal(hasDecisiveTradingShare(chessWithTradingBio, [], new Set([0, 1, 2, 3])), false);
+});
+

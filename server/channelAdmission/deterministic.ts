@@ -1,5 +1,6 @@
 import type { RawChannelInput } from '../evidenceEngine';
 import { verifyChannelTradingRelevance } from '../evidenceEngine';
+import { MULTILINGUAL_CLASSIFICATION_PACKS } from '../evidenceEngine/multilingualClassificationPacks';
 import type { VerificationDecision } from '../evidenceEngine/types';
 import { resolveClassificationRouting } from '../classificationRouting/deterministicFirst';
 import { hasTradingAnchor } from './policy';
@@ -40,13 +41,89 @@ const FINANCE_ADJACENT_EVIDENCE = /\b(?:personal finance|invest(?:ing|ment|or|me
  * Active trading evidence is execution/analysis language, not merely the
  * existence of a market or an investment. Finance-adjacent creators may use
  * stock-market vocabulary without being trading creators, so a fast-pass
- * requires at least one of these anchors.
+ * requires at least one of these anchors (English patterns + shared
+ * multilingual classification packs).
  */
-const ACTIVE_TRADING_EVIDENCE = /\b(?:live[\s-]+trad(?:e|ing)|day[\s-]+trad(?:e|ing)|swing[\s-]+trad(?:e|ing)|scalp(?:ing)?|price action|technical analysis|market structure|order[\s-]*flow|order block|fair value gap|fvg|volume profile|support and resistance|risk management|trade[\s-]+(?:setup|recap|idea|execution|journal|plan|breakdown)|trading\s+(?:strategy|education|course|system)|stock\s+trading|crypto\s+trading|liquidity[\s-]*(?:pool|sweep)|back[\s-]*test|backtest|futures?\s*(?:trading|analysis|market|setup)|forex\s*(?:trading|analysis|strategy)|nifty\s*(?:analysis|trading|view|setup|outlook|forecast)|bank\s*nifty|sensex\s*(?:analysis|trading|view)|nq\s*(?:futures|analysis|trading|setup)|gold\s*(?:trading|analysis|forecast|setup)|bitcoin\s*(?:trading|analysis)|btc\s*(?:trading|analysis)|ethereum\s*(?:trading|analysis)|xauusd|xagusd|eurusd|gbpusd|usdjpy|audusd|usdcad|usdchf|nzdusd|candlestick|fibonacci|elliott|wyckoff|vwap|footprint|chart[\s-]+(?:analysis|setup|pattern|breakdown)|(?:ict|smc)\s+(?:trading|concepts?|model|strategy|trader|analysis)|funded\s+(?:account|challenge|trader))\b/iu;
+const ACTIVE_TRADING_EVIDENCE = /\b(?:live[\s-]+trad(?:e|ing)|day[\s-]+trad(?:e|ing)|swing[\s-]+trad(?:e|ing)|scalp(?:er|ing)?|intraday|price action|technical analysis|market structure|order[\s-]*flow|order block|fair value gap|fvg|volume profile|support and resistance|risk management|stop[\s-]*loss|take[\s-]*profit|r[\s:/-]?r|win[\s-]*rate|drawdown|lot\s+size|pips?|trade[\s-]+(?:setup|recap|idea|execution|journal|plan|breakdown)|trading\s+(?:strategy|education|course|system|journal|psychology|bot|ea)|stock\s+trading|crypto\s+trading|liquidity[\s-]*(?:pool|sweep)|imbalance|supply\s+and\s+demand|breakout|pullback|moving\s+average|rsi|macd|bos|choch|back[\s-]*test(?:ing)?|backtest(?:ing)?|paper\s+trad(?:e|ing)|tape\s+reading|bookmap|futures?\s*(?:trading|analysis|market|setup)|forex\s*(?:trading|analysis|strategy)|nifty\s*(?:analysis|trading|view|setup|outlook|forecast)|bank\s*nifty|sensex\s*(?:analysis|trading|view)|nas100|us30|us100|us500|spx500|dxy|nq\s*(?:futures|analysis|trading|setup)|gold\s*(?:trading|analysis|forecast|setup)|bitcoin\s*(?:trading|analysis)|btc\s*(?:trading|analysis)|ethereum\s*(?:trading|analysis)|xauusd|xagusd|eurusd|gbpusd|usdjpy|audusd|usdcad|usdchf|nzdusd|candlestick|fibonacci|elliott(?:\s+wave)?|wyckoff|vwap|footprint|chart[\s-]+(?:analysis|setup|pattern|breakdown)|(?:ict|smc)\s+(?:trading|concepts?|model|strategy|trader|analysis)|smart\s+money(?:\s+concepts?)?|prop[\s-]*firm|funded\s+(?:account|challenge|trader)|mt4|mt5|metatrader|tradingview|ninjatrader|tradovate|ftmo|topstep|apex\s+trader)\b/iu;
+
+const MULTILINGUAL_ACTIVE_TERMS: string[] = Object.values(MULTILINGUAL_CLASSIFICATION_PACKS)
+  .flatMap(pack => [...pack.executionTerms, ...pack.educationalTerms])
+  .map(term => term.trim().toLocaleLowerCase('und'))
+  .filter(term => term.length >= 2);
+
+const RAW_URL_RE = /(?:https?:\/\/|www\.)\S+/giu;
+const EMAIL_RE = /\b[\w.+-]+@[\w.-]+\.\w+\b/giu;
+const HASHTAG_RE = /#[^\s#]+/gu;
+const DISCLAIMER_NOISE_RE = /(?:disclaimer|risk\s*warning|not\s+financial\s+advice|\bnfa\b|\bdyor\b|educational\s+purposes?\s+only|for\s+informational\s+purposes|trading\s+(?:involves?|carries?)\s+(?:significant\s+|substantial\s+|high\s+)?risk|past\s+performance\s+(?:is\s+not|does\s+not)|ceci\s+n['’]est\s+pas\s+un\s+conseil|avertissement\s+(?:sur\s+les\s+)?risques|risikohinweis|keine\s+anlageberatung|no\s+es\s+asesor[ií]a\s+financiera|aviso\s+de\s+riesgo|免责声明|投資は自己責任|免責事項|إخلاء\s+المسؤولية|تحذير\s+المخاطر)[^.\n]{0,280}/giu;
+const COMMERCIAL_BIO_CUE_RE = /\b(?:official\s+(?:youtube\s+)?channel|regulated\s+\w*\s*broker|raw\s+spreads?|leverage|deposit\s+bonus|discount\s+code|use\s+code|affiliate|af_siteid|funding\s+up\s+to|prop\s*firm\s+reviews?|broker(?:age)?|signal\s+provider|vip\s+(?:group|signals?|telegram)|free\s+signals?|guaranteed\s+profit|no\s+loss|zero\s+loss|flipping\s+\$?\d+)\b|t\.me\/|telegram|whatsapp/iu;
+
+/**
+ * Strip hashtags, URLs, emails, and multilingual disclaimer/risk-warning blocks
+ * for lexical matching only. Raw URLs and commercial bio cues remain intact
+ * on `AdmissionEvidence` and via `extractRawUrlDomainsAndCommercialCues`.
+ */
+export function stripLexicalNoise(value: string): string {
+  return String(value || '')
+    .replace(RAW_URL_RE, ' ')
+    .replace(EMAIL_RE, ' ')
+    .replace(HASHTAG_RE, ' ')
+    .replace(DISCLAIMER_NOISE_RE, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Preserve raw URL domains and commercial bio cues before lexical stripping so
+ * downstream classifiers (e.g., v13) retain broker/affiliate/vendor signals.
+ */
+export function extractRawUrlDomainsAndCommercialCues(evidence: {
+  channelName?: string;
+  description?: string;
+  links?: string[];
+}): { urlDomains: string[]; hasCommercialBioCue: boolean; commercialCueMatches: string[] } {
+  const rawBio = `${evidence.channelName || ''}\n${evidence.description || ''}`;
+  const urlCandidates = [
+    ...(evidence.links || []),
+    ...(rawBio.match(RAW_URL_RE) || []),
+  ];
+  const domains = new Set<string>();
+  for (const raw of urlCandidates) {
+    try {
+      const normalized = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+      const host = new URL(normalized).hostname.toLowerCase().replace(/^www\./, '');
+      if (host && host.includes('.')) domains.add(host);
+    } catch {
+      // Ignore malformed URLs in creator text.
+    }
+  }
+  const cueMatches = rawBio.match(new RegExp(COMMERCIAL_BIO_CUE_RE.source, 'giu')) || [];
+  return {
+    urlDomains: [...domains],
+    hasCommercialBioCue: cueMatches.length > 0,
+    commercialCueMatches: [...new Set(cueMatches.map(m => m.toLowerCase()))],
+  };
+}
+
+export function hasActiveTradingEvidence(text: string): boolean {
+  const cleaned = stripLexicalNoise(text);
+  if (!cleaned) return false;
+  if (ACTIVE_TRADING_EVIDENCE.test(cleaned)) return true;
+  const lowered = cleaned.toLocaleLowerCase('und');
+  return MULTILINGUAL_ACTIVE_TERMS.some(term => {
+    // Require Latin-script terms >= 4 chars (or exact word boundary for short tokens like fvg/smc/ict/bos).
+    if (/^[a-z0-9\s-]+$/i.test(term)) {
+      if (term.length < 4) {
+        return new RegExp(`\\b${term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'iu').test(cleaned);
+      }
+      return lowered.includes(term);
+    }
+    return lowered.includes(term);
+  });
+}
 
 export function isFinanceAdjacentWithoutActiveTrading(text: string): boolean {
-  const value = String(text || '');
-  return FINANCE_ADJACENT_EVIDENCE.test(value) && !ACTIVE_TRADING_EVIDENCE.test(value);
+  const cleaned = stripLexicalNoise(text);
+  return FINANCE_ADJACENT_EVIDENCE.test(cleaned) && !hasActiveTradingEvidence(cleaned);
 }
 
 export function evidenceToInput(
@@ -339,6 +416,45 @@ function creatorSignalsTrading(evidence: AdmissionEvidence): boolean {
   return hasTradingAnchor(text) || CREATOR_TRADING_SIGNAL.test(text);
 }
 
+/**
+ * Measure the share of recent videos carrying substantive, non-hashtag,
+ * non-URL, non-disclaimer active-trading execution/education evidence.
+ */
+export function videoStrongTradingShare(evidence: AdmissionEvidence): {
+  strongCount: number;
+  strongShare: number;
+  totalVideos: number;
+} {
+  const totalVideos = evidence.videos.length;
+  if (totalVideos === 0) return { strongCount: 0, strongShare: 0, totalVideos: 0 };
+  let strongCount = 0;
+  for (const video of evidence.videos) {
+    const cleaned = stripLexicalNoise(`${video.title || ''} ${video.description || ''}`);
+    if (cleaned && hasActiveTradingEvidence(cleaned)) strongCount += 1;
+  }
+  return {
+    strongCount,
+    strongShare: strongCount / totalVideos,
+    totalVideos,
+  };
+}
+
+/**
+ * Detect channels whose name/bio signals trading while recent videos lack
+ * substantive trading execution evidence (e.g. gaming/chess/music channels with
+ * a trading bio or hashtag spam).
+ */
+export function hasBioOnlyTradingMismatch(
+  evidence: AdmissionEvidence,
+  anyTradingVideoCount: number,
+): boolean {
+  if (evidence.videos.length < 3) return false;
+  if (!creatorSignalsTrading(evidence)) return false;
+  const { strongCount, strongShare } = videoStrongTradingShare(evidence);
+  const anyShare = anyTradingVideoCount / evidence.videos.length;
+  return strongShare < 0.2 && (strongCount < 2 || anyShare < 0.35);
+}
+
 export function hasDecisiveTradingShare(
   evidence: AdmissionEvidence,
   citations: SemanticCitation[],
@@ -356,7 +472,13 @@ export function hasDecisiveTradingShare(
   if (evidence.videos.length === 0) return creatorSignalsTrading(evidence);
   const minimum = 3;
   const tradingVideoShare = indexes.size / evidence.videos.length;
-  return indexes.size >= minimum && tradingVideoShare >= 0.4;
+  if (indexes.size < minimum || tradingVideoShare < 0.4) return false;
+  // Tightened v_strong_t_share guard: block fast-pass when creator bio/name
+  // claims trading (or recent videos only carry generic keywords/hashtags)
+  // without substantive non-hashtag execution evidence in recent videos.
+  if (hasBioOnlyTradingMismatch(evidence, indexes.size)) return false;
+  const { strongCount, strongShare } = videoStrongTradingShare(evidence);
+  return strongCount >= 2 && strongShare >= 0.2;
 }
 
 function withoutHashtagsAndUrls(value: string): string {
@@ -448,6 +570,7 @@ export async function evaluateDeterministicAdmission(evidence: AdmissionEvidence
   let passWithoutCitations = false;
   let passBlockedByFinanceAdjacency = false;
   let passBlockedByMinorityTrading = false;
+  let passBlockedByBioOnlyMismatch = false;
   const fullEvidenceText = `${evidence.channelName}\n${evidence.description}\n${evidence.links.join('\n')}\n${evidence.videos.map(video => `${video.title}\n${video.description}`).join('\n')}`;
   const financeAdjacentOnly = isFinanceAdjacentWithoutActiveTrading(fullEvidenceText);
   if (routing.route === 'DETERMINISTIC_TRADING'
@@ -458,7 +581,9 @@ export async function evaluateDeterministicAdmission(evidence: AdmissionEvidence
     // anchor in the creator-owned name/bio, or trading evidence spread across
     // a substantial share of recent videos. Three trading uploads on an
     // otherwise music/lifestyle channel are not decisive.
-    const decisiveTradingShare = hasDecisiveTradingShare(evidence, citations, decisionTradingVideoIndexes(decision, evidence));
+    const videoIndexes = decisionTradingVideoIndexes(decision, evidence);
+    const bioMismatch = hasBioOnlyTradingMismatch(evidence, videoIndexes.size);
+    const decisiveTradingShare = hasDecisiveTradingShare(evidence, citations, videoIndexes);
     if (citations.length > 0 && !financeAdjacentOnly && decisiveTradingShare) {
       const judgment: SemanticJudgment = {
         mainSubject: 'TRADING',
@@ -486,6 +611,7 @@ export async function evaluateDeterministicAdmission(evidence: AdmissionEvidence
     // than bypass it with a deterministic trading fast-pass.
     if (financeAdjacentOnly) passBlockedByFinanceAdjacency = true;
     if (!decisiveTradingShare) passBlockedByMinorityTrading = true;
+    if (bioMismatch) passBlockedByBioOnlyMismatch = true;
   }
 
   if (routing.route === 'DETERMINISTIC_TRADING'
@@ -502,6 +628,7 @@ export async function evaluateDeterministicAdmission(evidence: AdmissionEvidence
         'DETERMINISTIC_FAST_PASS_BLOCKED',
         ...(passWithoutCitations ? ['DETERMINISTIC_PASS_WITHOUT_CITATIONS'] : []),
         ...(passBlockedByMinorityTrading ? ['DETERMINISTIC_TRADING_MINORITY'] : []),
+        ...(passBlockedByBioOnlyMismatch ? ['DETERMINISTIC_BIO_ONLY_MISMATCH'] : []),
         ...routing.reasonCodes,
       ],
       citations: [],
