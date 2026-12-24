@@ -99,7 +99,7 @@ const ATTRIBUTION_CUE = /\b(?:they|these|those|gurus?|scammers?|courses?|sellers
 // fake breakouts with order flow" is asserted education, not a quoted hype
 // claim about order flow.
 const CLAIM_LIKE_TERM = /\b(?:guaranteed?|profits?|returns?|gains?|rich|wealth|money|gems?|moonshots?|100x|bitcoin|crypto|signals?|courses?|mentors?|hype|wins?)\b/iu;
-const POST_NEGATION = /^\s*(?:[?!.,:;\-–—]+\s*)?(?:no|nope|not|never|false|myth|wrong|incorrect|pas|non|nein|kein|inte|ikke|aldrig|nunca|mai)\b/iu;
+const POST_NEGATION = /^\s*(?:[?!.,:;\-–—]+\s*)?(?:(?:no(?!\.\s*\d)|nope|not|never|false|myth|wrong|incorrect|pas|non|nein|kein|inte|ikke|aldrig|nunca|mai)\b|(?:없다|없는|않다|않는|아니다|아닌)(?![\p{L}\p{M}\p{N}]))/iu;
 const POST_DENIAL = /\b(?:is|are|was|were)\s+(?:a\s+)?(?:myth|lie|false|not\s+true|incorrect|wrong)\b/iu;
 const ASSERTIVE_NEGATION_FRAME = /\b(?:no\s+(?:bs|b\.s\.|nonsense|fluff|hype|shortcuts?)|zero\s+to\s+(?:hero|pro|funded|profit))\b/iu;
 const POST_CRITICISM = /(?:\b(?:is|are|was|were|sounds?|seems?)\s+(?:a\s+|an\s+)?(?:scam|fraud(?:ulent)?|myth|lies?|red\s*flag|fake|misleading)\b|\b(?:red\s*flags?|too\s*good\s*to\s*be\s*true)\b)/iu;
@@ -204,6 +204,9 @@ function cueRegex(cues: string[]): RegExp | null {
     }
     if (ARABIC_SCRIPT_RE.test(cue)) {
       return `(?<![\\p{L}\\p{M}\\p{N}])[وف]?${escaped}(?![\\p{L}\\p{M}\\p{N}])`;
+    }
+    if (cue === 'no') {
+      return `(?<![\\p{L}\\p{M}\\p{N}])${escaped}(?!\\.\\s*\\d)(?![\\p{L}\\p{M}\\p{N}])`;
     }
     return `(?<![\\p{L}\\p{M}\\p{N}])${escaped}(?![\\p{L}\\p{M}\\p{N}])`;
   });

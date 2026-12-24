@@ -217,10 +217,21 @@ test('claimPolarity detects negation in newly added languages without intra-word
   // Mixed-script Hinglish must still apply English negation cues.
   const hiEnNeg = findScopedTermMatches('हिंदी में | never use stop loss', ['stop loss'], 'hi');
   assert.equal(hiEnNeg[0]?.polarity, 'NEGATED');
+  // Numeric "No.1" labels must NOT trigger English negation in mixed-script text.
+  const koNo1 = findScopedTermMatches('No.1 트레이딩 차트분석 채널', ['차트분석'], 'ko');
+  assert.equal(koNo1[0]?.polarity, 'ASSERTED');
+  // Post-term Korean negation (both spaced and attached).
+  const koPostSpaced = findScopedTermMatches('수익보장 없다', ['수익보장'], 'ko');
+  assert.equal(koPostSpaced[0]?.polarity, 'NEGATED');
+  const koPostAttached = findScopedTermMatches('수익보장없다', ['수익보장'], 'ko');
+  assert.equal(koPostAttached[0]?.polarity, 'NEGATED');
 });
 
-test('sampleLivePrevalence ledger CTE includes undecided PENDING candidates', async () => {
-  const { LATEST_ADMISSION_CTE } = await import('../../scripts/sampleLivePrevalence.ts');
+test('sampleLivePrevalence ledger CTE includes undecided PENDING candidates and skips empty-evidence rows', async () => {
+  const { LATEST_ADMISSION_CTE, hasUsableSampleEvidence } = await import('../../scripts/sampleLivePrevalence.ts');
   assert.match(LATEST_ADMISSION_CTE, /'PENDING'/);
   assert.match(LATEST_ADMISSION_CTE, /NOT EXISTS\s*\(/i);
+  assert.equal(hasUsableSampleEvidence({ channelName: '  ', description: '', videos: [{ title: '', description: '' }], links: [] }), false);
+  assert.equal(hasUsableSampleEvidence({ channelName: 'FX Lab', description: '', videos: [], links: [] }), true);
+  assert.equal(hasUsableSampleEvidence({ channelName: '', description: '', videos: [{ title: 'NQ recap' }], links: [] }), true);
 });

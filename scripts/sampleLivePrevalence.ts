@@ -382,6 +382,18 @@ export const LATEST_ADMISSION_CTE = `
   )
 `;
 
+export function hasUsableSampleEvidence(row: {
+  channelName?: string;
+  description?: string;
+  videos?: Array<{ title?: string; description?: string }>;
+  links?: string[];
+}): boolean {
+  if (String(row.channelName || '').trim()) return true;
+  if (String(row.description || '').trim()) return true;
+  if ((row.links || []).some((l) => String(l || '').trim())) return true;
+  return (row.videos || []).some((v) => String(v?.title || '').trim() || String(v?.description || '').trim());
+}
+
 async function runReadOnlySample(): Promise<void> {
   const days = Math.max(1, Math.min(90, Number(getArg('--days') || 30)));
   const totalSample = Math.max(50, Math.min(1000, Number(getArg('--sample-size') || 400)));
@@ -492,26 +504,25 @@ async function runReadOnlySample(): Promise<void> {
     }
     await client.query('ROLLBACK');
 
-    // Score every sampled row across ALL strata (ADMIT/REJECT/UNCERTAIN/HOLD)
-    // locally with v13 outside the DB transaction so TPR/FPR/precision
-    // projections are unbiased and not truncated to admitted v13 rows only.
+    // Score every sampled row with usable evidence across ALL strata
+    // (ADMIT/REJECT/UNCERTAIN/HOLD) locally with v13 outside the DB transaction
+    // so TPR/FPR/precision projections are unbiased; empty rows keep v13Score=null.
     const skipScoring = process.argv.includes('--no-score-v13');
     if (!skipScoring && sampledRows.length > 0) {
       const { hasLocalClassifierV13Model, scoreClassifierV13Snapshot } = await import('../server/classifierV13/scorer');
       if (hasLocalClassifierV13Model()) {
         for (const r of sampledRows) {
-          const videos = r.videos as Array<{ title?: string; description?: string }>;
-          const links = r.links as string[];
+          if (!hasUsableSampleEvidence(r)) continue;
           const scored = await scoreClassifierV13Snapshot(
             {
               channelName: r.channelName,
               description: r.description,
-              titles: videos.map((v) => String(v?.title || '')),
-              descriptions: videos.map((v) => String(v?.description || '')),
+              titles: r.videos.map((v) => String(v?.title || '')),
+              descriptions: r.videos.map((v) => String(v?.description || '')),
               playlists: [],
               languages: [],
             },
-            links,
+            r.links,
           );
           r.v13Score = Number(scored.pT);
         }
