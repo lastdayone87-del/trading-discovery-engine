@@ -926,12 +926,15 @@ async function runStrandedPromotion(
     if (promotedRows.length) {
       await db.query(
         `UPDATE query_candidate_memory m
-         SET metadata = m.metadata || jsonb_build_object('strandedPromotion', jsonb_build_object(
-           'cohort', $1::text,
-           'batchId', $2::text,
-           'promotedAt', $3::timestamptz,
-           'dedupKey', v.dedup_key
-         ))
+         SET metadata = m.metadata || jsonb_build_object(
+           'frontierPersistedAt', $3::timestamptz,
+           'strandedPromotion', jsonb_build_object(
+             'cohort', $1::text,
+             'batchId', $2::text,
+             'promotedAt', $3::timestamptz,
+             'dedupKey', v.dedup_key
+           )
+         )
          FROM jsonb_to_recordset($4::jsonb) AS v(id bigint, dedup_key text)
          WHERE m.id = v.id`,
         [

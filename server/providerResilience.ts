@@ -634,7 +634,11 @@ export type GeminiCapacityLease={
   recordLateCompletion:(event:ProviderCallEvent,persistenceContext?:GeminiPersistenceContext)=>Promise<void>;
   release:()=>Promise<void>;
 };
-export type GeminiCapacityDeps={getDb?:()=>Promise<any>};
+export type GeminiCapacityDeps={
+  getDb?:()=>Promise<any>;
+  /** Dedicated pool for late telemetry; must not checkpoint out of `getDb` while its lock session is held. */
+  getRecoveryDb?:()=>Promise<any>;
+};
 
 export function geminiCapacityDeferralError(operation:string, reasonCode?:string, retryAfterMs?:number):ProviderCallError {
   const isVocabulary=operation===GEMINI_VOCABULARY_OPERATION;
@@ -804,10 +808,12 @@ export async function acquireGeminiCapacity(context:ProviderCallContext,signal?:
       }
       if(!mergeLate||!db)return;
       // The lock-holding connection is unsafe or gone; record the late outcome
-      // on a separate short-lived connection so recovery can still merge it.
+      // from a pool-independent recovery pool so a held lock session cannot
+      // exhaust the runtime pool (for example DATABASE_POOL_MAX=1).
+      const recoveryDb=await (deps.getRecoveryDb??(async()=> (await import('./db')).getProviderRecoveryDb()))();
       let telemetryClient:any;
       try{
-        telemetryClient=await connectWithAbort(db,pSignal);
+        telemetryClient=await connectWithAbort(recoveryDb,pSignal);
         await queryWithDeadline(telemetryClient,sql,values,pSignal,pDeadline);
         telemetryClient.release();
       }catch(lateError){
@@ -1091,6 +1097,12 @@ export async function executeProviderCall<T>(args:{context:ProviderCallContext; 
         Object.assign(typed,{retryAt:resumeAt,providerCapacityExhausted:true});
       }
     }
+    // Capture whether this timeout/cancel actually abandoned an in-flight
+    // provider call before awaiting the initial timeout-event persistence.
+    // The provider promise may settle during that await; it still needs a late
+    // completion merge and must still own lease release exactly once.
+    const abandonedCall=pendingCall;
+    const abandonedInFlight=Boolean(capacityLease&&providerCallStarted&&abandonedCall&&!pendingCallSettled);
     if(capacityLease&&(typed.errorClass==='TIMEOUT'||typed.errorClass==='CANCELLED')){
       const cleanupController=new AbortController();
       const cleanupDeadlineAtMs=Date.now()+GEMINI_OUTCOME_CLEANUP_TIMEOUT_MS;
@@ -1105,10 +1117,9 @@ export async function executeProviderCall<T>(args:{context:ProviderCallContext; 
     // and lease until that promise settles, while still failing the caller
     // immediately. A fresh cleanup deadline is used because controller.signal
     // is already aborted here.
-    const leaseForAbandoned=Boolean(capacityLease&&providerCallStarted&&pendingCall&&!pendingCallSettled);
-    if(leaseForAbandoned){
-      const lease=capacityLease!;
-      const abandoned=pendingCall!;
+    if(abandonedInFlight&&capacityLease){
+      const lease=capacityLease;
+      const abandoned=abandonedCall!;
       capacityLease=undefined;
       void settleAbandonedGeminiCall({
         lease,

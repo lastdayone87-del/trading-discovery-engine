@@ -1708,6 +1708,11 @@ export interface RecentDescriptionsDeps {
   innertubeEntries?: (channelId: string) => Promise<Array<{ videoId: string; description: string }>>;
   searchFallback?: (channelId: string) => Promise<RecentVideoDescription[]>;
   cachedDescriptions?: (channelId: string, videoIds: string[]) => Promise<Map<string, string>>;
+  /** Optional coverage-gate override; production uses the authoritative-metadata rule. */
+  assessCoverage?: typeof assessRecentDescriptionsCoverage;
+  /** Optional per-channel fallback cooldown state/clock seam. */
+  recentSearchFallbackState?: Map<string, number>;
+  nowMs?: () => number;
 }
 
 function isTerminalEnrichmentError(error: unknown): boolean {
@@ -1762,17 +1767,25 @@ async function resolveRecentDescriptions(
 const recentSearchFallbackAt = new Map<string, number>();
 const RECENT_SEARCH_FALLBACK_COOLDOWN_MS = 10 * 60_000;
 
-function recentSearchFallbackCoolingDown(channelId: string): boolean {
-  const at = recentSearchFallbackAt.get(channelId);
-  return at !== undefined && Date.now() - at < RECENT_SEARCH_FALLBACK_COOLDOWN_MS;
+function recentSearchFallbackCoolingDown(
+  channelId: string,
+  state: Map<string, number> = recentSearchFallbackAt,
+  nowMs: number = Date.now(),
+): boolean {
+  const at = state.get(channelId);
+  return at !== undefined && nowMs - at < RECENT_SEARCH_FALLBACK_COOLDOWN_MS;
 }
 
-function recordRecentSearchFallback(channelId: string): void {
-  if (recentSearchFallbackAt.size > 5_000) {
-    const oldest = [...recentSearchFallbackAt.entries()].sort((a, b) => a[1] - b[1]).slice(0, 1_000);
-    for (const [id] of oldest) recentSearchFallbackAt.delete(id);
+function recordRecentSearchFallback(
+  channelId: string,
+  state: Map<string, number> = recentSearchFallbackAt,
+  nowMs: number = Date.now(),
+): void {
+  if (state.size > 5_000) {
+    const oldest = [...state.entries()].sort((a, b) => a[1] - b[1]).slice(0, 1_000);
+    for (const [id] of oldest) state.delete(id);
   }
-  recentSearchFallbackAt.set(channelId, Date.now());
+  state.set(channelId, nowMs);
 }
 
 export type OfficialHundredUnitFallbackOperation = 'recent-videos-search' | 'enrichment-playlists';
@@ -2023,6 +2036,9 @@ export async function fetchRecentVideoDescriptionsDetailed(
 
   let best: (RecentVideoDescriptionsDetailed & { _coverage: ReturnType<typeof assessRecentDescriptionsCoverage> }) | null = null;
   const sharedFetched = new Map<string, string>();
+  const assessCoverage = deps.assessCoverage || assessRecentDescriptionsCoverage;
+  const cooldownState = deps.recentSearchFallbackState || recentSearchFallbackAt;
+  const nowMs = deps.nowMs || Date.now;
   const attempts: Array<{ method: 'rss' | 'uploads' | 'innertube'; loadEntries: () => Promise<Array<{ videoId: string; description: string }>> }> = [
     { method: 'rss', loadEntries: () => (deps.rssEntries ? deps.rssEntries(channelId) : fetchRssEntries(channelId)) },
     { method: 'uploads', loadEntries: () => (deps.uploadsEntries ? deps.uploadsEntries(channelId) : fetchUploadsEntries(channelId)) },
@@ -2048,7 +2064,7 @@ export async function fetchRecentVideoDescriptionsDetailed(
     }
     if (!entries.length) continue;
     const resolved = await resolveRecentDescriptions(channelId, entries, deps, sharedFetched);
-    const coverage = assessRecentDescriptionsCoverage(resolved.items, entries.length, resolved.metadataAcquired);
+    const coverage = assessCoverage(resolved.items, entries.length, resolved.metadataAcquired);
     const detailed: RecentVideoDescriptionsDetailed & { _coverage: typeof coverage } = {
       items: resolved.items,
       method: attempt.method,
@@ -2071,7 +2087,7 @@ export async function fetchRecentVideoDescriptionsDetailed(
   // day inside the official fetch so repeated incomplete cheap attempts do not
   // pay 100 units per inspection; a failed or capped search propagates instead
   // of returning the partial sample as a completed acquisition.
-  if (best && best.items.length && recentSearchFallbackCoolingDown(channelId)) {
+  if (best && best.items.length && recentSearchFallbackCoolingDown(channelId, cooldownState, nowMs())) {
     const { _coverage, ...result } = best;
     return result;
   }
@@ -2081,7 +2097,7 @@ export async function fetchRecentVideoDescriptionsDetailed(
   // Start the per-channel cooldown only after a validated search acquisition
   // actually ran. A cap refusal or provider failure before acquisition must
   // not suppress the next inspection's fallback attempt.
-  recordRecentSearchFallback(channelId);
+  recordRecentSearchFallback(channelId, cooldownState, nowMs());
   if (searchItems.length) return { items: searchItems, method: 'search', cacheHits: 0, fetchedVideoIds: 0 };
   if (best) {
     const { _coverage, ...result } = best;

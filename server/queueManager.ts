@@ -1671,6 +1671,43 @@ function admissionPendingOutcome(raw: DiscoveredChannelRaw): ProcessDiscoveredCh
 export type AdmissionPhase = 'existingLookup' | 'admissionMode' | 'admissionPersist' | 'admissionEnqueue' | 'inlineProcessing';
 export type AdmissionPhaseObserver = (phase: AdmissionPhase, elapsedMs: number) => void;
 
+export type RefreshExistingChannel = (
+  channelId: string,
+  options?: { fresh?: boolean },
+) => Promise<ChannelRecord | null>;
+
+/**
+ * Page-scoped channel refresh shared by the preserved-row reconciliation path.
+ * One batched read serves the whole page; a write conflict or a failed batch
+ * read falls back to a single authoritative lookup for that row.
+ */
+export function createPageChannelRefresh(
+  channelIds: string[],
+  deps: {
+    getChannelsByIds?: typeof getChannelsByIds;
+    getChannelById?: typeof getChannelById;
+    onBatchError?: (error: unknown) => void;
+  } = {},
+): RefreshExistingChannel {
+  const batchLoad = deps.getChannelsByIds || getChannelsByIds;
+  const singleLoad = deps.getChannelById || getChannelById;
+  let batchPromise: Promise<Map<string, ChannelRecord>> | null = null;
+  let batchErrorReported = false;
+  return async (channelId, options) => {
+    if (options?.fresh) return singleLoad(channelId);
+    if (!batchPromise) batchPromise = batchLoad(channelIds);
+    try {
+      return (await batchPromise).get(channelId) ?? null;
+    } catch (error) {
+      if (!batchErrorReported) {
+        batchErrorReported = true;
+        deps.onBatchError?.(error);
+      }
+      return singleLoad(channelId);
+    }
+  };
+}
+
 export async function admitDiscoveredChannel(input: {
   raw: DiscoveredChannelRaw;
   targetCountry: string;
@@ -1685,6 +1722,8 @@ export async function admitDiscoveredChannel(input: {
   resultRank?: number;
   backpressure: ClassificationBackpressureState;
   existing?: ChannelRecord | null;
+  /** Optional phase-scoped refresh seam; omitted callers re-read the row directly. */
+  refreshExistingChannel?: RefreshExistingChannel;
   /** Optional seam; production omits it so the live admission mode is read per channel. */
   admissionMode?: AdmissionMode;
   /** Observability only: wall time of serial admission phases. */
@@ -1840,6 +1879,7 @@ export async function admitDiscoveredChannel(input: {
       existing.scan_status = confirmedScanStatus;
       metadataUpdated = true;
     }
+    let writeConflict = false;
     if (metadataUpdated) {
       const written = await upsertChannelWithResult(existing, countryPolicySnapshot
         ? { requireCountrySnapshot: countryPolicySnapshot }
@@ -1847,14 +1887,21 @@ export async function admitDiscoveredChannel(input: {
       if (written) return { outcome: preservedChannelOutcome(existing), pending: false };
       // Another pass changed the authoritative row (for example rejected,
       // rescanned, or confirmed the country) while this branch was running.
-      // Do not report the refused snapshot; reconcile below.
+      // Do not report the refused snapshot; reconcile below with a fresh read
+      // because the page-scoped refresh snapshot may predate the conflict.
+      writeConflict = true;
     }
     // Even when no metadata write was needed, a concurrent review action may
     // have replaced the prefetched row (for example HUMAN_REJECTED or a review
-    // rescan). Refresh and re-evaluate preservation before returning; if the
-    // row now needs normal processing, fall through with the authoritative row.
-    const refreshed = await getChannelById(existing.channel_id);
-    if (refreshed && isPreservedDiscoveryState(refreshed)) {
+    // rescan). Reconcile with the page-scoped batched refresh and re-evaluate
+    // preservation, including unresolved country policy, before returning; if
+    // the row now needs normal processing, fall through with the authoritative row.
+    const refreshed = input.refreshExistingChannel
+      ? await input.refreshExistingChannel(existing.channel_id, writeConflict ? { fresh: true } : undefined)
+      : await getChannelById(existing.channel_id);
+    if (refreshed
+      && isPreservedDiscoveryState(refreshed)
+      && !shouldRevalidateConfirmedCountry(refreshed, false)) {
       return { outcome: preservedChannelOutcome(refreshed), pending: false };
     }
     existing = refreshed;
@@ -3319,7 +3366,19 @@ export async function processNextSearchJob(
     // One query for all known channels on the page. Unknown ids stay undefined
     // so they still take the fresh per-channel lookup / admission path.
     let prefetchedChannels: Map<string, ChannelRecord> | null = null;
+    let refreshExistingChannel: RefreshExistingChannel | undefined;
     if (loopChannels.length) {
+      refreshExistingChannel = createPageChannelRefresh(loopChannels.map(channel => channel.channelId), {
+        onBatchError: (error) => {
+          console.warn(JSON.stringify({
+            event: 'search_page_channel_refresh_failed',
+            jobId: job.id,
+            queryRunId: queryRunId || null,
+            reason: String(error instanceof Error ? error.message : error).slice(0, 300),
+            timestamp: new Date().toISOString(),
+          }));
+        },
+      });
       const prefetchStart = Date.now();
       try {
         prefetchedChannels = await getChannelsByIds(loopChannels.map(channel => channel.channelId));
@@ -3387,6 +3446,7 @@ export async function processNextSearchJob(
             resultRank: index + 1,
             backpressure: classificationBackpressure,
             existing: prefetchedExisting,
+            refreshExistingChannel,
             observePhase: (phase, elapsedMs) => {
               if (phase === 'existingLookup') searchPhaseTimingsMs.channelLookupMs += elapsedMs;
               else if (phase === 'admissionMode') searchPhaseTimingsMs.admissionModeMs += elapsedMs;
@@ -3665,21 +3725,45 @@ export async function processNextSearchJob(
         phaseTimingsMs: { ...searchPhaseTimingsMs },
       };
       const pagePersistStartedAt = Date.now();
-      await recordAutonomousPage(pageObservation);
-      // The page is now durable. A strict replay failure retries from the saved
-      // page through recovery, without buying the provider page again.
-      await replayPageAdmissionOutcomesSafe(queryRunId, pageNumber, true);
-      try{await recordPassivePage({query,jobId:job.id,observation:pageObservation});}catch(shadowError){console.error('[Phase 5 shadow] Passive page write failed.',shadowError);await recordShadowFailure({queryRunId,jobId:job.id,stage:'PAGE_OUTCOME',error:shadowError}).catch(()=>undefined);}
-      searchPhaseTimingsMs.pagePersistMs += Date.now() - pagePersistStartedAt;
-      pageObservation.phaseTimingsMs = { ...searchPhaseTimingsMs };
-      await updateAutonomousPagePhaseTimings(queryRunId, pageNumber, pageObservation.phaseTimingsMs)
-        .catch(error => console.warn(JSON.stringify({
+      let pageTimingsSaved = false;
+      let pageWriteCompleted = false;
+      const saveCompletedPageTimings = async () => {
+        if (pageTimingsSaved) return;
+        pageTimingsSaved = true;
+        const completedAt = Date.now();
+        searchPhaseTimingsMs.pagePersistMs += completedAt - pagePersistStartedAt;
+        pageObservation.elapsedMs = completedAt - searchWorkerStartMs;
+        pageObservation.phaseTimingsMs = { ...searchPhaseTimingsMs };
+        await updateAutonomousPagePhaseTimings(
+          queryRunId,
+          pageNumber,
+          pageObservation.phaseTimingsMs,
+          pageObservation.elapsedMs,
+        ).catch(error => console.warn(JSON.stringify({
           event: 'autonomous_page_phase_timings_update_failed',
           queryRunId,
           pageNumber,
           reason: error instanceof Error ? error.message : String(error),
           timestamp: new Date().toISOString(),
         })));
+      };
+      try {
+        await recordAutonomousPage(pageObservation);
+        pageWriteCompleted = true;
+        // The page is now durable. A strict replay failure retries from the saved
+        // page through recovery, without buying the provider page again.
+        await replayPageAdmissionOutcomesSafe(queryRunId, pageNumber, true);
+      } catch (error) {
+        // The page row may already be committed even though replay failed.
+        // Persist the completed phase/elapsed snapshot best-effort so recovery
+        // sees the same boundary, but never mask the replay error.
+        if (pageWriteCompleted) {
+          try { await saveCompletedPageTimings(); } catch {}
+        }
+        throw error;
+      }
+      try{await recordPassivePage({query,jobId:job.id,observation:pageObservation});}catch(shadowError){console.error('[Phase 5 shadow] Passive page write failed.',shadowError);await recordShadowFailure({queryRunId,jobId:job.id,stage:'PAGE_OUTCOME',error:shadowError}).catch(()=>undefined);}
+      await saveCompletedPageTimings();
       if (!queryResultHold && deferDecision) {
         if (decisionV2.deferReason === 'QUOTA') await deferAutonomousRunForQuota(queryRunId, decisionV2.primaryReason);
         else await deferAutonomousRunForTime(queryRunId, decisionV2.primaryReason);

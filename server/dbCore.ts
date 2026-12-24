@@ -90,6 +90,12 @@ let initPromise: Promise<InstanceType<typeof Pool>> | null = null;
  * a healthy long-running job from being misclassified as stale.
  */
 let heartbeatPool: InstanceType<typeof Pool> | null = null;
+/**
+ * Dedicated provider-outcome recovery pool. Late Gemini telemetry must not
+ * queue behind the general-purpose pool when its only connection is retained
+ * as an unsafe lock-holding lock session (DATABASE_POOL_MAX=1).
+ */
+let providerRecoveryPool: InstanceType<typeof Pool> | null = null;
 
 const TRANSIENT_PG_STARTUP_CODES = new Set(['57P03','57P01','53300','08000','08001','08003','08006']);
 const TRANSIENT_PG_NETWORK_CODES = new Set(['ECONNREFUSED','ECONNRESET','ETIMEDOUT','EAI_AGAIN','ENETUNREACH','EHOSTUNREACH']);
@@ -205,6 +211,16 @@ function getHeartbeatDb(): InstanceType<typeof Pool> {
     }), 'heartbeat_pool_error');
   }
   return heartbeatPool;
+}
+
+export function getProviderRecoveryDb(): InstanceType<typeof Pool> {
+  if (!providerRecoveryPool) {
+    providerRecoveryPool = logPoolErrors(new Pool({
+      ...runtimePoolConfig(requireDatabaseUrl(), 2, 'trading-discovery-provider-recovery'),
+      connectionTimeoutMillis: 5_000,
+    }), 'provider_recovery_pool_error');
+  }
+  return providerRecoveryPool;
 }
 
 export async function getDb(): Promise<InstanceType<typeof Pool>> {

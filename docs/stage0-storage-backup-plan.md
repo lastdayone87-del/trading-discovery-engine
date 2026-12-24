@@ -233,7 +233,7 @@ Specifically:
   `(source_outcome_event_key IS NULL) = (source_outcome_event_time IS NULL)`,
   replaces the single-column FK with the composite FK to
   `outcome_events(event_key, event_time) ON DELETE RESTRICT`, and preserves its
-  immutability trigger and the inbound `coverage_action_outcomes.outcome_key`
+  immutability trigger and the inbound `research_coverage_projection_events.outcome_key`
   reference (re-point it after the swap).
 - `production_classification_diagnostics` itself is immutable: rebuild its
   partitioned parent shadow with PK `(id, created_at)`, partial unique

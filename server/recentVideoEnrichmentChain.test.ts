@@ -10,7 +10,6 @@ import {
   officialHundredUnitFallbackUsedToday,
   OfficialHundredUnitFallbackCapError,
 } from './youtube';
-import { readFileSync } from 'node:fs';
 
 const RSS = `<?xml version="1.0" encoding="UTF-8"?>
 <feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns:media="http://search.yahoo.com/mrss/">
@@ -294,26 +293,64 @@ test('official 100-unit fallback budgets are configurable and durably capped per
 
 test('chain: failed fallback search does not start the channel cooldown', async () => {
   let searchCalls = 0;
+  let nowMs = Date.parse('2026-12-22T10:00:00Z');
+  const cooldownState = new Map<string, number>();
+  const partialCoverage = () => ({ withDescription: 1, metadataAcquired: 1, coverageOk: false });
   const run = () => runWithOfficialYouTubeQuotaOrigin('NORMAL', 'chain-test', () =>
     fetchRecentVideoDescriptionsDetailed('UCtestchaincap', {
       quarantineCheck: noQuarantine,
-      rssEntries: async () => [],
+      // Force a partial best sample so the cooldown gate is actually reachable
+      // if a failed/capped fallback mistakenly records a cooldown.
+      rssEntries: async () => [{ videoId: 'cap-v1', description: 'x'.repeat(30) }],
       uploadsEntries: async () => [],
       innertubeEntries: async () => [],
       cachedDescriptions: async () => new Map(),
+      assessCoverage: partialCoverage,
+      recentSearchFallbackState: cooldownState,
+      nowMs: () => nowMs,
       searchFallback: async () => {
         searchCalls++;
-        throw new OfficialHundredUnitFallbackCapError('recent-videos-search', '2026-12-22', 50, Date.now());
+        throw new OfficialHundredUnitFallbackCapError('recent-videos-search', '2026-12-22', 50, nowMs);
       },
     }));
   await assert.rejects(run(), error => error instanceof OfficialHundredUnitFallbackCapError);
+  assert.equal(cooldownState.has('UCtestchaincap'), false,
+    'a capped dispatch must not record a channel cooldown');
   await assert.rejects(run(), error => error instanceof OfficialHundredUnitFallbackCapError);
-  assert.equal(searchCalls, 2, 'a capped dispatch must not leave a cooldown that turns the next inspection into a partial success');
-  const youtubeSource = readFileSync(new URL('./youtube.ts', import.meta.url), 'utf8');
-  const start = youtubeSource.indexOf('export async function fetchRecentVideoDescriptionsDetailed');
-  const end = youtubeSource.indexOf('export async function fetchRecentVideoDescriptionsWithIds', start);
-  const loader = youtubeSource.slice(start, end);
-  const fallback = loader.indexOf('const searchItems = deps.searchFallback');
-  const record = loader.indexOf('recordRecentSearchFallback(channelId);');
-  assert.ok(fallback > 0 && record > fallback, 'record cooldown only after the search acquisition settles');
+  assert.equal(searchCalls, 2,
+    'a capped dispatch must not suppress the next fallback as a cooldown hit');
+});
+
+test('chain: successful fallback search cooldown suppresses repeat fallback until the window expires', async () => {
+  let searchCalls = 0;
+  let nowMs = Date.parse('2026-12-22T10:00:00Z');
+  const cooldownState = new Map<string, number>();
+  const run = () => runWithOfficialYouTubeQuotaOrigin('NORMAL', 'chain-test', () =>
+    fetchRecentVideoDescriptionsDetailed('UCtestchaincooldown', {
+      quarantineCheck: noQuarantine,
+      rssEntries: async () => [{ videoId: 'cool-v1', description: 'd'.repeat(30) }],
+      uploadsEntries: async () => [],
+      innertubeEntries: async () => [],
+      cachedDescriptions: async () => new Map(),
+      assessCoverage: () => ({ withDescription: 1, metadataAcquired: 1, coverageOk: false }),
+      recentSearchFallbackState: cooldownState,
+      nowMs: () => nowMs,
+      searchFallback: async () => {
+        searchCalls++;
+        return [];
+      },
+    }));
+  const first = await run();
+  assert.equal(first.method, 'rss');
+  assert.equal(searchCalls, 1);
+  assert.equal(cooldownState.get('UCtestchaincooldown'), nowMs,
+    'a completed search acquisition starts the cooldown');
+  const duringCooldown = await run();
+  assert.equal(duringCooldown.method, 'rss');
+  assert.equal(searchCalls, 1,
+    'an active cooldown returns the partial sample without another 100-unit dispatch');
+  nowMs += 10 * 60_000;
+  const afterCooldown = await run();
+  assert.equal(afterCooldown.method, 'rss');
+  assert.equal(searchCalls, 2, 'the cooldown expires after ten minutes');
 });

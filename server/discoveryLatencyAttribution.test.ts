@@ -108,8 +108,58 @@ test('SEARCH pages batch known-channel reads and read admission settings live pe
   assert.doesNotMatch(queue.slice(admitCallStart, admitCallEnd), /admissionMode:/,
     'admission mode must be read live inside admitDiscoveredChannel, not cached for the page');
   assert.match(queue, /existing: prefetchedExisting/);
-  assert.match(queue, /updateAutonomousPagePhaseTimings\(queryRunId, pageNumber, pageObservation\.phaseTimingsMs\)/);
+  assert.match(queue, /updateAutonomousPagePhaseTimings\(\s*queryRunId,\s*pageNumber,\s*pageObservation\.phaseTimingsMs,\s*pageObservation\.elapsedMs,?\s*\)/);
   assert.match(queue, /- searchPhaseTimingsMs\.channelPrefetchMs/);
   assert.match(dbCore, /WHERE c\.channel_id = ANY\(\$1::text\[\]\)/);
   assert.match(nominationStore, /if\(typeof options\?\.ledgerEnabled==='boolean'\)/);
+});
+
+
+test('page timing persistence keeps phases and completed elapsed from the same boundary', async () => {
+  const fs = await import('node:fs');
+  const { fileURLToPath } = await import('node:url');
+  const queue = fs.readFileSync(fileURLToPath(new URL('./queueManager.ts', import.meta.url)), 'utf8');
+  const pageStore = fs.readFileSync(fileURLToPath(new URL('./autonomousPageStore.ts', import.meta.url)), 'utf8');
+  assert.match(pageStore, /export async function updateAutonomousPagePhaseTimings\([\s\S]{0,260}elapsedMs\?: number/);
+  assert.match(pageStore, /elapsed_ms=COALESCE\(\$4::integer, elapsed_ms\)/);
+  assert.match(queue, /const completedAt = Date\.now\(\);/);
+  assert.match(queue, /searchPhaseTimingsMs\.pagePersistMs \+= completedAt - pagePersistStartedAt;/);
+  assert.match(queue, /pageObservation\.elapsedMs = completedAt - searchWorkerStartMs;/);
+  assert.match(queue, /await updateAutonomousPagePhaseTimings\(\s*queryRunId,\s*pageNumber,\s*pageObservation\.phaseTimingsMs,\s*pageObservation\.elapsedMs,?\s*\)/);
+  const recoveryAnchors = queue.match(/searchWorkerStartMs: Date\.now\(\) - \(observation\?\.elapsedMs \|\| 0\)/g) || [];
+  assert.equal(recoveryAnchors.length, 2,
+    'persisted-page recovery and linked-parent recovery both rebuild worker total from completed elapsed_ms');
+  const phaseAnchors = queue.match(/phaseTimingsMs: observation\?\.phaseTimingsMs \|\| null/g) || [];
+  assert.equal(phaseAnchors.length, 2,
+    'both recovery paths attach the persisted completed phase snapshot');
+});
+
+test('a strict replay failure after the page commits still saves completed timings without masking the error', async () => {
+  const fs = await import('node:fs');
+  const { fileURLToPath } = await import('node:url');
+  const queue = fs.readFileSync(fileURLToPath(new URL('./queueManager.ts', import.meta.url)), 'utf8');
+  const start = queue.indexOf('const pagePersistStartedAt = Date.now();');
+  const end = queue.indexOf('if (!queryResultHold && deferDecision)', start);
+  assert.ok(start > 0 && end > start, 'page persistence block must be discoverable');
+  const block = queue.slice(start, end);
+  assert.match(block, /const saveCompletedPageTimings = async \(\) => \{[\s\S]*?if \(pageTimingsSaved\) return;/);
+  assert.match(block, /try \{\s*await recordAutonomousPage\(pageObservation\);\s*pageWriteCompleted = true;[\s\S]*?await replayPageAdmissionOutcomesSafe\(queryRunId, pageNumber, true\);\s*\} catch \(error\) \{[\s\S]*?if \(pageWriteCompleted\) \{\s*try \{ await saveCompletedPageTimings\(\); \} catch \{\}\s*\}\s*throw error;\s*\}/);
+  assert.match(block, /await saveCompletedPageTimings\(\);\s*$/);
+});
+
+test('recovered timing totals contain the persisted page-persistence phase', () => {
+  const phases = createSearchPhaseTimingsMs();
+  phases.nominationMs = 300;
+  phases.routingMs = 1700;
+  phases.channelPrefetchMs = 200;
+  phases.sightingsPersistMs = 400;
+  phases.pageInputsMs = 600;
+  phases.pagePersistMs = 2500;
+  phases.finalizeMs = 500;
+  const breakdown = buildSearchLatencyBreakdownMs(0, 500, 2000, 0, 1500, 4500, 10_000);
+  const completed = completeSearchPhaseTimingsMs(phases, breakdown);
+  assert.equal(completed.pagePersistMs, 2500);
+  assert.ok(completed.pagePersistMs <= breakdown.workerTotalMs);
+  assert.equal(completed.channelLoopOtherMs, 3000 - 300 - 1700 - 200);
+  assert.equal(completed.workerOtherMs, 10_000 - 500 - 2000 - 3000 - (400 + 600 + 2500 + 500));
 });

@@ -171,13 +171,23 @@ export async function updateAutonomousPagePhaseTimings(
   runId: string,
   pageNumber: number,
   phaseTimingsMs: Record<string, number>,
+  elapsedMs?: number,
 ): Promise<boolean> {
   const db = await getDb();
+  const normalizedElapsedMs = elapsedMs !== undefined && Number.isFinite(elapsedMs)
+    ? Math.max(0, Math.trunc(elapsedMs))
+    : null;
   const r = await db.query(
     `UPDATE autonomous_query_page_observations
-     SET phase_timings_ms=$3::jsonb
+     SET phase_timings_ms=$3::jsonb,
+         elapsed_ms=COALESCE($4::integer, elapsed_ms)
      WHERE query_run_id=$1 AND page_number=$2`,
-    [runId, pageNumber, JSON.stringify(normalizePhaseTimingsMs(phaseTimingsMs))],
+    [
+      runId,
+      pageNumber,
+      JSON.stringify(normalizePhaseTimingsMs(phaseTimingsMs)),
+      normalizedElapsedMs,
+    ],
   );
   return !!r.rowCount;
 }

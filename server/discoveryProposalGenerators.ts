@@ -1042,13 +1042,20 @@ const generatedQueryCountriesInFlight = new Set<string>();
  * provider cannot block the legacy query scheduler. The per-country cooldowns
  * in the generators keep this from repeating every cycle.
  */
+export type PersistFrontierProposalsResult = number | PersistFrontierProposalsAccountedResult;
+
 export async function materializeGeneratedQueryProposalsForCountry(
   country: string,
   deps: {
     generateLlmNative?: typeof generateLlmNativeProposals;
     generateAutocomplete?: typeof generateAutocompleteProposals;
     loadGeneratedSurfaceHistory?: typeof loadGeneratedSurfaceHistory;
-    persistFrontierProposals?: typeof persistFrontierProposals;
+    /** Numeric legacy seam or accounted result; production uses accounted persistence. */
+    persistFrontierProposals?: (
+      proposals: DiscoveryFrontierProposal[],
+      dbOverride?: any,
+      options?: PersistFrontierProposalOptions,
+    ) => Promise<PersistFrontierProposalsResult>;
     markCandidatesFrontierPersisted?: typeof markQueryCandidatesFrontierPersisted;
     setAppSetting?: typeof setAppSetting;
   } = {},
@@ -1066,7 +1073,7 @@ export async function materializeGeneratedQueryProposalsForCountry(
     const generateLlm = deps.generateLlmNative || generateLlmNativeProposals;
     const generateAutocomplete = deps.generateAutocomplete || generateAutocompleteProposals;
     const loadHistory = deps.loadGeneratedSurfaceHistory || loadGeneratedSurfaceHistory;
-    const persist = deps.persistFrontierProposals || persistFrontierProposals;
+    const persist = deps.persistFrontierProposals || persistFrontierProposalsAccounted;
     const markPersisted = deps.markCandidatesFrontierPersisted || markQueryCandidatesFrontierPersisted;
     const writeSetting = deps.setAppSetting || setAppSetting;
     const [llmBatch, autocompleteBatch] = await Promise.all([
@@ -1087,17 +1094,50 @@ export async function materializeGeneratedQueryProposalsForCountry(
       batchSurfaces.push(text);
       return true;
     });
-    const persisted = await persist(deduped);
+    const confirmedKeys = new Set<string>();
+    const markConfirmed = async () => {
+      const confirmedEntries = deduped.filter(proposal => confirmedKeys.has(proposal.dedupKey));
+      if (!confirmedEntries.length) return;
+      try {
+        await markPersisted(confirmedEntries.map(proposal => ({
+          country: canonicalC,
+          language: proposal.language || 'und',
+          query: String(proposal.supportingEvidence?.nativeTerm || proposal.concept || ''),
+        })));
+      } catch {
+        // Best-effort marker reconciliation; the frontier ledger is authoritative.
+      }
+    };
+    let persisted = 0;
+    try {
+      const persistResult = await persist(deduped, undefined, {
+        onConfirmed: proposal => {
+          if (proposal?.dedupKey) confirmedKeys.add(proposal.dedupKey);
+        },
+      });
+      if (persistResult && typeof persistResult === 'object' && Array.isArray(persistResult.confirmed)) {
+        for (const key of persistResult.confirmed) confirmedKeys.add(String(key));
+        persisted = persistResult.confirmed.length;
+      } else {
+        const count = typeof persistResult === 'number' ? persistResult : Number(persistResult);
+        persisted = Number.isFinite(count) ? count : 0;
+        // Legacy numeric seam: a full count confirms every entry; a partial
+        // count has no per-key accounting and therefore marks nothing.
+        if (deduped.length && persisted === deduped.length) {
+          for (const proposal of deduped) confirmedKeys.add(proposal.dedupKey);
+        }
+      }
+    } catch (error) {
+      // Persistence can confirm earlier proposals before a later row throws.
+      // Mark only those confirmed rows, best-effort, and leave the cursor
+      // settings unwritten so the retry replays the unconfirmed remainder.
+      if (confirmedKeys.size) await markConfirmed();
+      throw error;
+    }
     // Only mark candidate-memory rows after the frontier insert completed and
     // every proposal was accounted for. Unpersisted PROPOSED rows stay
     // eligible for autocomplete retry instead of suppressing themselves.
-    if (deduped.length && persisted === deduped.length) {
-      await markPersisted(deduped.map(proposal => ({
-        country: canonicalC,
-        language: proposal.language || 'und',
-        query: String(proposal.supportingEvidence?.nativeTerm || proposal.concept || ''),
-      }))).catch(() => 0);
-    }
+    if (deduped.length && confirmedKeys.size) await markConfirmed();
     // Advance the cached-batch selection cursor only after persistence
     // completed without throwing. A failed write keeps the previous cursor so
     // the next cycle retries the same candidates instead of skipping them.
@@ -1186,22 +1226,40 @@ export interface PersistFrontierProposalOptions {
   skipExisting?: boolean;
   /** `dbOverride` is an already-open client inside the caller's transaction. */
   existingTransactionClient?: boolean;
+  /** Called once for each proposal confirmed present in the frontier ledger. */
+  onConfirmed?: (proposal: DiscoveryFrontierProposal, index: number) => void;
 }
 
-export async function persistFrontierProposals(
+export interface PersistFrontierProposalsAccountedResult {
+  inserted: string[];
+  confirmed: string[];
+  skipped: string[];
+  failed: string[];
+}
+
+/**
+ * Persist proposals while reporting per-key accounting. `rowCount>0` confirms
+ * the inserted/updated row immediately; `rowCount=0` candidates are verified
+ * with one batched dedup-key read so unchanged conflicts are still confirmed
+ * while genuinely missing rows remain retryable.
+ */
+export async function persistFrontierProposalsAccounted(
   proposals: DiscoveryFrontierProposal[],
   dbOverride?: any,
   options: PersistFrontierProposalOptions = {},
-): Promise<number> {
-  if (!proposals.length) return 0;
+): Promise<PersistFrontierProposalsAccountedResult> {
+  const result: PersistFrontierProposalsAccountedResult = { inserted: [], confirmed: [], skipped: [], failed: [] };
+  if (!proposals.length) return result;
   const db = dbOverride || await getDb();
   const skipExisting = options.skipExisting === true;
   const existingTransactionClient = options.existingTransactionClient === true;
-  let inserted = 0;
+  const pendingConfirmation: Array<{ proposal: DiscoveryFrontierProposal; index: number }> = [];
 
-  for (const p of proposals) {
+  for (let index = 0; index < proposals.length; index++) {
+    const p = proposals[index];
     let client: any = null;
     let runner: any = db;
+    let insertedThisIteration = false;
     try {
       const canonicalTermId = Number(p.supportingEvidence.canonicalTermId);
       const needsProjectionValidation = p.proposalFamily === 'COUNTRY_NATIVE'
@@ -1230,6 +1288,7 @@ export async function persistFrontierProposals(
         );
         if (!authoritative.rowCount) {
           if (client) { await runner.query('ROLLBACK'); client.release(); client = null; }
+          result.skipped.push(p.dedupKey);
           continue;
         }
         const row = authoritative.rows[0];
@@ -1242,6 +1301,7 @@ export async function persistFrontierProposals(
             p.supportingEvidence.nativeEvidenceStatus !== effective.nativeEvidenceStatus ||
             p.supportingEvidence.sourceProvenanceFamily !== effective.sourceProvenanceFamily) {
           if (client) { await runner.query('ROLLBACK'); client.release(); client = null; }
+          result.skipped.push(p.dedupKey);
           continue;
         }
       }
@@ -1357,7 +1417,11 @@ export async function persistFrontierProposals(
           p.expiresAt
         ]
       );
-      if (res.rowCount) inserted++;
+      if (res.rowCount) {
+        insertedThisIteration = true;
+      } else {
+        pendingConfirmation.push({ proposal: p, index });
+      }
       if (client) await runner.query('COMMIT');
     } catch (error) {
       if (client) await runner.query('ROLLBACK').catch(() => undefined);
@@ -1365,9 +1429,40 @@ export async function persistFrontierProposals(
     } finally {
       if (client) client.release();
     }
+    if (insertedThisIteration) {
+      result.inserted.push(p.dedupKey);
+      result.confirmed.push(p.dedupKey);
+      options.onConfirmed?.(p, index);
+    }
   }
 
-  return inserted;
+  if (pendingConfirmation.length) {
+    const pendingKeys = [...new Set(pendingConfirmation.map(item => item.proposal.dedupKey))];
+    const existing = await db.query(
+      `SELECT dedup_key FROM frontier_discovery_proposals WHERE dedup_key = ANY($1::text[])`,
+      [pendingKeys],
+    );
+    const confirmedKeys = new Set((existing.rows || []).map((row: any) => String(row.dedup_key)));
+    for (const item of pendingConfirmation) {
+      if (confirmedKeys.has(item.proposal.dedupKey)) {
+        result.confirmed.push(item.proposal.dedupKey);
+        options.onConfirmed?.(item.proposal, item.index);
+      } else {
+        result.failed.push(item.proposal.dedupKey);
+      }
+    }
+  }
+
+  return result;
+}
+
+export async function persistFrontierProposals(
+  proposals: DiscoveryFrontierProposal[],
+  dbOverride?: any,
+  options: PersistFrontierProposalOptions = {},
+): Promise<number> {
+  const result = await persistFrontierProposalsAccounted(proposals, dbOverride, options);
+  return result.inserted.length;
 }
 
 /**

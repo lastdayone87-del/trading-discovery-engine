@@ -412,10 +412,41 @@ test('unpersisted PROPOSED autocomplete memory does not suppress retries until f
     'an unmarked PROPOSED row must be retried');
   assert.equal(persisted.length, 2);
 
+  // A row promoted from stranded memory by an older worker carries the
+  // transaction-confirmed strandedPromotion marker without frontierPersistedAt.
+  const stored = memory.get('forex breakout strategy')!;
+  stored.metadata = {
+    ...(stored.metadata || {}),
+    strandedPromotion: {
+      cohort: 'stranded_candidate_memory_stage0',
+      batchId: 'legacy-batch',
+      promotedAt: '2026-12-01T01:00:00.000Z',
+      dedupKey: 'legacy-dedup-key',
+    },
+  };
+  const legacyPromoted = await runTurn();
+  assert.equal(legacyPromoted.candidates.length, 0,
+    'confirmed legacy strandedPromotion PROPOSED memory must suppress duplicates');
+
+  // Removing the confirmation fields (including an empty/malformed marker)
+  // makes the row retryable again.
+  stored.metadata.strandedPromotion = {};
+  const emptyMarker = await runTurn();
+  assert.equal(emptyMarker.candidates.length, 1,
+    'an empty strandedPromotion marker is not confirmation and must remain retryable');
+  assert.equal(persisted.length, 3);
+  const refreshedAfterRetry = memory.get('forex breakout strategy')!;
+  delete refreshedAfterRetry.metadata.strandedPromotion;
+  const retriedAgain = await runTurn();
+  assert.equal(retriedAgain.candidates.length, 1,
+    'only confirmed PROPOSED rows suppress retries');
+  assert.equal(persisted.length, 4);
+
   // Once frontier persistence succeeds and marks the memory row, the same
   // candidate is suppressed as already materialized.
-  memory.get('forex breakout strategy')!.metadata = {
-    ...(memory.get('forex breakout strategy')!.metadata || {}),
+  const refreshed = memory.get('forex breakout strategy')!;
+  refreshed.metadata = {
+    ...(refreshed.metadata || {}),
     frontierPersistedAt: '2026-12-01T01:00:00.000Z',
   };
   const third = await runTurn();

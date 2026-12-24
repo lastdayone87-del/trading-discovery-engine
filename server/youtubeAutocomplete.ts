@@ -312,9 +312,21 @@ export async function generateAutocompleteQueries(
       ...existing,
       ...memory
         // A PROPOSED row only proves a materialized frontier proposal once a
-        // successful frontier write marked it. Unmarked PROPOSED rows remain
-        // retryable instead of suppressing themselves as duplicates.
-        .filter(row => row.status !== 'PROPOSED' || Boolean(row.metadata?.frontierPersistedAt))
+        // successful frontier write marked it. Rows promoted from stranded
+        // candidate memory before the shared marker existed carry the
+        // transaction-confirmed strandedPromotion marker instead. Unmarked
+        // PROPOSED rows remain retryable instead of suppressing themselves as
+        // duplicates.
+        .filter(row => row.status !== 'PROPOSED'
+          || Boolean(row.metadata?.frontierPersistedAt)
+          || Boolean(
+            row.metadata?.strandedPromotion
+            && typeof row.metadata.strandedPromotion === 'object'
+            && !Array.isArray(row.metadata.strandedPromotion)
+            && (row.metadata.strandedPromotion.batchId
+              || row.metadata.strandedPromotion.promotedAt
+              || row.metadata.strandedPromotion.dedupKey)
+          ))
         .map(row => ({
           query: row.normalizedQuery,
           country,

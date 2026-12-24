@@ -214,9 +214,23 @@ class FakePromotionDb {
       }
       return { rows: [], rowCount: applied.length };
     }
-    if (sql.includes('UPDATE query_candidate_memory') && sql.includes("jsonb_build_object('strandedPromotion'")) {
+    if (sql.includes('UPDATE query_candidate_memory') && sql.includes("'strandedPromotion', jsonb_build_object(")) {
       const rows = JSON.parse(String(params[3])) as Row[];
       this.promotedMemoryCalls.push({ batchId: String(params[1]), rows });
+      for (const row of rows) {
+        const current = this.memoryRows.find(memory => String(memory.id) === String(row.id));
+        if (!current) continue;
+        current.metadata = {
+          ...(current.metadata || {}),
+          frontierPersistedAt: String(params[2]),
+          strandedPromotion: {
+            cohort: String(params[0]),
+            batchId: String(params[1]),
+            promotedAt: String(params[2]),
+            dedupKey: String(row.dedup_key),
+          },
+        };
+      }
       return { rows: [], rowCount: rows.length };
     }
     if (sql === 'SELECT dedup_key FROM frontier_discovery_proposals WHERE dedup_key = ANY($1::text[])') {
@@ -355,6 +369,16 @@ test('approved promotion serializes on one transaction client, skips conflicting
   assert.equal(db.screenRejectedCalls.length, 1);
   assert.deepEqual(db.screenRejectedCalls[0].rows.map(row => String(row.id)), ['102']);
   assert.deepEqual(db.promotedMemoryCalls[0].rows.map(row => String(row.id)), ['101']);
+  const promotedUpdate = db.logs.find(log => log.sql.includes("'strandedPromotion', jsonb_build_object("))!;
+  assert.match(promotedUpdate.sql, /'frontierPersistedAt', \$3::timestamptz/);
+  const promotedRow = db.memoryRows.find(row => row.id === 101)!;
+  assert.equal(promotedRow.metadata.frontierPersistedAt, NOW.toISOString(),
+    'confirmed promotion must write the shared frontier persistence marker in the same transaction');
+  assert.equal((promotedRow.metadata.strandedPromotion as Row).batchId, db.promotedMemoryCalls[0].batchId);
+  const skippedRow = db.memoryRows.find(row => row.id === 102)!;
+  assert.equal(skippedRow.metadata.frontierPersistedAt, undefined,
+    'a skipped conflict must remain unmarked and retryable');
+  assert.equal(skippedRow.metadata.strandedPromotion, undefined);
   const summary = JSON.parse(db.settings.get(STRANDED_PROMOTION_LAST_RUN_SETTING)!);
   assert.equal(summary.eligible, 1);
   assert.equal(summary.rejected, 1);

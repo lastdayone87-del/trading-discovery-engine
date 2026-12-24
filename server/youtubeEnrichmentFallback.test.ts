@@ -199,9 +199,9 @@ test('youtubeFetch reserves a 100-unit fallback slot per actual dispatch, includ
   let reserved = 0;
   let reservationCalls = 0;
   let fetchCalls = 0;
-  const quotaDay = getYouTubeQuotaDay(new Date());
   const reservation = async (operation: OfficialHundredUnitFallbackOperation) => {
     reservationCalls += 1;
+    const quotaDay = getYouTubeQuotaDay(new Date());
     if (reserved >= 1) {
       return { allowed: false, operation, quotaDay, used: 1, dailyMax: 1 };
     }
@@ -240,9 +240,9 @@ test('youtubeFetch reserves a 100-unit fallback slot per actual dispatch, includ
 test('youtubeFetch cap refusal consumes no fetch and surfaces the typed cap error', async () => {
   let reservationCalls = 0;
   let fetchCalls = 0;
-  const quotaDay = getYouTubeQuotaDay(new Date());
   const reservation = async (operation: OfficialHundredUnitFallbackOperation) => {
     reservationCalls += 1;
+    const quotaDay = getYouTubeQuotaDay(new Date());
     return { allowed: false, operation, quotaDay, used: 10, dailyMax: 10 };
   };
   const fetchImpl = async () => {
@@ -273,9 +273,9 @@ test('youtubeFetch cap refusal consumes no fetch and surfaces the typed cap erro
 test('youtubeFetch does not reserve budget before admission checks or for one-unit metadata', async () => {
   let reservationCalls = 0;
   let fetchCalls = 0;
-  const quotaDay = getYouTubeQuotaDay(new Date());
   const reservation = async (operation: OfficialHundredUnitFallbackOperation) => {
     reservationCalls += 1;
+    const quotaDay = getYouTubeQuotaDay(new Date());
     return { allowed: true, operation, quotaDay, used: 1, dailyMax: 10 };
   };
   const fetchImpl = async () => {
