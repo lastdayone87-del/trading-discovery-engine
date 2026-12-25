@@ -1313,6 +1313,7 @@ async function ensureJobsAdjudicatorDeferralIndex(client: { query: (text: string
   );
 }
 
+/**
  * Type-leading partial claim index (migration 226): supports claimNextJob
  * with ACQUISITION_JOB_CLOCK_V2_ENABLED=true without scanning past unrelated
  * higher-priority PENDING rows in idx_jobs_pending_queue_age.
