@@ -1,18 +1,48 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import pg from 'pg';
+import { execFileSync } from 'node:child_process';
+import pg, { type Pool } from 'pg';
 
 const TEST_DB_URL = process.env.QWEN_RETENTION_TEST_DATABASE_URL || '';
 const maybe = TEST_DB_URL ? test : test.skip;
 
-maybe('prunePrefilterAndQwenRetention preserves closure-evidenced, FK-referenced, fresh, and non-prune-type jobs while deleting eligible terminal rows on PG18', async () => {
-  process.env.DATABASE_URL = TEST_DB_URL;
-  process.env.PGSSL = 'disable';
-  const dbCore = await import('./dbCore');
-  const { createDefaultDependencies } = await import('./operationalMaintenanceScheduler');
-  const pool = new pg.Pool({ connectionString: TEST_DB_URL });
+function assertDisposableBaseUrl(rawUrl: string): URL {
+  const parsed = new URL(rawUrl);
+  const host = parsed.hostname.toLowerCase();
+  const allowedHosts = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+  assert.ok(
+    allowedHosts.has(host),
+    `QWEN_RETENTION_TEST_DATABASE_URL must target a local disposable PostgreSQL instance (got host "${host}")`,
+  );
+  const dbName = parsed.pathname.replace(/^\/+/, '');
+  assert.match(
+    dbName,
+    /(test|qwen_retention)/i,
+    `QWEN_RETENTION_TEST_DATABASE_URL must target a disposable test database (got "${dbName}")`,
+  );
+  return parsed;
+}
 
-  const suffix = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+test('assertDisposableBaseUrl rejects non-local and non-test databases', () => {
+  assert.throws(() => assertDisposableBaseUrl('postgresql://user:pass@prod.example.com:5432/qwen_retention'));
+  assert.throws(() => assertDisposableBaseUrl('postgresql://user:pass@127.0.0.1:5432/postgres'));
+  assert.doesNotThrow(() => assertDisposableBaseUrl('postgresql://postgres:postgres@localhost:5432/qwen_retention'));
+});
+
+maybe('prunePrefilterAndQwenRetention preserves closure-evidenced, FK-referenced, fresh, and non-prune-type jobs while deleting eligible terminal rows on PG18', async () => {
+  const baseUrl = assertDisposableBaseUrl(TEST_DB_URL);
+  const suffix = `${process.pid}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const tmpDbName = `qwen_retention_tmp_${suffix}`;
+  assert.match(tmpDbName, /^qwen_retention_tmp_[a-z0-9_]+$/);
+
+  const disposableUrl = new URL(baseUrl.toString());
+  disposableUrl.pathname = `/${tmpDbName}`;
+  const disposableConnStr = disposableUrl.toString();
+
+  const adminPool = new pg.Pool({ connectionString: baseUrl.toString() });
+  let pool: Pool | null = null;
+  let dbCore: typeof import('./dbCore') | null = null;
+
   const key = (label: string) => `qwen-ret-${label}-${suffix}`;
   const keys = {
     closedOld: key('closed-old'),
@@ -22,10 +52,24 @@ maybe('prunePrefilterAndQwenRetention preserves closure-evidenced, FK-referenced
     excludedType: key('excluded-type'),
     fkProtected: key('fk-protected'),
   };
-  let queryId: number | null = null;
-  let runId: string | null = null;
 
   try {
+    await adminPool.query(`CREATE DATABASE "${tmpDbName}"`);
+    execFileSync(process.execPath, ['--import', 'tsx', 'scripts/runMigrations.ts'], {
+      env: {
+        ...process.env,
+        DATABASE_URL: disposableConnStr,
+        PGSSL: 'disable',
+      },
+      stdio: 'pipe',
+    });
+
+    process.env.DATABASE_URL = disposableConnStr;
+    process.env.PGSSL = 'disable';
+    dbCore = await import('./dbCore');
+    const { createDefaultDependencies } = await import('./operationalMaintenanceScheduler');
+    pool = new pg.Pool({ connectionString: disposableConnStr });
+
     // 1. Oldest 30d+ terminal job WITH closure evidence (would stall the whole batch before the fix).
     const closedRes = await pool.query(
       `INSERT INTO jobs(
@@ -110,9 +154,9 @@ maybe('prunePrefilterAndQwenRetention preserves closure-evidenced, FK-referenced
        VALUES ($1, 'US', 'qwen_ret_test', 'discovery', 'ACTIVE', $2, 'MANUAL') RETURNING id`,
       [`qwen-ret-q-${suffix}`, `qwen-ret-q-${suffix}`],
     );
-    queryId = Number(qRes.rows[0].id);
+    const queryId = Number(qRes.rows[0].id);
 
-    const qrRes = await pool.query(
+    await pool.query(
       `INSERT INTO query_runs(
          query_id, job_id, country, source, status, selection_strategy, selection_reason,
          retrieval_lane, search_ordering, provider_key, retrieval_surface, provider_capability,
@@ -121,14 +165,13 @@ maybe('prunePrefilterAndQwenRetention preserves closure-evidenced, FK-referenced
          $1, $2::uuid, 'US', 'automated_query', 'RUNNING', 'BASELINE', 'qwen-ret-test',
          'VIDEO', 'RELEVANCE', 'youtube-search', 'YOUTUBE_NATIVE', 'SEARCH_YOUTUBE',
          'YOUTUBE_DATA_API', '{}'::jsonb
-       ) RETURNING id`,
+       )`,
       [queryId, fkId],
     );
-    runId = String(qrRes.rows[0].id);
 
     // Verify migration 167 trigger still rejects direct delete of the closed job.
     await assert.rejects(
-      () => pool.query(`DELETE FROM jobs WHERE id = $1::uuid`, [closedJobId]),
+      () => pool!.query(`DELETE FROM jobs WHERE id = $1::uuid`, [closedJobId]),
       /JOB_CLOSURE_IMMUTABLE: closure evidence cannot be deleted/,
     );
 
@@ -151,14 +194,9 @@ maybe('prunePrefilterAndQwenRetention preserves closure-evidenced, FK-referenced
     assert.equal(remainingIds.has(eligCompId), false, 'eligible 30d+ COMPLETED job must be pruned');
     assert.equal(remainingIds.has(eligFailId), false, 'eligible 30d+ FAILED job must be pruned');
   } finally {
-    if (runId) await pool.query(`DELETE FROM query_runs WHERE id = $1::uuid`, [runId]).catch(() => undefined);
-    if (queryId !== null) await pool.query(`DELETE FROM query_library WHERE id = $1`, [queryId]).catch(() => undefined);
-    // Delete only non-closed test rows (closed test row stays harmless or remove only if test trigger allows? Leave closed row? Wait: test DB is ephemeral!)
-    await pool.query(
-      `DELETE FROM jobs WHERE idempotency_key = ANY($1::text[]) AND closed_at IS NULL`,
-      [Object.values(keys)],
-    ).catch(() => undefined);
-    await pool.end();
-    await (await dbCore.getDb()).end().catch(() => undefined);
+    if (pool) await pool.end().catch(() => undefined);
+    if (dbCore) await (await dbCore.getDb()).end().catch(() => undefined);
+    await adminPool.query(`DROP DATABASE IF EXISTS "${tmpDbName}" WITH (FORCE)`).catch(() => undefined);
+    await adminPool.end().catch(() => undefined);
   }
 });
