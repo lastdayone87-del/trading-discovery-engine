@@ -4800,6 +4800,12 @@ export async function getJobByIdempotencyKey(idempotencyKey: string): Promise<Du
 }
 
 function rowToJob(r:any):DurableJob{return {id:r.id,type:r.type,status:r.status,payload:parseJson(r.payload,{}),attempts:r.attempts,max_attempts:r.max_attempts,run_after:iso(r.run_after)||'',locked_by:r.locked_by,locked_at:iso(r.locked_at),last_error:r.last_error,created_at:iso(r.created_at)||'',reopen_generation:r.reopen_generation==null?0:Number(r.reopen_generation)};}
+const CLOCK_V2_CLAIM_ORDER = 'priority DESC,first_enqueued_at ASC';
+
+function claimJobEligibilityPredicatesSql(nonAiSql: string): string {
+  return `($2::text[] IS NULL OR NOT (type='RETRY_COMMUNITY_ACQUISITION' AND EXISTS (SELECT 1 FROM unnest($2::text[]) pattern WHERE COALESCE(last_error,'') LIKE pattern))) AND ($3::text[] IS NULL OR NOT (type='RETRY_COMMUNITY_ACQUISITION' AND COALESCE(payload->>'reconciliationStatus','NONE')=ANY($3::text[]))) AND NOT (type='RETRY_COMMUNITY_ACQUISITION' AND CASE WHEN btrim(COALESCE(payload->>'retryLifecycleVersion','')) ~ '^[0-9]+$' THEN btrim(payload->>'retryLifecycleVersion')::numeric ELSE 0 END < 2 AND COALESCE(payload->>'retryReason','') <> 'COMMUNITY_REQUIRED_ACQUISITION_FAILURE') AND (NOT $5::boolean OR type <> 'ENRICH_CHANNEL' OR (COALESCE((payload->>'enrichmentStage')::int,1)<=2 AND NOT (COALESCE((payload->'candidate'->>'enrichmentStage')::int,0) >= COALESCE((payload->>'enrichmentStage')::int,1)))) AND (NOT $6::boolean OR type <> '${CLASSIFICATION_JOB_TYPE}' OR ${nonAiSql})`;
+}
+
 /**
  * Build the single unified claim SELECT statement for `claimNextJob`.
  *
@@ -4807,11 +4813,6 @@ function rowToJob(r:any):DurableJob{return {id:r.id,type:r.type,status:r.status,
  * instead of `type = ANY($1::text[])` so PostgreSQL 18 can satisfy
  * `ORDER BY priority DESC, first_enqueued_at ASC LIMIT 1` directly from
  * `idx_jobs_pending_type_priority_clock` with zero Sort node.
- *
- * Multi-type claims retain `($1::text[] IS NULL OR type = ANY($1))`; because
- * `type` is the leading key of the partial index, multi-type claims preserve
- * exact global FIFO/priority ordering via PostgreSQL's sort over matching rows
- * (no unverified LATERAL locking rewrite is introduced here).
  */
 export function buildClaimJobSelectSql(
   claimOrder: string,
@@ -4821,7 +4822,33 @@ export function buildClaimJobSelectSql(
   const typePredicate = singleType
     ? `type=$1::text`
     : `($1::text[] IS NULL OR type=ANY($1))`;
-  return `SELECT * FROM jobs WHERE status='PENDING' AND run_after<=now() AND ${typePredicate} AND ($2::text[] IS NULL OR NOT (type='RETRY_COMMUNITY_ACQUISITION' AND EXISTS (SELECT 1 FROM unnest($2::text[]) pattern WHERE COALESCE(last_error,'') LIKE pattern))) AND ($3::text[] IS NULL OR NOT (type='RETRY_COMMUNITY_ACQUISITION' AND COALESCE(payload->>'reconciliationStatus','NONE')=ANY($3::text[]))) AND NOT (type='RETRY_COMMUNITY_ACQUISITION' AND CASE WHEN btrim(COALESCE(payload->>'retryLifecycleVersion','')) ~ '^[0-9]+$' THEN btrim(payload->>'retryLifecycleVersion')::numeric ELSE 0 END < 2 AND COALESCE(payload->>'retryReason','') <> 'COMMUNITY_REQUIRED_ACQUISITION_FAILURE') AND (NOT $5::boolean OR type <> 'ENRICH_CHANNEL' OR (COALESCE((payload->>'enrichmentStage')::int,1)<=2 AND NOT (COALESCE((payload->'candidate'->>'enrichmentStage')::int,0) >= COALESCE((payload->>'enrichmentStage')::int,1)))) AND (NOT $6::boolean OR type <> '${CLASSIFICATION_JOB_TYPE}' OR ${nonAiSql}) AND NOT (id = ANY($4::uuid[])) ORDER BY ${claimOrder} LIMIT 1 FOR UPDATE SKIP LOCKED`;
+  const eligibility = claimJobEligibilityPredicatesSql(nonAiSql);
+  return `SELECT * FROM jobs WHERE status='PENDING' AND run_after<=now() AND ${typePredicate} AND ${eligibility} AND NOT (id = ANY($4::uuid[])) ORDER BY ${claimOrder} LIMIT 1 FOR UPDATE SKIP LOCKED`;
+}
+
+/**
+ * Lock-free per-type candidate peek for multi-type clock-v2 claims.
+ *
+ * Using `CROSS JOIN LATERAL` over `DISTINCT unnest($1::text[])` forces
+ * PostgreSQL 18 to seek `idx_jobs_pending_type_priority_clock` once per type
+ * (unlike literal `UNION ALL`, where the planner can fall back to scanning
+ * `idx_jobs_pending_queue_age` for skewed types). Keeping the peek lock-free
+ * avoids locking non-winning types; the caller then locks ONLY the winning
+ * row via `buildClaimJobLockByIdSql` and retries on contention.
+ */
+export function buildMultiTypeClaimPeekSql(nonAiSql: string): string {
+  const eligibility = claimJobEligibilityPredicatesSql(nonAiSql);
+  return `SELECT j.id, j.type FROM (SELECT DISTINCT job_type FROM unnest($1::text[]) AS raw(job_type)) AS t CROSS JOIN LATERAL (SELECT id, type, priority, first_enqueued_at FROM jobs WHERE status='PENDING' AND run_after<=now() AND type=t.job_type AND ${eligibility} AND NOT (id = ANY($4::uuid[])) ORDER BY priority DESC, first_enqueued_at ASC, id ASC LIMIT 1) j ORDER BY j.priority DESC, j.first_enqueued_at ASC, j.id ASC LIMIT 1`;
+}
+
+/**
+ * Winner-only lock query paired with `buildMultiTypeClaimPeekSql`. Re-checks
+ * every eligibility predicate under `FOR UPDATE SKIP LOCKED` so concurrent
+ * mutations between peek and lock cannot admit an ineligible or already-locked row.
+ */
+export function buildClaimJobLockByIdSql(nonAiSql: string): string {
+  const eligibility = claimJobEligibilityPredicatesSql(nonAiSql);
+  return `SELECT * FROM jobs WHERE id=$1::uuid AND status='PENDING' AND run_after<=now() AND ${eligibility} AND NOT (id = ANY($4::uuid[])) FOR UPDATE SKIP LOCKED`;
 }
 
 export async function claimNextJob(workerId:string,types?:string[],excludedErrorPatterns?:string[],excludedReconciliationStatuses?:string[],budgetGuards:ClaimBudgetGuard[]=[],enrichProbeOnly=false,classificationCooldownOptions?:{nonAiOnly:boolean;admissionModeActive:boolean;glmOperational?:boolean}):Promise<DurableJob|null>{const db=await getDb(); const client=await db.connect(); const claimOrder=claimOrderByClause(process.env,{communityRetryFairness:isCommunityRetryOnlyClaim(types)}); const nonAiClassificationOnly=classificationCooldownOptions?.nonAiOnly===true; const admissionModeActive=classificationCooldownOptions?.admissionModeActive===true; const glmOperational=classificationCooldownOptions?.glmOperational===true; const nonAiSql=nonAiClassificationEligibilitySql('$7','$8'); let claimed:DurableJob|null=null;try{await client.query('BEGIN');
@@ -4839,11 +4866,24 @@ export async function claimNextJob(workerId:string,types?:string[],excludedError
     let claimedRow: any = null;
     for (;;) {
       const singleType = effectiveTypes !== null && effectiveTypes.length === 1;
-      const claimSql = buildClaimJobSelectSql(claimOrder, nonAiSql, singleType);
-      const typeParam = singleType ? effectiveTypes![0] : (effectiveTypes || null);
-      const res=await client.query(claimSql,[typeParam,excludedErrorPatterns||null,excludedReconciliationStatuses||null,deniedIds,enrichProbeOnly,nonAiClassificationOnly,admissionModeActive,glmOperational]);
-      if (!res.rowCount) break;
-      const row = res.rows[0];
+      const multiTypeClockV2 = effectiveTypes !== null && effectiveTypes.length > 1 && claimOrder === CLOCK_V2_CLAIM_ORDER;
+      let row: any;
+      if (multiTypeClockV2) {
+        const peekSql = buildMultiTypeClaimPeekSql(nonAiSql);
+        const peekRes = await client.query(peekSql, [effectiveTypes, excludedErrorPatterns||null, excludedReconciliationStatuses||null, deniedIds, enrichProbeOnly, nonAiClassificationOnly, admissionModeActive, glmOperational]);
+        if (!peekRes.rowCount) break;
+        const peekId = String(peekRes.rows[0].id);
+        const lockSql = buildClaimJobLockByIdSql(nonAiSql);
+        const lockRes = await client.query(lockSql, [peekId, excludedErrorPatterns||null, excludedReconciliationStatuses||null, deniedIds, enrichProbeOnly, nonAiClassificationOnly, admissionModeActive, glmOperational]);
+        if (!lockRes.rowCount) { deniedIds.push(peekId); continue; }
+        row = lockRes.rows[0];
+      } else {
+        const claimSql = buildClaimJobSelectSql(claimOrder, nonAiSql, singleType);
+        const typeParam = singleType ? effectiveTypes![0] : (effectiveTypes || null);
+        const res = await client.query(claimSql, [typeParam, excludedErrorPatterns||null, excludedReconciliationStatuses||null, deniedIds, enrichProbeOnly, nonAiClassificationOnly, admissionModeActive, glmOperational]);
+        if (!res.rowCount) break;
+        row = res.rows[0];
+      }
       const guard = budgetGuards.find(g => g.types.includes(String(row.type)) && (!effectiveTypes || effectiveTypes.some(t => g.types.includes(t))));
       if (!guard) { claimedRow = row; break; }
       if (!lockedGuards.has(guard)) { await client.query(guard.lockSql); lockedGuards.add(guard); }
