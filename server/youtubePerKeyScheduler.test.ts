@@ -446,3 +446,36 @@ test('serial rollback mode enforces concurrency = 1 even across distinct keys', 
   );
   assert.deepEqual(starts, [0, 100, 200]);
 });
+
+test('re-entrant scheduler.run() inside a dispatched callback is preserved and dispatched', async () => {
+  const pool = ['re-1', 're-2'];
+  const cursor = { idx: 0 };
+  const scheduler = new YouTubeRequestScheduler({
+    minIntervalMs: 0,
+    initialRateLimitBackoffMs: 500,
+    maxRateLimitBackoffMs: 2_000,
+    perKeyConcurrency: true,
+  });
+  let nestedPromise: Promise<string> | undefined;
+  const outer = await scheduler.run(
+    async (k) => {
+      if (!nestedPromise) {
+        nestedPromise = scheduler.run(
+          async (nk) => `nested:${nk}`,
+          undefined,
+          'enrichment',
+          poolDispatch(() => pool, cursor),
+        );
+      }
+      return `outer:${k}`;
+    },
+    undefined,
+    'enrichment',
+    poolDispatch(() => pool, cursor),
+  );
+  assert.ok(nestedPromise, 'expected nested call to be enqueued synchronously');
+  const nested = await nestedPromise!;
+  assert.equal(outer, 'outer:re-1');
+  assert.equal(nested, 'nested:re-2');
+  assert.equal(scheduler.getInFlightCount(), 0);
+});
