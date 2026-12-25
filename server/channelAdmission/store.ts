@@ -182,8 +182,8 @@ export async function upsertAdmissionCandidate(input: AdmissionCandidateInput): 
   return mapped;
 }
 
-export async function hasActiveAdmissionJob(channelId: string): Promise<boolean> {
-  const db = await getDb();
+export async function hasActiveAdmissionJob(channelId: string, client?: AdmissionQueryable): Promise<boolean> {
+  const db = client || await getDb();
   const result = await db.query(
     `SELECT 1 FROM jobs
       WHERE type='VERIFY_CHANNEL_ADMISSION'

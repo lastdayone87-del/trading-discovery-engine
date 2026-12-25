@@ -48,6 +48,79 @@ function evidenceHash(evidence: AdmissionEvidence): string {
   return admissionEvidenceChecksum(evidence);
 }
 
+/**
+ * Semantic/GLM deferral reasons that already hold a complete evidence snapshot
+ * and only need to wait for semantic/GLM capacity rather than refetching
+ * YouTube metadata and videos.
+ */
+export const ELIGIBLE_SNAPSHOT_REUSE_REASON_CODES = [
+  'GLM_BATCH_PENDING',
+  'GLM_FALLTHROUGH',
+  'DECISION2_CAPACITY_EXHAUSTED',
+  'UNIFIED_SEMANTIC_HOLD',
+] as const;
+
+const ELIGIBLE_SNAPSHOT_REUSE_REASON_SET = new Set<string>(ELIGIBLE_SNAPSHOT_REUSE_REASON_CODES);
+
+const BLOCKED_SNAPSHOT_REUSE_REASON_SET = new Set<string>([
+  'EVIDENCE_PROVIDER_DEFERRED',
+  'MISSING_EVIDENCE_RETRY',
+  'NO_CREATOR_TEXT_AVAILABLE',
+]);
+
+export const DEFAULT_ADMISSION_EVIDENCE_REUSE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_SNAPSHOT_FUTURE_SKEW_MS = 60 * 1000;
+
+export function admissionEvidenceReuseTtlMs(envValue: string | undefined = process.env.ADMISSION_EVIDENCE_REUSE_TTL_MS): number {
+  const raw = String(envValue ?? '').trim();
+  if (!raw) return DEFAULT_ADMISSION_EVIDENCE_REUSE_TTL_MS;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_ADMISSION_EVIDENCE_REUSE_TTL_MS;
+  return Math.floor(parsed);
+}
+
+/**
+ * Guard for reusing a persisted COMPLETE evidence snapshot during a
+ * PROVIDER_DEFERRED semantic/GLM retry. Refuses evidence failures, incomplete
+ * snapshots, malformed entry shapes, mismatched channels, missing/corrupt
+ * canonical creator-text checksums (channelId/channelName/description/links/
+ * playlists/videos), and stale or implausibly future-dated fetches.
+ */
+export function canReuseAdmissionEvidenceSnapshot(
+  row: Pick<AdmissionCandidateRow, 'status' | 'reason_codes' | 'evidence_snapshot' | 'evidence_hash'>,
+  channelId: string,
+  nowMs: number = Date.now(),
+  ttlMs: number = admissionEvidenceReuseTtlMs(),
+): row is Pick<AdmissionCandidateRow, 'status' | 'reason_codes' | 'evidence_hash'> & { evidence_snapshot: AdmissionEvidence } {
+  if (ttlMs <= 0) return false;
+  if (row.status !== 'PROVIDER_DEFERRED') return false;
+  const reasons = Array.isArray(row.reason_codes) ? row.reason_codes : [];
+  if (!reasons.some(code => ELIGIBLE_SNAPSHOT_REUSE_REASON_SET.has(code))) return false;
+  if (reasons.some(code => BLOCKED_SNAPSHOT_REUSE_REASON_SET.has(code))) return false;
+  const snapshot = row.evidence_snapshot;
+  if (!snapshot || typeof snapshot !== 'object') return false;
+  if (snapshot.evidenceCoverage !== 'COMPLETE') return false;
+  if (snapshot.channelId !== channelId) return false;
+  if (typeof snapshot.channelName !== 'string' || !Array.isArray(snapshot.videos) || !Array.isArray(snapshot.links)) return false;
+  if (!snapshot.videos.every(video => Boolean(video) && typeof video === 'object' && typeof video.title === 'string' && typeof video.description === 'string')) return false;
+  if (!snapshot.links.every(link => typeof link === 'string')) return false;
+  if (snapshot.playlists !== undefined && (!Array.isArray(snapshot.playlists) || !snapshot.playlists.every(p => Boolean(p) && typeof p === 'object' && typeof p.name === 'string'))) return false;
+  if (snapshot.country !== undefined && typeof snapshot.country !== 'string') return false;
+  if (typeof snapshot.fetchedAt !== 'string' || !snapshot.fetchedAt.trim()) return false;
+  const fetchedAtMs = Date.parse(snapshot.fetchedAt);
+  if (!Number.isFinite(fetchedAtMs)) return false;
+  if (fetchedAtMs > nowMs + MAX_SNAPSHOT_FUTURE_SKEW_MS) return false;
+  if (nowMs - fetchedAtMs > ttlMs) return false;
+  const persistedHash = typeof row.evidence_hash === 'string' ? row.evidence_hash.trim() : '';
+  if (!persistedHash) return false;
+  try {
+    if (admissionEvidenceChecksum(snapshot) !== persistedHash) return false;
+  } catch {
+    return false;
+  }
+  return true;
+}
+
 function unifiedSourceReasonPrefix(evaluation: UnifiedEvaluation): string {
   return evaluation.source === 'GLYPH_CLUSTER' ? 'UNIFIED_GLYPH_CLUSTER' : 'UNIFIED_DECISION_2';
 }
@@ -916,7 +989,14 @@ export async function verifyAdmissionCandidate(
     throw new Error('ADMISSION_EVIDENCE_CHANNEL_MISMATCH');
   }
   await assertCountryAllowed(input.targetCountry, `admission_worker:${input.candidate.channelId}`);
-  const evidence = options.evidenceOverride ?? await fetchAdmissionEvidence({
+  const reusedEvidence = !options.evidenceOverride
+    && canReuseAdmissionEvidenceSnapshot(row, input.candidate.channelId)
+    ? row.evidence_snapshot
+    : undefined;
+  if (reusedEvidence) {
+    console.log(`[ChannelAdmission] reusing complete evidence snapshot for ${input.candidate.channelId} (fetchedAt=${reusedEvidence.fetchedAt})`);
+  }
+  const evidence = options.evidenceOverride ?? reusedEvidence ?? await fetchAdmissionEvidence({
     candidate: input.candidate,
     targetCountry: input.targetCountry,
     source: input.source,

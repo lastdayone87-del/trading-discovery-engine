@@ -682,3 +682,87 @@ test('handoff-failure reschedule merges counters via the lock client and passes 
   assert.equal(merges.length, 1, 'counter merged into the durable row via UPDATE');
   assert.match(String(merges[0].values[1]), /glmHandoffRetries/);
 });
+
+test('admission-parked GLM_FALLTHROUGH skips duplicate VERIFY wake-up when an active VERIFY job exists', async () => {
+  const jobs = [{ ...fakeJob('ft-dup-1', 'UC_FT_DUP', '2026-12-25T00:00:00Z'), payload: { ...(fakeJob('ft-dup-1', 'UC_FT_DUP', '2026-12-25T00:00:00Z').payload as any), glmAdmissionHandoff: true } }];
+  let enqueueCalls = 0;
+  let activeChecks = 0;
+  const completed: string[] = [];
+  await processGlmBatchJobs({
+    env: { GLM_API_KEY: 'test-key', GLM_CASCADE_ENABLED: 'true' } as NodeJS.ProcessEnv,
+    claimJobs: async () => jobs,
+    loadEvidence: async (channelId: string) => snapshot(channelId),
+    callGlm: async () => ({
+      ok: true,
+      verdicts: new Map<number, 'T' | 'N' | 'U'>([[0, 'N']]),
+      attempts: 1, failures: [], latencyMs: 42, promptTokens: 300, completionTokens: 27,
+    }),
+    record: async (record) => record.channelId,
+    getLatestRow: async () => null,
+    handoff: async () => 'cls-job-1',
+    hasActiveAdmissionJob: async () => { activeChecks += 1; return true; },
+    enqueueAdmissionHandoff: async () => { enqueueCalls += 1; return 'ver-job-1'; },
+    complete: async (id) => { completed.push(id); },
+    reschedule: async () => undefined,
+    nowMs: () => Date.parse('2026-12-25T00:01:00Z'),
+  });
+  assert.equal(activeChecks, 1);
+  assert.equal(enqueueCalls, 0, 'duplicate FALLTHROUGH VERIFY wake-up must be suppressed when active VERIFY exists');
+  assert.deepEqual(completed, ['ft-dup-1']);
+});
+
+test('admission-parked GLM_FALLTHROUGH still enqueues VERIFY wake-up when no active VERIFY exists or check fails', async () => {
+  for (const scenario of ['none-active', 'check-throws'] as const) {
+    const id = `ft-${scenario}`;
+    const jobs = [{ ...fakeJob(id, `UC_${scenario}`, '2026-12-25T00:00:00Z'), payload: { ...(fakeJob(id, `UC_${scenario}`, '2026-12-25T00:00:00Z').payload as any), glmAdmissionHandoff: true } }];
+    let enqueueCalls = 0;
+    await processGlmBatchJobs({
+      env: { GLM_API_KEY: 'test-key', GLM_CASCADE_ENABLED: 'true' } as NodeJS.ProcessEnv,
+      claimJobs: async () => jobs,
+      loadEvidence: async (channelId: string) => snapshot(channelId),
+      callGlm: async () => ({
+        ok: true,
+        verdicts: new Map<number, 'T' | 'N' | 'U'>([[0, 'U']]),
+        attempts: 1, failures: [], latencyMs: 42, promptTokens: 300, completionTokens: 27,
+      }),
+      record: async (record) => record.channelId,
+      getLatestRow: async () => null,
+      handoff: async () => 'cls-job-1',
+      hasActiveAdmissionJob: async () => {
+        if (scenario === 'check-throws') throw new Error('db blip');
+        return false;
+      },
+      enqueueAdmissionHandoff: async () => { enqueueCalls += 1; return 'ver-job-1'; },
+      complete: async () => undefined,
+      reschedule: async () => undefined,
+      nowMs: () => Date.parse('2026-12-25T00:01:00Z'),
+    });
+    assert.equal(enqueueCalls, 1, `expected VERIFY wake-up for scenario ${scenario}`);
+  }
+});
+
+test('admission-parked DIRECT_TRADING verdict always enqueues VERIFY wake-up even if another VERIFY job is active', async () => {
+  const jobs = [{ ...fakeJob('dir-1', 'UC_DIR_ALWAYS', '2026-12-25T00:00:00Z'), payload: { ...(fakeJob('dir-1', 'UC_DIR_ALWAYS', '2026-12-25T00:00:00Z').payload as any), glmAdmissionHandoff: true } }];
+  let activeChecks = 0;
+  let enqueueCalls = 0;
+  await processGlmBatchJobs({
+    env: { GLM_API_KEY: 'test-key', GLM_CASCADE_ENABLED: 'true' } as NodeJS.ProcessEnv,
+    claimJobs: async () => jobs,
+    loadEvidence: async (channelId: string) => snapshot(channelId),
+    callGlm: async () => ({
+      ok: true,
+      verdicts: new Map<number, 'T' | 'N' | 'U'>([[0, 'T']]),
+      attempts: 1, failures: [], latencyMs: 42, promptTokens: 300, completionTokens: 27,
+    }),
+    record: async (record) => record.channelId,
+    getLatestRow: async () => null,
+    handoff: async () => 'cls-job-1',
+    hasActiveAdmissionJob: async () => { activeChecks += 1; return true; },
+    enqueueAdmissionHandoff: async () => { enqueueCalls += 1; return 'ver-job-1'; },
+    complete: async () => undefined,
+    reschedule: async () => undefined,
+    nowMs: () => Date.parse('2026-12-25T00:01:00Z'),
+  });
+  assert.equal(activeChecks, 0, 'DIRECT_TRADING must never skip wake-up via active-job check');
+  assert.equal(enqueueCalls, 1, 'DIRECT_TRADING must always enqueue VERIFY wake-up');
+});
