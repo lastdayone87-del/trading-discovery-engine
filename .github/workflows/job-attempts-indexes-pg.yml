@@ -3,7 +3,7 @@ name: job_attempts time-window indexes PG18
 on:
   pull_request:
     paths:
-      - 'server/db/migrations/227_job_attempts_time_window_indexes.sql'
+      - 'server/db/migrations/**'
       - 'server/jobAttemptsIndexes.test.ts'
       - 'server/jobAttemptsIndexes.postgres.test.ts'
       - 'server/enrichmentBacklogDiagnostics.ts'

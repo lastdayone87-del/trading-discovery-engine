@@ -15,6 +15,9 @@
 -- them on an empty job_attempts table, and fails closed otherwise.
 --
 -- Rollback (online, non-blocking):
+--   To permanently revert, roll back application code / disable migration runs
+--   that include 227 BEFORE removing the indexes (otherwise the next boot with
+--   227 in code treats the missing ledger entry as pending and recreates them):
 --   DROP INDEX CONCURRENTLY IF EXISTS public.idx_job_attempts_started_at;
 --   DROP INDEX CONCURRENTLY IF EXISTS public.idx_job_attempts_finished_at;
 --   DELETE FROM public.schema_migrations WHERE version = 227;
