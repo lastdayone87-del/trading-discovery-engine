@@ -250,3 +250,89 @@ test('runReadOnlyQueryWithTimeout bounds db.connect() acquisition and releases l
     clearTimeout(keepAlive);
   }
 });
+
+test('runReadOnlyQueryWithTimeout never dispatches subsequent SQL once deadline expires', async () => {
+  const seen: string[] = [];
+  let releaseErr: unknown = undefined;
+  const db = {
+    query: async () => ({ rows: [] }),
+    connect: async () => ({
+      query: async (sql: string) => {
+        seen.push(sql);
+        if (sql === 'BEGIN READ ONLY') {
+          await new Promise((r) => setTimeout(r, 140));
+        }
+        return { rows: [], rowCount: 0 };
+      },
+      release: (err?: boolean | Error) => { releaseErr = err; },
+    }),
+  };
+
+  const keepAlive = setTimeout(() => undefined, 250);
+  try {
+    await assert.rejects(
+      () => runReadOnlyQueryWithTimeout(db, 'SELECT 1', undefined, 100),
+      /exceeded deadline of 100ms/,
+    );
+    assert.deepEqual(seen, ['BEGIN READ ONLY'], 'must not issue SET LOCAL, query, COMMIT, or ROLLBACK after deadline expires');
+    assert.equal(releaseErr, true, 'timed-out client must be discarded with release(true)');
+  } finally {
+    clearTimeout(keepAlive);
+  }
+});
+
+test('runReadOnlyQueryWithTimeout skips SET LOCAL when BEGIN finishes right after deadline without rejecting race first', async () => {
+  const seen: string[] = [];
+  let releaseErr: unknown = undefined;
+  const origNow = Date.now;
+  let tick = 1000;
+  Date.now = () => tick;
+  const db = {
+    query: async () => ({ rows: [] }),
+    connect: async () => ({
+      query: async (sql: string) => {
+        seen.push(sql);
+        if (sql === 'BEGIN READ ONLY') {
+          tick += 150;
+        }
+        return { rows: [], rowCount: 0 };
+      },
+      release: (err?: boolean | Error) => { releaseErr = err; },
+    }),
+  };
+
+  try {
+    await assert.rejects(
+      () => runReadOnlyQueryWithTimeout(db, 'SELECT 1', undefined, 100),
+      /statement_timeout setup exceeded deadline of 100ms/,
+    );
+    assert.deepEqual(seen, ['BEGIN READ ONLY'], 'lazy thunk must block SET LOCAL when remaining budget <= 0');
+    assert.equal(releaseErr, true, 'expired-deadline client must be discarded');
+  } finally {
+    Date.now = origNow;
+  }
+});
+
+test('normalizeProviderMetricsHours truncates fractional inputs and bounds providerMetricsCache keys to 1..720 integers', async () => {
+  const { normalizeProviderMetricsHours, getProviderOperationalMetrics } = await import('./dbCore');
+  assert.equal(normalizeProviderMetricsHours(24.0001), 24);
+  assert.equal(normalizeProviderMetricsHours(24.9999), 24);
+  assert.equal(normalizeProviderMetricsHours(24), 24);
+  assert.equal(normalizeProviderMetricsHours(1.9), 1);
+  assert.equal(normalizeProviderMetricsHours(0.9), 1);
+  assert.equal(normalizeProviderMetricsHours(-5.5), 1);
+  assert.equal(normalizeProviderMetricsHours(720.99), 720);
+  assert.equal(normalizeProviderMetricsHours(10000.5), 720);
+  assert.equal(normalizeProviderMetricsHours(Number.NaN), 24);
+  assert.equal(normalizeProviderMetricsHours(Number.POSITIVE_INFINITY), 24);
+  const distinctKeys = new Set<string>();
+  for (let i = 0; i < 200; i++) {
+    distinctKeys.add(`hours:${normalizeProviderMetricsHours(24 + i * 0.0049)}`);
+  }
+  assert.equal(distinctKeys.size, 1, 'fractional values within the same integer hour must collapse to one cache key');
+  const fnStr = getProviderOperationalMetrics.toString();
+  assert.ok(fnStr.includes('normalizeProviderMetricsHours(hours)'), 'getProviderOperationalMetrics must normalize hours before building cache key');
+  assert.ok(fnStr.includes('hours:${bounded}'), 'cache key must use normalized bounded integer');
+});
+
+

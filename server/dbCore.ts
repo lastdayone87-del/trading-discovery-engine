@@ -536,8 +536,12 @@ export function resetProviderOperationalMetricsCacheForTests(): void {
   providerMetricsCache.reset();
 }
 
+export function normalizeProviderMetricsHours(hours = 24): number {
+  return Math.min(Math.max(Number.isFinite(hours) ? Math.trunc(hours) : 24, 1), 720);
+}
+
 export async function getProviderOperationalMetrics(hours=24):Promise<any>{
-  const bounded=Math.min(Math.max(Number.isFinite(hours)?hours:24,1),720);
+  const bounded=normalizeProviderMetricsHours(hours);
   return providerMetricsCache.getOrLoad(`hours:${bounded}`, async () => {
     const db=await getDb();
     const [summary,queue]=await Promise.all([
