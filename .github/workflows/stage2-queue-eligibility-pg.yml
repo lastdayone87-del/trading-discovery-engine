@@ -3,6 +3,8 @@ name: Stage 2 queue eligibility
 on:
   pull_request:
     paths:
+      - 'server/db/migrations/**'
+      - 'scripts/runMigrations.ts'
       - 'server/classificationDecoupling.ts'
       - 'server/dbCore.ts'
       - 'server/queueManager.ts'
@@ -10,6 +12,9 @@ on:
       - 'server/glmLane/worker.ts'
       - 'server/stage2QueueEligibility.test.ts'
       - 'server/stage2QueueEligibility.postgres.test.ts'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'tsconfig.json'
       - '.github/workflows/stage2-queue-eligibility-pg.yml'
   workflow_dispatch:
 

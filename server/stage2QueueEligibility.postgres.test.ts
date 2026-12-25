@@ -12,6 +12,7 @@ const VERIFY = 'VERIFY_CHANNEL_ADMISSION';
 
 async function insertJob(
   db: any,
+  ids: string[],
   type: string,
   priority: number,
   payload: Record<string, unknown>,
@@ -24,7 +25,9 @@ async function insertJob(
      RETURNING id`,
     [type, JSON.stringify(payload), priority, ageSeconds, `stage2-elig-${tag}-${Date.now()}-${Math.random().toString(16).slice(2)}`],
   );
-  return String(res.rows[0].id);
+  const id = String(res.rows[0].id);
+  ids.push(id);
+  return id;
 }
 
 async function cleanup(db: any, ids: string[]): Promise<void> {
@@ -37,25 +40,20 @@ maybe('claimNextJob enforces per-job cooldown eligibility across all job classes
   const db = await getDb();
   const ids: string[] = [];
   try {
-    const rawNoneId = await insertJob(db, CDC, 21, { channelId: 'UCraw', candidate: { channelId: 'UCraw', enrichmentStage: 0 } }, 900, 'raw-none');
-    const untaggedQwenId = await insertJob(db, CDC, 21, { channelId: 'UCqwenraw', queryScopeKey: 'qwen:UCqwenraw', discoveryJobId: 'qwen-handoff:UCqwenraw', candidate: { channelId: 'UCqwenraw' } }, 850, 'qwen-untagged');
-    const unverifiedGlmAdmId = await insertJob(db, CDC, 21, { channelId: 'UCglmu', candidate: { channelId: 'UCglmu', admissionConfirmedTrading: true, admissionDecisionId: 'd-gu', admissionDecisionSource: 'GLM', admissionClassified: true, admissionEvidenceHash: 'sha256:x' } }, 800, 'glm-unverified');
-    const driftedGlmAdmId = await insertJob(db, CDC, 21, { channelId: 'UCglmd', candidate: { channelId: 'UCglmd', admissionConfirmedTrading: true, admissionDecisionId: 'd-gd', admissionDecisionSource: 'GLM', admissionClassified: true, admissionEvidenceHash: 'sha256:x', admissionEvidenceHashVerified: false } }, 790, 'glm-drifted');
-    const unverifiedGlmDirectId = await insertJob(db, CDC, 23, { channelId: 'UCgd-u', candidate: { channelId: 'UCgd-u' }, glmCascadeDirect: true }, 780, 'glmdir-unverified');
-    const semanticAdmId = await insertJob(db, CDC, 21, { channelId: 'UCsem', candidate: { channelId: 'UCsem', admissionConfirmedTrading: true, admissionDecisionId: 'd-sem', admissionDecisionSource: 'SEMANTIC', admissionClassified: true } }, 770, 'semantic');
+    const rawNoneId = await insertJob(db, ids, CDC, 21, { channelId: 'UCraw', candidate: { channelId: 'UCraw', enrichmentStage: 0 } }, 900, 'raw-none');
+    const untaggedQwenId = await insertJob(db, ids, CDC, 21, { channelId: 'UCqwenraw', queryScopeKey: 'qwen:UCqwenraw', discoveryJobId: 'qwen-handoff:UCqwenraw', candidate: { channelId: 'UCqwenraw' } }, 850, 'qwen-untagged');
+    const unverifiedGlmAdmId = await insertJob(db, ids, CDC, 21, { channelId: 'UCglmu', candidate: { channelId: 'UCglmu', admissionConfirmedTrading: true, admissionDecisionId: 'd-gu', admissionDecisionSource: 'GLM', admissionClassified: true, admissionEvidenceHash: 'sha256:x' } }, 800, 'glm-unverified');
+    const driftedGlmAdmId = await insertJob(db, ids, CDC, 21, { channelId: 'UCglmd', candidate: { channelId: 'UCglmd', admissionConfirmedTrading: true, admissionDecisionId: 'd-gd', admissionDecisionSource: 'GLM', admissionClassified: true, admissionEvidenceHash: 'sha256:x', admissionEvidenceHashVerified: false } }, 790, 'glm-drifted');
+    const unverifiedGlmDirectId = await insertJob(db, ids, CDC, 23, { channelId: 'UCgd-u', candidate: { channelId: 'UCgd-u' }, glmCascadeDirect: true }, 780, 'glmdir-unverified');
+    const semanticAdmId = await insertJob(db, ids, CDC, 21, { channelId: 'UCsem', candidate: { channelId: 'UCsem', admissionConfirmedTrading: true, admissionDecisionId: 'd-sem', admissionDecisionSource: 'SEMANTIC', admissionClassified: true } }, 770, 'semantic');
 
-    const detId = await insertJob(db, CDC, 23, { channelId: 'UCdet', candidate: { channelId: 'UCdet', admissionConfirmedTrading: true, admissionDecisionId: 'd-det', admissionDecisionSource: 'DETERMINISTIC' } }, 500, 'det');
-    const v13Id = await insertJob(db, CDC, 23, { channelId: 'UCv13', candidate: { channelId: 'UCv13', admissionConfirmedTrading: true, admissionDecisionId: 'd-v13', admissionDecisionSource: 'CLASSIFIER_V13' } }, 490, 'v13');
-    const v12Id = await insertJob(db, CDC, 23, { channelId: 'UCv12', candidate: { channelId: 'UCv12', admissionConfirmedTrading: true, admissionDecisionId: 'd-v12', admissionDecisionSource: 'CLASSIFIER_V12' } }, 480, 'v12');
-    const qwenAdmId = await insertJob(db, CDC, 23, { channelId: 'UCqwen', candidate: { channelId: 'UCqwen', admissionConfirmedTrading: true, admissionDecisionId: 'd-qwen', admissionDecisionSource: 'QWEN' } }, 470, 'qwen-adm');
-    const humanAdmId = await insertJob(db, CDC, 23, { channelId: 'UChuman', candidate: { channelId: 'UChuman', admissionConfirmedTrading: true, admissionDecisionId: 'd-hum', admissionDecisionSource: 'HUMAN' } }, 460, 'human');
-    const glmVerifiedAdmId = await insertJob(db, CDC, 23, { channelId: 'UCglmv', candidate: { channelId: 'UCglmv', admissionConfirmedTrading: true, admissionDecisionId: 'd-gv', admissionDecisionSource: 'GLM', admissionClassified: true, admissionEvidenceHash: 'sha256:ok', admissionEvidenceHashVerified: true } }, 450, 'glm-verified');
-    const glmDirectVerifiedId = await insertJob(db, CDC, 23, { channelId: 'UCgd-v', candidate: { channelId: 'UCgd-v' }, glmCascadeDirect: true, glmDirectVerified: true, glmDirectChecksum: 'abc123' }, 440, 'glmdir-verified');
-
-    ids.push(
-      rawNoneId, untaggedQwenId, unverifiedGlmAdmId, driftedGlmAdmId, unverifiedGlmDirectId, semanticAdmId,
-      detId, v13Id, v12Id, qwenAdmId, humanAdmId, glmVerifiedAdmId, glmDirectVerifiedId,
-    );
+    const detId = await insertJob(db, ids, CDC, 23, { channelId: 'UCdet', candidate: { channelId: 'UCdet', admissionConfirmedTrading: true, admissionDecisionId: 'd-det', admissionDecisionSource: 'DETERMINISTIC' } }, 500, 'det');
+    const v13Id = await insertJob(db, ids, CDC, 23, { channelId: 'UCv13', candidate: { channelId: 'UCv13', admissionConfirmedTrading: true, admissionDecisionId: 'd-v13', admissionDecisionSource: 'CLASSIFIER_V13' } }, 490, 'v13');
+    const v12Id = await insertJob(db, ids, CDC, 23, { channelId: 'UCv12', candidate: { channelId: 'UCv12', admissionConfirmedTrading: true, admissionDecisionId: 'd-v12', admissionDecisionSource: 'CLASSIFIER_V12' } }, 480, 'v12');
+    const qwenAdmId = await insertJob(db, ids, CDC, 23, { channelId: 'UCqwen', candidate: { channelId: 'UCqwen', admissionConfirmedTrading: true, admissionDecisionId: 'd-qwen', admissionDecisionSource: 'QWEN' } }, 470, 'qwen-adm');
+    const humanAdmId = await insertJob(db, ids, CDC, 23, { channelId: 'UChuman', candidate: { channelId: 'UChuman', admissionConfirmedTrading: true, admissionDecisionId: 'd-hum', admissionDecisionSource: 'HUMAN' } }, 460, 'human');
+    const glmVerifiedAdmId = await insertJob(db, ids, CDC, 23, { channelId: 'UCglmv', candidate: { channelId: 'UCglmv', admissionConfirmedTrading: true, admissionDecisionId: 'd-gv', admissionDecisionSource: 'GLM', admissionClassified: true, admissionEvidenceHash: 'sha256:ok', admissionEvidenceHashVerified: true } }, 450, 'glm-verified');
+    const glmDirectVerifiedId = await insertJob(db, ids, CDC, 23, { channelId: 'UCgd-v', candidate: { channelId: 'UCgd-v' }, glmCascadeDirect: true, glmDirectVerified: true, glmDirectChecksum: 'abc123' }, 440, 'glmdir-verified');
 
     const claimedIds: string[] = [];
     for (let i = 0; i < 10; i += 1) {
@@ -89,9 +87,8 @@ maybe('claimNextJob honors admissionModeActive=false and glmOperational=false du
   const db = await getDb();
   const ids: string[] = [];
   try {
-    const detId = await insertJob(db, CDC, 23, { channelId: 'UCdet2', candidate: { channelId: 'UCdet2', admissionConfirmedTrading: true, admissionDecisionId: 'd-det2', admissionDecisionSource: 'DETERMINISTIC' } }, 200, 'det2');
-    const glmDirectId = await insertJob(db, CDC, 23, { channelId: 'UCgd2', candidate: { channelId: 'UCgd2' }, glmCascadeDirect: true, glmDirectVerified: true, glmDirectChecksum: 'chk2' }, 100, 'gd2');
-    ids.push(detId, glmDirectId);
+    const detId = await insertJob(db, ids, CDC, 23, { channelId: 'UCdet2', candidate: { channelId: 'UCdet2', admissionConfirmedTrading: true, admissionDecisionId: 'd-det2', admissionDecisionSource: 'DETERMINISTIC' } }, 200, 'det2');
+    const glmDirectId = await insertJob(db, ids, CDC, 23, { channelId: 'UCgd2', candidate: { channelId: 'UCgd2' }, glmCascadeDirect: true, glmDirectVerified: true, glmDirectChecksum: 'chk2' }, 100, 'gd2');
 
     // Admission OFF + GLM OFF: neither may be claimed.
     const none = await claimNextJob('pg-elig-off', [CDC], undefined, undefined, [], false, {
@@ -100,6 +97,7 @@ maybe('claimNextJob honors admissionModeActive=false and glmOperational=false du
       glmOperational: false,
     });
     assert.equal(none, null);
+    assert.ok(detId);
 
     // Admission OFF + GLM ON: only verified glmCascadeDirect claims.
     const onlyGlm = await claimNextJob('pg-elig-glm', [CDC], undefined, undefined, [], false, {
@@ -124,11 +122,10 @@ maybe('claimNextJob preserves priority ordering: VERIFY (30) > manual (25) > han
   const db = await getDb();
   const ids: string[] = [];
   try {
-    const rawNoneId = await insertJob(db, CDC, 21, { channelId: 'UCp21', candidate: { channelId: 'UCp21' } }, 400, 'p21');
-    const handoffId = await insertJob(db, CDC, 23, { channelId: 'UCp23', candidate: { channelId: 'UCp23', admissionConfirmedTrading: true, admissionDecisionId: 'd-p23', admissionDecisionSource: 'CLASSIFIER_V13' } }, 300, 'p23');
-    const manualId = await insertJob(db, CDC, 25, { channelId: 'UCp25', candidate: { channelId: 'UCp25' } }, 200, 'p25');
-    const verifyId = await insertJob(db, VERIFY, 30, { channelId: 'UCp30' }, 100, 'p30');
-    ids.push(rawNoneId, handoffId, manualId, verifyId);
+    const rawNoneId = await insertJob(db, ids, CDC, 21, { channelId: 'UCp21', candidate: { channelId: 'UCp21' } }, 400, 'p21');
+    const handoffId = await insertJob(db, ids, CDC, 23, { channelId: 'UCp23', candidate: { channelId: 'UCp23', admissionConfirmedTrading: true, admissionDecisionId: 'd-p23', admissionDecisionSource: 'CLASSIFIER_V13' } }, 300, 'p23');
+    const manualId = await insertJob(db, ids, CDC, 25, { channelId: 'UCp25', candidate: { channelId: 'UCp25' } }, 200, 'p25');
+    const verifyId = await insertJob(db, ids, VERIFY, 30, { channelId: 'UCp30' }, 100, 'p30');
 
     const order: string[] = [];
     for (let i = 0; i < 4; i += 1) {

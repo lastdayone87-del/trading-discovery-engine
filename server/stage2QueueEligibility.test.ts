@@ -71,6 +71,15 @@ test('isNonAiClassificationJob classifies every verified non-AI handoff accurate
   assert.equal(isNonAiClassificationJob(glmDrifted, { admissionModeActive: true }), false);
   assert.equal(classificationHandoffPriority(glmDrifted, emptyEnv), 21);
 
+  const glmUnclassified = admissionPayload({
+    admissionDecisionSource: 'GLM',
+    admissionClassified: false,
+    admissionEvidenceHash: 'sha256:abc123',
+    admissionEvidenceHashVerified: true,
+  });
+  assert.equal(isNonAiClassificationJob(glmUnclassified, { admissionModeActive: true }), false);
+  assert.equal(classificationHandoffPriority(glmUnclassified, emptyEnv), 21);
+
   const glmNoHash = admissionPayload({
     admissionDecisionSource: 'GLM',
     admissionClassified: true,
