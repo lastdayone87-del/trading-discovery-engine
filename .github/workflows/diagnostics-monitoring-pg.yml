@@ -1,0 +1,58 @@
+name: Diagnostics monitoring PG18
+
+on:
+  pull_request:
+    paths:
+      - 'server/db/migrations/225_jobs_adjudicator_deferral_index.sql'
+      - 'server/singleFlightCache.ts'
+      - 'server/singleFlightCache.test.ts'
+      - 'server/enrichmentBacklogDiagnostics.ts'
+      - 'server/enrichmentBacklogDiagnostics.test.ts'
+      - 'server/classificationResolutionMonitoring.ts'
+      - 'server/classificationResolutionMonitoring.test.ts'
+      - 'server/diagnosticsMonitoring.postgres.test.ts'
+      - 'server/dbCore.ts'
+      - 'server.ts'
+      - 'scripts/runMigrations.ts'
+      - '.github/workflows/diagnostics-monitoring-pg.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pg18-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: diagnostics_monitoring
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d diagnostics_monitoring"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/diagnostics_monitoring
+      DIAGNOSTICS_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/diagnostics_monitoring
+      PGSSL: disable
+      NODE_ENV: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Apply migrations to isolated PostgreSQL 18 test database
+        run: npx tsx scripts/runMigrations.ts
+      - name: Diagnostics unit tests
+        run: node --import tsx --test server/singleFlightCache.test.ts server/enrichmentBacklogDiagnostics.test.ts server/classificationResolutionMonitoring.test.ts
+      - name: Diagnostics PostgreSQL 18 integration tests
+        run: node --import tsx --test server/diagnosticsMonitoring.postgres.test.ts

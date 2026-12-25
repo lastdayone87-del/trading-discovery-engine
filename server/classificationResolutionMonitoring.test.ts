@@ -139,4 +139,17 @@ test('overview computes due work, routes, reviews and quota from query results',
     query: async () => ({ rows: uppercaseResults[uppercaseIndex++] || [] }),
   });
   assert.equal(uppercase.alerts.some(alert => alert.code === 'YOUTUBE_KEYS_AT_CAP'), false);
+  assert.equal(overview.routes.routesWindowDays, 7);
+  assert.deepEqual(queries[2].params, [7]);
+
+  let boundedIndex = 0;
+  const boundedQueries: Array<{ sql: string; params?: unknown[] }> = [];
+  const bounded = await getClassificationResolutionOverview({
+    query: async (sql: string, params?: unknown[]) => {
+      boundedQueries.push({ sql, params });
+      return { rows: results[boundedIndex++] || [] };
+    },
+  }, { windowDays: 99 });
+  assert.equal(bounded.routes.routesWindowDays, 30);
+  assert.deepEqual(boundedQueries[2].params, [30]);
 });

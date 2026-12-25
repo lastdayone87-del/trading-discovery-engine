@@ -3,6 +3,23 @@ import { CLASSIFICATION_JOB_TYPE, resolveDiscoveryWorkerLanePlan } from './class
 import { diagnoseEnrichmentBacklog } from './enrichmentBacklogDiagnosis';
 import { semanticPrefilterSnapshot } from './semanticPrefilter';
 import { enrichmentScaleMetricsTimeoutMs, enrichmentScaleThresholds, evaluateEnrichmentScaleGate, getRunningEnrichmentWorkerCount, loadEnrichmentScaleMetricsWithinDeadline } from './enrichmentScaleGate';
+import {
+  createSingleFlightCache,
+  DEFAULT_DIAGNOSTICS_STATEMENT_TIMEOUT_MS,
+  runReadOnlyQueryWithTimeout,
+  runWithConcurrencyLimit,
+} from './singleFlightCache';
+
+const ENRICHMENT_DIAGNOSTICS_CACHE_TTL_MS = 30_000;
+const ENRICHMENT_DIAGNOSTICS_MAX_CONCURRENCY = 4;
+const enrichmentDiagnosticsCache = createSingleFlightCache<any>({
+  ttlMs: ENRICHMENT_DIAGNOSTICS_CACHE_TTL_MS,
+});
+
+/** Test-only reset for the enrichment backlog diagnostics cache. */
+export function resetEnrichmentBacklogDiagnosticsCacheForTests(): void {
+  enrichmentDiagnosticsCache.reset();
+}
 
 /**
  * Build the read-only diagnostic SQL for one queue job type. The job type is a
@@ -27,19 +44,34 @@ export function buildEnrichmentDiagnosticQueries(jobType: string) {
     WHERE type='${jobType}'
   `,
     throughput: `
-    WITH windows(label, minutes) AS (VALUES ('15m',15),('1h',60),('6h',360))
+    WITH recent_attempts AS (
+      SELECT ja.id, ja.started_at, ja.finished_at
+      FROM job_attempts ja
+      JOIN jobs j ON j.id = ja.job_id
+      WHERE j.type='${jobType}'
+        AND (
+          ja.started_at >= now() - interval '6 hours'
+          OR ja.finished_at >= now() - interval '6 hours'
+        )
+    ),
+    recent_jobs AS (
+      SELECT id, status, completed_at, updated_at, run_after
+      FROM jobs
+      WHERE type='${jobType}'
+        AND (
+          (status = 'COMPLETED' AND COALESCE(completed_at, updated_at) >= now() - interval '6 hours')
+          OR (status IN ('FAILED', 'PENDING') AND updated_at >= now() - interval '6 hours')
+        )
+    ),
+    windows(label, minutes) AS (VALUES ('15m',15),('1h',60),('6h',360))
     SELECT
       w.label,
-      COUNT(DISTINCT ja.id) FILTER (WHERE ja.started_at>=now()-(w.minutes||' minutes')::interval)::int AS attempts_started,
-      COUNT(DISTINCT ja.id) FILTER (WHERE ja.finished_at>=now()-(w.minutes||' minutes')::interval)::int AS attempts_finished,
-      COUNT(DISTINCT j.id) FILTER (WHERE j.completed_at>=now()-(w.minutes||' minutes')::interval AND j.status='COMPLETED')::int AS jobs_completed,
-      COUNT(DISTINCT j.id) FILTER (WHERE j.updated_at>=now()-(w.minutes||' minutes')::interval AND j.status='FAILED')::int AS jobs_failed_current,
-      COUNT(DISTINCT j.id) FILTER (WHERE j.updated_at>=now()-(w.minutes||' minutes')::interval AND j.status='PENDING' AND j.run_after>now())::int AS currently_deferred_recently_updated
+      (SELECT COUNT(DISTINCT a.id)::int FROM recent_attempts a WHERE a.started_at >= now() - (w.minutes||' minutes')::interval) AS attempts_started,
+      (SELECT COUNT(DISTINCT a.id)::int FROM recent_attempts a WHERE a.finished_at >= now() - (w.minutes||' minutes')::interval) AS attempts_finished,
+      (SELECT COUNT(DISTINCT j.id)::int FROM recent_jobs j WHERE j.status = 'COMPLETED' AND j.completed_at >= now() - (w.minutes||' minutes')::interval) AS jobs_completed,
+      (SELECT COUNT(DISTINCT j.id)::int FROM recent_jobs j WHERE j.status = 'FAILED' AND j.updated_at >= now() - (w.minutes||' minutes')::interval) AS jobs_failed_current,
+      (SELECT COUNT(DISTINCT j.id)::int FROM recent_jobs j WHERE j.status = 'PENDING' AND j.run_after > now() AND j.updated_at >= now() - (w.minutes||' minutes')::interval) AS currently_deferred_recently_updated
     FROM windows w
-    CROSS JOIN jobs j
-    LEFT JOIN job_attempts ja ON ja.job_id=j.id
-    WHERE j.type='${jobType}'
-    GROUP BY w.label,w.minutes
     ORDER BY w.minutes
   `,
     oldest: `
@@ -98,17 +130,18 @@ export const CLASSIFICATION_DIAGNOSTIC_QUERIES = buildEnrichmentDiagnosticQuerie
 
 export async function getEnrichmentBacklogDiagnostics(requestedLimit=10):Promise<any>{
   const limit=Math.min(Math.max(Number.isFinite(requestedLimit)?Math.trunc(requestedLimit):10,1),50);
-  const db=await getDb();
-  const [aggregate,throughput,oldest,classificationAggregate,classificationThroughput,classificationOldest]=await Promise.all([
-    db.query(ENRICHMENT_DIAGNOSTIC_QUERIES.aggregate),
-    db.query(ENRICHMENT_DIAGNOSTIC_QUERIES.throughput),
-    db.query(ENRICHMENT_DIAGNOSTIC_QUERIES.oldest,[limit]),
-    db.query(CLASSIFICATION_DIAGNOSTIC_QUERIES.aggregate),
-    db.query(CLASSIFICATION_DIAGNOSTIC_QUERIES.throughput),
-    db.query(CLASSIFICATION_DIAGNOSTIC_QUERIES.oldest,[limit])
-  ]);
-  const now=Date.now();
-  const mapOldestRows=(rows:any[])=>rows.map((row:any)=>({
+  return enrichmentDiagnosticsCache.getOrLoad(`limit:${limit}`, async () => {
+    const db=await getDb();
+    const [aggregate,throughput,oldest,classificationAggregate,classificationThroughput,classificationOldest]=await runWithConcurrencyLimit([
+      () => runReadOnlyQueryWithTimeout(db, ENRICHMENT_DIAGNOSTIC_QUERIES.aggregate, undefined, DEFAULT_DIAGNOSTICS_STATEMENT_TIMEOUT_MS),
+      () => runReadOnlyQueryWithTimeout(db, ENRICHMENT_DIAGNOSTIC_QUERIES.throughput, undefined, DEFAULT_DIAGNOSTICS_STATEMENT_TIMEOUT_MS),
+      () => runReadOnlyQueryWithTimeout(db, ENRICHMENT_DIAGNOSTIC_QUERIES.oldest, [limit], DEFAULT_DIAGNOSTICS_STATEMENT_TIMEOUT_MS),
+      () => runReadOnlyQueryWithTimeout(db, CLASSIFICATION_DIAGNOSTIC_QUERIES.aggregate, undefined, DEFAULT_DIAGNOSTICS_STATEMENT_TIMEOUT_MS),
+      () => runReadOnlyQueryWithTimeout(db, CLASSIFICATION_DIAGNOSTIC_QUERIES.throughput, undefined, DEFAULT_DIAGNOSTICS_STATEMENT_TIMEOUT_MS),
+      () => runReadOnlyQueryWithTimeout(db, CLASSIFICATION_DIAGNOSTIC_QUERIES.oldest, [limit], DEFAULT_DIAGNOSTICS_STATEMENT_TIMEOUT_MS),
+    ], ENRICHMENT_DIAGNOSTICS_MAX_CONCURRENCY);
+    const now=Date.now();
+    const mapOldestRows=(rows:any[])=>rows.map((row:any)=>({
     jobId:row.job_id,
     channelId:row.channel_id||null,
     source:row.source||null,
@@ -162,20 +195,21 @@ export async function getEnrichmentBacklogDiagnostics(requestedLimit=10):Promise
   }));
   const jobs=mapOldestRows(oldest.rows);
   const classificationJobs=mapOldestRows(classificationOldest.rows);
-  return {
-    generatedAt:new Date(now).toISOString(),
-    readOnly:true,
-    limit,
-    aggregate:aggregate.rows[0]||{},
-    throughput:throughput.rows,
-    oldest:jobs,
-    classification:{
-      aggregate:classificationAggregate.rows[0]||{},
-      throughput:classificationThroughput.rows,
-      oldest:classificationJobs
-    },
-    phase4:await phase4Diagnostics()
-  };
+    return {
+      generatedAt:new Date(now).toISOString(),
+      readOnly:true,
+      limit,
+      aggregate:aggregate.rows[0]||{},
+      throughput:throughput.rows,
+      oldest:jobs,
+      classification:{
+        aggregate:classificationAggregate.rows[0]||{},
+        throughput:classificationThroughput.rows,
+        oldest:classificationJobs
+      },
+      phase4:await phase4Diagnostics()
+    };
+  });
 }
 
 /**

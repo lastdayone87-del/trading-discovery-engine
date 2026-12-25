@@ -48,4 +48,7 @@ test('diagnostic SQL is built once per job type',()=>{
     CLASSIFICATION_DIAGNOSTIC_QUERIES.aggregate,
     'both queue views share one definition',
   );
+  assert.match(ENRICHMENT_DIAGNOSTIC_QUERIES.throughput, /WITH recent_attempts AS/);
+  assert.match(ENRICHMENT_DIAGNOSTIC_QUERIES.throughput, /interval '6 hours'/);
+  assert.equal(/CROSS JOIN jobs/i.test(ENRICHMENT_DIAGNOSTIC_QUERIES.throughput), false);
 });
