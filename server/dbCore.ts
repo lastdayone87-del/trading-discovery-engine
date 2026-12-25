@@ -1234,6 +1234,24 @@ async function ensureLiveSearchRunKeyIndex(client: { query: (text: string, value
 }
 
 /**
+ * Active job channel/type partial index (migration 224): turns Stage 1
+ * batched and per-channel active-job lookups into narrow index scans instead
+ * of scanning all PENDING/PROCESSING rows.
+ */
+async function ensureActiveChannelTypeIndex(client: { query: (text: string, values?: unknown[]) => Promise<{ rows: any[]; rowCount?: number | null }> }): Promise<void> {
+  await ensureConcurrentIndex(client,
+    'idx_jobs_active_channel_type',
+    'jobs',
+    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_jobs_active_channel_type ON public.jobs ((payload->>'channelId'), type) WHERE status IN ('PENDING','PROCESSING') AND (payload->>'channelId') IS NOT NULL`,
+    {
+      keyAttributes: 2,
+      columns: ["(payload ->> 'channelId'::text)", 'type'],
+      predicate: "((status = ANY (ARRAY['PENDING'::text, 'PROCESSING'::text])) AND ((payload ->> 'channelId'::text) IS NOT NULL))",
+    },
+  );
+}
+
+/**
  * Confirmed-sighting reward index (migration 223): the selector and reward
  * queries count distinct confirmed channels per run. The partial covering
  * predicate turns the per-run lookup into a tiny index; rows outside the
@@ -1364,6 +1382,8 @@ export async function runMigrations(): Promise<Array<{ version: number; name: st
     if (!migration222.rowCount) await ensureLiveSearchRunKeyIndex(client);
     const migration223 = await client.query('SELECT 1 FROM schema_migrations WHERE version=223');
     if (!migration223.rowCount) await ensureConfirmedSightingRewardIndex(client);
+    const migration224 = await client.query('SELECT 1 FROM schema_migrations WHERE version=224');
+    if (!migration224.rowCount) await ensureActiveChannelTypeIndex(client);
     const migration185 = await client.query('SELECT 1 FROM schema_migrations WHERE version=185');
     if (!migration185.rowCount) await ensureQuerySaturationIndexes(client);
     const migration206 = await client.query('SELECT 1 FROM schema_migrations WHERE version=206');
@@ -2213,14 +2233,64 @@ export async function enqueueClassificationJobAtomic(
   }
 }
 
+export const ACTIVE_CLASSIFICATION_JOB_TYPES = [CLASSIFICATION_JOB_TYPE, 'PROCESS_DISCOVERED_CHANNEL'] as const;
+export const ACTIVE_ENRICHMENT_JOB_TYPES = [
+  'ENRICH_CHANNEL',
+  'POST_APPROVAL_ENRICH',
+  'FORCE_REVIEW_RESCAN',
+  'RETRY_COMMUNITY_ACQUISITION',
+  'PROCESS_DISCOVERED_CHANNEL',
+  CLASSIFICATION_JOB_TYPE,
+] as const;
+export const STAGE1_ACTIVE_JOB_TYPES = [
+  'VERIFY_CHANNEL_ADMISSION',
+  ...ACTIVE_ENRICHMENT_JOB_TYPES,
+] as const;
+
 /** True while a durable classification for this channel is still claimable. */
 export async function hasActiveClassificationJob(channelId: string): Promise<boolean> {
   const db = await getDb();
   const result = await db.query(
     `SELECT 1 FROM jobs WHERE type=ANY($1::text[]) AND status IN ('PENDING','PROCESSING') AND payload->>'channelId'=$2 LIMIT 1`,
-    [[CLASSIFICATION_JOB_TYPE, 'PROCESS_DISCOVERED_CHANNEL'], channelId],
+    [ACTIVE_CLASSIFICATION_JOB_TYPES, channelId],
   );
   return (result.rowCount || 0) > 0;
+}
+
+/**
+ * Batched page-scoped active-job lookup backed by idx_jobs_active_channel_type
+ * (migration 224). Deduplicates channel IDs and short-circuits empty input.
+ */
+export async function getActiveJobsForChannels(
+  channelIds: string[],
+  types: readonly string[] = STAGE1_ACTIVE_JOB_TYPES,
+): Promise<Map<string, Set<string>>> {
+  const uniqueIds = [...new Set(channelIds.map(id => String(id || '').trim()).filter(Boolean))];
+  const uniqueTypes = [...new Set(types.map(t => String(t || '').trim()).filter(Boolean))];
+  const map = new Map<string, Set<string>>();
+  if (!uniqueIds.length || !uniqueTypes.length) return map;
+  const db = await getDb();
+  const result = await db.query(
+    `SELECT DISTINCT (payload->>'channelId') AS channel_id, type
+       FROM jobs
+      WHERE status IN ('PENDING','PROCESSING')
+        AND (payload->>'channelId') IS NOT NULL
+        AND type = ANY($1::text[])
+        AND (payload->>'channelId') = ANY($2::text[])`,
+    [uniqueTypes, uniqueIds],
+  );
+  for (const row of result.rows || []) {
+    const channelId = String(row.channel_id || '');
+    const type = String(row.type || '');
+    if (!channelId || !type) continue;
+    let set = map.get(channelId);
+    if (!set) {
+      set = new Set<string>();
+      map.set(channelId, set);
+    }
+    set.add(type);
+  }
+  return map;
 }
 
 /**
@@ -3585,6 +3655,17 @@ if(isNuisanceVocabularySurface(clean)){if(client)await runner.query('COMMIT');re
 const countryCanon=canonicalCountry(country);await runner.query(`SELECT pg_advisory_xact_lock(hashtext($1))`,[`extracted-vocab:${countryCanon}:${clean.normalize('NFKC').trim().replace(/\s+/gu,' ').toLocaleLowerCase('en')}`]);const fold=(value:string)=>value.normalize('NFKC').trim().replace(/\s+/gu,' ').toLocaleLowerCase('en');/* keep in sync with normalizeTerm() in terminologyIntelligence.ts (inlined here to avoid a dbCore import cycle) */const normalized=fold(clean);const candidates=await db.query(`SELECT id, term FROM extracted_trading_vocabulary WHERE country=$1 ORDER BY id ASC`,[countryCanon]);let reuseId:number|null=null; for(const row of candidates.rows||[]){if(fold(String((row as Record<string,unknown>).term))===normalized){reuseId=Number((row as Record<string,unknown>).id);break;}}let savedId:number;if(reuseId!==null){const updated=await db.query(`UPDATE extracted_trading_vocabulary SET occurrences=occurrences+1,last_extracted=now(),source_channel_id=COALESCE($2,source_channel_id) WHERE id=$1 RETURNING id`,[reuseId,sourceChannelId||null]); savedId=Number(updated.rows[0].id);}else{const saved=await db.query(`INSERT INTO extracted_trading_vocabulary(country,term,category,source_channel_id,occurrences,first_extracted,last_extracted,trust_tier,validation_count) VALUES($1,$2,$3,$4,1,now(),now(),3,0) ON CONFLICT(country,term) DO UPDATE SET occurrences=extracted_trading_vocabulary.occurrences+1,last_extracted=now(),source_channel_id=COALESCE($4,extracted_trading_vocabulary.source_channel_id) RETURNING id`,[countryCanon,clean,category,sourceChannelId||null]); savedId=Number(saved.rows[0].id);} if(sourceChannelId){await db.query(`INSERT INTO extracted_vocabulary_sources(term_id,channel_id) SELECT $1,$2 WHERE EXISTS(SELECT 1 FROM channels WHERE channel_id=$2 AND trading_status='TRADING_CONFIRMED') ON CONFLICT DO NOTHING`,[savedId,sourceChannelId]); await db.query(`UPDATE extracted_trading_vocabulary v SET validation_count=s.confirmed_sources,trust_tier=CASE WHEN s.confirmed_sources>=2 THEN 2 ELSE 3 END FROM (SELECT COUNT(DISTINCT evs.channel_id)::int confirmed_sources FROM extracted_vocabulary_sources evs JOIN channels c ON c.channel_id=evs.channel_id AND c.trading_status='TRADING_CONFIRMED' WHERE evs.term_id=$1) s WHERE v.id=$1`,[savedId]);}await db.query(`UPDATE extracted_trading_vocabulary v SET occurrences=s.n FROM (SELECT COUNT(*)::int n FROM terminology_observations o JOIN canonical_trading_terms t ON t.id=o.canonical_term_id WHERE t.country=$2 AND t.normalized_term=$3) s WHERE v.id=$1 AND EXISTS(SELECT 1 FROM canonical_trading_terms t WHERE t.country=$2 AND t.normalized_term=$3)`,[savedId,countryCanon,normalized]);if(client)await runner.query('COMMIT');}catch(error){if(client)await runner.query('ROLLBACK').catch(()=>undefined);throw error;}finally{if(client)client.release();}}
 export async function getExtractedVocabulary(country?:string,clientOverride?:{query:(text:string,params?:unknown[])=>Promise<{rows:Array<Record<string,unknown>>}>}):Promise<ExtractedTermRecord[]>{const db=clientOverride||await getDb(); const res=country?await db.query('SELECT * FROM extracted_trading_vocabulary WHERE country=$1 ORDER BY trust_tier ASC,occurrences DESC,last_extracted DESC',[canonicalCountry(country)]):await db.query('SELECT * FROM extracted_trading_vocabulary ORDER BY trust_tier ASC,occurrences DESC,last_extracted DESC'); return res.rows.map(r=>({id:r.id,country:r.country,term:r.term,category:r.category,source_channel_id:r.source_channel_id||undefined,occurrences:r.occurrences||1,first_extracted:iso(r.first_extracted)||'',last_extracted:iso(r.last_extracted)||'',trust_tier:r.trust_tier||3,validation_count:r.validation_count||0}));}
 export async function getAppSetting(key:string,defaultValue=''):Promise<string>{const db=await getDb(); const res=await db.query('SELECT setting_value FROM app_settings WHERE setting_key=$1',[key]); return res.rows[0]?.setting_value ?? defaultValue;}
+export async function getAppSettings(keys:string[]):Promise<Map<string,string>>{
+  const uniqueKeys=[...new Set(keys.map(k=>String(k||'').trim()).filter(Boolean))];
+  const map=new Map<string,string>();
+  if(!uniqueKeys.length)return map;
+  const db=await getDb();
+  const res=await db.query('SELECT setting_key,setting_value FROM app_settings WHERE setting_key=ANY($1::text[])',[uniqueKeys]);
+  for(const row of res.rows||[]){
+    if(row.setting_key!=null&&row.setting_value!=null)map.set(String(row.setting_key),String(row.setting_value));
+  }
+  return map;
+}
 export async function setAppSetting(key:string,value:string):Promise<void>{const db=await getDb(); await db.query('INSERT INTO app_settings(setting_key,setting_value) VALUES($1,$2) ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value',[key,value]);}
 
 export interface ProviderRequestReservation {
@@ -6760,23 +6841,165 @@ export interface QueryRunSighting {
   metadata?: Record<string, unknown>;
 }
 
+/** Rollback switch for Stage 1 page-level batching (default enabled). */
+export function stage1PageBatchingEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = String(env.STAGE1_PAGE_BATCHING_ENABLED ?? '').trim().toLowerCase();
+  if (!raw) return true;
+  if (['false', '0', 'off', 'no'].includes(raw)) return false;
+  return true;
+}
+
+async function appendOutcomesWith(
+  client: EventClient,
+  events: Array<MeasurementLineage & { eventType: OutcomeEventType; verificationStatus: VerificationStatus }>,
+): Promise<void> {
+  if (!events.length) return;
+  const fallbackEventTime = new Date().toISOString();
+  const eventKeys: string[] = [];
+  const subjectTypes: string[] = [];
+  const subjectIds: string[] = [];
+  const eventTypes: string[] = [];
+  const eventVersions: number[] = [];
+  const sourceEventKeys: Array<string | null> = [];
+  const queryIds: Array<number | null> = [];
+  const queryRunIds: Array<string | null> = [];
+  const jobIds: Array<string | null> = [];
+  const countries: Array<string | null> = [];
+  const retrievalLanes: Array<string | null> = [];
+  const verificationStatuses: string[] = [];
+  const policyVersions: string[] = [];
+  const featureVersions: string[] = [];
+  const eventTimes: string[] = [];
+  const payloads: string[] = [];
+  for (const event of events) {
+    assertMinimalPayload(event.payload);
+    eventKeys.push(event.eventKey);
+    subjectTypes.push(event.subjectType);
+    subjectIds.push(event.subjectId);
+    eventTypes.push(event.eventType);
+    eventVersions.push(1);
+    sourceEventKeys.push(event.sourceEventKey || null);
+    queryIds.push(event.queryId ?? null);
+    queryRunIds.push(event.queryRunId || null);
+    jobIds.push(event.jobId || null);
+    countries.push(event.country || null);
+    retrievalLanes.push(event.retrievalLane || null);
+    verificationStatuses.push(event.verificationStatus);
+    policyVersions.push(REPLAY_POLICY_VERSION);
+    featureVersions.push(REPLAY_FEATURE_VERSION);
+    eventTimes.push(event.eventTime || fallbackEventTime);
+    payloads.push(JSON.stringify(event.payload));
+  }
+  await client.query(
+    `INSERT INTO outcome_events(
+       event_key,subject_type,subject_id,event_type,event_version,source_event_key,
+       query_id,query_run_id,job_id,country,retrieval_lane,verification_status,
+       policy_version,feature_version,event_time,payload
+     )
+     SELECT * FROM unnest(
+       $1::text[],$2::text[],$3::text[],$4::text[],$5::smallint[],$6::text[],
+       $7::int[],$8::uuid[],$9::uuid[],$10::text[],$11::text[],$12::text[],
+       $13::text[],$14::text[],$15::timestamptz[],$16::jsonb[]
+     )
+     ON CONFLICT(event_key) DO NOTHING`,
+    [
+      eventKeys, subjectTypes, subjectIds, eventTypes, eventVersions, sourceEventKeys,
+      queryIds, queryRunIds, jobIds, countries, retrievalLanes, verificationStatuses,
+      policyVersions, featureVersions, eventTimes, payloads,
+    ],
+  );
+}
+
 export async function recordQueryRunSightings(runId: string, queryId: number, sightings: QueryRunSighting[]): Promise<void> {
   if (!sightings.length) return;
   const db = await getDb();
   const client = await db.connect();
   try {
     await client.query('BEGIN');
-    for (const sighting of sightings) {
+    if (stage1PageBatchingEnabled()) {
+      const eventTime = new Date().toISOString();
+      const runIds: string[] = [];
+      const queryIds: number[] = [];
+      const channelIds: string[] = [];
+      const resultRanks: number[] = [];
+      const searchLanes: string[] = [];
+      const pageNumbers: number[] = [];
+      const wasKnowns: boolean[] = [];
+      const persistedFlags: boolean[] = [];
+      const countryOutcomes: string[] = [];
+      const tradingOutcomes: string[] = [];
+      const funnelOutcomes: string[] = [];
+      const metadataList: string[] = [];
+      const outcomeEvents: Array<MeasurementLineage & { eventType: OutcomeEventType; verificationStatus: VerificationStatus }> = [];
+
+      for (const sighting of sightings) {
+        const searchLane = sighting.searchLane || 'CHANNEL';
+        const pageNumber = sighting.pageNumber || 1;
+        runIds.push(runId);
+        queryIds.push(queryId);
+        channelIds.push(sighting.channelId);
+        resultRanks.push(sighting.resultRank);
+        searchLanes.push(searchLane);
+        pageNumbers.push(pageNumber);
+        wasKnowns.push(sighting.wasKnown);
+        persistedFlags.push(sighting.persisted);
+        countryOutcomes.push(sighting.countryOutcome);
+        tradingOutcomes.push(sighting.tradingOutcome);
+        funnelOutcomes.push(sighting.funnelOutcome);
+        metadataList.push(JSON.stringify(sighting.metadata || {}));
+        outcomeEvents.push({
+          eventKey: `query-run:${runId}:page:${pageNumber}:lane:${searchLane}:channel:${sighting.channelId}:v1`,
+          subjectType: 'CHANNEL',
+          subjectId: sighting.channelId,
+          eventType: 'CHANNEL_OBSERVED',
+          verificationStatus: 'PROVISIONAL',
+          sourceEventKey: `query-run:${runId}:selected:v1`,
+          queryId,
+          queryRunId: runId,
+          country: typeof sighting.metadata?.country === 'string' ? sighting.metadata.country : undefined,
+          retrievalLane: sighting.searchLane,
+          eventTime,
+          payload: {
+            resultRank: sighting.resultRank,
+            pageNumber,
+            wasKnown: sighting.wasKnown,
+            persisted: sighting.persisted,
+            countryOutcome: sighting.countryOutcome,
+            tradingOutcome: sighting.tradingOutcome,
+            funnelOutcome: sighting.funnelOutcome,
+          },
+        });
+      }
+
       await client.query(
-        `INSERT INTO channel_sightings(query_run_id,query_id,channel_id,result_rank,search_lane,page_number,
-         was_known,persisted,country_outcome,trading_outcome,funnel_outcome,metadata)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+        `INSERT INTO channel_sightings(
+           query_run_id,query_id,channel_id,result_rank,search_lane,page_number,
+           was_known,persisted,country_outcome,trading_outcome,funnel_outcome,metadata
+         )
+         SELECT * FROM unnest(
+           $1::uuid[],$2::int[],$3::text[],$4::int[],$5::text[],$6::int[],
+           $7::boolean[],$8::boolean[],$9::text[],$10::text[],$11::text[],$12::jsonb[]
+         )
          ON CONFLICT(query_run_id,channel_id,search_lane,page_number) DO NOTHING`,
-        [runId, queryId, sighting.channelId, sighting.resultRank, sighting.searchLane || 'CHANNEL', sighting.pageNumber || 1,
-         sighting.wasKnown, sighting.persisted, sighting.countryOutcome, sighting.tradingOutcome, sighting.funnelOutcome,
-         JSON.stringify(sighting.metadata || {})]
+        [
+          runIds, queryIds, channelIds, resultRanks, searchLanes, pageNumbers,
+          wasKnowns, persistedFlags, countryOutcomes, tradingOutcomes, funnelOutcomes, metadataList,
+        ],
       );
-      await appendOutcomeWith(client,{eventKey:`query-run:${runId}:page:${sighting.pageNumber||1}:lane:${sighting.searchLane||'CHANNEL'}:channel:${sighting.channelId}:v1`,subjectType:'CHANNEL',subjectId:sighting.channelId,eventType:'CHANNEL_OBSERVED',verificationStatus:'PROVISIONAL',sourceEventKey:`query-run:${runId}:selected:v1`,queryId,queryRunId:runId,country:typeof sighting.metadata?.country==='string'?sighting.metadata.country:undefined,retrievalLane:sighting.searchLane,eventTime:new Date().toISOString(),payload:{resultRank:sighting.resultRank,pageNumber:sighting.pageNumber||1,wasKnown:sighting.wasKnown,persisted:sighting.persisted,countryOutcome:sighting.countryOutcome,tradingOutcome:sighting.tradingOutcome,funnelOutcome:sighting.funnelOutcome}});
+      await appendOutcomesWith(client, outcomeEvents);
+    } else {
+      for (const sighting of sightings) {
+        await client.query(
+          `INSERT INTO channel_sightings(query_run_id,query_id,channel_id,result_rank,search_lane,page_number,
+           was_known,persisted,country_outcome,trading_outcome,funnel_outcome,metadata)
+           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+           ON CONFLICT(query_run_id,channel_id,search_lane,page_number) DO NOTHING`,
+          [runId, queryId, sighting.channelId, sighting.resultRank, sighting.searchLane || 'CHANNEL', sighting.pageNumber || 1,
+           sighting.wasKnown, sighting.persisted, sighting.countryOutcome, sighting.tradingOutcome, sighting.funnelOutcome,
+           JSON.stringify(sighting.metadata || {})]
+        );
+        await appendOutcomeWith(client,{eventKey:`query-run:${runId}:page:${sighting.pageNumber||1}:lane:${sighting.searchLane||'CHANNEL'}:channel:${sighting.channelId}:v1`,subjectType:'CHANNEL',subjectId:sighting.channelId,eventType:'CHANNEL_OBSERVED',verificationStatus:'PROVISIONAL',sourceEventKey:`query-run:${runId}:selected:v1`,queryId,queryRunId:runId,country:typeof sighting.metadata?.country==='string'?sighting.metadata.country:undefined,retrievalLane:sighting.searchLane,eventTime:new Date().toISOString(),payload:{resultRank:sighting.resultRank,pageNumber:sighting.pageNumber||1,wasKnown:sighting.wasKnown,persisted:sighting.persisted,countryOutcome:sighting.countryOutcome,tradingOutcome:sighting.tradingOutcome,funnelOutcome:sighting.funnelOutcome}});
+      }
     }
     await client.query('COMMIT');
   } catch (error) {

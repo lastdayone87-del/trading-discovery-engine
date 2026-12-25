@@ -89,24 +89,28 @@ test('overlapping phase samples clamp residual buckets to zero', () => {
   assert.equal(completed.workerOtherMs, 0);
 });
 
-test('SEARCH pages batch known-channel reads and read admission settings live per channel', async () => {
+test('SEARCH pages batch known-channel reads, active-job lookups, and page-scoped settings with live fallbacks', async () => {
   const fs = await import('node:fs');
   const { fileURLToPath } = await import('node:url');
   const queue = fs.readFileSync(fileURLToPath(new URL('./queueManager.ts', import.meta.url)), 'utf8');
   const dbCore = fs.readFileSync(fileURLToPath(new URL('./dbCore.ts', import.meta.url)), 'utf8');
   const nominationStore = fs.readFileSync(fileURLToPath(new URL('./candidateAdmission/store.ts', import.meta.url)), 'utf8');
-  assert.match(queue, /await getChannelsByIds\(loopChannels\.map\(channel => channel\.channelId\)\)/);
-  assert.doesNotMatch(queue, /pageNominationLedgerEnabled|pageAdmissionMode|resolvePageAdmissionMode/);
+  assert.match(queue, /getChannelsByIds\(channelIds\)/);
+  assert.match(queue, /getActiveJobsForChannels\(channelIds\)/);
+  assert.match(queue, /pageSettings = await getAppSettings\(\[/);
+  assert.match(queue, /stage1PageBatchingEnabled\(\)/);
   const nominationCallStart = queue.indexOf("'INVESTIGATION_QUEUED'");
   const nominationCallEnd = queue.indexOf('searchPhaseTimingsMs.nominationMs +=', nominationCallStart);
   assert.ok(nominationCallStart > 0 && nominationCallEnd > nominationCallStart);
-  assert.doesNotMatch(queue.slice(nominationCallStart, nominationCallEnd), /ledgerEnabled/,
-    'nomination ledger setting must be read live inside recordNomination, not cached for the page');
+  assert.match(queue.slice(nominationCallStart, nominationCallEnd), /ledgerEnabled:\s*pageLedgerEnabled/,
+    'recordNomination should receive the page-scoped ledgerEnabled value when batching succeeds');
   const admitCallStart = queue.indexOf('return admitDiscoveredChannel({');
   const admitCallEnd = queue.indexOf('observePhase: (phase, elapsedMs) => {', admitCallStart);
   assert.ok(admitCallStart > 0 && admitCallEnd > admitCallStart);
-  assert.doesNotMatch(queue.slice(admitCallStart, admitCallEnd), /admissionMode:/,
-    'admission mode must be read live inside admitDiscoveredChannel, not cached for the page');
+  assert.match(queue.slice(admitCallStart, admitCallEnd), /admissionMode:\s*pageAdmissionMode/,
+    'admitDiscoveredChannel should receive the page-scoped admissionMode when batching succeeds');
+  assert.match(queue.slice(admitCallStart, admitCallEnd), /activeJobTypesByChannel,/,
+    'admitDiscoveredChannel should receive the page-scoped activeJobTypesByChannel map');
   assert.match(queue, /existing: prefetchedExisting/);
   assert.match(queue, /updateAutonomousPagePhaseTimings\(\s*queryRunId,\s*pageNumber,\s*pageObservation\.phaseTimingsMs,\s*pageObservation\.elapsedMs,?\s*\)/);
   assert.match(queue, /- searchPhaseTimingsMs\.channelPrefetchMs/);
