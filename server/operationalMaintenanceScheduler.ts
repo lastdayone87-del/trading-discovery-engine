@@ -430,7 +430,7 @@ export function createOperationalMaintenanceScheduler(
 }
 
 /** Delayed reconciliation is minute-scale; avoid a full-scan every 10s tick. */
-function createDefaultDependencies(): OperationalMaintenanceDependencies {
+export function createDefaultDependencies(): OperationalMaintenanceDependencies {
   return {
     recoverStaleChannelLocks: () => recoverStaleChannelLocks(),
     recoverStaleInvestigationSteps: () => recoverStaleInvestigationSteps(),
@@ -524,6 +524,7 @@ function createDefaultDependencies(): OperationalMaintenanceDependencies {
               WHERE type = ANY($1::text[])
                 AND status IN ('COMPLETED','FAILED')
                 AND COALESCE(completed_at, updated_at) < now()-interval '30 days'
+                AND closed_at IS NULL
                 AND NOT EXISTS (SELECT 1 FROM query_runs q WHERE q.job_id=jobs.id AND q.status IN ('SCHEDULED','RUNNING','RETRYING'))
                 AND NOT EXISTS (SELECT 1 FROM investigation_steps s WHERE s.job_id=jobs.id)
                 AND NOT EXISTS (SELECT 1 FROM external_provider_runs r WHERE r.job_id=jobs.id)
@@ -546,7 +547,8 @@ function createDefaultDependencies(): OperationalMaintenanceDependencies {
               LIMIT 2000)
               AND j.type = ANY($1::text[])
               AND j.status IN ('COMPLETED','FAILED')
-              AND COALESCE(j.completed_at, j.updated_at) < now()-interval '30 days'`, [pruneTypes]);
+              AND COALESCE(j.completed_at, j.updated_at) < now()-interval '30 days'
+              AND j.closed_at IS NULL`, [pruneTypes]);
           deleted = res.rowCount || 0;
         } catch (error) {
           // Foreign-key surprises stop this run (known RESTRICT tables are
