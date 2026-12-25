@@ -1,0 +1,63 @@
+name: claimNextJob PG18
+
+on:
+  pull_request:
+    paths:
+      - 'server/db/migrations/226_jobs_pending_type_priority_clock_index.sql'
+      - 'server/claimNextJobIndex.test.ts'
+      - 'server/claimNextJobIndex.postgres.test.ts'
+      - 'server/stage2QueueEligibility.test.ts'
+      - 'server/stage2QueueEligibility.postgres.test.ts'
+      - 'server/acquisitionJobClock.postgres.test.ts'
+      - 'server/acquisitionJobClockEnqueue.test.ts'
+      - 'server/acquisitionJobClockPolicy.ts'
+      - 'server/communityRecovery.test.ts'
+      - 'server/db.ts'
+      - 'server/dbCore.ts'
+      - 'scripts/runMigrations.ts'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'tsconfig.json'
+      - '.github/workflows/claim-next-job-pg.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pg18-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: claim_next_job
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d claim_next_job"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/claim_next_job
+      CLAIM_NEXT_JOB_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/claim_next_job
+      STAGE2_QUEUE_ELIGIBILITY_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/claim_next_job
+      PGSSL: disable
+      NODE_ENV: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Apply migrations to isolated PostgreSQL 18 test database
+        run: npx tsx scripts/runMigrations.ts
+      - name: claimNextJob unit tests
+        run: node --import tsx --test server/claimNextJobIndex.test.ts server/stage2QueueEligibility.test.ts server/acquisitionJobClockEnqueue.test.ts server/communityRecovery.test.ts
+      - name: claimNextJob PostgreSQL 18 integration tests
+        run: node --import tsx --test server/claimNextJobIndex.postgres.test.ts server/stage2QueueEligibility.postgres.test.ts server/acquisitionJobClock.postgres.test.ts
