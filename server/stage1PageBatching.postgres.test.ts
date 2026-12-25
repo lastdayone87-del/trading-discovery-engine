@@ -104,8 +104,15 @@ maybe('recordQueryRunSightings bulk unnest inserts 50 rows atomically and stays 
   );
   const queryId = Number(qRes.rows[0].id);
   const rRes = await db.query(
-    `INSERT INTO query_runs(query_id, country, source, status, selection_strategy, selection_reason)
-     VALUES($1, 'US', 'automated_query', 'RUNNING', 'TEST', 'stage1 page batching integration test')
+    `INSERT INTO query_runs(
+       query_id, country, source, status, selection_strategy, selection_reason,
+       provider_key, retrieval_surface, provider_capability, cost_domain, provider_allocation_snapshot
+     )
+     VALUES(
+       $1, 'US', 'automated_query', 'RUNNING', 'TEST', 'stage1 page batching integration test',
+       'youtube-search', 'YOUTUBE_NATIVE', 'SEARCH_YOUTUBE', 'YOUTUBE_DATA_API',
+       '{"providerKey":"youtube-search","retrievalSurface":"YOUTUBE_NATIVE","capability":"SEARCH_YOUTUBE","costDomain":"YOUTUBE_DATA_API","continuationOwner":"PHASE_9"}'::jsonb
+     )
      RETURNING id`,
     [queryId],
   );
