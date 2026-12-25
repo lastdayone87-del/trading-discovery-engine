@@ -23,6 +23,7 @@ test('hot worker loops use cached pause states instead of full queue status', ()
   assert.match(queueManager, /getQueuePauseStates\(\)/);
   assert.doesNotMatch(queueManager, /getQueueStatus\(\)/);
   assert.doesNotMatch(queueManager, /getQueueStatusFresh\(\)/);
+  assert.doesNotMatch(queueManager, /getQueuePauseStatesFresh\(\)/);
 });
 
 test('queue pause mutation invalidates the cache only after the write commits', () => {

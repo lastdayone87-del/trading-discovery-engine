@@ -2806,6 +2806,7 @@ async function loadCommunityRetryStatus(): Promise<QueueStatus['communityRetry']
     COUNT(*) FILTER (WHERE status='PENDING' AND run_after<=now())::int AS due_pending,
     COUNT(*) FILTER (WHERE status='PENDING' AND run_after<=now() AND COALESCE(last_error,'') LIKE '%BROWSER_RUNTIME_UNAVAILABLE%')::int AS due_browser_blocked,
     COUNT(*) FILTER (WHERE status='PENDING' AND run_after<=now() AND COALESCE(payload->>'reconciliationStatus','NONE')='RECONCILIATION_REQUIRED')::int AS due_reconciliation_blocked,
+    COUNT(*) FILTER (WHERE status='PENDING' AND run_after<=now() AND (COALESCE(last_error,'') LIKE '%BROWSER_RUNTIME_UNAVAILABLE%' OR COALESCE(payload->>'reconciliationStatus','NONE')='RECONCILIATION_REQUIRED'))::int AS due_any_blocked,
     COUNT(*) FILTER (WHERE status='PROCESSING')::int AS processing,
     COUNT(*) FILTER (WHERE status='PROCESSING' AND locked_at < now()-interval '15 minutes')::int AS stale_processing,
     MIN(run_after) FILTER (WHERE status='PENDING' AND run_after<=now()) AS oldest_due_at,
@@ -2813,13 +2814,15 @@ async function loadCommunityRetryStatus(): Promise<QueueStatus['communityRetry']
     FROM jobs WHERE type='RETRY_COMMUNITY_ACQUISITION' AND status IN ('PENDING','PROCESSING')`);
   const retry = retryDiagnostics.rows[0] || {};
   const duePending = Number(retry.due_pending || 0);
-  const dueBrowserBlocked = browserCapabilityIsUnavailable() ? Number(retry.due_browser_blocked || 0) : 0;
+  const browserUnavailable = browserCapabilityIsUnavailable();
+  const dueBrowserBlocked = browserUnavailable ? Number(retry.due_browser_blocked || 0) : 0;
   const dueReconciliationBlocked = Number(retry.due_reconciliation_blocked || 0);
+  const dueBlockedUnion = browserUnavailable ? Number(retry.due_any_blocked || 0) : dueReconciliationBlocked;
   return {
     duePending,
     dueBrowserBlocked,
     dueReconciliationBlocked,
-    dueClaimable: Math.max(0, duePending - dueBrowserBlocked - dueReconciliationBlocked),
+    dueClaimable: Math.max(0, duePending - dueBlockedUnion),
     processing: Number(retry.processing || 0),
     staleProcessing: Number(retry.stale_processing || 0),
     oldestDueAt: iso(retry.oldest_due_at),

@@ -3,6 +3,8 @@ name: Scoped queue status PG18
 on:
   pull_request:
     paths:
+      - 'server/db/migrations/**'
+      - 'server/db.ts'
       - 'server/dbCore.ts'
       - 'server/queueManager.ts'
       - 'server/operationalMaintenanceWorkers.ts'
@@ -10,6 +12,7 @@ on:
       - 'server/operationalMaintenanceWorkers.test.ts'
       - 'server/scopedQueueStatus.postgres.test.ts'
       - 'server/briefCache.ts'
+      - 'scripts/runMigrations.ts'
       - 'package.json'
       - 'package-lock.json'
       - 'tsconfig.json'
@@ -22,7 +25,7 @@ permissions:
 jobs:
   pg18-tests:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     services:
       postgres:
         image: postgres:18
