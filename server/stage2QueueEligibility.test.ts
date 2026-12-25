@@ -4,11 +4,13 @@ import { test } from 'node:test';
 import {
   CLASSIFICATION_JOB_PRIORITY_DEFAULT,
   CLASSIFICATION_NON_AI_HANDOFF_PRIORITY_DEFAULT,
+  UNIFIED_VERIFIED_ADMISSION_SOURCES,
   classificationHandoffPriority,
   isNonAiClassificationJob,
   nonAiClassificationEligibilitySql,
 } from './classificationDecoupling.ts';
 import { admissionShortcutEligible } from './ingestionPipeline.ts';
+import { hasExplicitSemanticProvenance, resumeAdmissionDecisionSource } from './channelAdmission/index.ts';
 
 const queueSource = readFileSync(new URL('./queueManager.ts', import.meta.url), 'utf8');
 const dbCoreSource = readFileSync(new URL('./dbCore.ts', import.meta.url), 'utf8');
@@ -30,7 +32,7 @@ function admissionPayload(overrides: Record<string, unknown> = {}, topOverrides:
   };
 }
 
-test('isNonAiClassificationJob classifies every verified non-AI handoff accurately and excludes AI-dependent rows', () => {
+test('isNonAiClassificationJob classifies every verified Stage 1 handoff accurately and excludes unverified or legacy rows', () => {
   const emptyEnv = {} as NodeJS.ProcessEnv;
   for (const source of ['DETERMINISTIC', 'CLASSIFIER_V13', 'CLASSIFIER_V12', 'QWEN', 'HUMAN']) {
     const payload = admissionPayload({ admissionDecisionSource: source });
@@ -43,51 +45,40 @@ test('isNonAiClassificationJob classifies every verified non-AI handoff accurate
   assert.equal(isNonAiClassificationJob(admissionPayload({ admissionDecisionId: '' }), { admissionModeActive: true }), false);
   assert.equal(isNonAiClassificationJob(admissionPayload({ admissionConfirmedTrading: false }), { admissionModeActive: true }), false);
 
-  // Stage-1 GLM handoffs require admissionClassified=true, non-empty hash, AND admissionEvidenceHashVerified=true.
-  const glmMatched = admissionPayload({
-    admissionDecisionSource: 'GLM',
-    admissionClassified: true,
-    admissionEvidenceHash: 'sha256:abc123',
-    admissionEvidenceHashVerified: true,
-  });
-  assert.equal(isNonAiClassificationJob(glmMatched, { admissionModeActive: true, glmOperational: false }), true);
-  assert.equal(isNonAiClassificationJob(glmMatched, { admissionModeActive: false, glmOperational: true }), false);
-  assert.equal(classificationHandoffPriority(glmMatched, emptyEnv), 23);
+  // Unified verified handoffs (GLM, GEMINI_DECISION_2, GLYPH_CLUSTER) AND
+  // verified SEMANTIC handoffs all require admissionClassified=true, non-empty
+  // hash, AND admissionEvidenceHashVerified=true.
+  assert.deepEqual([...UNIFIED_VERIFIED_ADMISSION_SOURCES], ['GLM', 'GEMINI_DECISION_2', 'GLYPH_CLUSTER']);
+  for (const source of ['GLM', 'GEMINI_DECISION_2', 'GLYPH_CLUSTER', 'SEMANTIC']) {
+    const matched = admissionPayload({
+      admissionDecisionSource: source,
+      admissionClassified: true,
+      admissionEvidenceHash: 'sha256:abc123',
+      admissionEvidenceHashVerified: true,
+    });
+    assert.equal(isNonAiClassificationJob(matched, { admissionModeActive: true, glmOperational: false }), true, `${source} verified must be eligible`);
+    assert.equal(isNonAiClassificationJob(matched, { admissionModeActive: false, glmOperational: true }), false, `${source} must stay blocked when admission mode is OFF`);
+    assert.equal(classificationHandoffPriority(matched, emptyEnv), 23, `${source} verified must enqueue at priority 23`);
 
-  const glmUnverified = admissionPayload({
-    admissionDecisionSource: 'GLM',
-    admissionClassified: true,
-    admissionEvidenceHash: 'sha256:abc123',
-  });
-  assert.equal(isNonAiClassificationJob(glmUnverified, { admissionModeActive: true }), false);
-  assert.equal(classificationHandoffPriority(glmUnverified, emptyEnv), 21);
-
-  const glmDrifted = admissionPayload({
-    admissionDecisionSource: 'GLM',
-    admissionClassified: true,
-    admissionEvidenceHash: 'sha256:abc123',
-    admissionEvidenceHashVerified: false,
-  });
-  assert.equal(isNonAiClassificationJob(glmDrifted, { admissionModeActive: true }), false);
-  assert.equal(classificationHandoffPriority(glmDrifted, emptyEnv), 21);
-
-  const glmUnclassified = admissionPayload({
-    admissionDecisionSource: 'GLM',
-    admissionClassified: false,
-    admissionEvidenceHash: 'sha256:abc123',
-    admissionEvidenceHashVerified: true,
-  });
-  assert.equal(isNonAiClassificationJob(glmUnclassified, { admissionModeActive: true }), false);
-  assert.equal(classificationHandoffPriority(glmUnclassified, emptyEnv), 21);
-
-  const glmNoHash = admissionPayload({
-    admissionDecisionSource: 'GLM',
-    admissionClassified: true,
-    admissionEvidenceHash: '',
-    admissionEvidenceHashVerified: true,
-  });
-  assert.equal(isNonAiClassificationJob(glmNoHash, { admissionModeActive: true }), false);
-  assert.equal(classificationHandoffPriority(glmNoHash, emptyEnv), 21);
+    for (const [label, overrides] of [
+      ['unverified', { admissionEvidenceHashVerified: undefined }],
+      ['drifted', { admissionEvidenceHashVerified: false }],
+      ['unclassified', { admissionClassified: false, admissionEvidenceHashVerified: true }],
+      ['empty hash', { admissionEvidenceHash: '', admissionEvidenceHashVerified: true }],
+      ['whitespace hash', { admissionEvidenceHash: '   ', admissionEvidenceHashVerified: true }],
+      ['missing decisionId', { admissionDecisionId: '', admissionEvidenceHashVerified: true }],
+      ['unconfirmed', { admissionConfirmedTrading: false, admissionEvidenceHashVerified: true }],
+    ] as const) {
+      const invalid = admissionPayload({
+        admissionDecisionSource: source,
+        admissionClassified: true,
+        admissionEvidenceHash: 'sha256:abc123',
+        ...overrides,
+      });
+      assert.equal(isNonAiClassificationJob(invalid, { admissionModeActive: true, glmOperational: true }), false, `${source} (${label}) must stay blocked`);
+      assert.equal(classificationHandoffPriority(invalid, emptyEnv), 21, `${source} (${label}) must stay at priority 21`);
+    }
+  }
 
   // glmCascadeDirect requires glmDirectVerified=true, non-empty glmDirectChecksum, AND glmOperational=true.
   const glmDirectVerified = {
@@ -105,21 +96,36 @@ test('isNonAiClassificationJob classifies every verified non-AI handoff accurate
   assert.equal(isNonAiClassificationJob(glmDirectUnverified, { admissionModeActive: true, glmOperational: true }), false);
   assert.equal(classificationHandoffPriority(glmDirectUnverified, emptyEnv), 21);
 
-  // Raw NONE, untagged qwenLane fallthrough, and semantic sources stay blocked during cooldown at priority 21.
+  // Raw NONE, untagged qwenLane fallthrough, GLM fallthrough, and legacy hashless SEMANTIC stay blocked at priority 21.
   const rawNone = { channelId: 'UCtest', candidate: { channelId: 'UCtest', enrichmentStage: 0 } };
   const untaggedQwen = { channelId: 'UCtest', queryScopeKey: 'qwen:UCtest', discoveryJobId: 'qwen-handoff:UCtest', candidate: { channelId: 'UCtest' } };
   const glmFallthrough = { channelId: 'UCtest', candidate: { channelId: 'UCtest' }, glmCascadeDirect: false };
-  for (const payload of [
-    rawNone,
-    untaggedQwen,
-    glmFallthrough,
-    admissionPayload({ admissionDecisionSource: 'SEMANTIC' }),
-    admissionPayload({ admissionDecisionSource: 'GEMINI_DECISION_2', admissionEvidenceHash: 'sha256:abc', admissionEvidenceHashVerified: true }),
-    admissionPayload({ admissionDecisionSource: 'GLYPH_CLUSTER', admissionEvidenceHash: 'sha256:abc', admissionEvidenceHashVerified: true }),
-  ]) {
+  const legacyHashlessSemantic = admissionPayload({ admissionDecisionSource: 'SEMANTIC', admissionClassified: true });
+  for (const payload of [rawNone, untaggedQwen, glmFallthrough, legacyHashlessSemantic]) {
     assert.equal(isNonAiClassificationJob(payload, { admissionModeActive: true, glmOperational: true }), false);
     assert.equal(classificationHandoffPriority(payload, emptyEnv), 21);
   }
+});
+
+test('hasExplicitSemanticProvenance rejects defaulted SEMANTIC labels from resumeAdmissionDecisionSource', () => {
+  // resumeAdmissionDecisionSource still defaults missing metadata to 'SEMANTIC'.
+  assert.equal(resumeAdmissionDecisionSource({ decisionKey: null, semanticOutput: null }), 'SEMANTIC');
+  assert.equal(resumeAdmissionDecisionSource({ decisionKey: 'cand:ADMIT:h', semanticOutput: {} }), 'SEMANTIC');
+
+  // Defaulted / provenance-less rows must NOT be treated as explicit semantic decisions.
+  assert.equal(hasExplicitSemanticProvenance({ decisionSource: 'SEMANTIC' }), false);
+  assert.equal(hasExplicitSemanticProvenance({ decisionSource: 'SEMANTIC', provider: '', model: '', rawSource: '' }), false);
+  assert.equal(hasExplicitSemanticProvenance({ decisionSource: 'SEMANTIC', model: 'unknown' }), false);
+  assert.equal(hasExplicitSemanticProvenance({ decisionSource: 'GLM', provider: 'gemini_semantic' }), false);
+
+  // Explicit semantic provider, rawSource, or model names qualify.
+  assert.equal(hasExplicitSemanticProvenance({ decisionSource: 'SEMANTIC', provider: 'gemini_semantic' }), true);
+  assert.equal(hasExplicitSemanticProvenance({ decisionSource: 'SEMANTIC', provider: 'groq_semantic' }), true);
+  assert.equal(hasExplicitSemanticProvenance({ decisionSource: 'SEMANTIC', provider: 'gemini_free_semantic' }), true);
+  assert.equal(hasExplicitSemanticProvenance({ decisionSource: 'SEMANTIC', provider: 'qwen_semantic' }), true);
+  assert.equal(hasExplicitSemanticProvenance({ decisionSource: 'SEMANTIC', rawSource: 'SEMANTIC' }), true);
+  assert.equal(hasExplicitSemanticProvenance({ decisionSource: 'SEMANTIC', model: 'gemini-2.5-flash' }), true);
+  assert.equal(hasExplicitSemanticProvenance({ decisionSource: 'SEMANTIC', model: 'evidence-engine' }), true);
 });
 
 test('handoff priority 23 sits strictly above raw NONE (21) and below manual (25) and VERIFY (30)', () => {
@@ -130,8 +136,8 @@ test('handoff priority 23 sits strictly above raw NONE (21) and below manual (25
   assert.ok(CLASSIFICATION_NON_AI_HANDOFF_PRIORITY_DEFAULT < 30);
 });
 
-test('deterministic, v13, and human admissions satisfy admissionShortcutEligible without semantic provider state', () => {
-  for (const source of ['DETERMINISTIC', 'CLASSIFIER_V13', 'HUMAN'] as const) {
+test('all verified Stage 1 admission sources satisfy admissionShortcutEligible without extra cloud AI calls', () => {
+  for (const source of ['DETERMINISTIC', 'CLASSIFIER_V13', 'CLASSIFIER_V12', 'QWEN', 'HUMAN', 'GLM', 'GEMINI_DECISION_2', 'GLYPH_CLUSTER', 'SEMANTIC'] as const) {
     assert.equal(
       admissionShortcutEligible({
         admissionConfirmedTrading: true,
@@ -143,9 +149,21 @@ test('deterministic, v13, and human admissions satisfy admissionShortcutEligible
       `${source} must shortcut past semantic judges when admission mode is ACTIVE`,
     );
   }
+  for (const source of ['GLM', 'GEMINI_DECISION_2', 'GLYPH_CLUSTER', 'SEMANTIC'] as const) {
+    assert.equal(
+      admissionShortcutEligible({
+        admissionConfirmedTrading: true,
+        admissionDecisionId: 'dec-shortcut',
+        admissionDecisionSource: source,
+        admissionClassified: false,
+      }, 'ACTIVE'),
+      false,
+      `${source} must not shortcut without admissionClassified=true`,
+    );
+  }
 });
 
-test('nonAiClassificationEligibilitySql enforces per-job predicates and matches helper contract', () => {
+test('nonAiClassificationEligibilitySql enforces per-job predicates including unified sources and separate SEMANTIC branch', () => {
   const sql = nonAiClassificationEligibilitySql('$7', '$8');
   assert.match(sql, /\$7::boolean/);
   assert.match(sql, /\$8::boolean/);
@@ -154,11 +172,15 @@ test('nonAiClassificationEligibilitySql enforces per-job predicates and matches 
   for (const source of ['DETERMINISTIC', 'CLASSIFIER_V13', 'CLASSIFIER_V12', 'QWEN', 'HUMAN']) {
     assert.ok(sql.includes(`'${source}'`), `SQL predicate must include ${source}`);
   }
-  assert.match(sql, /'GLM'[\s\S]*admissionClassified[\s\S]*admissionEvidenceHashVerified[\s\S]*admissionEvidenceHash/);
+  assert.match(
+    sql,
+    /IN \('GLM','GEMINI_DECISION_2','GLYPH_CLUSTER'\)[\s\S]*?admissionClassified[\s\S]*?admissionEvidenceHashVerified[\s\S]*?NULLIF\(btrim\(COALESCE\(payload->'candidate'->>'admissionEvidenceHash',''\)\),''\) IS NOT NULL/,
+  );
+  assert.match(
+    sql,
+    /COALESCE\(payload->'candidate'->>'admissionDecisionSource',''\) = 'SEMANTIC'[\s\S]*?admissionClassified[\s\S]*?admissionEvidenceHashVerified[\s\S]*?NULLIF\(btrim\(COALESCE\(payload->'candidate'->>'admissionEvidenceHash',''\)\),''\) IS NOT NULL/,
+  );
   assert.match(sql, /\$8::boolean[\s\S]*glmCascadeDirect',''\) = 'true'[\s\S]*glmDirectVerified',''\) = 'true'[\s\S]*glmDirectChecksum/);
-  assert.ok(!sql.includes("'SEMANTIC'"));
-  assert.ok(!sql.includes("'GEMINI_DECISION_2'"));
-  assert.ok(!sql.includes("'GLYPH_CLUSTER'"));
   assert.ok(!sql.includes('qwen:'));
 });
 
@@ -192,6 +214,10 @@ test('queueManager uses per-job cooldown filtering, leaves PROCESS untouched, re
   const filterMatches = claimFn.match(/\(NOT \$6::boolean OR type <> '\$\{CLASSIFICATION_JOB_TYPE\}' OR \$\{nonAiSql\}\)/g) || [];
   assert.equal(filterMatches.length, 2, 'both candidate-scan and FOR UPDATE SKIP LOCKED queries must enforce the per-job cooldown predicate');
 
+  assert.match(admissionSource, /UNIFIED_VERIFIED_ADMISSION_SOURCES/);
+  assert.match(admissionSource, /hasExplicitSemanticProvenance/);
+  assert.match(admissionSource, /evidenceHashAuthoritative:\s*Boolean\(authoritativeDecisionHash\)/);
+  assert.match(admissionSource, /semanticProvenanceExplicit:\s*hasExplicitSemanticProvenance\(/);
   assert.match(admissionSource, /admissionEvidenceHashVerified = computedChecksum === candidate\.admissionEvidenceHash/);
   assert.match(admissionSource, /priority:\s*classificationHandoffPriority\(payload\)/);
   assert.match(glmWorkerSource, /glmDirectVerified: true/);
