@@ -22,11 +22,15 @@ test('community retry distinguishes due admission blockers from a genuinely empt
 test('recovery admission and retry diagnosis bypass the brief queue-status cache', () => {
   const dbCore = readFileSync(new URL('./dbCore.ts', import.meta.url), 'utf8');
   assert.match(workers, /getProductionBacklogDepth\(\)/);
-  assert.match(workers, /getQueueStatusFresh\(\)\)\.communityRetry/);
+  assert.match(workers, /getCommunityRetryStatusFresh\(\)/);
+  assert.match(workers, /getQueuePauseStatesFresh\(\)/);
+  assert.match(dbCore, /export async function getCommunityRetryStatusFresh/);
+  assert.match(dbCore, /export async function getQueuePauseStatesFresh/);
   assert.match(dbCore, /export async function getQueueStatusFresh/);
   assert.match(dbCore, /export async function getProductionBacklogDepth/);
   assert.match(dbCore, /COUNT\(\*\)::int AS count FROM jobs WHERE status IN \('PENDING','PROCESSING'\)/);
   assert.doesNotMatch(workers, /getQueueStatus\(\)/);
+  assert.doesNotMatch(workers, /getQueueStatusFresh\(\)/);
 });
 
 test('queue status exposes browser-blocked and claimable due retry counts', () => {

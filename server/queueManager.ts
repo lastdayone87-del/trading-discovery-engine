@@ -18,7 +18,7 @@ import {
   upsertChannel,
   upsertChannelWithResult,
   getCountryVocabularies,
-  getQueueStatus,
+  getQueuePauseStates,
   getQueryById,
   startQueryRun,
   completeQueryRun,
@@ -2231,7 +2231,7 @@ export async function processNextSearchJob(
   // operationalMaintenanceScheduler.ts, so it cannot serialize ahead of every
   // claim in every pool.
   await recoverStaleJobsIfDue();
-  const qStatus = await getQueueStatus();
+  const pauseStates = await getQueuePauseStates();
   const claimableTypes: string[] = [];
   const semanticGateNeeded = !claimableOverride
     || claimableOverride.includes(CLASSIFICATION_JOB_TYPE)
@@ -2370,8 +2370,8 @@ export async function processNextSearchJob(
       console.warn('[ProviderCapacity] Failed to release an unused probe lease:', String(error?.message || error));
     });
   };
-  if (!qStatus.searchJobs.isPaused && (!claimableOverride || claimableOverride.includes('SEARCH_YOUTUBE'))) claimableTypes.push('SEARCH_YOUTUBE');
-  if (!qStatus.searchJobs.isPaused && (!claimableOverride || claimableOverride.includes('MANUAL_SEARCH_PAGE'))) claimableTypes.push('MANUAL_SEARCH_PAGE');
+  if (!pauseStates.searchJobs && (!claimableOverride || claimableOverride.includes('SEARCH_YOUTUBE'))) claimableTypes.push('SEARCH_YOUTUBE');
+  if (!pauseStates.searchJobs && (!claimableOverride || claimableOverride.includes('MANUAL_SEARCH_PAGE'))) claimableTypes.push('MANUAL_SEARCH_PAGE');
   // ENRICH_CHANNEL: every such job runs the full evidence pipeline. Under the
   // default Gemini route, availability() returns AVAILABLE for
   // enrichment_stage >= 1, so when Gemini is rate-limited every claimed
@@ -2389,7 +2389,7 @@ export async function processNextSearchJob(
   let classificationCooldownNonAiOnly = false;
   const admissionModeActive = (await getAdmissionMode()) === 'ACTIVE';
   const admissionSemanticClaimable = admissionModeActive;
-  if (!qStatus.channelProcessing.isPaused && (!claimableOverride || claimableOverride.includes('ENRICH_CHANNEL') || claimableOverride.includes(CLASSIFICATION_JOB_TYPE) || claimableOverride.includes('PROCESS_DISCOVERED_CHANNEL'))) {
+  if (!pauseStates.channelProcessing && (!claimableOverride || claimableOverride.includes('ENRICH_CHANNEL') || claimableOverride.includes(CLASSIFICATION_JOB_TYPE) || claimableOverride.includes('PROCESS_DISCOVERED_CHANNEL'))) {
     const groqSelected = shouldUseGroqSemantic();
     const geminiFreeSelected = !groqSelected && shouldUseGeminiFreeSemantic();
     const geminiRoutes = !groqSelected && !geminiFreeSelected ? configuredGeminiRoutes() : [];
@@ -2459,11 +2459,11 @@ export async function processNextSearchJob(
   // stages need no external provider; semantic stages check capacity inside
   // verifyAdmissionCandidate and hold attempt-free instead of spending
   // calls (Guardrail 1). Semantic health no longer freezes the whole lane.
-  if (!qStatus.channelProcessing.isPaused && admissionSemanticClaimable && (!claimableOverride || claimableOverride.includes('VERIFY_CHANNEL_ADMISSION'))) claimableTypes.push('VERIFY_CHANNEL_ADMISSION');
-  if (!qStatus.channelProcessing.isPaused && (!claimableOverride || claimableOverride.includes('RESOLVE_STAGED_CANDIDATE'))) claimableTypes.push('RESOLVE_STAGED_CANDIDATE');
-  if (!qStatus.channelProcessing.isPaused && claimableOverride?.includes('POST_APPROVAL_ENRICH')) claimableTypes.push('POST_APPROVAL_ENRICH');
-  if (!qStatus.channelProcessing.isPaused && claimableOverride?.includes('FORCE_REVIEW_RESCAN')) claimableTypes.push('FORCE_REVIEW_RESCAN');
-  if (canClaimCommunityRetry(claimableOverride, qStatus.channelProcessing.isPaused || qStatus.discordValidation.isPaused)) claimableTypes.push('RETRY_COMMUNITY_ACQUISITION');
+  if (!pauseStates.channelProcessing && admissionSemanticClaimable && (!claimableOverride || claimableOverride.includes('VERIFY_CHANNEL_ADMISSION'))) claimableTypes.push('VERIFY_CHANNEL_ADMISSION');
+  if (!pauseStates.channelProcessing && (!claimableOverride || claimableOverride.includes('RESOLVE_STAGED_CANDIDATE'))) claimableTypes.push('RESOLVE_STAGED_CANDIDATE');
+  if (!pauseStates.channelProcessing && claimableOverride?.includes('POST_APPROVAL_ENRICH')) claimableTypes.push('POST_APPROVAL_ENRICH');
+  if (!pauseStates.channelProcessing && claimableOverride?.includes('FORCE_REVIEW_RESCAN')) claimableTypes.push('FORCE_REVIEW_RESCAN');
+  if (canClaimCommunityRetry(claimableOverride, pauseStates.channelProcessing || pauseStates.discordValidation)) claimableTypes.push('RETRY_COMMUNITY_ACQUISITION');
   if(!claimableOverride||claimableOverride.includes('PERSISTENT_RESEARCH_EXTERNAL_PROVIDER')){const db=await getDb();const c=await db.query(`SELECT 1 FROM external_provider_adapter_controls WHERE mode IN('CANARY','ACTIVE') AND NOT paused AND NOT kill_switch LIMIT 1`);if(c.rowCount)claimableTypes.push('PERSISTENT_RESEARCH_EXTERNAL_PROVIDER');}
   if(!claimableOverride||claimableOverride.includes('INSPECT_PLAYLIST')){const db=await getDb();const c=await db.query(`SELECT mode,paused,kill_switch FROM acquisition_adapter_controls WHERE adapter_type='INSPECT_PLAYLIST'`);if(c.rows[0]?.mode==='CANARY'&&!c.rows[0].paused&&!c.rows[0].kill_switch)claimableTypes.push('INSPECT_PLAYLIST');}
   if(!claimableOverride||claimableOverride.includes('INSPECT_FEATURED_CHANNELS')){const db=await getDb();const c=await db.query(`SELECT 1 FROM acquisition_adapter_controls adapter JOIN creator_search_canary_control authority ON authority.singleton=true WHERE adapter.adapter_type='INSPECT_FEATURED_CHANNELS' AND adapter.mode='CANARY' AND NOT adapter.paused AND NOT adapter.kill_switch AND authority.enabled AND NOT authority.kill_switch AND authority.serving_authority_enabled AND authority.featured_channel_authority_enabled AND authority.featured_channel_rollout_basis_points>0`);if(c.rowCount)claimableTypes.push('INSPECT_FEATURED_CHANNELS');}
@@ -5435,8 +5435,8 @@ export async function inspectAndValidateChannel(
     return;
   }
 
-  const qStatus = await getQueueStatus();
-  if (qStatus.channelProcessing.isPaused) {
+  const pauseStates = await getQueuePauseStates();
+  if (pauseStates.channelProcessing) {
     channel.scan_status = 'PENDING';
     await upsertChannel(channel);
     void recordLaneEvent(undefined);

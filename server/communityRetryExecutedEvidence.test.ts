@@ -24,7 +24,7 @@ test('inspection-start marker lands after channel load and immediately before in
   );
   assert.match(
     queueManager,
-    /isTerminalState\(channel\)[\s\S]*?channelProcessing\.isPaused[\s\S]*?markCommunityInspectionStarted\(executionMarker\.jobId, executionMarker\.attemptNumber, executionMarker\.generation\)[\s\S]*?validateChannelCountry/,
+    /isTerminalState\(channel\)[\s\S]*?pauseStates\.channelProcessing[\s\S]*?markCommunityInspectionStarted\(executionMarker\.jobId, executionMarker\.attemptNumber, executionMarker\.generation\)[\s\S]*?validateChannelCountry/,
   );
 });
 

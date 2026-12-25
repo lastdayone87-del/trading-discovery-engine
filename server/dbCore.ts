@@ -2782,23 +2782,61 @@ export async function getExcludedCountries(): Promise<ExcludedCountry[]> { const
 export async function addExcludedCountry(country: ExcludedCountry): Promise<void> { const db=await getDbNoInit().catch(getDb); await db.query('INSERT INTO excluded_countries(country_name,reason) VALUES($1,$2) ON CONFLICT(country_name) DO UPDATE SET reason=excluded.reason',[country.country_name,country.reason]); }
 export async function removeExcludedCountry(countryName: string): Promise<void> { const db=await getDb(); await db.query('DELETE FROM excluded_countries WHERE country_name=$1',[countryName]); }
 
-async function loadQueueStatus(): Promise<QueueStatus> {
-  const db=await getDb();
-  const depths=await db.query(`SELECT type, COUNT(*)::int count FROM jobs WHERE status IN ('PENDING','PROCESSING') GROUP BY type`);
-  const controls=await db.query('SELECT queue_name,is_paused FROM queue_controls');
-  const paused:Record<string,boolean>={}; controls.rows.forEach(r=>paused[r.queue_name]=!!r.is_paused);
-  const typeCount=(types:string[])=>depths.rows.filter(r=>types.includes(r.type)).reduce((a,r)=>a+r.count,0);
-  const pending=await db.query(`SELECT id,type,status,priority,run_after,created_at,last_error FROM jobs WHERE status IN ('PENDING','PROCESSING') ORDER BY priority DESC,created_at ASC LIMIT 100`);
-  const retryDiagnostics=await db.query(`SELECT
+export type QueuePauseStates = {
+  searchJobs: boolean;
+  channelProcessing: boolean;
+  discordValidation: boolean;
+};
+
+async function loadQueuePauseStates(): Promise<QueuePauseStates> {
+  const db = await getDb();
+  const controls = await db.query('SELECT queue_name,is_paused FROM queue_controls');
+  const paused: Record<string, boolean> = {};
+  controls.rows.forEach(r => { paused[r.queue_name] = !!r.is_paused; });
+  return {
+    searchJobs: !!paused.search_jobs,
+    channelProcessing: !!paused.channel_processing,
+    discordValidation: !!paused.discord_validation,
+  };
+}
+
+async function loadCommunityRetryStatus(): Promise<QueueStatus['communityRetry']> {
+  const db = await getDb();
+  const retryDiagnostics = await db.query(`SELECT
     COUNT(*) FILTER (WHERE status='PENDING' AND run_after<=now())::int AS due_pending,
     COUNT(*) FILTER (WHERE status='PENDING' AND run_after<=now() AND COALESCE(last_error,'') LIKE '%BROWSER_RUNTIME_UNAVAILABLE%')::int AS due_browser_blocked,
     COUNT(*) FILTER (WHERE status='PENDING' AND run_after<=now() AND COALESCE(payload->>'reconciliationStatus','NONE')='RECONCILIATION_REQUIRED')::int AS due_reconciliation_blocked,
+    COUNT(*) FILTER (WHERE status='PENDING' AND run_after<=now() AND (COALESCE(last_error,'') LIKE '%BROWSER_RUNTIME_UNAVAILABLE%' OR COALESCE(payload->>'reconciliationStatus','NONE')='RECONCILIATION_REQUIRED'))::int AS due_any_blocked,
     COUNT(*) FILTER (WHERE status='PROCESSING')::int AS processing,
     COUNT(*) FILTER (WHERE status='PROCESSING' AND locked_at < now()-interval '15 minutes')::int AS stale_processing,
     MIN(run_after) FILTER (WHERE status='PENDING' AND run_after<=now()) AS oldest_due_at,
     MIN(locked_at) FILTER (WHERE status='PROCESSING') AS oldest_processing_at
     FROM jobs WHERE type='RETRY_COMMUNITY_ACQUISITION' AND status IN ('PENDING','PROCESSING')`);
-  const retry=retryDiagnostics.rows[0]||{};
+  const retry = retryDiagnostics.rows[0] || {};
+  const duePending = Number(retry.due_pending || 0);
+  const browserUnavailable = browserCapabilityIsUnavailable();
+  const dueBrowserBlocked = browserUnavailable ? Number(retry.due_browser_blocked || 0) : 0;
+  const dueReconciliationBlocked = Number(retry.due_reconciliation_blocked || 0);
+  const dueBlockedUnion = browserUnavailable ? Number(retry.due_any_blocked || 0) : dueReconciliationBlocked;
+  return {
+    duePending,
+    dueBrowserBlocked,
+    dueReconciliationBlocked,
+    dueClaimable: Math.max(0, duePending - dueBlockedUnion),
+    processing: Number(retry.processing || 0),
+    staleProcessing: Number(retry.stale_processing || 0),
+    oldestDueAt: iso(retry.oldest_due_at),
+    oldestProcessingAt: iso(retry.oldest_processing_at),
+  };
+}
+
+async function loadQueueStatus(): Promise<QueueStatus> {
+  const db=await getDb();
+  const depths=await db.query(`SELECT type, COUNT(*)::int count FROM jobs WHERE status IN ('PENDING','PROCESSING') GROUP BY type`);
+  const pauseStates=await loadQueuePauseStates();
+  const typeCount=(types:string[])=>depths.rows.filter(r=>types.includes(r.type)).reduce((a,r)=>a+r.count,0);
+  const pending=await db.query(`SELECT id,type,status,priority,run_after,created_at,last_error FROM jobs WHERE status IN ('PENDING','PROCESSING') ORDER BY priority DESC,created_at ASC LIMIT 100`);
+  const communityRetry=await loadCommunityRetryStatus();
   const [classificationRows, searchWorkerRows] = await Promise.all([
     db.query(
       `SELECT status, COALESCE(payload->>'source','UNKNOWN') AS source, COUNT(*)::int AS count, MIN(created_at) AS oldest_created_at
@@ -2830,20 +2868,20 @@ async function loadQueueStatus(): Promise<QueueStatus> {
     classificationBySource.set(sourceKey, bucket);
   }
   const searchConfigured = resolveSearchWorkerCount() + Math.max(1, Number(process.env.MANUAL_SEARCH_WORKER_CONCURRENCY || 1));
-  const duePending=Number(retry.due_pending||0);
-  const dueBrowserBlocked=browserCapabilityIsUnavailable()?Number(retry.due_browser_blocked||0):0;
-  const dueReconciliationBlocked=Number(retry.due_reconciliation_blocked||0);
   const now=Date.now();
   const pendingWork=pending.rows.map(r=>({id:r.id,type:r.type,status:r.status,priority:r.priority||0,ageMs:Math.max(0,now-new Date(r.created_at).getTime()),waitingReason:r.status==='PROCESSING'?'waiting_for_worker':String(r.last_error||'').match(/BROWSER_RUNTIME_UNAVAILABLE/i)?'waiting_for_browser_runtime':new Date(r.run_after).getTime()>now?(String(r.last_error||'').match(/rate.?limit|429/i)?'waiting_for_youtube_rate_limit':String(r.last_error||'').match(/quota|provider.*cool/i)?'waiting_for_quota':'retry_at'):'waiting_for_worker',retryAt:r.status==='PENDING'&&new Date(r.run_after).getTime()>now?iso(r.run_after):null,lastProviderError:r.last_error||null}));
-  return { searchJobs:{depth:typeCount(['SEARCH_YOUTUBE','MANUAL_SEARCH_PAGE','AUTONOMOUS_DISCOVERY_CYCLE']),isPaused:!!paused.search_jobs}, channelProcessing:{depth:typeCount(['PROCESS_CHANNEL','ENRICH_CHANNEL']),isPaused:!!paused.channel_processing}, discordValidation:{depth:typeCount(['INSPECT_DISCORD']),isPaused:!!paused.discord_validation}, communityRetry:{duePending,dueBrowserBlocked,dueReconciliationBlocked,dueClaimable:Math.max(0,duePending-dueBrowserBlocked-dueReconciliationBlocked),processing:Number(retry.processing||0),staleProcessing:Number(retry.stale_processing||0),oldestDueAt:iso(retry.oldest_due_at),oldestProcessingAt:iso(retry.oldest_processing_at)},pendingWork,classificationQueue:{pending:classificationPending,processing:classificationProcessing,oldestPendingAt:classificationOldestPendingAt,enabled:classificationConfig.enabled,maxPending:classificationConfig.maxPending,bySource:[...classificationBySource.values()].sort((a,b)=>a.source.localeCompare(b.source))},searchWorkers:{configured:searchConfigured,busy:Number(searchWorkerRows.rows[0]?.busy||0)} };
+  return { searchJobs:{depth:typeCount(['SEARCH_YOUTUBE','MANUAL_SEARCH_PAGE','AUTONOMOUS_DISCOVERY_CYCLE']),isPaused:pauseStates.searchJobs}, channelProcessing:{depth:typeCount(['PROCESS_CHANNEL','ENRICH_CHANNEL']),isPaused:pauseStates.channelProcessing}, discordValidation:{depth:typeCount(['INSPECT_DISCORD']),isPaused:pauseStates.discordValidation}, communityRetry,pendingWork,classificationQueue:{pending:classificationPending,processing:classificationProcessing,oldestPendingAt:classificationOldestPendingAt,enabled:classificationConfig.enabled,maxPending:classificationConfig.maxPending,bySource:[...classificationBySource.values()].sort((a,b)=>a.source.localeCompare(b.source))},searchWorkers:{configured:searchConfigured,busy:Number(searchWorkerRows.rows[0]?.busy||0)} };
 }
 
 /**
- * Queue status is read by every worker tick and by maintenance/admission
- * checks. Each uncached read issues four queries, including a diagnostic
- * aggregate over the RETRY_COMMUNITY_ACQUISITION queue. A one-second cache
- * removes that fan-out while keeping queue pause changes immediate: every
- * queue-control mutation invalidates the snapshot explicitly.
+ * Queue status is read by the status API and startup diagnostics. Each uncached
+ * read issues several queries over the active jobs table, including diagnostic
+ * aggregates for RETRY_COMMUNITY_ACQUISITION and classificationQueue.bySource.
+ * A one-second cache removes fan-out while keeping queue pause changes
+ * immediate: every queue-control mutation invalidates both caches explicitly.
+ *
+ * Workers that only need pause flags or community-retry post-claim state use
+ * the narrower helpers below so they never pay for unrelated jobs scans.
  *
  * The cache is process-local, matching the current single-replica runtime. A
  * multi-replica deployment would need cross-process invalidation; until then
@@ -2851,13 +2889,30 @@ async function loadQueueStatus(): Promise<QueueStatus> {
  */
 export const QUEUE_STATUS_CACHE_TTL_MS = 1_000;
 const queueStatusCache = createBriefCache(loadQueueStatus, QUEUE_STATUS_CACHE_TTL_MS);
+const queuePauseStatesCache = createBriefCache(loadQueuePauseStates, QUEUE_STATUS_CACHE_TTL_MS);
 
 export function invalidateQueueStatusCache(): void {
   queueStatusCache.invalidate();
+  queuePauseStatesCache.invalidate();
 }
 
 export async function getQueueStatus(): Promise<QueueStatus> {
   return queueStatusCache.get();
+}
+
+/** Cached pause-flag read for hot worker loops that do not need queue depths. */
+export async function getQueuePauseStates(): Promise<QueuePauseStates> {
+  return queuePauseStatesCache.get();
+}
+
+/** Uncached pause-flag read for maintenance checks that must bypass cache. */
+export async function getQueuePauseStatesFresh(): Promise<QueuePauseStates> {
+  return loadQueuePauseStates();
+}
+
+/** Uncached community-retry diagnostic read for post-claim worker checks. */
+export async function getCommunityRetryStatusFresh(): Promise<QueueStatus['communityRetry']> {
+  return loadCommunityRetryStatus();
 }
 
 /** Uncached status read for diagnostics that must reflect post-claim state. */

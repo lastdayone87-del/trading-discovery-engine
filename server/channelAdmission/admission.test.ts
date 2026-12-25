@@ -1611,7 +1611,7 @@ test('claim gate: VERIFY is claimable during semantic exhaustion (structure)', (
   assert.ok(verifyLine, 'VERIFY claim line must exist');
   assert.doesNotMatch(verifyLine, /semanticRoutesCooling|semanticCapacity/, 'VERIFY must not be gated on semantic health');
   assert.match(verifyLine, /admissionSemanticClaimable/);
-  assert.match(verifyLine, /!qStatus\.channelProcessing\.isPaused/);
+  assert.match(verifyLine, /!pauseStates\.channelProcessing/);
 });
 
 test('guardrail 1: capacity precheck precedes every admission semantic call (structure)', () => {
