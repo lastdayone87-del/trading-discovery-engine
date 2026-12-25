@@ -661,55 +661,72 @@ export class YouTubeRequestScheduler {
         const remaining: QueuedRequest<unknown>[] = [];
         let earliestRetryMs = Number.POSITIVE_INFINITY;
         let poolSaturated = false;
+        let nextIndex = 0;
 
-        for (let i = 0; i < ordered.length; i += 1) {
-          const request = ordered[i];
-          if (poolSaturated) {
-            remaining.push(request);
-            continue;
-          }
-          const claim = this.tryClaimKey(request, now);
-          if (claim.kind === 'claimed') {
-            this.reserveKey(claim.key, now);
-            request.trace?.('scheduler-tail-released');
-            void this.runPerKeyRequest(request, claim.key);
-            continue;
-          }
-          if (claim.kind === 'cooling') {
-            if (claim.retryAfterMs > this.sharedCoolingAbsorbLimitMs()) {
-              request.trace?.(`provider-cooling-surfaced ${claim.retryAfterMs}ms`);
-              request.reject(claim.makeError?.() ?? Object.assign(new Error('Every configured YouTube provider is cooling down'), {
-                code: 'YOUTUBE_PROVIDERS_COOLING_DOWN',
-                retryable: true,
-                retryAfterMs: claim.retryAfterMs,
-              }));
+        try {
+          for (; nextIndex < ordered.length; nextIndex += 1) {
+            const request = ordered[nextIndex];
+            if (poolSaturated) {
+              remaining.push(request);
               continue;
             }
-            const waitMs = Math.max(1, claim.retryAfterMs);
-            this.runtimeCoolingUntilMs = Math.max(this.runtimeCoolingUntilMs, now + waitMs);
-            earliestRetryMs = Math.min(earliestRetryMs, waitMs);
+            let claim: YouTubeSchedulerKeyClaimResult;
+            try {
+              claim = this.tryClaimKey(request, now);
+            } catch (error) {
+              request.reject(error);
+              continue;
+            }
+            if (claim.kind === 'claimed') {
+              this.reserveKey(claim.key, now);
+              try { request.trace?.('scheduler-tail-released'); } catch { /* trace must never block dispatch */ }
+              void this.runPerKeyRequest(request, claim.key);
+              continue;
+            }
+            if (claim.kind === 'cooling') {
+              if (claim.retryAfterMs > this.sharedCoolingAbsorbLimitMs()) {
+                try { request.trace?.(`provider-cooling-surfaced ${claim.retryAfterMs}ms`); } catch { /* trace must never block dispatch */ }
+                let coolingError: unknown;
+                try {
+                  coolingError = claim.makeError?.() ?? Object.assign(new Error('Every configured YouTube provider is cooling down'), {
+                    code: 'YOUTUBE_PROVIDERS_COOLING_DOWN',
+                    retryable: true,
+                    retryAfterMs: claim.retryAfterMs,
+                  });
+                } catch (err) {
+                  coolingError = err;
+                }
+                request.reject(coolingError);
+                continue;
+              }
+              const waitMs = Math.max(1, claim.retryAfterMs);
+              this.runtimeCoolingUntilMs = Math.max(this.runtimeCoolingUntilMs, now + waitMs);
+              earliestRetryMs = Math.min(earliestRetryMs, waitMs);
+              remaining.push(request);
+              poolSaturated = true;
+              continue;
+            }
+            if (claim.kind === 'none') {
+              try { request.trace?.('scheduler-tail-released'); } catch { /* trace must never block dispatch */ }
+              void this.runPerKeyRequest(request, undefined);
+              continue;
+            }
             remaining.push(request);
-            poolSaturated = true;
-            continue;
+            if (Number.isFinite(claim.retryAfterMs)) {
+              earliestRetryMs = Math.min(earliestRetryMs, Math.max(1, claim.retryAfterMs));
+            }
+            if (claim.allKeysBusy) {
+              poolSaturated = true;
+            }
           }
-          if (claim.kind === 'none') {
-            request.trace?.('scheduler-tail-released');
-            void this.runPerKeyRequest(request, undefined);
-            continue;
-          }
-          remaining.push(request);
-          if (Number.isFinite(claim.retryAfterMs)) {
-            earliestRetryMs = Math.min(earliestRetryMs, Math.max(1, claim.retryAfterMs));
-          }
-          if (claim.allKeysBusy) {
-            poolSaturated = true;
+        } finally {
+          const unvisited = nextIndex < ordered.length ? ordered.slice(nextIndex) : [];
+          if (remaining.length || unvisited.length) {
+            this.queue.unshift(...remaining, ...unvisited);
           }
         }
 
-        const nestedAdded = this.queue.length > 0;
-        if (remaining.length) {
-          this.queue.unshift(...remaining);
-        }
+        const nestedAdded = this.queue.length > remaining.length;
         if (poolSaturated || !nestedAdded) {
           if (remaining.length && Number.isFinite(earliestRetryMs)) {
             this.scheduleWake(earliestRetryMs);

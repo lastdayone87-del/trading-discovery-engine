@@ -479,3 +479,22 @@ test('re-entrant scheduler.run() inside a dispatched callback is preserved and d
   assert.equal(nested, 'nested:re-2');
   assert.equal(scheduler.getInFlightCount(), 0);
 });
+
+test('throwing claimKey rejects only that request and never strands queued siblings', async () => {
+  const scheduler = new YouTubeRequestScheduler({
+    minIntervalMs: 0,
+    initialRateLimitBackoffMs: 500,
+    maxRateLimitBackoffMs: 2_000,
+    perKeyConcurrency: true,
+  });
+  const boom = new Error('claim exploded');
+  const failing = scheduler.run(async () => 'never', undefined, 'manual', {
+    claimKey: () => { throw boom; },
+  });
+  const healthy = scheduler.run(async (k) => `ok:${k}`, undefined, 'enrichment', {
+    claimKey: (ok) => ok('h1') ? { kind: 'claimed', key: 'h1' } : { kind: 'busy', retryAfterMs: 50 },
+  });
+  await assert.rejects(failing, boom);
+  assert.equal(await healthy, 'ok:h1');
+  assert.equal(scheduler.getInFlightCount(), 0);
+});
