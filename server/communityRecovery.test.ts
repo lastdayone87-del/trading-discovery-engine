@@ -284,7 +284,7 @@ test('legacy selector treats missing or malformed lifecycle versions as legacy a
 test('claim path blocks unreconciled legacy retries until maintenance settles ownership', () => {
   const dbCore = read('server/dbCore.ts');
   const claim = dbCore.slice(
-    dbCore.indexOf('export async function claimNextJob'),
+    dbCore.indexOf('export function buildClaimJobSelectSql('),
     dbCore.indexOf('export async function completeJob')
   );
   assert.match(

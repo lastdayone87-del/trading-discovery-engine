@@ -208,7 +208,7 @@ test('queueManager uses per-job cooldown filtering, leaves PROCESS untouched, re
   assert.match(queueSource, /claimableOverride\?\.includes\('PROCESS_DISCOVERED_CHANNEL'\) && !\(await semanticRoutesCooling\(\)\) && await semanticCapacity\(\)/);
 
   const claimFn = dbCoreSource.slice(
-    dbCoreSource.indexOf('export async function claimNextJob('),
+    dbCoreSource.indexOf('export function buildClaimJobSelectSql('),
     dbCoreSource.indexOf('export async function completeJob('),
   );
   const filterMatches = claimFn.match(/\(NOT \$6::boolean OR type <> '\$\{CLASSIFICATION_JOB_TYPE\}' OR \$\{nonAiSql\}\)/g) || [];
