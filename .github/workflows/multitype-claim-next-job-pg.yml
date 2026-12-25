@@ -6,6 +6,7 @@ on:
       - 'server/db/migrations/**'
       - 'server/db.ts'
       - 'server/dbCore.ts'
+      - 'server/classificationDecoupling.ts'
       - 'server/acquisitionJobClockPolicy.ts'
       - 'server/multiTypeClaimNextJob.postgres.test.ts'
       - 'scripts/runMigrations.ts'

@@ -123,6 +123,23 @@ maybe('multi-type claimNextJob preserves global priority, FIFO, deterministic id
     assert.equal(seen.size, 40);
 
     // 5. Query plan check on multi-type LATERAL peek uses idx_jobs_pending_type_priority_clock.
+    // Seed enough pending rows + ANALYZE so PG 18's cost model evaluates the real index plan
+    // even on a fresh, otherwise empty CI database.
+    const planSeedRes = await pool.query(
+      `INSERT INTO jobs(type, status, payload, priority, max_attempts, run_after, idempotency_key, first_enqueued_at, created_at)
+       SELECT
+         CASE WHEN g % 3 = 0 THEN 'MULTITYPE_TEST_A' WHEN g % 3 = 1 THEN 'MULTITYPE_TEST_B' ELSE 'MULTITYPE_TEST_C' END,
+         'PENDING', '{}'::jsonb, 15, 3, now() - interval '1 minute',
+         $1 || '-' || g,
+         now() - ((600 - g) || ' seconds')::interval,
+         now() - ((600 - g) || ' seconds')::interval
+       FROM generate_series(1, 600) g
+       RETURNING id`,
+      [key('plan')],
+    );
+    for (const r of planSeedRes.rows) ids.push(String(r.id));
+    await pool.query('ANALYZE jobs');
+
     const { nonAiClassificationEligibilitySql } = await import('./classificationDecoupling');
     const peekSql = dbCore.buildMultiTypeClaimPeekSql(nonAiClassificationEligibilitySql('$7', '$8'));
     const planRes = await pool.query(

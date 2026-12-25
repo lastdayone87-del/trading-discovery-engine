@@ -4848,7 +4848,7 @@ export function buildMultiTypeClaimPeekSql(nonAiSql: string): string {
  */
 export function buildClaimJobLockByIdSql(nonAiSql: string): string {
   const eligibility = claimJobEligibilityPredicatesSql(nonAiSql);
-  return `SELECT * FROM jobs WHERE id=$1::uuid AND status='PENDING' AND run_after<=now() AND ${eligibility} AND NOT (id = ANY($4::uuid[])) FOR UPDATE SKIP LOCKED`;
+  return `SELECT * FROM jobs WHERE id=$1::uuid AND type=ANY($9::text[]) AND status='PENDING' AND run_after<=now() AND ${eligibility} AND NOT (id = ANY($4::uuid[])) FOR UPDATE SKIP LOCKED`;
 }
 
 export async function claimNextJob(workerId:string,types?:string[],excludedErrorPatterns?:string[],excludedReconciliationStatuses?:string[],budgetGuards:ClaimBudgetGuard[]=[],enrichProbeOnly=false,classificationCooldownOptions?:{nonAiOnly:boolean;admissionModeActive:boolean;glmOperational?:boolean}):Promise<DurableJob|null>{const db=await getDb(); const client=await db.connect(); const claimOrder=claimOrderByClause(process.env,{communityRetryFairness:isCommunityRetryOnlyClaim(types)}); const nonAiClassificationOnly=classificationCooldownOptions?.nonAiOnly===true; const admissionModeActive=classificationCooldownOptions?.admissionModeActive===true; const glmOperational=classificationCooldownOptions?.glmOperational===true; const nonAiSql=nonAiClassificationEligibilitySql('$7','$8'); let claimed:DurableJob|null=null;try{await client.query('BEGIN');
@@ -4874,7 +4874,7 @@ export async function claimNextJob(workerId:string,types?:string[],excludedError
         if (!peekRes.rowCount) break;
         const peekId = String(peekRes.rows[0].id);
         const lockSql = buildClaimJobLockByIdSql(nonAiSql);
-        const lockRes = await client.query(lockSql, [peekId, excludedErrorPatterns||null, excludedReconciliationStatuses||null, deniedIds, enrichProbeOnly, nonAiClassificationOnly, admissionModeActive, glmOperational]);
+        const lockRes = await client.query(lockSql, [peekId, excludedErrorPatterns||null, excludedReconciliationStatuses||null, deniedIds, enrichProbeOnly, nonAiClassificationOnly, admissionModeActive, glmOperational, effectiveTypes]);
         if (!lockRes.rowCount) { deniedIds.push(peekId); continue; }
         row = lockRes.rows[0];
       } else {

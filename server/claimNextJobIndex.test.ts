@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { buildClaimJobSelectSql } from './dbCore';
+import { buildClaimJobLockByIdSql, buildClaimJobSelectSql, buildMultiTypeClaimPeekSql } from './dbCore';
 import { nonAiClassificationEligibilitySql } from './classificationDecoupling';
 
 test('migration 226 follows concurrent pre-builder pattern and does not add a legacy created_at index', () => {
@@ -43,27 +43,35 @@ test('buildClaimJobSelectSql uses type = $1 for single-type fast path and preser
   const nonAi = nonAiClassificationEligibilitySql('$7', '$8');
   const singleSql = buildClaimJobSelectSql('priority DESC,first_enqueued_at ASC', nonAi, true);
   const multiSql = buildClaimJobSelectSql('priority DESC,first_enqueued_at ASC', nonAi, false);
+  const peekSql = buildMultiTypeClaimPeekSql(nonAi);
+  const lockSql = buildClaimJobLockByIdSql(nonAi);
 
   assert.match(singleSql, /AND type=\$1::text AND/);
   assert.equal(/type=ANY\(\$1\)/.test(singleSql), false);
   assert.match(multiSql, /AND \(\$1::text\[\] IS NULL OR type=ANY\(\$1\)\) AND/);
   assert.equal((singleSql.match(/FOR UPDATE SKIP LOCKED/g) || []).length, 1);
   assert.equal((multiSql.match(/FOR UPDATE SKIP LOCKED/g) || []).length, 1);
+  assert.equal(/FOR UPDATE/i.test(peekSql), false, 'multi-type peek must be lock-free so non-winning types are never locked');
+  assert.match(peekSql, /CROSS JOIN LATERAL/);
+  assert.equal((lockSql.match(/FOR UPDATE SKIP LOCKED/g) || []).length, 1);
+  assert.match(lockSql, /id=\$1::uuid AND type=ANY\(\$9::text\[\]\)/, 'winner lock must revalidate requested type scope');
 });
 
 test('claimNextJob eliminates the duplicate SELECT and claims the already-locked row directly', () => {
   const dbCore = readFileSync(new URL('./dbCore.ts', import.meta.url), 'utf8');
-  const claimFn = dbCore.slice(
-    dbCore.indexOf('export function buildClaimJobSelectSql('),
+  const claimBody = dbCore.slice(
+    dbCore.indexOf('export async function claimNextJob('),
     dbCore.indexOf('export async function completeJob('),
   );
 
-  assert.equal((claimFn.match(/FOR UPDATE SKIP LOCKED/g) || []).length, 1);
-  assert.equal((claimFn.match(/SELECT \* FROM jobs WHERE status='PENDING'/g) || []).length, 1);
-  assert.equal(/SELECT id,type,payload FROM jobs/.test(claimFn), false);
-  assert.match(claimFn, /claimedRow\s*=\s*row;/);
-  assert.match(claimFn, /if \(!claimedRow\) \{ await client\.query\('COMMIT'\); return null; \}/);
-  assert.match(claimFn, /WHERE id=\$2 RETURNING \*/, 'UPDATE still targets the exact locked row id');
-  assert.match(claimFn, /\[workerId,job\.id\]/);
-  assert.match(claimFn, /const singleType = effectiveTypes !== null && effectiveTypes\.length === 1;/);
+  assert.equal(/SELECT id,type,payload FROM jobs/.test(claimBody), false);
+  assert.match(claimBody, /buildMultiTypeClaimPeekSql\(nonAiSql\)/);
+  assert.match(claimBody, /buildClaimJobLockByIdSql\(nonAiSql\)/);
+  assert.match(claimBody, /buildClaimJobSelectSql\(claimOrder, nonAiSql, singleType\)/);
+  assert.match(claimBody, /row = lockRes\.rows\[0\];/);
+  assert.match(claimBody, /claimedRow\s*=\s*row;/);
+  assert.match(claimBody, /if \(!claimedRow\) \{ await client\.query\('COMMIT'\); return null; \}/);
+  assert.match(claimBody, /WHERE id=\$2 RETURNING \*/, 'UPDATE still targets the exact locked row id');
+  assert.match(claimBody, /\[workerId,job\.id\]/);
+  assert.match(claimBody, /const singleType = effectiveTypes !== null && effectiveTypes\.length === 1;/);
 });

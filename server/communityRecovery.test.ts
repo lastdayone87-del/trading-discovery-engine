@@ -283,23 +283,25 @@ test('legacy selector treats missing or malformed lifecycle versions as legacy a
 
 test('claim path blocks unreconciled legacy retries until maintenance settles ownership', () => {
   const dbCore = read('server/dbCore.ts');
-  const claim = dbCore.slice(
-    dbCore.indexOf('export function buildClaimJobSelectSql('),
-    dbCore.indexOf('export async function completeJob')
+  const claimHelpers = dbCore.slice(
+    dbCore.indexOf('function claimJobEligibilityPredicatesSql('),
+    dbCore.indexOf('export async function claimNextJob(')
   );
   const claimBody = dbCore.slice(
     dbCore.indexOf('export async function claimNextJob('),
     dbCore.indexOf('export async function completeJob')
   );
   assert.match(claimBody, /buildClaimJobSelectSql\(/, 'claimNextJob must invoke buildClaimJobSelectSql');
+  assert.match(claimBody, /buildMultiTypeClaimPeekSql\(/, 'claimNextJob must invoke buildMultiTypeClaimPeekSql');
+  assert.match(claimBody, /buildClaimJobLockByIdSql\(/, 'claimNextJob must invoke buildClaimJobLockByIdSql');
   assert.match(
-    claim,
+    claimHelpers,
     /NOT \(type='RETRY_COMMUNITY_ACQUISITION' AND CASE WHEN btrim\(COALESCE\(payload->>'retryLifecycleVersion',''\)\) ~ '\^\[0-9\]\+\$' THEN btrim\(payload->>'retryLifecycleVersion'\)::numeric ELSE 0 END < 2 AND COALESCE\(payload->>'retryReason',''\) <> 'COMMUNITY_REQUIRED_ACQUISITION_FAILURE'\)/
   );
   assert.equal(
-    (claim.match(/END < 2/g) || []).length,
-    1,
-    'the single unified claim query must block unreconciled legacy retries'
+    (claimHelpers.match(/const eligibility = claimJobEligibilityPredicatesSql\(nonAiSql\);/g) || []).length,
+    3,
+    'single/legacy select, multi-type peek, and winner-only lock SQL builders must all block unreconciled legacy retries'
   );
 
   const source = read('server/communityRecovery.ts');

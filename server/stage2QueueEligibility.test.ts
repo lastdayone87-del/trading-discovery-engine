@@ -217,6 +217,13 @@ test('queueManager uses per-job cooldown filtering, leaves PROCESS untouched, re
     3,
     'single/legacy select, multi-type peek, and winner-only lock SQL builders must all enforce the shared per-job cooldown predicate',
   );
+  const claimBody = dbCoreSource.slice(
+    dbCoreSource.indexOf('export async function claimNextJob('),
+    dbCoreSource.indexOf('export async function completeJob('),
+  );
+  assert.match(claimBody, /buildMultiTypeClaimPeekSql\(nonAiSql\)/);
+  assert.match(claimBody, /buildClaimJobLockByIdSql\(nonAiSql\)/);
+  assert.match(claimBody, /buildClaimJobSelectSql\(claimOrder, nonAiSql, singleType\)/);
 
   assert.match(admissionSource, /UNIFIED_VERIFIED_ADMISSION_SOURCES/);
   assert.match(admissionSource, /hasExplicitSemanticProvenance/);
