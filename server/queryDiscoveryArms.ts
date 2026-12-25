@@ -324,17 +324,20 @@ export async function recordQueryArmOutcome(runId: string, runner?: Runner, cool
                          AND cur.funnel_outcome='TRADING_CONFIRMED'
                          AND cur.country_outcome IN ('CONFIRMED','LIKELY')) AS confirmed
          FROM run_channels rc CROSS JOIN run
+     ), pages AS (
+       SELECT COUNT(*) FILTER (WHERE p.novelty IS NOT NULL)::int AS pages_with_novelty,
+              COALESCE(SUM(p.raw_result_count),0)::int AS results_explored
+         FROM autonomous_query_page_observations p
+         JOIN run ON run.id=p.query_run_id
      )
      SELECT run.query_id,run.retrieval_lane,run.search_ordering,run.distinct_results,run.quota_used,
             (SELECT COUNT(*) FROM classified)::int AS distinct_creators,
             (SELECT COUNT(*) FROM classified WHERE global_seen)::int AS global_seen_creators,
             (SELECT COUNT(*) FROM classified WHERE NOT global_seen)::int AS fresh_candidates,
             (SELECT COUNT(*) FROM classified WHERE NOT global_seen AND confirmed)::int AS fresh_confirmed,
-            (SELECT COUNT(*)::int FROM autonomous_query_page_observations p
-              WHERE p.query_run_id=run.id AND p.novelty IS NOT NULL) AS pages_with_novelty,
-            (SELECT COALESCE(SUM(p.raw_result_count),0)::int FROM autonomous_query_page_observations p
-              WHERE p.query_run_id=run.id) AS results_explored
-       FROM run`,
+            pages.pages_with_novelty,
+            pages.results_explored
+       FROM run CROSS JOIN pages`,
     [runId],
   );
   const row = result.rows[0];
@@ -385,9 +388,13 @@ export async function recordQueryArmOutcome(runId: string, runner?: Runner, cool
   const globalSeenShare = distinctResults > 0 ? globalSeenCreators / distinctResults : 0;
 
   const previous = (await db.query(
-    `SELECT fresh_candidates,fresh_confirmed,quota_units,distinct_creators,global_seen_creators,results_explored,novelty_observed
+    `SELECT fresh_candidates,fresh_confirmed,quota_units,distinct_creators,global_seen_creators,results_explored,novelty_observed,
+            EXISTS (
+              SELECT 1 FROM query_discovery_arms a
+               WHERE a.query_id=$2 AND a.retrieval_lane=$3 AND a.search_ordering=$4
+            ) AS has_arm_summary
        FROM query_discovery_arm_runs WHERE query_run_id=$1::uuid`,
-    [runId],
+    [runId, queryId, lane, ordering],
   )).rows[0];
   const contributionChanged = !previous
     || previous.novelty_observed !== true
@@ -419,6 +426,10 @@ export async function recordQueryArmOutcome(runId: string, runner?: Runner, cool
        novelty_observed=true`,
     [runId, queryId, lane, ordering, freshCandidates, freshConfirmed, quotaUnits, distinctResults, globalSeenCreators, resultsExplored, contributionChanged],
   );
+
+  // When the run evidence is unchanged and the summary row already exists,
+  // skip the aggregate, latest, settings reads, and no-op summary upsert.
+  if (!contributionChanged && previous?.has_arm_summary === true) return;
 
   const aggregate = (await db.query(
     `SELECT COUNT(*)::int AS runs,
@@ -521,16 +532,46 @@ export async function recordQueryArmOutcome(runId: string, runner?: Runner, cool
  * confirmations that resolve after the run completed. */
 export async function reconcileQueryArmOutcomes(limit = 100, runner?: Runner): Promise<number> {
   const db = runner || await getDb();
-  // Rotate oldest-first and skip contributions refreshed within the last half
-  // hour. This keeps every recent run reachable under load instead of letting
-  // the newest 200 starve older delayed classifications.
+  // Rotate oldest-first. Keep the 30-minute cadence for runs that are missing
+  // records/summaries, lack novelty evidence, completed recently (<= 60m),
+  // have not been checked since completion, changed quota_used, have stored
+  // fresh_confirmed > 0 (could drift down), or have any qualifying reward
+  // sighting in idx_channel_sightings_confirmed_reward (catches 0 -> 1 delayed
+  // confirmations on the next sweep). Fully settled zero-confirmation runs
+  // fall back to a 6-hour safety recheck instead of triggering full disk-read
+  // global_seen scans every 30-90 minutes.
   const runs = await db.query(
     `SELECT qr.id FROM query_runs qr
        LEFT JOIN query_discovery_arm_runs r ON r.query_run_id=qr.id
+       LEFT JOIN query_discovery_arms a
+         ON a.query_id=qr.query_id
+        AND a.retrieval_lane=qr.retrieval_lane
+        AND a.search_ordering=qr.search_ordering
       WHERE qr.status='COMPLETED' AND qr.query_id IS NOT NULL
         AND qr.retrieval_lane IS NOT NULL AND qr.search_ordering IS NOT NULL
         AND qr.completed_at > now()-interval '2 days'
-        AND (r.query_run_id IS NULL OR r.last_checked_at < now()-interval '30 minutes')
+        AND (
+          r.query_run_id IS NULL
+          OR r.novelty_observed = false
+          OR r.last_checked_at < qr.completed_at
+          OR a.query_id IS NULL
+          OR r.last_checked_at < now()-interval '6 hours'
+          OR (
+            r.last_checked_at < now()-interval '30 minutes'
+            AND (
+              qr.completed_at > now()-interval '60 minutes'
+              OR r.fresh_confirmed > 0
+              OR r.quota_units <> GREATEST(0, COALESCE(qr.quota_used, 0))
+              OR EXISTS (
+                SELECT 1 FROM channel_sightings cs
+                 WHERE cs.query_run_id=qr.id
+                   AND cs.persisted AND NOT cs.was_known
+                   AND cs.funnel_outcome='TRADING_CONFIRMED'
+                   AND cs.country_outcome IN ('CONFIRMED','LIKELY')
+              )
+            )
+          )
+        )
       ORDER BY COALESCE(r.last_checked_at,qr.completed_at) ASC LIMIT $1`,
     [Math.max(1, Math.min(500, Math.trunc(limit)))],
   );

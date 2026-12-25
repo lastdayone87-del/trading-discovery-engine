@@ -1,0 +1,60 @@
+name: Recurring IO loops PG18
+
+on:
+  pull_request:
+    paths:
+      - 'server/db/migrations/**'
+      - 'server/db.ts'
+      - 'server/dbCore.ts'
+      - 'server/queryDiscoveryArms.ts'
+      - 'server/queryDiscoveryArms.test.ts'
+      - 'server/operationalMaintenanceScheduler.ts'
+      - 'server/operationalMaintenanceScheduler.test.ts'
+      - 'server/recurringIoLoops.test.ts'
+      - 'server/recurringIoLoops.postgres.test.ts'
+      - 'scripts/runMigrations.ts'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'tsconfig.json'
+      - '.github/workflows/recurring-io-loops-pg.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pg18-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: recurring_io_loops
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d recurring_io_loops"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/recurring_io_loops
+      RECURRING_IO_LOOPS_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/recurring_io_loops
+      PGSSL: disable
+      NODE_ENV: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Apply migrations to isolated PostgreSQL 18 test database
+        run: npx tsx scripts/runMigrations.ts
+      - name: Recurring IO loops unit tests
+        run: node --import tsx --test server/recurringIoLoops.test.ts server/queryDiscoveryArms.test.ts server/operationalMaintenanceScheduler.test.ts
+      - name: Recurring IO loops PostgreSQL 18 integration tests
+        run: node --import tsx --test server/recurringIoLoops.postgres.test.ts
