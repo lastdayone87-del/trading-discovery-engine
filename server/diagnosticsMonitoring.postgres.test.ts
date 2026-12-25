@@ -9,18 +9,30 @@ test('diagnostics monitoring migrations and rewritten queries preserve parity on
   const pool = new pg.Pool({ connectionString: TEST_DB_URL });
   const client = await pool.connect();
   try {
-    // 1. Verify migration 225 index exists, is valid/ready, and matches definition.
+    // 1. Verify migration 225 index exists, is valid/ready, and matches exact definition.
     const idxRes = await client.query(`
-      SELECT c.oid, i.indisvalid, i.indisready,
+      SELECT c.oid, i.indisvalid, i.indisready, i.indisunique, am.amname,
+             i.indrelid = 'public.jobs'::regclass AS correct_table,
+             pg_get_indexdef(i.indexrelid, 1, true) AS key1,
              pg_get_expr(i.indpred, i.indrelid) AS pred,
              pg_get_indexdef(i.indexrelid) AS def
       FROM pg_class c
       JOIN pg_index i ON i.indexrelid = c.oid
+      JOIN pg_am am ON am.oid = c.relam
       WHERE c.oid = to_regclass('public.idx_jobs_adjudicator_deferral_channel')
     `);
     assert.equal(idxRes.rowCount, 1, 'idx_jobs_adjudicator_deferral_channel must exist');
     assert.equal(idxRes.rows[0].indisvalid, true);
     assert.equal(idxRes.rows[0].indisready, true);
+    assert.equal(idxRes.rows[0].indisunique, false);
+    assert.equal(idxRes.rows[0].amname, 'btree');
+    assert.equal(idxRes.rows[0].correct_table, true);
+    assert.equal(idxRes.rows[0].key1, "(payload ->> 'channelId'::text)");
+    assert.equal(
+      idxRes.rows[0].pred,
+      "(((payload ->> 'adjudicatorDeferralReason'::text) IS NOT NULL) AND ((payload ->> 'channelId'::text) IS NOT NULL))",
+    );
+    assert.match(idxRes.rows[0].def, /ON public\.jobs USING btree \(\(\(payload ->> 'channelId'::text\)\)\)/);
 
     // 2. Seed fixtures for parity checks (channels, jobs, job_attempts).
     const reason = 'PRECISION_ADJUDICATOR_UNAVAILABLE_DEFERRED';
@@ -161,10 +173,17 @@ test('diagnostics monitoring migrations and rewritten queries preserve parity on
       GROUP BY status
       ORDER BY status
     `);
-    assert.deepEqual(
-      newEnrichJobs.rows.map((r: any) => ({ key: r.key, count: r.count })),
-      oldEnrichJobs.rows.map((r: any) => ({ key: r.key, count: r.count })),
-    );
+    assert.equal(newEnrichJobs.rows.length, oldEnrichJobs.rows.length);
+    for (let i = 0; i < oldEnrichJobs.rows.length; i++) {
+      assert.equal(newEnrichJobs.rows[i].key, oldEnrichJobs.rows[i].key);
+      assert.equal(newEnrichJobs.rows[i].count, oldEnrichJobs.rows[i].count);
+      const oldHours = Number(oldEnrichJobs.rows[i].oldest_due_hours);
+      const newHours = Number(newEnrichJobs.rows[i].oldest_due_hours);
+      assert.ok(
+        Math.abs(newHours - oldHours) < 1e-3,
+        `oldest_due_hours mismatch for ${oldEnrichJobs.rows[i].key}: old=${oldHours} new=${newHours}`,
+      );
+    }
   } finally {
     client.release();
     await pool.end();

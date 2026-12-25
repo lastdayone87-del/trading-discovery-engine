@@ -3,7 +3,7 @@ name: Diagnostics monitoring PG18
 on:
   pull_request:
     paths:
-      - 'server/db/migrations/225_jobs_adjudicator_deferral_index.sql'
+      - 'server/db/migrations/**'
       - 'server/singleFlightCache.ts'
       - 'server/singleFlightCache.test.ts'
       - 'server/enrichmentBacklogDiagnostics.ts'
@@ -11,9 +11,14 @@ on:
       - 'server/classificationResolutionMonitoring.ts'
       - 'server/classificationResolutionMonitoring.test.ts'
       - 'server/diagnosticsMonitoring.postgres.test.ts'
+      - 'server/semanticRouteHealth.ts'
+      - 'server/db.ts'
       - 'server/dbCore.ts'
       - 'server.ts'
       - 'scripts/runMigrations.ts'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'tsconfig.json'
       - '.github/workflows/diagnostics-monitoring-pg.yml'
   workflow_dispatch:
 
@@ -53,6 +58,6 @@ jobs:
       - name: Apply migrations to isolated PostgreSQL 18 test database
         run: npx tsx scripts/runMigrations.ts
       - name: Diagnostics unit tests
-        run: node --import tsx --test server/singleFlightCache.test.ts server/enrichmentBacklogDiagnostics.test.ts server/classificationResolutionMonitoring.test.ts
+        run: node --import tsx --test server/singleFlightCache.test.ts server/enrichmentBacklogDiagnostics.test.ts server/classificationResolutionMonitoring.test.ts server/semanticRouteHealth.test.ts
       - name: Diagnostics PostgreSQL 18 integration tests
         run: node --import tsx --test server/diagnosticsMonitoring.postgres.test.ts

@@ -3,10 +3,10 @@ import { calculateEnrichmentQuotaReserve, readEnrichmentQuotaDemand } from './db
 import { getYouTubeQuotaDay } from './youtubeQuotaDay';
 import { ENFORCED_CAP_UNITS } from './quotaKeyCapShadow';
 import {
+  createConcurrencyLimiter,
   createSingleFlightCache,
   DEFAULT_DIAGNOSTICS_STATEMENT_TIMEOUT_MS,
   runReadOnlyQueryWithTimeout,
-  runWithConcurrencyLimit,
 } from './singleFlightCache';
 
 const STAGE2_POSTFIX_SHADOW_OBSERVATION_PREFIX = 'stage2-postfix-shadow-v1:';
@@ -188,38 +188,29 @@ export async function getClassificationResolutionOverview(
   const run = async (): Promise<ClassificationResolutionOverview> => {
     const db: any = dbOverride || await getDb();
     const quotaDay = getYouTubeQuotaDay();
+    const limitQuery = createConcurrencyLimiter(CLASSIFICATION_RESOLUTION_MAX_CONCURRENCY);
+    let aborted = false;
     const q = (sql: string, params?: unknown[]) =>
-      runReadOnlyQueryWithTimeout(db, sql, params, DEFAULT_DIAGNOSTICS_STATEMENT_TIMEOUT_MS);
-    const [
-      channelStatus,
-      scanStatus,
-      routes,
-      enrichmentJobs,
-      orphanPending,
-      genericFailures,
-      recoveryCycles,
-      exhaustionReviews,
-      reviewStates,
-      eligibility,
-      eligibleWithoutPending,
-      quotaRow,
-      reservedQuota,
-      hardCapSetting,
-      recentProviderCalls,
-      keysAtCap,
-      unresolvedCompletedRows,
-      demand,
-    ] = await runWithConcurrencyLimit<any>([
-      () => q(`SELECT trading_status AS key,count(*)::int AS count FROM channels GROUP BY trading_status`),
-      () => q(`SELECT scan_status AS key,count(*)::int AS count FROM channels GROUP BY scan_status`),
-      () => q(
+      limitQuery(async () => {
+        if (aborted) throw new Error('Classification resolution overview aborted after sibling query failure');
+        try {
+          return await runReadOnlyQueryWithTimeout(db, sql, params, DEFAULT_DIAGNOSTICS_STATEMENT_TIMEOUT_MS);
+        } catch (error) {
+          aborted = true;
+          throw error;
+        }
+      });
+    const settled = await Promise.allSettled<any>([
+      q(`SELECT trading_status AS key,count(*)::int AS count FROM channels GROUP BY trading_status`),
+      q(`SELECT scan_status AS key,count(*)::int AS count FROM channels GROUP BY scan_status`),
+      q(
         `SELECT COALESCE(latest.decision->'deterministicRouting'->>'route','UNROUTED') AS key,
                 COALESCE(latest.decision->>'recognitionState',latest.decision->'recognition'->>'state','UNKNOWN') AS recognition,
                 CASE WHEN latest.decision->'deterministicRouting' ? 'semanticUsed'
                   THEN COALESCE(latest.decision->'deterministicRouting'->>'semanticUsed','false')
                   ELSE CASE WHEN EXISTS(
                     SELECT 1 FROM jsonb_array_elements(COALESCE(latest.decision->'evidenceCollection'->'providers','[]'::jsonb)) p
-                     WHERE p->>'provider' IN('gemini_semantic','groq_semantic','gemini_free_semantic')
+                     WHERE p->>'provider' IN('gemini_semantic','groq_semantic','gemini_free_semantic','qwen_semantic')
                        AND p->>'outcome'='EXECUTED_WITH_EVIDENCE'
                   ) THEN 'true' ELSE 'false' END
                 END AS semantic_used,
@@ -227,7 +218,7 @@ export async function getClassificationResolutionOverview(
                   THEN COALESCE(latest.decision->'deterministicRouting'->>'semanticAttempted','false')
                   ELSE CASE WHEN EXISTS(
                     SELECT 1 FROM jsonb_array_elements(COALESCE(latest.decision->'evidenceCollection'->'providers','[]'::jsonb)) p
-                     WHERE p->>'provider' IN('gemini_semantic','groq_semantic','gemini_free_semantic')
+                     WHERE p->>'provider' IN('gemini_semantic','groq_semantic','gemini_free_semantic','qwen_semantic')
                        AND p->>'availability' IN('AVAILABLE','FAILED')
                        AND p->>'outcome' NOT IN('SUPPRESSED_BY_POLICY','NOT_APPLICABLE','UNAVAILABLE_CONFIGURATION')
                   ) THEN 'true' ELSE 'false' END
@@ -243,7 +234,7 @@ export async function getClassificationResolutionOverview(
           GROUP BY 1,2,3,4`,
         [routesWindowDays],
       ),
-      () => q(
+      q(
         `SELECT status AS key,
                 SUM(cnt)::int AS count,
                 COALESCE(MAX(oldest_due_hours),0) AS oldest_due_hours
@@ -267,13 +258,13 @@ export async function getClassificationResolutionOverview(
            ) scoped
           GROUP BY status`,
       ),
-      () => q(
+      q(
         `SELECT count(*)::int AS count
            FROM channels c
           WHERE c.trading_status='UNCERTAIN' AND c.scan_status='ENRICHMENT_PENDING'
             AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.payload->>'channelId'=c.channel_id AND j.type IN('ENRICH_CHANNEL','CLASSIFY_DISCOVERED_CHANNEL','PROCESS_DISCOVERED_CHANNEL','POST_APPROVAL_ENRICH','FORCE_REVIEW_RESCAN','RETRY_COMMUNITY_ACQUISITION') AND j.status IN('PENDING','PROCESSING'))`,
       ),
-      () => q(
+      q(
         `SELECT count(*)::int AS count
            FROM channels c
            JOIN LATERAL (
@@ -284,11 +275,11 @@ export async function getClassificationResolutionOverview(
           WHERE c.trading_status='UNCERTAIN' AND c.scan_status='FAILED'
             AND j.status='FAILED' AND COALESCE(j.terminal_failure_class,'UNKNOWN') IN('RETRYABLE','UNKNOWN')`,
       ),
-      () => q(`SELECT count(*)::int AS count FROM operational_enrichment_recovery_events WHERE event_key LIKE 'operational-enrichment:%' AND created_at>=now()-interval '24 hours'`),
-      () => q(`SELECT count(*)::int AS count FROM channel_reviews WHERE state='PENDING' AND evidence_snapshot->>'reasonFamily'='EVIDENCE_EXHAUSTED'`),
-      () => q(`SELECT state AS key,count(*)::int AS count,COALESCE(MAX(EXTRACT(EPOCH FROM(now()-pending_since))/86400) FILTER (WHERE state='PENDING'),0) AS oldest_days FROM channel_reviews GROUP BY state`),
-      () => q(`SELECT status AS key,count(*)::int AS count FROM review_eligibility_projection GROUP BY status`),
-      () => q(
+      q(`SELECT count(*)::int AS count FROM operational_enrichment_recovery_events WHERE event_key LIKE 'operational-enrichment:%' AND created_at>=now()-interval '24 hours'`),
+      q(`SELECT count(*)::int AS count FROM channel_reviews WHERE state='PENDING' AND evidence_snapshot->>'reasonFamily'='EVIDENCE_EXHAUSTED'`),
+      q(`SELECT state AS key,count(*)::int AS count,COALESCE(MAX(EXTRACT(EPOCH FROM(now()-pending_since))/86400) FILTER (WHERE state='PENDING'),0) AS oldest_days FROM channel_reviews GROUP BY state`),
+      q(`SELECT status AS key,count(*)::int AS count FROM review_eligibility_projection GROUP BY status`),
+      q(
         `SELECT count(*)::int AS count FROM review_eligibility_projection p
           WHERE p.status='ELIGIBLE'
             AND NOT EXISTS(SELECT 1 FROM channel_reviews r WHERE r.channel_id=p.channel_id AND r.state='PENDING')
@@ -299,14 +290,14 @@ export async function getClassificationResolutionOverview(
                  AND r.decided_at IS NOT NULL AND r.decided_at >= p.decided_at
             )`,
       ),
-      () => q(`SELECT units_used,daily_limit,last_reset FROM quota_tracker WHERE id='youtube'`),
-      () => q(`SELECT COALESCE(SUM(units),0)::int AS reserved FROM quota_reservations WHERE status='RESERVED' AND expires_at>now()`),
-      () => q(`SELECT setting_value FROM app_settings WHERE setting_key='youtube_key_daily_cap_enforced'`),
-      () => q(
+      q(`SELECT units_used,daily_limit,last_reset FROM quota_tracker WHERE id='youtube'`),
+      q(`SELECT COALESCE(SUM(units),0)::int AS reserved FROM quota_reservations WHERE status='RESERVED' AND expires_at>now()`),
+      q(`SELECT setting_value FROM app_settings WHERE setting_key='youtube_key_daily_cap_enforced'`),
+      q(
         `SELECT count(*)::int AS count FROM provider_call_events
           WHERE occurred_at>=now()-interval '15 minutes' AND provider IN('gemini','groq','gemini-free') AND operation='multilingual-semantic-classification' AND status IN('RATE_LIMITED','TRANSIENT_ERROR')`,
       ),
-      () => q(
+      q(
         `SELECT count(*)::int AS count
            FROM youtube_key_quota_usage u
           WHERE u.quota_day=$1
@@ -316,9 +307,31 @@ export async function getClassificationResolutionOverview(
             ),0) >= $2`,
         [quotaDay, ENFORCED_CAP_UNITS],
       ),
-      () => q(`SELECT count(*)::int AS count FROM channels WHERE trading_status='UNCERTAIN' AND scan_status='COMPLETED'`),
-      () => readEnrichmentQuotaDemand({ query: q }),
-    ], CLASSIFICATION_RESOLUTION_MAX_CONCURRENCY);
+      q(`SELECT count(*)::int AS count FROM channels WHERE trading_status='UNCERTAIN' AND scan_status='COMPLETED'`),
+      readEnrichmentQuotaDemand({ query: q }),
+    ]);
+    const firstRejected = settled.find((item): item is PromiseRejectedResult => item.status === 'rejected');
+    if (firstRejected) throw firstRejected.reason;
+    const [
+      channelStatus,
+      scanStatus,
+      routes,
+      enrichmentJobs,
+      orphanPending,
+      genericFailures,
+      recoveryCycles,
+      exhaustionReviews,
+      reviewStates,
+      eligibility,
+      eligibleWithoutPending,
+      quotaRow,
+      reservedQuota,
+      hardCapSetting,
+      recentProviderCalls,
+      keysAtCap,
+      unresolvedCompletedRows,
+      demand,
+    ] = settled.map((item) => (item as PromiseFulfilledResult<any>).value);
     const jobsByStatus = countMap(enrichmentJobs.rows);
     const reviewsByState = countMap(reviewStates.rows);
     const quota = quotaRow.rows[0] || { units_used: 0, daily_limit: 0, last_reset: '' };

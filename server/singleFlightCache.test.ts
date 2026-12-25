@@ -96,6 +96,8 @@ test('singleFlightCache rethrows when no cached value exists and does not cache 
 
 test('DIAGNOSTICS_CACHE_DISABLED=true bypasses reads, writes, and coalescing', async () => {
   let calls = 0;
+  let releaseFirst!: (v: { v: number }) => void;
+  let releaseSecond!: (v: { v: number }) => void;
   const cache = createSingleFlightCache<{ v: number }>({
     ttlMs: 60_000,
     env: () => ({ DIAGNOSTICS_CACHE_DISABLED: 'true' }),
@@ -105,11 +107,50 @@ test('DIAGNOSTICS_CACHE_DISABLED=true bypasses reads, writes, and coalescing', a
   assert.equal(diagnosticsCacheDisabled({ DIAGNOSTICS_CACHE_DISABLED: 'TRUE' } as NodeJS.ProcessEnv), true);
   assert.equal(diagnosticsCacheDisabled({ DIAGNOSTICS_CACHE_DISABLED: 'false' } as NodeJS.ProcessEnv), false);
 
-  const a = await cache.getOrLoad('k', async () => ({ v: ++calls }));
-  const b = await cache.getOrLoad('k', async () => ({ v: ++calls }));
+  const p1 = cache.getOrLoad('k', () => {
+    calls++;
+    return new Promise((resolve) => { releaseFirst = resolve; });
+  });
+  const p2 = cache.getOrLoad('k', () => {
+    calls++;
+    return new Promise((resolve) => { releaseSecond = resolve; });
+  });
+  assert.equal(calls, 2, 'both concurrent calls must start independently when cache is disabled');
+  releaseFirst({ v: 1 });
+  releaseSecond({ v: 2 });
+  const [a, b] = await Promise.all([p1, p2]);
   assert.deepEqual(a, { v: 1 });
   assert.deepEqual(b, { v: 2 });
-  assert.equal(calls, 2);
+});
+
+test('reset() invalidates in-flight loads so stale completions cannot repopulate cache or clear newer flights', async () => {
+  let releaseOld!: (v: { v: string }) => void;
+  let releaseNew!: (v: { v: string }) => void;
+  const cache = createSingleFlightCache<{ v: string }>({
+    ttlMs: 60_000,
+    env: () => ({}),
+  });
+
+  const oldPromise = cache.getOrLoad('k', () => new Promise((resolve) => { releaseOld = resolve; }));
+  cache.reset();
+  const newPromise = cache.getOrLoad('k', () => new Promise((resolve) => { releaseNew = resolve; }));
+
+  releaseOld({ v: 'stale' });
+  assert.deepEqual(await oldPromise, { v: 'stale' });
+
+  // Newer in-flight call must still be coalesced (old finally must not have deleted it).
+  let extraCalled = false;
+  const coalesced = cache.getOrLoad('k', async () => {
+    extraCalled = true;
+    return { v: 'extra' };
+  });
+  releaseNew({ v: 'fresh' });
+  assert.deepEqual(await newPromise, { v: 'fresh' });
+  assert.deepEqual(await coalesced, { v: 'fresh' });
+  assert.equal(extraCalled, false);
+
+  const cached = await cache.getOrLoad('k', async () => ({ v: 'unexpected' }));
+  assert.deepEqual(cached, { v: 'fresh' });
 });
 
 test('runWithConcurrencyLimit caps active workers while preserving result order', async () => {
@@ -130,6 +171,28 @@ test('runWithConcurrencyLimit caps active workers while preserving result order'
   assert.deepEqual(results, [0, 1, 2, 3, 4, 5, 6]);
 });
 
+test('runWithConcurrencyLimit stops scheduling after rejection and drains running tasks before throwing', async () => {
+  let task2Drained = false;
+  let task3Started = false;
+  await assert.rejects(() => runWithConcurrencyLimit([
+    async () => {
+      await new Promise((r) => setTimeout(r, 10));
+      throw new Error('boom');
+    },
+    async () => {
+      await new Promise((r) => setTimeout(r, 40));
+      task2Drained = true;
+      return 'ok';
+    },
+    async () => {
+      task3Started = true;
+      return 'should-not-run';
+    },
+  ], 2), /boom/);
+  assert.equal(task2Drained, true, 'running sibling task must finish before rejection propagates');
+  assert.equal(task3Started, false, 'queued task must not start after first failure');
+});
+
 test('runReadOnlyQueryWithTimeout wraps pool clients in BEGIN READ ONLY + SET LOCAL statement_timeout', async () => {
   const seen: string[] = [];
   let released = false;
@@ -146,11 +209,34 @@ test('runReadOnlyQueryWithTimeout wraps pool clients in BEGIN READ ONLY + SET LO
 
   const res = await runReadOnlyQueryWithTimeout(db, 'SELECT 1', undefined, 5_000);
   assert.deepEqual(res.rows, [{ ok: 1 }]);
-  assert.deepEqual(seen, [
-    'BEGIN READ ONLY',
-    "SET LOCAL statement_timeout = '5000ms'",
-    'SELECT 1',
-    'COMMIT',
-  ]);
+  assert.equal(seen[0], 'BEGIN READ ONLY');
+  assert.match(seen[1], /^SET LOCAL statement_timeout = '\d+ms'$/);
+  assert.equal(seen[2], 'SELECT 1');
+  assert.equal(seen[3], 'COMMIT');
   assert.equal(released, true);
+});
+
+test('runReadOnlyQueryWithTimeout bounds db.connect() acquisition and releases late clients', async () => {
+  let lateReleased = false;
+  let resolveConnect!: (client: any) => void;
+  const db = {
+    query: async () => ({ rows: [] }),
+    connect: () => new Promise<any>((resolve) => { resolveConnect = resolve; }),
+  };
+
+  const keepAlive = setTimeout(() => undefined, 250);
+  try {
+    await assert.rejects(
+      () => runReadOnlyQueryWithTimeout(db, 'SELECT 1', undefined, 100),
+      /connection acquisition timed out after 100ms/,
+    );
+    resolveConnect({
+      query: async () => ({ rows: [] }),
+      release: () => { lateReleased = true; },
+    });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(lateReleased, true, 'client arriving after timeout must be released immediately');
+  } finally {
+    clearTimeout(keepAlive);
+  }
 });

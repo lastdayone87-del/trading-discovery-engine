@@ -152,4 +152,21 @@ test('overview computes due work, routes, reviews and quota from query results',
   }, { windowDays: 99 });
   assert.equal(bounded.routes.routesWindowDays, 30);
   assert.deepEqual(boundedQueries[2].params, [30]);
+  assert.match(queries[2].sql, /'qwen_semantic'/);
+  assert.equal((queries[2].sql.match(/'qwen_semantic'/g) || []).length, 2);
+
+  // Verify total concurrent queries never exceed 4 even with readEnrichmentQuotaDemand active.
+  let active = 0;
+  let maxActive = 0;
+  let cIdx = 0;
+  await getClassificationResolutionOverview({
+    query: async () => {
+      active++;
+      maxActive = Math.max(maxActive, active);
+      await new Promise((r) => setTimeout(r, 5));
+      active--;
+      return { rows: results[cIdx++] || [] };
+    },
+  });
+  assert.ok(maxActive <= 4, `expected global maxActive <= 4, got ${maxActive}`);
 });

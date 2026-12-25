@@ -544,8 +544,14 @@ export async function getProviderOperationalMetrics(hours=24):Promise<any>{
       runReadOnlyQueryWithTimeout(db,`SELECT provider,operation,CASE WHEN provider='gemini' THEN COALESCE(NULLIF(request_metadata->>'geminiRoute',''),'legacy') WHEN provider='groq' THEN COALESCE(NULLIF(request_metadata->>'groqRoute',''),'legacy') ELSE NULL END route,COUNT(*)::int calls,COUNT(*) FILTER(WHERE status='SUCCESS')::int successes,COUNT(*) FILTER(WHERE status='TIMEOUT')::int timeouts,COUNT(*) FILTER(WHERE status NOT IN('SUCCESS','TIMEOUT'))::int errors,ROUND(AVG(latency_ms))::int average_latency_ms,COALESCE(SUM(reserved_cost),0)::float reserved_cost,COALESCE(SUM(actual_cost),0)::float actual_cost FROM provider_call_events WHERE occurred_at>=now()-($1||' hours')::interval AND COALESCE(request_metadata->>'${GEMINI_FREE_COOLDOWN_DEFERRAL_METADATA_KEY}','') <> 'true' AND COALESCE(request_metadata->>'groqCooldownDeferral','') <> 'true' GROUP BY provider,operation,route ORDER BY provider,operation,route`,[String(bounded)],DEFAULT_DIAGNOSTICS_STATEMENT_TIMEOUT_MS),
       runReadOnlyQueryWithTimeout(db,`SELECT type,COUNT(*)::int depth,COUNT(*) FILTER(WHERE run_after<=now())::int runnable_depth,COUNT(*) FILTER(WHERE run_after>now())::int deferred_depth,MIN(run_after) FILTER(WHERE run_after>now()) next_run_at,COALESCE(ROUND(AVG(EXTRACT(EPOCH FROM(now()-COALESCE(first_enqueued_at,created_at)))*1000)),0)::bigint average_age_ms,COALESCE(ROUND(MAX(EXTRACT(EPOCH FROM(now()-COALESCE(first_enqueued_at,created_at)))*1000)),0)::bigint oldest_age_ms,COUNT(*) FILTER (WHERE COALESCE(first_enqueued_at,created_at) < now()-interval '1 hour')::int age_over_1h,COUNT(*) FILTER (WHERE COALESCE(first_enqueued_at,created_at) < now()-interval '24 hours')::int age_over_24h FROM jobs WHERE status='PENDING' GROUP BY type ORDER BY type`,undefined,DEFAULT_DIAGNOSTICS_STATEMENT_TIMEOUT_MS),
     ]);
-    const routeHealth=await import('./semanticRouteHealth').then(module=>module.getSemanticRouteHealth()).catch(()=>undefined);
-    const adjudicatorDeferrals=await getAdjudicatorDeferralMetrics().catch(()=>undefined);
+    const routeHealth=await import('./semanticRouteHealth')
+      .then(module=>module.getSemanticRouteHealth(Date.now(), {
+        query: (sql, values) => runReadOnlyQueryWithTimeout(db, sql, values, DEFAULT_DIAGNOSTICS_STATEMENT_TIMEOUT_MS).then(res => res.rows),
+      }))
+      .catch(()=>undefined);
+    // Let deferral metric errors reject the loader so singleFlightCache serves
+    // the previous complete snapshot as stale instead of caching undefined.
+    const adjudicatorDeferrals=await getAdjudicatorDeferralMetrics();
     return {windowHours:bounded,policyVersion:'provider-resilience-v1',providers:summary.rows,queueLatency:queue.rows,routeHealth,adjudicatorDeferrals,alertThresholds:{timeoutRate:Number(process.env.PROVIDER_TIMEOUT_ALERT_RATE||'0.05'),errorRate:Number(process.env.PROVIDER_ERROR_ALERT_RATE||'0.10')},runbook:'docs/phase-2-provider-resilience.md'};
   });
 }
