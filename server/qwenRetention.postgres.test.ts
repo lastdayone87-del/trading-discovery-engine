@@ -53,6 +53,7 @@ maybe('prunePrefilterAndQwenRetention preserves closure-evidenced, FK-referenced
     fkProtected: key('fk-protected'),
   };
 
+  let testFailed = false;
   try {
     await adminPool.query(`CREATE DATABASE "${tmpDbName}"`);
     execFileSync(process.execPath, ['--import', 'tsx', 'scripts/runMigrations.ts'], {
@@ -193,6 +194,9 @@ maybe('prunePrefilterAndQwenRetention preserves closure-evidenced, FK-referenced
     assert.equal(remainingIds.has(exclId), true, 'excluded job type must be preserved');
     assert.equal(remainingIds.has(eligCompId), false, 'eligible 30d+ COMPLETED job must be pruned');
     assert.equal(remainingIds.has(eligFailId), false, 'eligible 30d+ FAILED job must be pruned');
+  } catch (err) {
+    testFailed = true;
+    throw err;
   } finally {
     if (pool) {
       (pool as any).on('error', () => undefined);
@@ -205,21 +209,26 @@ maybe('prunePrefilterAndQwenRetention preserves closure-evidenced, FK-referenced
     // Wait briefly for closed TCP sockets to disappear from pg_stat_activity
     // before dropping the disposable DB so pg.Pool.end() cannot race a 57P01
     // error packet from DROP DATABASE ... WITH (FORCE).
+    let stillActive: number | null = null;
     for (let attempt = 0; attempt < 25; attempt++) {
-      const active = await adminPool
+      stillActive = await adminPool
         .query(`SELECT COUNT(*)::int AS n FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()`, [tmpDbName])
         .then(r => Number(r.rows[0]?.n || 0))
-        .catch(() => 0);
-      if (active === 0) break;
+        .catch(() => null);
+      if (stillActive === 0) break;
       await new Promise(resolve => setTimeout(resolve, 100));
     }
-    const stillActive = await adminPool
-      .query(`SELECT COUNT(*)::int AS n FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()`, [tmpDbName])
-      .then(r => Number(r.rows[0]?.n || 0))
-      .catch(() => 0);
-    await adminPool
-      .query(stillActive > 0 ? `DROP DATABASE IF EXISTS "${tmpDbName}" WITH (FORCE)` : `DROP DATABASE IF EXISTS "${tmpDbName}"`)
-      .catch(() => undefined);
-    await adminPool.end().catch(() => undefined);
+    const dropSql = stillActive === 0
+      ? `DROP DATABASE IF EXISTS "${tmpDbName}"`
+      : `DROP DATABASE IF EXISTS "${tmpDbName}" WITH (FORCE)`;
+    let dropError: unknown = null;
+    try {
+      await adminPool.query(dropSql);
+    } catch (err) {
+      dropError = err;
+    } finally {
+      await adminPool.end().catch(() => undefined);
+    }
+    if (dropError && !testFailed) throw dropError;
   }
 });
