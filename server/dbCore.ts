@@ -61,6 +61,11 @@ import { schedulingErrorDiagnostics } from './discoverySchedulingDiagnostics';
 import { classifyProviderCapacityFailure, classifyProviderRunOutcome, type ProviderRunOutcome } from './providerCapacityDiagnostics';
 import { COMPLETED_JOB_FINALIZATION_GRACE_MINUTES, decideQueryRunJobLifecycle, type QueryJobLifecycleStatus, type QueryRunLifecycleStatus } from './queryRunJobLifecycle';
 import { createBriefCache } from './briefCache';
+import {
+  createSingleFlightCache,
+  DEFAULT_DIAGNOSTICS_STATEMENT_TIMEOUT_MS,
+  runReadOnlyQueryWithTimeout,
+} from './singleFlightCache';
 import { CLASSIFICATION_JOB_TYPE, nonAiClassificationEligibilitySql, resolveClassificationDecouplingConfig, resolveSearchWorkerCount, type ClassificationBackpressureState } from './classificationDecoupling';
 import type { SelectionExperimentObservation } from './querySelectionExperiments';
 import {
@@ -521,7 +526,39 @@ export async function appendExternalAcquisitionObservations(channelId:string,obs
     await db.query(`INSERT INTO external_acquisition_observations(observation_key,channel_id,requested_url,final_url,outcome,retryable,http_status,failure_class,detail,provenance,policy_version,observed_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'external-community-acquisition-v2',$11) ON CONFLICT(observation_key) DO NOTHING`,[`${channelId}:${observation.observedAt}:${index}:${observation.requestedUrl}`,channelId,observation.requestedUrl,observation.finalUrl||null,observation.outcome,observation.retryable,observation.httpStatus||null,observation.failureClass||null,observation.detail,JSON.stringify({provider:'external-link',boundedDepth:2,surface:observation.surface,required:observation.required,wrapperUrl:observation.wrapperUrl||null,...(laneAttribution?{acquisitionAttribution:laneAttribution}:{}),...(telemetryWithAttribution?{crawlerTelemetry:telemetryWithAttribution}:{}),...(staticTerminalNotFound?{staticTerminalNotFound:true,staticTerminalNotFoundReason:observation.staticTerminalNotFoundReason||null}:{}),...(relevanceTier?{relevanceTier,relevanceReason:relevanceReason||null,relevancePolicyVersion:'acquisition-relevance-v1'}:{}),...(observation.workLeaseToken?{workLeaseToken:observation.workLeaseToken}:{}),...(observation.retryAt?{retryAt:clampPersistedRetryAt(observation.retryAt)}:{})}),observation.observedAt]);
   }
 }
-export async function getProviderOperationalMetrics(hours=24):Promise<any>{const db=await getDb();const bounded=Math.min(Math.max(hours,1),720);const [summary,queue]=await Promise.all([db.query(`SELECT provider,operation,CASE WHEN provider='gemini' THEN COALESCE(NULLIF(request_metadata->>'geminiRoute',''),'legacy') WHEN provider='groq' THEN COALESCE(NULLIF(request_metadata->>'groqRoute',''),'legacy') ELSE NULL END route,COUNT(*)::int calls,COUNT(*) FILTER(WHERE status='SUCCESS')::int successes,COUNT(*) FILTER(WHERE status='TIMEOUT')::int timeouts,COUNT(*) FILTER(WHERE status NOT IN('SUCCESS','TIMEOUT'))::int errors,ROUND(AVG(latency_ms))::int average_latency_ms,COALESCE(SUM(reserved_cost),0)::float reserved_cost,COALESCE(SUM(actual_cost),0)::float actual_cost FROM provider_call_events WHERE occurred_at>=now()-($1||' hours')::interval AND COALESCE(request_metadata->>'${GEMINI_FREE_COOLDOWN_DEFERRAL_METADATA_KEY}','') <> 'true' AND COALESCE(request_metadata->>'groqCooldownDeferral','') <> 'true' GROUP BY provider,operation,route ORDER BY provider,operation,route`,[String(bounded)]),db.query(`SELECT type,COUNT(*)::int depth,COUNT(*) FILTER(WHERE run_after<=now())::int runnable_depth,COUNT(*) FILTER(WHERE run_after>now())::int deferred_depth,MIN(run_after) FILTER(WHERE run_after>now()) next_run_at,COALESCE(ROUND(AVG(EXTRACT(EPOCH FROM(now()-COALESCE(first_enqueued_at,created_at)))*1000)),0)::bigint average_age_ms,COALESCE(ROUND(MAX(EXTRACT(EPOCH FROM(now()-COALESCE(first_enqueued_at,created_at)))*1000)),0)::bigint oldest_age_ms,COUNT(*) FILTER (WHERE COALESCE(first_enqueued_at,created_at) < now()-interval '1 hour')::int age_over_1h,COUNT(*) FILTER (WHERE COALESCE(first_enqueued_at,created_at) < now()-interval '24 hours')::int age_over_24h FROM jobs WHERE status='PENDING' GROUP BY type ORDER BY type`)]);const routeHealth=await import('./semanticRouteHealth').then(module=>module.getSemanticRouteHealth()).catch(()=>undefined);const adjudicatorDeferrals=await getAdjudicatorDeferralMetrics().catch(()=>undefined);return {windowHours:bounded,policyVersion:'provider-resilience-v1',providers:summary.rows,queueLatency:queue.rows,routeHealth,adjudicatorDeferrals,alertThresholds:{timeoutRate:Number(process.env.PROVIDER_TIMEOUT_ALERT_RATE||'0.05'),errorRate:Number(process.env.PROVIDER_ERROR_ALERT_RATE||'0.10')},runbook:'docs/phase-2-provider-resilience.md'};}
+const PROVIDER_METRICS_CACHE_TTL_MS = 30_000;
+const providerMetricsCache = createSingleFlightCache<any>({
+  ttlMs: PROVIDER_METRICS_CACHE_TTL_MS,
+});
+
+/** Test-only reset for the provider operational metrics cache. */
+export function resetProviderOperationalMetricsCacheForTests(): void {
+  providerMetricsCache.reset();
+}
+
+export function normalizeProviderMetricsHours(hours = 24): number {
+  return Math.min(Math.max(Number.isFinite(hours) ? Math.trunc(hours) : 24, 1), 720);
+}
+
+export async function getProviderOperationalMetrics(hours=24):Promise<any>{
+  const bounded=normalizeProviderMetricsHours(hours);
+  return providerMetricsCache.getOrLoad(`hours:${bounded}`, async () => {
+    const db=await getDb();
+    const [summary,queue]=await Promise.all([
+      runReadOnlyQueryWithTimeout(db,`SELECT provider,operation,CASE WHEN provider='gemini' THEN COALESCE(NULLIF(request_metadata->>'geminiRoute',''),'legacy') WHEN provider='groq' THEN COALESCE(NULLIF(request_metadata->>'groqRoute',''),'legacy') ELSE NULL END route,COUNT(*)::int calls,COUNT(*) FILTER(WHERE status='SUCCESS')::int successes,COUNT(*) FILTER(WHERE status='TIMEOUT')::int timeouts,COUNT(*) FILTER(WHERE status NOT IN('SUCCESS','TIMEOUT'))::int errors,ROUND(AVG(latency_ms))::int average_latency_ms,COALESCE(SUM(reserved_cost),0)::float reserved_cost,COALESCE(SUM(actual_cost),0)::float actual_cost FROM provider_call_events WHERE occurred_at>=now()-($1||' hours')::interval AND COALESCE(request_metadata->>'${GEMINI_FREE_COOLDOWN_DEFERRAL_METADATA_KEY}','') <> 'true' AND COALESCE(request_metadata->>'groqCooldownDeferral','') <> 'true' GROUP BY provider,operation,route ORDER BY provider,operation,route`,[String(bounded)],DEFAULT_DIAGNOSTICS_STATEMENT_TIMEOUT_MS),
+      runReadOnlyQueryWithTimeout(db,`SELECT type,COUNT(*)::int depth,COUNT(*) FILTER(WHERE run_after<=now())::int runnable_depth,COUNT(*) FILTER(WHERE run_after>now())::int deferred_depth,MIN(run_after) FILTER(WHERE run_after>now()) next_run_at,COALESCE(ROUND(AVG(EXTRACT(EPOCH FROM(now()-COALESCE(first_enqueued_at,created_at)))*1000)),0)::bigint average_age_ms,COALESCE(ROUND(MAX(EXTRACT(EPOCH FROM(now()-COALESCE(first_enqueued_at,created_at)))*1000)),0)::bigint oldest_age_ms,COUNT(*) FILTER (WHERE COALESCE(first_enqueued_at,created_at) < now()-interval '1 hour')::int age_over_1h,COUNT(*) FILTER (WHERE COALESCE(first_enqueued_at,created_at) < now()-interval '24 hours')::int age_over_24h FROM jobs WHERE status='PENDING' GROUP BY type ORDER BY type`,undefined,DEFAULT_DIAGNOSTICS_STATEMENT_TIMEOUT_MS),
+    ]);
+    const routeHealth=await import('./semanticRouteHealth')
+      .then(module=>module.getSemanticRouteHealth(Date.now(), {
+        query: (sql, values) => runReadOnlyQueryWithTimeout(db, sql, values, DEFAULT_DIAGNOSTICS_STATEMENT_TIMEOUT_MS).then(res => res.rows),
+      }))
+      .catch(()=>undefined);
+    // Let deferral metric errors reject the loader so singleFlightCache serves
+    // the previous complete snapshot as stale instead of caching undefined.
+    const adjudicatorDeferrals=await getAdjudicatorDeferralMetrics();
+    return {windowHours:bounded,policyVersion:'provider-resilience-v1',providers:summary.rows,queueLatency:queue.rows,routeHealth,adjudicatorDeferrals,alertThresholds:{timeoutRate:Number(process.env.PROVIDER_TIMEOUT_ALERT_RATE||'0.05'),errorRate:Number(process.env.PROVIDER_ERROR_ALERT_RATE||'0.10')},runbook:'docs/phase-2-provider-resilience.md'};
+  });
+}
 
 /**
  * Durable operational view of precision-adjudicator deferrals. The ENRICH_CHANNEL
@@ -531,17 +568,24 @@ export async function getProviderOperationalMetrics(hours=24):Promise<any>{const
 export async function getAdjudicatorDeferralMetrics(now:number=Date.now()):Promise<import('./evidenceEngine/adjudicatorRetryPolicy').AdjudicatorDeferralMetrics>{
   const policy=await import('./evidenceEngine/adjudicatorRetryPolicy');
   const db=await getDb();
-  const [rows,resolved]=await Promise.all([db.query(`SELECT payload->>'channelId' AS channel_id,
+  const [rows,resolved]=await Promise.all([
+    runReadOnlyQueryWithTimeout(db,`SELECT payload->>'channelId' AS channel_id,
       COALESCE((payload->>'adjudicatorDeferralAttempts')::int,1) AS attempts,
       COALESCE(payload->>'adjudicatorDeferralReason',$1) AS reason,
       COALESCE(run_after,(payload->>'adjudicatorNextRetryAt')::timestamptz) AS next_retry_at,
       (payload->>'adjudicatorFirstDeferredAt')::timestamptz AS first_deferred_at
     FROM jobs
     WHERE type='ENRICH_CHANNEL' AND status IN ('PENDING','PROCESSING')
-      AND payload->>'adjudicatorDeferralReason'=$1`,[policy.ADJUDICATOR_DEFERRAL_REASON]),db.query(`SELECT COUNT(DISTINCT c.channel_id)::int AS count
-    FROM channels c
-    WHERE c.trading_status <> 'UNCERTAIN'
-      AND EXISTS (SELECT 1 FROM jobs j WHERE j.payload->>'channelId'=c.channel_id AND j.payload->>'adjudicatorDeferralReason'=$1)`,[policy.ADJUDICATOR_DEFERRAL_REASON])]);
+      AND payload->>'adjudicatorDeferralReason'=$1`,[policy.ADJUDICATOR_DEFERRAL_REASON],DEFAULT_DIAGNOSTICS_STATEMENT_TIMEOUT_MS),
+    // Drive from jobs using idx_jobs_adjudicator_deferral_channel joined to
+    // channels_pkey instead of parallel-seq-scanning all channels.
+    runReadOnlyQueryWithTimeout(db,`SELECT COUNT(DISTINCT (j.payload->>'channelId'))::int AS count
+    FROM jobs j
+    JOIN channels c ON c.channel_id = (j.payload->>'channelId')
+    WHERE j.payload->>'adjudicatorDeferralReason'=$1
+      AND (j.payload->>'channelId') IS NOT NULL
+      AND c.trading_status <> 'UNCERTAIN'`,[policy.ADJUDICATOR_DEFERRAL_REASON],DEFAULT_DIAGNOSTICS_STATEMENT_TIMEOUT_MS),
+  ]);
   const summary=policy.summarizeAdjudicatorDeferrals(rows.rows.map((row:any)=>({
     channelId:String(row.channel_id||''),
     attempts:Number(row.attempts)||1,
@@ -1252,6 +1296,23 @@ async function ensureActiveChannelTypeIndex(client: { query: (text: string, valu
 }
 
 /**
+ * Adjudicator deferral channel index (migration 225): supports the reversed
+ * getAdjudicatorDeferralMetrics resolved-count query without a Parallel Seq
+ * Scan over channels.
+ */
+async function ensureJobsAdjudicatorDeferralIndex(client: { query: (text: string, values?: unknown[]) => Promise<{ rows: any[]; rowCount?: number | null }> }): Promise<void> {
+  await ensureConcurrentIndex(client,
+    'idx_jobs_adjudicator_deferral_channel',
+    'jobs',
+    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_jobs_adjudicator_deferral_channel ON public.jobs ((payload->>'channelId')) WHERE (payload->>'adjudicatorDeferralReason') IS NOT NULL AND (payload->>'channelId') IS NOT NULL`,
+    {
+      keyAttributes: 1,
+      columns: ["(payload ->> 'channelId'::text)"],
+      predicate: "(((payload ->> 'adjudicatorDeferralReason'::text) IS NOT NULL) AND ((payload ->> 'channelId'::text) IS NOT NULL))",
+    },
+  );
+}
+
  * Type-leading partial claim index (migration 226): supports claimNextJob
  * with ACQUISITION_JOB_CLOCK_V2_ENABLED=true without scanning past unrelated
  * higher-priority PENDING rows in idx_jobs_pending_queue_age.
@@ -1423,6 +1484,8 @@ export async function runMigrations(): Promise<Array<{ version: number; name: st
     if (!migration223.rowCount) await ensureConfirmedSightingRewardIndex(client);
     const migration224 = await client.query('SELECT 1 FROM schema_migrations WHERE version=224');
     if (!migration224.rowCount) await ensureActiveChannelTypeIndex(client);
+    const migration225 = await client.query('SELECT 1 FROM schema_migrations WHERE version=225');
+    if (!migration225.rowCount) await ensureJobsAdjudicatorDeferralIndex(client);
     const migration226 = await client.query('SELECT 1 FROM schema_migrations WHERE version=226');
     if (!migration226.rowCount) await ensurePendingTypePriorityClockIndex(client);
     const migration185 = await client.query('SELECT 1 FROM schema_migrations WHERE version=185');
