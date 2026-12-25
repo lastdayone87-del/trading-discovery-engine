@@ -184,7 +184,7 @@ import { admissionRediscoveryDisposition, type AdmissionMode } from './channelAd
 import { ADMISSION_VERIFICATION_JOB_TYPE, processAdmissionVerificationJob } from './channelAdmission/worker';
 import { startQwenLane, stopQwenLane } from './qwenLane/worker';
 import { startGlmLane, stopGlmLane } from './glmLane/worker';
-import { glmEnabled } from './glmLane/policy';
+import { glmCascadeOperational, glmEnabled } from './glmLane/policy';
 export { stopQwenLane, stopGlmLane };
 import { evaluateQueryAdmissionGuard } from './channelAdmission/queryGuard';
 import { allRoutesCoolingDown, groqFallbackCoolingDown } from './channelAdmission/routeHealth';
@@ -2329,11 +2329,14 @@ export async function processNextSearchJob(
   ]);
   const releaseUnusedCapacityProbe = async (
     jobType?: string,
-    options?: { jobPayload?: unknown; admissionModeActive?: boolean },
+    options?: { jobPayload?: unknown; admissionModeActive?: boolean; glmOperational?: boolean },
   ): Promise<void> => {
     if (!takenCapacityProbe) return;
     const isNonAiClassification = jobType === CLASSIFICATION_JOB_TYPE
-      && isNonAiClassificationJob(options?.jobPayload, { admissionModeActive: options?.admissionModeActive === true });
+      && isNonAiClassificationJob(options?.jobPayload, {
+        admissionModeActive: options?.admissionModeActive === true,
+        glmOperational: options?.glmOperational === true,
+      });
     if (jobType && semanticJobTypes.has(jobType) && !isNonAiClassification) return;
     const probe = takenCapacityProbe;
     takenCapacityProbe = null;
@@ -2461,21 +2464,28 @@ export async function processNextSearchJob(
   }
   if (claimableTypes.length === 0) { await releaseUnusedCapacityProbe(); return false; }
 
+  const glmOperational = glmCascadeOperational();
   const browserBlockedRetryPatterns = browserCapabilityIsUnavailable() ? ['%BROWSER_RUNTIME_UNAVAILABLE%'] : undefined;
-  const job = await claimNextJob(
-    workerId,
-    claimableTypes,
-    browserBlockedRetryPatterns,
-    ['RECONCILIATION_REQUIRED'],
-    [...CORPUS_CLAIM_BUDGET_GUARDS, ...RESOLUTION_CLAIM_BUDGET_GUARDS],
-    enrichProbeOnly,
-    classificationCooldownNonAiOnly ? { nonAiOnly: true, admissionModeActive } : undefined,
-  );
+  let job: DurableJob | null = null;
+  try {
+    job = await claimNextJob(
+      workerId,
+      claimableTypes,
+      browserBlockedRetryPatterns,
+      ['RECONCILIATION_REQUIRED'],
+      [...CORPUS_CLAIM_BUDGET_GUARDS, ...RESOLUTION_CLAIM_BUDGET_GUARDS],
+      enrichProbeOnly,
+      classificationCooldownNonAiOnly ? { nonAiOnly: true, admissionModeActive, glmOperational } : undefined,
+    );
+  } catch (error) {
+    await releaseUnusedCapacityProbe();
+    throw error;
+  }
   if (!job) { await releaseUnusedCapacityProbe(); return false; }
   // A probe is permission for semantic work only. If this tick claimed a
   // search/enrichment job or a non-AI classification handoff instead, release
   // the lease immediately.
-  await releaseUnusedCapacityProbe(job.type, { jobPayload: job.payload, admissionModeActive });
+  await releaseUnusedCapacityProbe(job.type, { jobPayload: job.payload, admissionModeActive, glmOperational });
   const investigationId=String(job.payload?.investigationId||''),investigationStepId=String(job.payload?.investigationStepId||'');
   const traceId=String(job.payload?.traceId||'');
   return withExecutionTrace(traceId, async()=>{

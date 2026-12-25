@@ -15,7 +15,7 @@ test('classification admits only verified non-AI handoffs during cooldown while 
   const source = readFileSync(new URL('./queueManager.ts', import.meta.url), 'utf8');
   assert.match(source, /enrichmentFullyClaimable \|\| enrichmentProbe/);
   assert.match(source, /classificationCooldownNonAiOnly = !classificationSemanticHealthy;/);
-  assert.match(source, /classificationCooldownNonAiOnly \? \{ nonAiOnly: true, admissionModeActive \} : undefined/);
+  assert.match(source, /classificationCooldownNonAiOnly \? \{ nonAiOnly: true, admissionModeActive, glmOperational \} : undefined/);
   assert.match(source, /stage-1\/2 evidence is persisted before the semantic attempt/);
 });
 

@@ -35,7 +35,7 @@ import type {
   SemanticCitation,
   SemanticJudgment,
 } from './types';
-import { decision2AllKeysCooling, discoveryEvidenceChecksum, discoveryEvidenceFingerprint, serializeDiscoveryFingerprint, evaluateUnifiedAdmission, findUnifiedEvaluation, unifiedDailyBudgetExhausted, unifiedLaneEnabled, unifiedLaneUnavailable, unifiedProviderUnavailable, type UnifiedEvaluation } from '../unifiedAdmission';
+import { decision2AllKeysCooling, discoveryEvidenceChecksum, discoveryEvidenceFingerprint, serializeDiscoveryFingerprint, evaluateUnifiedAdmission, findUnifiedEvaluation, unifiedDailyBudgetExhausted, unifiedEvidenceChecksum, unifiedLaneEnabled, unifiedLaneUnavailable, unifiedProviderUnavailable, type UnifiedEvaluation } from '../unifiedAdmission';
 import { providerDeferredCandidateFields } from './types';
 import type { DiscoveredChannelRaw } from '../youtube';
 import { buildGlmDirectClassification } from '../glmLane/directClassification';
@@ -241,6 +241,22 @@ async function enqueueClassificationAfterAdmission(input: {
       enrichmentStage: Math.max(1, input.candidate.enrichmentStage || 0, Number(input.evidenceStage || 0)),
     } : {}),
   };
+  if (candidate.admissionDecisionSource === 'GLM' && candidate.admissionEvidenceHash) {
+    const computedChecksum = unifiedEvidenceChecksum({
+      channel_id: candidate.channelId,
+      channel_name: candidate.channelName,
+      description: candidate.description || '',
+      external_links: candidate.channelLinks || [],
+      playlists: candidate.playlists,
+      videos: candidate.videos || (candidate.videoTitles || []).map((title, index) => ({
+        title,
+        description: candidate.videoDescriptions?.[index],
+      })),
+    });
+    candidate.admissionEvidenceHashVerified = computedChecksum === candidate.admissionEvidenceHash;
+  } else {
+    delete candidate.admissionEvidenceHashVerified;
+  }
   const payload = buildClassificationJobPayload({
     candidate,
     targetCountry: input.targetCountry,

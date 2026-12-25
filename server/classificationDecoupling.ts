@@ -49,6 +49,7 @@ export const NON_AI_ADMISSION_SOURCES = [
   'CLASSIFIER_V13',
   'CLASSIFIER_V12',
   'QWEN',
+  'HUMAN',
 ] as const;
 
 function nonEmptyTrimmed(value: unknown): boolean {
@@ -61,26 +62,35 @@ function nonEmptyTrimmed(value: unknown): boolean {
  * that can resolve without calling a cloud semantic provider.
  *
  * - Admission shortcuts (`DETERMINISTIC`, `CLASSIFIER_V13`, `CLASSIFIER_V12`,
- *   `QWEN`) require `admissionModeActive === true`, `admissionConfirmedTrading
- *   === true`, and a non-empty `admissionDecisionId` (matching
- *   `admissionShortcutEligible` in `ingestionPipeline.ts`).
- * - Stage-1 `GLM` handoffs additionally require `admissionClassified === true`
- *   and a non-empty `admissionEvidenceHash` so the shortcut check applies
- *   (if runtime evidence drifted afterward, pipeline safeguards still hold
- *   instead of confirming stale evidence).
- * - `glmCascadeDirect === true` marks a recorded GLM `DIRECT_TRADING` handoff
- *   from `glmLane/worker.ts` (replayed by `findGlmDecisionForSnapshot`).
+ *   `QWEN`, `HUMAN`) require `admissionModeActive === true`,
+ *   `admissionConfirmedTrading === true`, and a non-empty `admissionDecisionId`
+ *   (matching `admissionShortcutEligible` in `ingestionPipeline.ts`).
+ * - Stage-1 `GLM` handoffs additionally require `admissionClassified === true`,
+ *   a non-empty `admissionEvidenceHash`, AND `admissionEvidenceHashVerified === true`
+ *   (computed against the exact canonical snapshot serialized in the job payload
+ *   at enqueue/re-enqueue time, so drifted rows never bypass cooldown).
+ * - `glmCascadeDirect === true` requires `glmOperational !== false`,
+ *   `glmDirectVerified === true`, and a non-empty `glmDirectChecksum` (computed
+ *   at enqueue/retry time against the serialized candidate snapshot, so
+ *   drifted rows or disabled GLM never bypass cooldown).
  *
  * Untyped/plain `NONE` payloads (including `qwenLane/worker.ts` untagged
  * handoffs that can also be cloud fallbacks) return `false`.
  */
 export function isNonAiClassificationJob(
   payload: unknown,
-  options: { admissionModeActive: boolean },
+  options: { admissionModeActive: boolean; glmOperational?: boolean },
 ): boolean {
   if (!payload || typeof payload !== 'object') return false;
   const record = payload as Record<string, unknown>;
-  if (record.glmCascadeDirect === true) return true;
+  if (
+    options.glmOperational !== false
+    && record.glmCascadeDirect === true
+    && record.glmDirectVerified === true
+    && nonEmptyTrimmed(record.glmDirectChecksum)
+  ) {
+    return true;
+  }
   if (!options.admissionModeActive) return false;
   const candidate = record.candidate;
   if (!candidate || typeof candidate !== 'object') return false;
@@ -90,7 +100,9 @@ export function isNonAiClassificationJob(
   const source = String(c.admissionDecisionSource || '');
   if ((NON_AI_ADMISSION_SOURCES as readonly string[]).includes(source)) return true;
   if (source === 'GLM') {
-    return c.admissionClassified === true && nonEmptyTrimmed(c.admissionEvidenceHash);
+    return c.admissionClassified === true
+      && c.admissionEvidenceHashVerified === true
+      && nonEmptyTrimmed(c.admissionEvidenceHash);
   }
   return false;
 }
@@ -100,7 +112,7 @@ export function classificationHandoffPriority(
   payload: unknown,
   env: NodeJS.ProcessEnv = process.env,
 ): number {
-  return isNonAiClassificationJob(payload, { admissionModeActive: true })
+  return isNonAiClassificationJob(payload, { admissionModeActive: true, glmOperational: true })
     ? CLASSIFICATION_NON_AI_HANDOFF_PRIORITY_DEFAULT
     : resolveClassificationDecouplingConfig(env).priority;
 }
@@ -109,7 +121,10 @@ export function classificationHandoffPriority(
  * SQL boolean predicate matching `isNonAiClassificationJob` for per-job
  * cooldown claim filtering inside `claimNextJob`.
  */
-export function nonAiClassificationEligibilitySql(admissionModeParam: string): string {
+export function nonAiClassificationEligibilitySql(
+  admissionModeParam: string,
+  glmOperationalParam: string,
+): string {
   const sourceList = NON_AI_ADMISSION_SOURCES.map((source) => `'${source}'`).join(',');
   return `(
     (
@@ -121,11 +136,17 @@ export function nonAiClassificationEligibilitySql(admissionModeParam: string): s
         OR (
           COALESCE(payload->'candidate'->>'admissionDecisionSource','') = 'GLM'
           AND COALESCE(payload->'candidate'->>'admissionClassified','') = 'true'
+          AND COALESCE(payload->'candidate'->>'admissionEvidenceHashVerified','') = 'true'
           AND NULLIF(btrim(COALESCE(payload->'candidate'->>'admissionEvidenceHash','')),'') IS NOT NULL
         )
       )
     )
-    OR COALESCE(payload->>'glmCascadeDirect','') = 'true'
+    OR (
+      ${glmOperationalParam}::boolean
+      AND COALESCE(payload->>'glmCascadeDirect','') = 'true'
+      AND COALESCE(payload->>'glmDirectVerified','') = 'true'
+      AND NULLIF(btrim(COALESCE(payload->>'glmDirectChecksum','')),'') IS NOT NULL
+    )
   )`;
 }
 

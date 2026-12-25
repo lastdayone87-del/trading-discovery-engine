@@ -17,6 +17,7 @@ import type { DiscoveredChannelRaw } from '../youtube';
 import {
   assessQwenSufficiency,
   languageGroupOf,
+  snapshotFromRawInput,
   type QwenEvidenceSnapshot,
 } from '../qwenLane/policy';
 import {
@@ -523,8 +524,32 @@ export async function enqueueGlmHandoff(
     forceExtraction: false,
     forceClassification: true,
   });
-  const payload = options.directTrading
-    ? { ...builtPayload, glmCascadeDirect: true }
+  const snapshotChecksum = snapshot ? glmEvidenceChecksum(snapshot) : '';
+  const candidateSnapshot = snapshotFromRawInput({
+    channel_name: candidate.channelName,
+    description: candidate.description || '',
+    videos: candidate.videos || candidate.videoTitles.map((title, index) => ({
+      title,
+      description: candidate.videoDescriptions?.[index],
+    })),
+    video_titles: candidate.videoTitles,
+    video_descriptions: candidate.videoDescriptions || [],
+    external_links: candidate.channelLinks || [],
+  });
+  const candidateChecksum = glmEvidenceChecksum(candidateSnapshot);
+  const directVerified = Boolean(
+    options.directTrading === true
+    && snapshot
+    && snapshotChecksum
+    && candidateChecksum === snapshotChecksum,
+  );
+  const payload = directVerified
+    ? {
+      ...builtPayload,
+      glmCascadeDirect: true,
+      glmDirectVerified: true,
+      glmDirectChecksum: snapshotChecksum,
+    }
     : builtPayload;
   const day = new Date().toISOString().slice(0, 10);
   const baseKey = `glm-handoff-classify:${channelId}:${day}:${glmJobId || 'manual'}`;
