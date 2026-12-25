@@ -293,8 +293,8 @@ test('claim path blocks unreconciled legacy retries until maintenance settles ow
   );
   assert.equal(
     (claim.match(/END < 2/g) || []).length,
-    2,
-    'both claim candidate queries must block unreconciled legacy retries'
+    1,
+    'the single unified claim query must block unreconciled legacy retries'
   );
 
   const source = read('server/communityRecovery.ts');

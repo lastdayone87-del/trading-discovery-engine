@@ -1252,6 +1252,24 @@ async function ensureActiveChannelTypeIndex(client: { query: (text: string, valu
 }
 
 /**
+ * Type-leading partial claim index (migration 226): supports claimNextJob
+ * with ACQUISITION_JOB_CLOCK_V2_ENABLED=true without scanning past unrelated
+ * higher-priority PENDING rows in idx_jobs_pending_queue_age.
+ */
+async function ensurePendingTypePriorityClockIndex(client: { query: (text: string, values?: unknown[]) => Promise<{ rows: any[]; rowCount?: number | null }> }): Promise<void> {
+  await ensureConcurrentIndex(client,
+    'idx_jobs_pending_type_priority_clock',
+    'jobs',
+    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_jobs_pending_type_priority_clock ON public.jobs (type, priority DESC, first_enqueued_at ASC) WHERE status = 'PENDING'`,
+    {
+      keyAttributes: 3,
+      columns: ['type', 'priority DESC', 'first_enqueued_at'],
+      predicate: "(status = 'PENDING'::text)",
+    },
+  );
+}
+
+/**
  * Confirmed-sighting reward index (migration 223): the selector and reward
  * queries count distinct confirmed channels per run. The partial covering
  * predicate turns the per-run lookup into a tiny index; rows outside the
@@ -1384,6 +1402,8 @@ export async function runMigrations(): Promise<Array<{ version: number; name: st
     if (!migration223.rowCount) await ensureConfirmedSightingRewardIndex(client);
     const migration224 = await client.query('SELECT 1 FROM schema_migrations WHERE version=224');
     if (!migration224.rowCount) await ensureActiveChannelTypeIndex(client);
+    const migration226 = await client.query('SELECT 1 FROM schema_migrations WHERE version=226');
+    if (!migration226.rowCount) await ensurePendingTypePriorityClockIndex(client);
     const migration185 = await client.query('SELECT 1 FROM schema_migrations WHERE version=185');
     if (!migration185.rowCount) await ensureQuerySaturationIndexes(client);
     const migration206 = await client.query('SELECT 1 FROM schema_migrations WHERE version=206');
@@ -4535,21 +4555,23 @@ export async function claimNextJob(workerId:string,types?:string[],excludedError
     let effectiveTypes: string[] | null = types || null;
     const deniedIds: string[] = [];
     const lockedGuards = new Set<ClaimBudgetGuard>();
+    let claimedRow: any = null;
     for (;;) {
-      const res=await client.query(`SELECT id,type,payload FROM jobs WHERE status='PENDING' AND run_after<=now() AND ($1::text[] IS NULL OR type=ANY($1)) AND ($2::text[] IS NULL OR NOT (type='RETRY_COMMUNITY_ACQUISITION' AND EXISTS (SELECT 1 FROM unnest($2::text[]) pattern WHERE COALESCE(last_error,'') LIKE pattern))) AND ($3::text[] IS NULL OR NOT (type='RETRY_COMMUNITY_ACQUISITION' AND COALESCE(payload->>'reconciliationStatus','NONE')=ANY($3::text[]))) AND NOT (type='RETRY_COMMUNITY_ACQUISITION' AND CASE WHEN btrim(COALESCE(payload->>'retryLifecycleVersion','')) ~ '^[0-9]+$' THEN btrim(payload->>'retryLifecycleVersion')::numeric ELSE 0 END < 2 AND COALESCE(payload->>'retryReason','') <> 'COMMUNITY_REQUIRED_ACQUISITION_FAILURE') AND (NOT $5::boolean OR type <> 'ENRICH_CHANNEL' OR (COALESCE((payload->>'enrichmentStage')::int,1)<=2 AND NOT (COALESCE((payload->'candidate'->>'enrichmentStage')::int,0) >= COALESCE((payload->>'enrichmentStage')::int,1)))) AND (NOT $6::boolean OR type <> '${CLASSIFICATION_JOB_TYPE}' OR ${nonAiSql}) AND NOT (id = ANY($4::uuid[])) ORDER BY ${claimOrder} LIMIT 1 FOR UPDATE SKIP LOCKED`,[effectiveTypes||null,excludedErrorPatterns||null,excludedReconciliationStatuses||null,deniedIds,enrichProbeOnly,nonAiClassificationOnly,admissionModeActive,glmOperational]);
+      const res=await client.query(`SELECT * FROM jobs WHERE status='PENDING' AND run_after<=now() AND ($1::text[] IS NULL OR type=ANY($1)) AND ($2::text[] IS NULL OR NOT (type='RETRY_COMMUNITY_ACQUISITION' AND EXISTS (SELECT 1 FROM unnest($2::text[]) pattern WHERE COALESCE(last_error,'') LIKE pattern))) AND ($3::text[] IS NULL OR NOT (type='RETRY_COMMUNITY_ACQUISITION' AND COALESCE(payload->>'reconciliationStatus','NONE')=ANY($3::text[]))) AND NOT (type='RETRY_COMMUNITY_ACQUISITION' AND CASE WHEN btrim(COALESCE(payload->>'retryLifecycleVersion','')) ~ '^[0-9]+$' THEN btrim(payload->>'retryLifecycleVersion')::numeric ELSE 0 END < 2 AND COALESCE(payload->>'retryReason','') <> 'COMMUNITY_REQUIRED_ACQUISITION_FAILURE') AND (NOT $5::boolean OR type <> 'ENRICH_CHANNEL' OR (COALESCE((payload->>'enrichmentStage')::int,1)<=2 AND NOT (COALESCE((payload->'candidate'->>'enrichmentStage')::int,0) >= COALESCE((payload->>'enrichmentStage')::int,1)))) AND (NOT $6::boolean OR type <> '${CLASSIFICATION_JOB_TYPE}' OR ${nonAiSql}) AND NOT (id = ANY($4::uuid[])) ORDER BY ${claimOrder} LIMIT 1 FOR UPDATE SKIP LOCKED`,[effectiveTypes||null,excludedErrorPatterns||null,excludedReconciliationStatuses||null,deniedIds,enrichProbeOnly,nonAiClassificationOnly,admissionModeActive,glmOperational]);
       if (!res.rowCount) break;
       const row = res.rows[0];
       const guard = budgetGuards.find(g => g.types.includes(String(row.type)) && (!effectiveTypes || effectiveTypes.some(t => g.types.includes(t))));
-      if (!guard) break;
+      if (!guard) { claimedRow = row; break; }
       if (!lockedGuards.has(guard)) { await client.query(guard.lockSql); lockedGuards.add(guard); }
       const candidate = { id: String(row.id), payload: parseJson(row.payload,{}) };
       const verdict = await evaluateClaimGuard(client, guard, candidate);
-      if (verdict.admitted) break;
+      if (verdict.admitted) { claimedRow = row; break; }
       deniedIds.push(candidate.id);
       if (verdict.exhausted && effectiveTypes) effectiveTypes = effectiveTypes.filter(t => !guard.types.includes(t));
+      if (effectiveTypes !== null && !effectiveTypes.length) break;
     }
-    if (deniedIds.length && effectiveTypes !== null && !effectiveTypes.length) { await client.query('COMMIT'); return null; }
-    const res=await client.query(`SELECT * FROM jobs WHERE status='PENDING' AND run_after<=now() AND ($1::text[] IS NULL OR type=ANY($1)) AND ($2::text[] IS NULL OR NOT (type='RETRY_COMMUNITY_ACQUISITION' AND EXISTS (SELECT 1 FROM unnest($2::text[]) pattern WHERE COALESCE(last_error,'') LIKE pattern))) AND ($3::text[] IS NULL OR NOT (type='RETRY_COMMUNITY_ACQUISITION' AND COALESCE(payload->>'reconciliationStatus','NONE')=ANY($3::text[]))) AND NOT (type='RETRY_COMMUNITY_ACQUISITION' AND CASE WHEN btrim(COALESCE(payload->>'retryLifecycleVersion','')) ~ '^[0-9]+$' THEN btrim(payload->>'retryLifecycleVersion')::numeric ELSE 0 END < 2 AND COALESCE(payload->>'retryReason','') <> 'COMMUNITY_REQUIRED_ACQUISITION_FAILURE') AND (NOT $5::boolean OR type <> 'ENRICH_CHANNEL' OR (COALESCE((payload->>'enrichmentStage')::int,1)<=2 AND NOT (COALESCE((payload->'candidate'->>'enrichmentStage')::int,0) >= COALESCE((payload->>'enrichmentStage')::int,1)))) AND (NOT $6::boolean OR type <> '${CLASSIFICATION_JOB_TYPE}' OR ${nonAiSql}) AND NOT (id = ANY($4::uuid[])) ORDER BY ${claimOrder} FOR UPDATE SKIP LOCKED LIMIT 1`,[effectiveTypes||null,excludedErrorPatterns||null,excludedReconciliationStatuses||null,deniedIds,enrichProbeOnly,nonAiClassificationOnly,admissionModeActive,glmOperational]); if(!res.rowCount){await client.query('COMMIT'); return null;} const job=res.rows[0];const upd=await client.query(`UPDATE jobs SET status='PROCESSING',locked_by=$1,locked_at=now(),attempts=attempts+1,updated_at=now() WHERE id=$2 RETURNING *`,[workerId,job.id]);await client.query(`INSERT INTO job_attempts(job_id,attempt_number,generation,status) VALUES($1,$2,$3,'PROCESSING')`,[job.id,upd.rows[0].attempts,Number(upd.rows[0].reopen_generation||0)]); await client.query('COMMIT');claimed=rowToJob(upd.rows[0]);
+    if (!claimedRow) { await client.query('COMMIT'); return null; }
+    const job=claimedRow;const upd=await client.query(`UPDATE jobs SET status='PROCESSING',locked_by=$1,locked_at=now(),attempts=attempts+1,updated_at=now() WHERE id=$2 RETURNING *`,[workerId,job.id]);await client.query(`INSERT INTO job_attempts(job_id,attempt_number,generation,status) VALUES($1,$2,$3,'PROCESSING')`,[job.id,upd.rows[0].attempts,Number(upd.rows[0].reopen_generation||0)]); await client.query('COMMIT');claimed=rowToJob(upd.rows[0]);
     }catch(e){await client.query('ROLLBACK'); throw e;}finally{client.release();}
   // Trace persistence is deliberately outside the claim transaction. The old
   // implementation inserted diagnostic rows before COMMIT, so any trace-only
