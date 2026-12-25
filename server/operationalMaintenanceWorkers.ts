@@ -4,9 +4,10 @@ import {
   completeJob,
   failJob,
   finishQuotaReservation,
+  getCommunityRetryStatusFresh,
   getDb,
   getProductionBacklogDepth,
-  getQueueStatusFresh,
+  getQueuePauseStatesFresh,
   getYouTubeKeyPool,
   heartbeatJob
 } from './db';
@@ -177,7 +178,7 @@ function startCommunityRetryWorker(workerId: string): void {
         communityRetryHealth.noWork += 1;
         // The claim attempt just changed queue state; diagnose from a fresh
         // read rather than the snapshot taken before the claim.
-        const admission = (await getQueueStatusFresh()).communityRetry;
+        const admission = await getCommunityRetryStatusFresh();
         if (admission.dueBrowserBlocked > 0) communityRetryHealth.lastOutcome = 'DUE_BUT_BROWSER_UNAVAILABLE';
         else if (admission.dueReconciliationBlocked > 0) communityRetryHealth.lastOutcome = 'DUE_BUT_RECONCILIATION_BLOCKED';
         else if (admission.dueClaimable > 0) communityRetryHealth.lastOutcome = 'DUE_BUT_CLAIM_RACE';
@@ -202,8 +203,8 @@ function startOfficialRecheckWorker(workerId: string): void {
     let reserved = false;
     let nextDelayMs = 1000;
     try {
-      const queue = await getQueueStatusFresh();
-      if (queue.channelProcessing.isPaused) {
+      const pauseStates = await getQueuePauseStatesFresh();
+      if (pauseStates.channelProcessing) {
         nextDelayMs = IDLE_RECHECK_MS;
         return;
       }
