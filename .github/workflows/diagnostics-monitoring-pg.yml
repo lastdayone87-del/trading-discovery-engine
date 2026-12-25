@@ -12,6 +12,7 @@ on:
       - 'server/classificationResolutionMonitoring.test.ts'
       - 'server/diagnosticsMonitoring.postgres.test.ts'
       - 'server/semanticRouteHealth.ts'
+      - 'server/semanticRouteHealth.test.ts'
       - 'server/db.ts'
       - 'server/dbCore.ts'
       - 'server.ts'

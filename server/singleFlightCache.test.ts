@@ -96,11 +96,12 @@ test('singleFlightCache rethrows when no cached value exists and does not cache 
 
 test('DIAGNOSTICS_CACHE_DISABLED=true bypasses reads, writes, and coalescing', async () => {
   let calls = 0;
+  let disabled = true;
   let releaseFirst!: (v: { v: number }) => void;
   let releaseSecond!: (v: { v: number }) => void;
   const cache = createSingleFlightCache<{ v: number }>({
     ttlMs: 60_000,
-    env: () => ({ DIAGNOSTICS_CACHE_DISABLED: 'true' }),
+    env: () => ({ DIAGNOSTICS_CACHE_DISABLED: disabled ? 'true' : 'false' }),
   });
 
   assert.equal(diagnosticsCacheDisabled({ DIAGNOSTICS_CACHE_DISABLED: 'true' } as NodeJS.ProcessEnv), true);
@@ -121,6 +122,12 @@ test('DIAGNOSTICS_CACHE_DISABLED=true bypasses reads, writes, and coalescing', a
   const [a, b] = await Promise.all([p1, p2]);
   assert.deepEqual(a, { v: 1 });
   assert.deepEqual(b, { v: 2 });
+
+  // Re-enable caching and verify neither disabled load was persisted.
+  disabled = false;
+  const afterEnable = await cache.getOrLoad('k', async () => ({ v: ++calls }));
+  assert.deepEqual(afterEnable, { v: 3 });
+  assert.equal(calls, 3);
 });
 
 test('reset() invalidates in-flight loads so stale completions cannot repopulate cache or clear newer flights', async () => {
@@ -210,7 +217,10 @@ test('runReadOnlyQueryWithTimeout wraps pool clients in BEGIN READ ONLY + SET LO
   const res = await runReadOnlyQueryWithTimeout(db, 'SELECT 1', undefined, 5_000);
   assert.deepEqual(res.rows, [{ ok: 1 }]);
   assert.equal(seen[0], 'BEGIN READ ONLY');
-  assert.match(seen[1], /^SET LOCAL statement_timeout = '\d+ms'$/);
+  const timeoutMatch = seen[1]?.match(/^SET LOCAL statement_timeout = '(\d+)ms'$/);
+  assert.ok(timeoutMatch, `expected SET LOCAL statement_timeout in ms, got: ${seen[1]}`);
+  const timeoutMs = Number(timeoutMatch[1]);
+  assert.ok(timeoutMs >= 4_000 && timeoutMs <= 5_000, `expected statement_timeout near 5000ms, got ${timeoutMs}ms`);
   assert.equal(seen[2], 'SELECT 1');
   assert.equal(seen[3], 'COMMIT');
   assert.equal(released, true);

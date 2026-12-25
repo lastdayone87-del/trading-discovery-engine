@@ -220,16 +220,49 @@ export async function runReadOnlyQueryWithTimeout(
       if (timer) clearTimeout(timer);
     }
 
-    const remainingMs = Math.max(100, deadlineAt - Date.now());
+    const runWithDeadline = <T>(work: Promise<T>, label: string): Promise<T> => {
+      work.catch(() => undefined);
+      const remainingMs = deadlineAt - Date.now();
+      if (remainingMs <= 0) {
+        return Promise.reject(new Error(`Diagnostics ${label} exceeded deadline of ${boundedMs}ms`));
+      }
+      let stepTimer: ReturnType<typeof setTimeout> | undefined;
+      return Promise.race([
+        work,
+        new Promise<never>((_, reject) => {
+          stepTimer = setTimeout(() => {
+            reject(new Error(`Diagnostics ${label} exceeded deadline of ${boundedMs}ms`));
+          }, remainingMs);
+          stepTimer.unref?.();
+        }),
+      ]).finally(() => {
+        if (stepTimer) clearTimeout(stepTimer);
+      });
+    };
+
+    const remainingBeforeSetup = deadlineAt - Date.now();
+    if (remainingBeforeSetup <= 0) {
+      client.release();
+      throw new Error(`Diagnostics transaction exceeded deadline of ${boundedMs}ms`);
+    }
+
     let broken = false;
     try {
-      await client.query('BEGIN READ ONLY');
-      await client.query(`SET LOCAL statement_timeout = '${remainingMs}ms'`);
-      const result = values === undefined ? await client.query(sql) : await client.query(sql, values);
-      await client.query('COMMIT');
+      await runWithDeadline(client.query('BEGIN READ ONLY'), 'transaction begin');
+      const statementBudgetMs = Math.max(1, deadlineAt - Date.now());
+      await runWithDeadline(client.query(`SET LOCAL statement_timeout = '${statementBudgetMs}ms'`), 'statement_timeout setup');
+      const result = await runWithDeadline(
+        values === undefined ? client.query(sql) : client.query(sql, values),
+        'query execution',
+      );
+      await runWithDeadline(client.query('COMMIT'), 'transaction commit');
       return result;
     } catch (error) {
-      await client.query('ROLLBACK').catch(() => { broken = true; });
+      if (Date.now() >= deadlineAt) {
+        broken = true;
+      } else {
+        await runWithDeadline(client.query('ROLLBACK'), 'transaction rollback').catch(() => { broken = true; });
+      }
       throw error;
     } finally {
       client.release(broken ? true : undefined);
