@@ -194,9 +194,32 @@ maybe('prunePrefilterAndQwenRetention preserves closure-evidenced, FK-referenced
     assert.equal(remainingIds.has(eligCompId), false, 'eligible 30d+ COMPLETED job must be pruned');
     assert.equal(remainingIds.has(eligFailId), false, 'eligible 30d+ FAILED job must be pruned');
   } finally {
-    if (pool) await pool.end().catch(() => undefined);
-    if (dbCore) await (await dbCore.getDb()).end().catch(() => undefined);
-    await adminPool.query(`DROP DATABASE IF EXISTS "${tmpDbName}" WITH (FORCE)`).catch(() => undefined);
+    if (pool) {
+      (pool as any).on('error', () => undefined);
+      await pool.end().catch(() => undefined);
+    }
+    if (dbCore) {
+      const appPool = await dbCore.getDb().catch(() => null);
+      if (appPool) await appPool.end().catch(() => undefined);
+    }
+    // Wait briefly for closed TCP sockets to disappear from pg_stat_activity
+    // before dropping the disposable DB so pg.Pool.end() cannot race a 57P01
+    // error packet from DROP DATABASE ... WITH (FORCE).
+    for (let attempt = 0; attempt < 25; attempt++) {
+      const active = await adminPool
+        .query(`SELECT COUNT(*)::int AS n FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()`, [tmpDbName])
+        .then(r => Number(r.rows[0]?.n || 0))
+        .catch(() => 0);
+      if (active === 0) break;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    const stillActive = await adminPool
+      .query(`SELECT COUNT(*)::int AS n FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()`, [tmpDbName])
+      .then(r => Number(r.rows[0]?.n || 0))
+      .catch(() => 0);
+    await adminPool
+      .query(stillActive > 0 ? `DROP DATABASE IF EXISTS "${tmpDbName}" WITH (FORCE)` : `DROP DATABASE IF EXISTS "${tmpDbName}"`)
+      .catch(() => undefined);
     await adminPool.end().catch(() => undefined);
   }
 });
