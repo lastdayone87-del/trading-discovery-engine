@@ -82,8 +82,9 @@ export function admissionEvidenceReuseTtlMs(envValue: string | undefined = proce
 /**
  * Guard for reusing a persisted COMPLETE evidence snapshot during a
  * PROVIDER_DEFERRED semantic/GLM retry. Refuses evidence failures, incomplete
- * snapshots, mismatched channels, missing/corrupt checksums, and stale or
- * implausibly future-dated fetches.
+ * snapshots, malformed entry shapes, mismatched channels, missing/corrupt
+ * canonical creator-text checksums (channelId/channelName/description/links/
+ * playlists/videos), and stale or implausibly future-dated fetches.
  */
 export function canReuseAdmissionEvidenceSnapshot(
   row: Pick<AdmissionCandidateRow, 'status' | 'reason_codes' | 'evidence_snapshot' | 'evidence_hash'>,
@@ -101,7 +102,9 @@ export function canReuseAdmissionEvidenceSnapshot(
   if (snapshot.evidenceCoverage !== 'COMPLETE') return false;
   if (snapshot.channelId !== channelId) return false;
   if (typeof snapshot.channelName !== 'string' || !Array.isArray(snapshot.videos) || !Array.isArray(snapshot.links)) return false;
-  if (snapshot.playlists !== undefined && !Array.isArray(snapshot.playlists)) return false;
+  if (!snapshot.videos.every(video => Boolean(video) && typeof video === 'object' && typeof video.title === 'string' && typeof video.description === 'string')) return false;
+  if (!snapshot.links.every(link => typeof link === 'string')) return false;
+  if (snapshot.playlists !== undefined && (!Array.isArray(snapshot.playlists) || !snapshot.playlists.every(p => Boolean(p) && typeof p === 'object' && typeof p.name === 'string'))) return false;
   if (snapshot.country !== undefined && typeof snapshot.country !== 'string') return false;
   if (typeof snapshot.fetchedAt !== 'string' || !snapshot.fetchedAt.trim()) return false;
   const fetchedAtMs = Date.parse(snapshot.fetchedAt);

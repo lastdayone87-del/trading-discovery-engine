@@ -115,8 +115,13 @@ test('refuses snapshot reuse for incomplete, missing, malformed, mismatched, sta
   assert.equal(canReuseAdmissionEvidenceSnapshot(makeRow({ evidence_snapshot: badPlaylists, evidence_hash: validHash }), 'UC_REUSE_TEST_1', NOW_MS), false);
   const badCountry = { ...base, country: 42 } as unknown as AdmissionEvidence;
   assert.equal(canReuseAdmissionEvidenceSnapshot(makeRow({ evidence_snapshot: badCountry, evidence_hash: validHash }), 'UC_REUSE_TEST_1', NOW_MS), false);
-  const badVideos = { ...base, videos: [null] } as unknown as AdmissionEvidence;
+  const badVideos = { ...base, videos: [null, ...base.videos] } as unknown as AdmissionEvidence;
+  assert.equal(admissionEvidenceChecksum(badVideos), validHash, 'canonical projection drops null video entry');
   assert.equal(canReuseAdmissionEvidenceSnapshot(makeRow({ evidence_snapshot: badVideos, evidence_hash: validHash }), 'UC_REUSE_TEST_1', NOW_MS), false);
+  const badLinkEntry = { ...base, links: [123] } as unknown as AdmissionEvidence;
+  assert.equal(canReuseAdmissionEvidenceSnapshot(makeRow({ evidence_snapshot: badLinkEntry, evidence_hash: validHash }), 'UC_REUSE_TEST_1', NOW_MS), false);
+  const badPlaylistEntry = { ...base, playlists: [{ name: 42 }] } as unknown as AdmissionEvidence;
+  assert.equal(canReuseAdmissionEvidenceSnapshot(makeRow({ evidence_snapshot: badPlaylistEntry, evidence_hash: validHash }), 'UC_REUSE_TEST_1', NOW_MS), false);
 
   // Channel ID mismatch
   const wrongChannel = makeEvidence({ channelId: 'UC_OTHER' });
