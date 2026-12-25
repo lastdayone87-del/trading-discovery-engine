@@ -28,11 +28,11 @@ test('diagnostics monitoring migrations and rewritten queries preserve parity on
     const chUncertain = 'UC_DIAG_TEST_UNCERTAIN_1';
     const chOtherType = 'UC_DIAG_TEST_OTHER_TYPE_1';
     await client.query(`
-      INSERT INTO channels(channel_id, channel_name, youtube_url, country_status, trading_status, scan_status)
+      INSERT INTO channels(channel_id, channel_name, youtube_url, country_status, discord_status, scan_status, discovery_source, first_seen, trading_status)
       VALUES
-        ($1, 'Resolved', 'https://youtube.com/channel/1', 'CONFIRMED', 'TRADING_CONFIRMED', 'COMPLETED'),
-        ($2, 'Uncertain', 'https://youtube.com/channel/2', 'CONFIRMED', 'UNCERTAIN', 'ENRICHMENT_PENDING'),
-        ($3, 'OtherType', 'https://youtube.com/channel/3', 'CONFIRMED', 'NOT_TRADING', 'COMPLETED')
+        ($1, 'Resolved', 'https://youtube.com/channel/1', 'CONFIRMED', 'NOT_FOUND', 'COMPLETED', 'automated_query', now(), 'TRADING_CONFIRMED'),
+        ($2, 'Uncertain', 'https://youtube.com/channel/2', 'CONFIRMED', 'NOT_FOUND', 'ENRICHMENT_PENDING', 'automated_query', now(), 'UNCERTAIN'),
+        ($3, 'OtherType', 'https://youtube.com/channel/3', 'CONFIRMED', 'NOT_FOUND', 'COMPLETED', 'automated_query', now(), 'NOT_TRADING')
       ON CONFLICT (channel_id) DO NOTHING
     `, [chResolved, chUncertain, chOtherType]);
 
