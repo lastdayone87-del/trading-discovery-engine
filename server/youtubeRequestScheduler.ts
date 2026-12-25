@@ -23,9 +23,34 @@ export interface YouTubeRequestSchedulerOptions {
   maxRuntimeRateLimitRetries?: number;
   adaptiveRecoverySuccesses?: number;
   ratePressureWindowMs?: number;
+  /**
+   * When true, each independently rate-limited provider key runs concurrently
+   * with inFlightPerKey = 1 and independent nextAllowedAtByKey pacing instead of
+   * sharing one global serial queue.
+   */
+  perKeyConcurrency?: boolean;
   quotaGroupForProvider?: (providerKey: string) => string | undefined;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
+}
+
+export type YouTubeSchedulerKeyClaimResult =
+  | { kind: 'claimed'; key: string }
+  | { kind: 'busy'; retryAfterMs: number; allKeysBusy?: boolean }
+  | { kind: 'cooling'; retryAfterMs: number; makeError?: () => Error }
+  | { kind: 'none' };
+
+export interface YouTubeSchedulerDispatchOptions {
+  /**
+   * Synchronously claim an eligible, non-in-flight provider key at dispatch
+   * time. The scheduler guarantees inFlightPerKey = 1 and per-key minIntervalMs
+   * pacing for every claimed key.
+   */
+  claimKey?: (isKeyAvailable: (key: string) => boolean, nowMs: number) => YouTubeSchedulerKeyClaimResult;
+}
+
+export function isYouTubeSchedulerPerKeyEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return String(env.YOUTUBE_SCHEDULER_SERIAL_MODE ?? '').trim().toLowerCase() !== 'true';
 }
 
 const PRIORITY: Record<YouTubeRequestPriority, number> = {
@@ -36,9 +61,10 @@ const PRIORITY: Record<YouTubeRequestPriority, number> = {
 };
 
 interface QueuedRequest<T> {
-  call: () => Promise<T>;
+  call: (claimedKey?: string) => Promise<T>;
   trace?: (stage: string) => void;
   priority: YouTubeRequestPriority;
+  dispatch?: YouTubeSchedulerDispatchOptions;
   sequence: number;
   enqueuedAt: number;
   /** Provenance captured while enqueueing, restored exactly at dispatch. */
@@ -154,15 +180,30 @@ export class YouTubeRequestScheduler {
   private lastDispatchAt: number | null = null;
   private lastSuccessfulCallAt: number | null = null;
   private readonly recentRuntimeRateLimits: RuntimeRateLimitObservation[] = [];
+  private readonly inFlightKeys = new Set<string>();
+  private readonly nextAllowedAtByKey = new Map<string, number>();
+  private readonly lastDispatchAtByKey = new Map<string, number>();
+  private runtimeCoolingUntilMs = 0;
+  private wakeTimer: ReturnType<typeof setTimeout> | undefined;
+  private wakeAtMs = 0;
+  private wakePending = false;
+  private wakeGeneration = 0;
+  private readonly releaseWaiters: Array<() => void> = [];
 
   constructor(private readonly options: YouTubeRequestSchedulerOptions) {}
 
-  run<T>(call: () => Promise<T>, trace?: (stage: string) => void, priority: YouTubeRequestPriority = 'enrichment'): Promise<T> {
+  run<T>(
+    call: (claimedKey?: string) => Promise<T>,
+    trace?: (stage: string) => void,
+    priority: YouTubeRequestPriority = 'enrichment',
+    dispatch?: YouTubeSchedulerDispatchOptions,
+  ): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       this.queue.push({
         call,
         trace,
         priority,
+        dispatch,
         sequence: this.sequence++,
         enqueuedAt: (this.options.now ?? Date.now)(),
         // Capture here, not at drain time: the shared queue is drained by
@@ -174,9 +215,17 @@ export class YouTubeRequestScheduler {
         resolve,
         reject,
       });
-      void this.processQueue();
+      if (this.options.perKeyConcurrency) {
+        this.dispatchAvailable();
+      } else {
+        void this.processQueue();
+      }
     });
   }
+
+  getInFlightCount(): number { return this.inFlightKeys.size; }
+  isKeyInFlight(key: string): boolean { return this.inFlightKeys.has(key); }
+  getKeyNextAllowedAt(key: string): number { return this.nextAllowedAtByKey.get(key) ?? 0; }
 
   isRateLimited(): boolean { return false; }
   getCooldownUntil(): number | null { return null; }
@@ -356,6 +405,340 @@ export class YouTubeRequestScheduler {
     }
   }
 
+  private releaseKey(key: string | undefined): void {
+    if (!key) return;
+    if (this.inFlightKeys.delete(key)) {
+      this.notifyKeyReleased();
+    }
+  }
+
+  private notifyKeyReleased(): void {
+    const waiters = this.releaseWaiters.splice(0);
+    for (const resolve of waiters) resolve();
+    if (this.queue.length && this.options.perKeyConcurrency) {
+      if (this.wakeTimer) {
+        clearTimeout(this.wakeTimer);
+        this.wakeTimer = undefined;
+      }
+      this.wakeAtMs = 0;
+      this.wakeGeneration += 1;
+      this.wakePending = false;
+      this.dispatchAvailable();
+    }
+  }
+
+  private scheduleWake(delayMs: number): void {
+    const boundedMs = Math.max(1, Math.ceil(delayMs));
+    const now = (this.options.now ?? Date.now)();
+    const targetAtMs = now + boundedMs;
+    if (this.options.sleep) {
+      if (this.wakePending && this.wakeAtMs > 0 && this.wakeAtMs <= targetAtMs) return;
+      const gen = ++this.wakeGeneration;
+      this.wakePending = true;
+      this.wakeAtMs = targetAtMs;
+      void this.wait(boundedMs).then(() => {
+        if (this.wakeGeneration !== gen) return;
+        this.wakePending = false;
+        this.wakeAtMs = 0;
+        this.dispatchAvailable();
+      });
+      return;
+    }
+    if (this.wakeTimer && this.wakeAtMs > 0 && this.wakeAtMs <= targetAtMs) return;
+    if (this.wakeTimer) {
+      clearTimeout(this.wakeTimer);
+      this.wakeTimer = undefined;
+    }
+    this.wakeAtMs = targetAtMs;
+    this.wakeTimer = setTimeout(() => {
+      this.wakeTimer = undefined;
+      this.wakeAtMs = 0;
+      this.dispatchAvailable();
+    }, boundedMs);
+    this.wakeTimer.unref?.();
+  }
+
+  private waitForKeyReleaseOrDelay(delayMs: number): Promise<void> {
+    const boundedMs = Math.max(1, Math.ceil(delayMs));
+    return new Promise<void>(resolve => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        const idx = this.releaseWaiters.indexOf(done);
+        if (idx >= 0) this.releaseWaiters.splice(idx, 1);
+        resolve();
+      };
+      this.releaseWaiters.push(done);
+      if (this.options.sleep) {
+        void this.wait(boundedMs).then(done);
+      } else {
+        timer = setTimeout(done, boundedMs);
+        timer.unref?.();
+      }
+    });
+  }
+
+  private tryClaimKey(request: QueuedRequest<unknown>, now: number): YouTubeSchedulerKeyClaimResult {
+    const claimKey = request.dispatch?.claimKey;
+    if (!claimKey) {
+      const defaultKey = '__default__';
+      const nextAllowedAt = this.nextAllowedAtByKey.get(defaultKey) ?? 0;
+      if (!this.inFlightKeys.has(defaultKey) && now >= nextAllowedAt) {
+        return { kind: 'claimed', key: defaultKey };
+      }
+      const remainingMs = nextAllowedAt - now;
+      return {
+        kind: 'busy',
+        retryAfterMs: remainingMs > 0 ? remainingMs : Math.max(1, this.currentIntervalMs() || 1),
+      };
+    }
+    return claimKey(
+      key => !this.inFlightKeys.has(key) && now >= (this.nextAllowedAtByKey.get(key) ?? 0),
+      now,
+    );
+  }
+
+  private reserveKey(key: string, now: number): void {
+    this.inFlightKeys.add(key);
+    const nextAllowed = now + this.currentIntervalMs();
+    const existing = this.nextAllowedAtByKey.get(key) ?? 0;
+    this.nextAllowedAtByKey.set(key, Math.max(existing, nextAllowed));
+  }
+
+  private async claimKeyForRetry(request: QueuedRequest<unknown>): Promise<string | undefined> {
+    for (;;) {
+      const now = (this.options.now ?? Date.now)();
+      const sharedWaitMs = this.runtimeCoolingUntilMs - now;
+      if (sharedWaitMs > 0) {
+        await this.wait(sharedWaitMs);
+        continue;
+      }
+      const claim = this.tryClaimKey(request, now);
+      if (claim.kind === 'claimed') {
+        this.reserveKey(claim.key, now);
+        return claim.key;
+      }
+      if (claim.kind === 'cooling') {
+        if (claim.retryAfterMs > this.sharedCoolingAbsorbLimitMs()) {
+          throw claim.makeError?.() ?? Object.assign(new Error('Every configured YouTube provider is cooling down'), {
+            code: 'YOUTUBE_PROVIDERS_COOLING_DOWN',
+            retryable: true,
+            retryAfterMs: claim.retryAfterMs,
+          });
+        }
+        this.runtimeCoolingUntilMs = Math.max(this.runtimeCoolingUntilMs, now + claim.retryAfterMs);
+        await this.wait(claim.retryAfterMs);
+        continue;
+      }
+      if (claim.kind === 'none') {
+        return undefined;
+      }
+      await this.waitForKeyReleaseOrDelay(claim.retryAfterMs);
+    }
+  }
+
+  private async runPerKeyRequest(request: QueuedRequest<unknown>, initialKey: string | undefined): Promise<void> {
+    let currentKey = initialKey;
+    let runtimeRateLimitRetries = 0;
+    try {
+      for (;;) {
+        request.trace?.('before scheduled-call at server/youtubeRequestScheduler.ts:166');
+        const dispatchAt = (this.options.now ?? Date.now)();
+        const previousDispatchAt = currentKey
+          ? (this.lastDispatchAtByKey.get(currentKey) ?? null)
+          : this.lastDispatchAt;
+        const actualSpacingMs = previousDispatchAt === null ? null : Math.max(0, dispatchAt - previousDispatchAt);
+        this.lastDispatchAt = dispatchAt;
+        if (currentKey) this.lastDispatchAtByKey.set(currentKey, dispatchAt);
+        try {
+          const value = await runWithExactOfficialYouTubeQuotaOrigin(
+            request.quotaOrigin,
+            request.quotaOriginEntry,
+            () => request.call(currentKey),
+          );
+          this.noteSuccessfulCall(request.trace);
+          request.trace?.('after scheduled-call at server/youtubeRequestScheduler.ts:166');
+          request.resolve(value);
+          return;
+        } catch (error) {
+          if (probeQuotaControlInChain(error)) {
+            request.trace?.('probe-quota-control-no-retry');
+            request.reject(error);
+            return;
+          }
+          const coolingDelayMs = sharedRuntimeCoolingDelayMs(error);
+          if (coolingDelayMs !== null) {
+            if (coolingDelayMs > this.sharedCoolingAbsorbLimitMs()) {
+              request.trace?.(`provider-cooling-surfaced ${coolingDelayMs}ms`);
+              request.reject(error);
+              return;
+            }
+            const now = (this.options.now ?? Date.now)();
+            const sharedRemainingMs = Math.max(0, this.runtimeCoolingUntilMs - now);
+            const waitMs = Math.max(coolingDelayMs, sharedRemainingMs);
+            this.runtimeCoolingUntilMs = Math.max(this.runtimeCoolingUntilMs, now + waitMs);
+            this.releaseKey(currentKey);
+            currentKey = undefined;
+            request.trace?.(`shared-runtime-cooling-wait ${waitMs}ms`);
+            await this.wait(waitMs);
+            request.trace?.('shared-runtime-cooling-retry');
+            currentKey = await this.claimKeyForRetry(request);
+            continue;
+          }
+
+          const details = runtimeRateLimitDetails(error);
+          if (!details) {
+            request.reject(error);
+            return;
+          }
+
+          this.noteRuntimeRateLimit(details, actualSpacingMs, request.priority, request.trace);
+          if (quotaReservationRetryBounded(error)) {
+            request.trace?.('quota-reserved-runtime-rate-limit-no-retry');
+            request.reject(error);
+            return;
+          }
+          const maxRetries = this.runtimeRetryLimit();
+          if (runtimeRateLimitRetries >= maxRetries) {
+            if (error && typeof error === 'object') Object.assign(error, { code: 'YOUTUBE_RUNTIME_RATE_PRESSURE', retryable: true });
+            request.trace?.(`runtime-rate-limit-failover-exhausted ${runtimeRateLimitRetries}/${maxRetries}`);
+            request.reject(error);
+            return;
+          }
+
+          runtimeRateLimitRetries += 1;
+          this.releaseKey(currentKey);
+          currentKey = undefined;
+          request.trace?.(`runtime-rate-limit-provider-failover ${runtimeRateLimitRetries}/${maxRetries}`);
+          currentKey = await this.claimKeyForRetry(request);
+        }
+      }
+    } catch (error) {
+      request.reject(error);
+    } finally {
+      this.releaseKey(currentKey);
+    }
+  }
+
+  private orderQueueForDispatch(now: number): QueuedRequest<unknown>[] {
+    const starvationMs = Math.max(0, this.options.starvationMs ?? 2_000);
+    const tier = (request: QueuedRequest<unknown>): number => {
+      if (request.priority === 'manual') return 0;
+      if (now - request.enqueuedAt >= starvationMs) return 1;
+      return 2;
+    };
+    return [...this.queue].sort((left, right) => {
+      const tierDiff = tier(left) - tier(right);
+      if (tierDiff !== 0) return tierDiff;
+      if (tier(left) === 2) {
+        const priorityDiff = PRIORITY[left.priority] - PRIORITY[right.priority];
+        if (priorityDiff !== 0) return priorityDiff;
+      }
+      return left.sequence - right.sequence;
+    });
+  }
+
+  private dispatching = false;
+
+  private dispatchAvailable(): void {
+    if (this.dispatching || !this.queue.length) return;
+    this.dispatching = true;
+    try {
+      for (;;) {
+        if (!this.queue.length) break;
+        const now = (this.options.now ?? Date.now)();
+        const sharedWaitMs = this.runtimeCoolingUntilMs - now;
+        if (sharedWaitMs > 0) {
+          this.scheduleWake(sharedWaitMs);
+          break;
+        }
+
+        const ordered = this.orderQueueForDispatch(now);
+        this.queue.length = 0;
+        const remaining: QueuedRequest<unknown>[] = [];
+        let earliestRetryMs = Number.POSITIVE_INFINITY;
+        let poolSaturated = false;
+        let nextIndex = 0;
+
+        try {
+          for (; nextIndex < ordered.length; nextIndex += 1) {
+            const request = ordered[nextIndex];
+            if (poolSaturated) {
+              remaining.push(request);
+              continue;
+            }
+            let claim: YouTubeSchedulerKeyClaimResult;
+            try {
+              claim = this.tryClaimKey(request, now);
+            } catch (error) {
+              request.reject(error);
+              continue;
+            }
+            if (claim.kind === 'claimed') {
+              this.reserveKey(claim.key, now);
+              try { request.trace?.('scheduler-tail-released'); } catch { /* trace must never block dispatch */ }
+              void this.runPerKeyRequest(request, claim.key);
+              continue;
+            }
+            if (claim.kind === 'cooling') {
+              if (claim.retryAfterMs > this.sharedCoolingAbsorbLimitMs()) {
+                try { request.trace?.(`provider-cooling-surfaced ${claim.retryAfterMs}ms`); } catch { /* trace must never block dispatch */ }
+                let coolingError: unknown;
+                try {
+                  coolingError = claim.makeError?.() ?? Object.assign(new Error('Every configured YouTube provider is cooling down'), {
+                    code: 'YOUTUBE_PROVIDERS_COOLING_DOWN',
+                    retryable: true,
+                    retryAfterMs: claim.retryAfterMs,
+                  });
+                } catch (err) {
+                  coolingError = err;
+                }
+                request.reject(coolingError);
+                continue;
+              }
+              const waitMs = Math.max(1, claim.retryAfterMs);
+              this.runtimeCoolingUntilMs = Math.max(this.runtimeCoolingUntilMs, now + waitMs);
+              earliestRetryMs = Math.min(earliestRetryMs, waitMs);
+              remaining.push(request);
+              poolSaturated = true;
+              continue;
+            }
+            if (claim.kind === 'none') {
+              try { request.trace?.('scheduler-tail-released'); } catch { /* trace must never block dispatch */ }
+              void this.runPerKeyRequest(request, undefined);
+              continue;
+            }
+            remaining.push(request);
+            if (Number.isFinite(claim.retryAfterMs)) {
+              earliestRetryMs = Math.min(earliestRetryMs, Math.max(1, claim.retryAfterMs));
+            }
+            if (claim.allKeysBusy) {
+              poolSaturated = true;
+            }
+          }
+        } finally {
+          const unvisited = nextIndex < ordered.length ? ordered.slice(nextIndex) : [];
+          if (remaining.length || unvisited.length) {
+            this.queue.unshift(...remaining, ...unvisited);
+          }
+        }
+
+        const nestedAdded = this.queue.length > remaining.length;
+        if (poolSaturated || !nestedAdded) {
+          if (remaining.length && Number.isFinite(earliestRetryMs)) {
+            this.scheduleWake(earliestRetryMs);
+          }
+          break;
+        }
+      }
+    } finally {
+      this.dispatching = false;
+    }
+  }
+
   private async processQueue(): Promise<void> {
     if (this.processing) return;
     this.processing = true;
@@ -392,5 +775,6 @@ export const youtubeRequestScheduler = new YouTubeRequestScheduler({
   maxRuntimeRateLimitRetries: nonNegativeNumber(process.env.YOUTUBE_RUNTIME_RATE_LIMIT_RETRIES, 30),
   adaptiveRecoverySuccesses: nonNegativeNumber(process.env.YOUTUBE_ADAPTIVE_RECOVERY_SUCCESSES, 4),
   ratePressureWindowMs: nonNegativeNumber(process.env.YOUTUBE_RATE_PRESSURE_WINDOW_MS, 60_000),
-  starvationMs: nonNegativeNumber(process.env.YOUTUBE_SCHEDULER_STARVATION_MS, 2_000)
+  starvationMs: nonNegativeNumber(process.env.YOUTUBE_SCHEDULER_STARVATION_MS, 2_000),
+  perKeyConcurrency: isYouTubeSchedulerPerKeyEnabled(),
 });
