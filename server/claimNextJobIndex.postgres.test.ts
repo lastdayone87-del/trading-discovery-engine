@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
 import pg from 'pg';
 import { buildClaimJobSelectSql, claimNextJob, getDb } from './dbCore';
 import { nonAiClassificationEligibilitySql } from './classificationDecoupling';
@@ -192,3 +195,95 @@ maybe('claimNextJob claims the exact row admitted after skipping a budget-guard-
     await db.query(`DELETE FROM jobs WHERE type = $1`, [type]);
   }
 });
+
+maybe('upgrading a genuinely pre-162 database with PENDING jobs builds migration 226 index after migration 162 commits and preserves jobs', async () => {
+  const baseUrl = new URL(TEST_DB_URL);
+  const adminUrl = new URL(TEST_DB_URL);
+  adminUrl.pathname = '/postgres';
+  const tempDbName = `pre162_upgrade_226_${process.pid}_${Date.now()}`;
+  const tempDbUrl = new URL(TEST_DB_URL);
+  tempDbUrl.pathname = `/${tempDbName}`;
+
+  const adminPool = new pg.Pool({ connectionString: adminUrl.toString() });
+  let tempPool: InstanceType<typeof pg.Pool> | undefined;
+  try {
+    await adminPool.query(`CREATE DATABASE ${tempDbName}`);
+    tempPool = new pg.Pool({ connectionString: tempDbUrl.toString() });
+
+    await tempPool.query(`
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        version INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      )
+    `);
+    const migrationsDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), 'db', 'migrations');
+    const pre162Files = fs.readdirSync(migrationsDir)
+      .filter((f) => f.endsWith('.sql') && Number(f.split('_')[0]) < 162)
+      .sort();
+    assert.ok(pre162Files.length > 0, 'expected pre-162 migrations on disk');
+
+    const client = await tempPool.connect();
+    try {
+      for (const file of pre162Files) {
+        const version = Number(file.split('_')[0]);
+        const sql = fs.readFileSync(path.join(migrationsDir, file), 'utf8');
+        await client.query('BEGIN');
+        try {
+          await client.query(sql);
+          await client.query('INSERT INTO schema_migrations(version, name, applied_at) VALUES ($1, $2, now())', [version, file]);
+          await client.query('COMMIT');
+        } catch (err) {
+          await client.query('ROLLBACK');
+          throw err;
+        }
+      }
+    } finally {
+      client.release();
+    }
+
+    const colBefore = await tempPool.query(`
+      SELECT 1 FROM information_schema.columns
+       WHERE table_schema = 'public' AND table_name = 'jobs' AND column_name = 'first_enqueued_at'
+    `);
+    assert.equal(colBefore.rowCount, 0, 'pre-162 database must not have first_enqueued_at yet');
+
+    await tempPool.query(`
+      INSERT INTO jobs(type, status, payload, priority, max_attempts, run_after, idempotency_key)
+      VALUES ('PRE162_PENDING_JOB', 'PENDING', '{"origin":"pre162"}'::jsonb, 23, 3, now() - interval '1 minute', 'pre162-job-1')
+    `);
+
+    execFileSync('npx', ['tsx', 'scripts/runMigrations.ts'], {
+      cwd: path.resolve(path.dirname(new URL(import.meta.url).pathname), '..'),
+      env: { ...process.env, DATABASE_URL: tempDbUrl.toString(), PGSSL: 'disable' },
+      stdio: 'pipe',
+    });
+
+    const applied = await tempPool.query(`SELECT version FROM schema_migrations WHERE version IN (162, 226) ORDER BY version`);
+    assert.deepEqual(applied.rows.map((r) => Number(r.version)), [162, 226]);
+
+    const idx = await tempPool.query(`
+      SELECT i.indisvalid, i.indisready, (i.indoption[1] & 1) AS k2_desc, (i.indoption[2] & 3) AS k3_opts
+        FROM pg_class c
+        JOIN pg_index i ON i.indexrelid = c.oid
+       WHERE c.oid = to_regclass('public.idx_jobs_pending_type_priority_clock')
+    `);
+    assert.equal(idx.rowCount, 1, 'idx_jobs_pending_type_priority_clock must exist after pre-162 upgrade');
+    assert.equal(idx.rows[0].indisvalid, true);
+    assert.equal(idx.rows[0].indisready, true);
+    assert.equal(Number(idx.rows[0].k2_desc), 1);
+    assert.equal(Number(idx.rows[0].k3_opts), 0);
+
+    const preserved = await tempPool.query(`SELECT type, status, payload FROM jobs WHERE idempotency_key = 'pre162-job-1'`);
+    assert.equal(preserved.rowCount, 1, 'pre-162 PENDING job must be preserved');
+    assert.equal(preserved.rows[0].type, 'PRE162_PENDING_JOB');
+    assert.equal(preserved.rows[0].status, 'PENDING');
+    assert.deepEqual(preserved.rows[0].payload, { origin: 'pre162' });
+  } finally {
+    await tempPool?.end().catch(() => undefined);
+    await adminPool.query(`DROP DATABASE IF EXISTS ${tempDbName} WITH (FORCE)`).catch(() => undefined);
+    await adminPool.end();
+    void baseUrl;
+  }
+});
+

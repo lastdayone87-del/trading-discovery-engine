@@ -1257,7 +1257,7 @@ async function ensureActiveChannelTypeIndex(client: { query: (text: string, valu
  * higher-priority PENDING rows in idx_jobs_pending_queue_age.
  */
 async function ensurePendingTypePriorityClockIndex(client: { query: (text: string, values?: unknown[]) => Promise<{ rows: any[]; rowCount?: number | null }> }): Promise<void> {
-  const target = await client.query(`SELECT to_regclass('public.jobs') AS oid`);
+  const target = await client.query(`SELECT to_regclass('public.jobs')::oid AS oid`);
   if (!target.rows[0]?.oid) return;
   const hasClockCol = await client.query(
     `SELECT 1 FROM pg_attribute WHERE attrelid = $1 AND attname = 'first_enqueued_at' AND NOT attisdropped`,
@@ -1442,6 +1442,13 @@ export async function runMigrations(): Promise<Array<{ version: number; name: st
       const version = Number(file.split('_')[0]);
       const exists = await client.query('SELECT 1 FROM schema_migrations WHERE version=$1', [version]);
       if (exists.rowCount) continue;
+      // On pre-162 databases, the pre-loop call returned early because
+      // first_enqueued_at did not exist yet. Migration 162 has committed by
+      // this iteration, so build the index CONCURRENTLY before opening 226's
+      // transaction.
+      if (version === 226) {
+        await ensurePendingTypePriorityClockIndex(client);
+      }
       const sql = fs.readFileSync(path.join(MIGRATIONS_DIR, file), 'utf8');
       await client.query('BEGIN');
       try {

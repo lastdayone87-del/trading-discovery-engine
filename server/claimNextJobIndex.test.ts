@@ -29,6 +29,14 @@ test('migration 226 follows concurrent pre-builder pattern and does not add a le
   assert.match(helper, /\(i\.indoption\[1\] & 1\) AS p_desc/);
   assert.match(helper, /\(i\.indoption\[2\] & 3\) AS c_opts/);
   assert.match(dbCore, /if \(!migration226\.rowCount\) await ensurePendingTypePriorityClockIndex\(client\);/);
+  const loopStart = dbCore.indexOf('for (const file of files) {');
+  const loopEnd = dbCore.indexOf("const corpusIndexMigration = await client.query(", loopStart);
+  const loopBody = dbCore.slice(loopStart, loopEnd);
+  assert.match(
+    loopBody,
+    /if \(version === 226\) \{\s*await ensurePendingTypePriorityClockIndex\(client\);\s*\}[\s\S]*await client\.query\('BEGIN'\);/,
+    'migration loop must invoke ensurePendingTypePriorityClockIndex(client) for version 226 before BEGIN (after 162 commits)',
+  );
 });
 
 test('buildClaimJobSelectSql uses type = $1 for single-type fast path and preserves = ANY($1) for multi-type', () => {
