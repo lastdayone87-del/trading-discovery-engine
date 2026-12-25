@@ -287,6 +287,11 @@ test('claim path blocks unreconciled legacy retries until maintenance settles ow
     dbCore.indexOf('export function buildClaimJobSelectSql('),
     dbCore.indexOf('export async function completeJob')
   );
+  const claimBody = dbCore.slice(
+    dbCore.indexOf('export async function claimNextJob('),
+    dbCore.indexOf('export async function completeJob')
+  );
+  assert.match(claimBody, /buildClaimJobSelectSql\(/, 'claimNextJob must invoke buildClaimJobSelectSql');
   assert.match(
     claim,
     /NOT \(type='RETRY_COMMUNITY_ACQUISITION' AND CASE WHEN btrim\(COALESCE\(payload->>'retryLifecycleVersion',''\)\) ~ '\^\[0-9\]\+\$' THEN btrim\(payload->>'retryLifecycleVersion'\)::numeric ELSE 0 END < 2 AND COALESCE\(payload->>'retryReason',''\) <> 'COMMUNITY_REQUIRED_ACQUISITION_FAILURE'\)/

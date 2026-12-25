@@ -20,7 +20,7 @@ maybe('migration 226 index exists, is valid, and PG 18 plans the exact single-ty
            pg_get_indexdef(i.indexrelid, 2, true) AS k2,
            pg_get_indexdef(i.indexrelid, 3, true) AS k3,
            (i.indoption[1] & 1) AS k2_desc,
-           (i.indoption[2] & 1) AS k3_desc
+           (i.indoption[2] & 3) AS k3_opts
     FROM pg_class c
     JOIN pg_index i ON i.indexrelid = c.oid
     JOIN pg_am am ON am.oid = c.relam
@@ -36,7 +36,7 @@ maybe('migration 226 index exists, is valid, and PG 18 plans the exact single-ty
   assert.equal(idx.rows[0].k2, 'priority');
   assert.equal(Number(idx.rows[0].k2_desc), 1, 'priority must be DESC');
   assert.equal(idx.rows[0].k3, 'first_enqueued_at');
-  assert.equal(Number(idx.rows[0].k3_desc), 0, 'first_enqueued_at must be ASC');
+  assert.equal(Number(idx.rows[0].k3_opts), 0, 'first_enqueued_at must be ASC NULLS LAST');
 
   // 2. Seed 10,000 unrelated priority-40 rows + 100 target priority-23 rows inside try/finally.
   const targetType = 'EXPLAIN_TARGET_TYPE_226';

@@ -15,18 +15,19 @@ test('migration 226 follows concurrent pre-builder pattern and does not add a le
   assert.match(migration, /idx_jobs_pending_type_priority_clock/);
   assert.match(migration, /ON public\.jobs \(type, priority DESC, first_enqueued_at ASC\)\s+WHERE status = 'PENDING';/);
   assert.match(migration, /\(i\.indoption\[1\] & 1\) = 1/);
-  assert.match(migration, /\(i\.indoption\[2\] & 1\) = 0/);
+  assert.match(migration, /\(i\.indoption\[2\] & 3\) = 0/);
   assert.equal(/ON public\.jobs \(type, priority DESC, created_at/i.test(migration), false);
 
   const helperStart = dbCore.indexOf('async function ensurePendingTypePriorityClockIndex(');
   const helperEnd = dbCore.indexOf('/**\n * Confirmed-sighting reward index', helperStart);
   const helper = dbCore.slice(helperStart, helperEnd);
   assert.match(helper, /to_regclass\('public\.jobs'\)/, 'helper must return early on empty DB before jobs table exists');
+  assert.match(helper, /pg_attribute WHERE attrelid = \$1 AND attname = 'first_enqueued_at' AND NOT attisdropped/, 'helper must skip pre-162 jobs table lacking first_enqueued_at');
   assert.match(helper, /CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_jobs_pending_type_priority_clock/);
   assert.match(helper, /ensureConcurrentIndex\(client, 'idx_jobs_pending_type_priority_clock', 'jobs'/);
   assert.match(helper, /columns: \['type', 'priority', 'first_enqueued_at'\]/);
   assert.match(helper, /\(i\.indoption\[1\] & 1\) AS p_desc/);
-  assert.match(helper, /\(i\.indoption\[2\] & 1\) AS c_desc/);
+  assert.match(helper, /\(i\.indoption\[2\] & 3\) AS c_opts/);
   assert.match(dbCore, /if \(!migration226\.rowCount\) await ensurePendingTypePriorityClockIndex\(client\);/);
 });
 

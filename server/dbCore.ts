@@ -1259,6 +1259,11 @@ async function ensureActiveChannelTypeIndex(client: { query: (text: string, valu
 async function ensurePendingTypePriorityClockIndex(client: { query: (text: string, values?: unknown[]) => Promise<{ rows: any[]; rowCount?: number | null }> }): Promise<void> {
   const target = await client.query(`SELECT to_regclass('public.jobs') AS oid`);
   if (!target.rows[0]?.oid) return;
+  const hasClockCol = await client.query(
+    `SELECT 1 FROM pg_attribute WHERE attrelid = $1 AND attname = 'first_enqueued_at' AND NOT attisdropped`,
+    [target.rows[0].oid],
+  );
+  if (!hasClockCol.rowCount) return;
   const createSql = `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_jobs_pending_type_priority_clock ON public.jobs (type, priority DESC, first_enqueued_at ASC) WHERE status = 'PENDING'`;
   const expected: ExpectedConcurrentIndex = {
     keyAttributes: 3,
@@ -1267,13 +1272,13 @@ async function ensurePendingTypePriorityClockIndex(client: { query: (text: strin
   };
   const directionOk = async (): Promise<boolean> => {
     const res = await client.query(`
-      SELECT (i.indoption[1] & 1) AS p_desc, (i.indoption[2] & 1) AS c_desc
+      SELECT (i.indoption[1] & 1) AS p_desc, (i.indoption[2] & 3) AS c_opts
         FROM pg_class c
         JOIN pg_index i ON i.indexrelid = c.oid
        WHERE c.oid = to_regclass('public.idx_jobs_pending_type_priority_clock')
          AND i.indisvalid AND i.indisready
     `);
-    return Number(res.rows[0]?.p_desc) === 1 && Number(res.rows[0]?.c_desc) === 0;
+    return Number(res.rows[0]?.p_desc) === 1 && Number(res.rows[0]?.c_opts) === 0;
   };
   const existing = await loadConcurrentIndexState(client, 'idx_jobs_pending_type_priority_clock', 'jobs');
   if (existing?.oid && (!concurrentIndexDefinitionMatches(existing, expected) || !(await directionOk()))) {

@@ -10,6 +10,7 @@ on:
       - 'server/stage2QueueEligibility.postgres.test.ts'
       - 'server/acquisitionJobClock.postgres.test.ts'
       - 'server/acquisitionJobClockEnqueue.test.ts'
+      - 'server/acquisitionJobClockPolicy.ts'
       - 'server/communityRecovery.test.ts'
       - 'server/db.ts'
       - 'server/dbCore.ts'

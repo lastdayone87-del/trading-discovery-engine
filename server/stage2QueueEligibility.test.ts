@@ -211,10 +211,17 @@ test('queueManager uses per-job cooldown filtering, leaves PROCESS untouched, re
     dbCoreSource.indexOf('export function buildClaimJobSelectSql('),
     dbCoreSource.indexOf('export async function completeJob('),
   );
+  const claimBody = dbCoreSource.slice(
+    dbCoreSource.indexOf('export async function claimNextJob('),
+    dbCoreSource.indexOf('export async function completeJob('),
+  );
   const filterMatches = claimFn.match(/\(NOT \$6::boolean OR type <> '\$\{CLASSIFICATION_JOB_TYPE\}' OR \$\{nonAiSql\}\)/g) || [];
   assert.equal(filterMatches.length, 1, 'the single unified FOR UPDATE SKIP LOCKED query must enforce the per-job cooldown predicate');
   const lockMatches = claimFn.match(/FOR UPDATE SKIP LOCKED/g) || [];
   assert.equal(lockMatches.length, 1, 'claimNextJob must execute a single FOR UPDATE SKIP LOCKED SELECT per loop iteration without a duplicate re-select');
+  assert.match(claimBody, /buildClaimJobSelectSql\(/, 'claimNextJob must delegate its claim SELECT to buildClaimJobSelectSql');
+  assert.equal(/FOR UPDATE SKIP LOCKED/.test(claimBody), false, 'claimNextJob must not bypass buildClaimJobSelectSql with an inline lock query');
+  assert.equal(/SELECT \* FROM jobs/.test(claimBody), false, 'claimNextJob must not run a separate SELECT * FROM jobs query');
 
   assert.match(admissionSource, /UNIFIED_VERIFIED_ADMISSION_SOURCES/);
   assert.match(admissionSource, /hasExplicitSemanticProvenance/);
