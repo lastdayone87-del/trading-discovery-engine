@@ -616,6 +616,8 @@ export interface GlmBatchDeps {
   handoff?: (channelId: string, glmJobId?: string, options?: GlmHandoffOptions, lockClient?: any) => Promise<string | null>;
   /** Admission-successor enqueue seam (defaults to the durable store-backed enqueue). */
   enqueueAdmissionHandoff?: (channelId: string, glmJobId: string | undefined, db: any, options: GlmHandoffOptions) => Promise<string>;
+  /** Active VERIFY job check seam (defaults to store.hasActiveAdmissionJob). */
+  hasActiveAdmissionJob?: (channelId: string, client?: any) => Promise<boolean>;
   heartbeat?: (jobId: string, workerId: string) => Promise<void>;
   complete?: (jobId: string) => Promise<void>;
   reschedule?: (jobId: string, whenIso: string, reason: string, payload?: any) => Promise<unknown>;
@@ -962,19 +964,35 @@ export async function processGlmBatchJobs(deps: GlmBatchDeps = {}): Promise<GlmB
       // the admission resume-check is checksum-bound, so a stale or
       // duplicate wake-up cannot misapply evidence.
       if (admissionParked) {
-        // No swallow: a failed VERIFY successor must reach the reschedule
-        // path below, never fall through to complete() and lose the wake-up.
-        await (deps.enqueueAdmissionHandoff || enqueueGlmAdmissionHandoff)(channelId, job.id, lockClient || (deps.enqueueAdmissionHandoff ? undefined : await getDb()), {
-          targetCountry: String((job.payload as any)?.targetCountry || ''),
-          source: String((job.payload as any)?.source || ''),
-          enrichmentStage: Number((job.payload as any)?.enrichmentStage ?? 1),
-          quotaOrigin: String((job.payload as any)?.quotaOrigin || ''),
-          snapshot: snapshot || undefined,
-          candidate: (job.payload as any)?.candidate || undefined,
-          directTrading: effectiveDirect,
-          admissionHandoff: true,
-          glmCreatedAtMs: Date.parse(job.created_at),
-        });
+        const handoffDb = lockClient || (deps.enqueueAdmissionHandoff ? undefined : await getDb());
+        let skipDuplicateFallthrough = false;
+        if (!effectiveDirect && (deps.hasActiveAdmissionJob || handoffDb)) {
+          try {
+            const checkActive = deps.hasActiveAdmissionJob
+              ?? (async (id: string, client?: any) => (await import('../channelAdmission/store')).hasActiveAdmissionJob(id, client));
+            skipDuplicateFallthrough = await checkActive(channelId, handoffDb);
+          } catch (checkError) {
+            // Fail safe: never drop a VERIFY wake-up if checking for an existing active job fails.
+            console.warn(`[GlmLane] active VERIFY check failed for ${channelId}; proceeding with wake-up:`, checkError instanceof Error ? checkError.message : String(checkError));
+          }
+        }
+        if (skipDuplicateFallthrough) {
+          console.log(`[GlmLane] skipping redundant FALLTHROUGH VERIFY wake-up for ${channelId}; active VERIFY job already scheduled`);
+        } else {
+          // No swallow: a failed VERIFY successor must reach the reschedule
+          // path below, never fall through to complete() and lose the wake-up.
+          await (deps.enqueueAdmissionHandoff || enqueueGlmAdmissionHandoff)(channelId, job.id, handoffDb, {
+            targetCountry: String((job.payload as any)?.targetCountry || ''),
+            source: String((job.payload as any)?.source || ''),
+            enrichmentStage: Number((job.payload as any)?.enrichmentStage ?? 1),
+            quotaOrigin: String((job.payload as any)?.quotaOrigin || ''),
+            snapshot: snapshot || undefined,
+            candidate: (job.payload as any)?.candidate || undefined,
+            directTrading: effectiveDirect,
+            admissionHandoff: true,
+            glmCreatedAtMs: Date.parse(job.created_at),
+          });
+        }
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
