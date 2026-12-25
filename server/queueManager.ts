@@ -31,6 +31,11 @@ import {
   reserveProviderRequest,
   settleProviderRequest,
   getAppSetting,
+  getAppSettings,
+  getActiveJobsForChannels,
+  ACTIVE_CLASSIFICATION_JOB_TYPES,
+  ACTIVE_ENRICHMENT_JOB_TYPES,
+  stage1PageBatchingEnabled,
   setAppSetting,
   heartbeatJob,
   recordQueryRunSightings,
@@ -179,7 +184,7 @@ import {
   type ClassificationBackpressureState,
   type ClassificationJobPayload,
 } from './classificationDecoupling';
-import { enqueueAdmissionRediscoveryVerification, enqueueAdmissionVerification, getAdmissionMode, hasActiveAdmissionJob, upsertAdmissionCandidate } from './channelAdmission/store';
+import { admissionModeFromOverrides, enqueueAdmissionRediscoveryVerification, enqueueAdmissionVerification, getAdmissionMode, hasActiveAdmissionJob, upsertAdmissionCandidate } from './channelAdmission/store';
 import { admissionRediscoveryDisposition, type AdmissionMode } from './channelAdmission/types';
 import { ADMISSION_VERIFICATION_JOB_TYPE, processAdmissionVerificationJob } from './channelAdmission/worker';
 import { startQwenLane, stopQwenLane } from './qwenLane/worker';
@@ -1727,10 +1732,12 @@ export async function admitDiscoveredChannel(input: {
   refreshExistingChannel?: RefreshExistingChannel;
   /** Optional seam; production omits it so the live admission mode is read per channel. */
   admissionMode?: AdmissionMode;
+  /** Optional page-scoped active job types per channel; omitted callers query per channel. */
+  activeJobTypesByChannel?: Map<string, Set<string>>;
   /** Observability only: wall time of serial admission phases. */
   observePhase?: AdmissionPhaseObserver;
 }): Promise<{ outcome: ProcessDiscoveredChannelOutcome | null; pending: boolean }> {
-  const { raw, targetCountry, source, backpressure, observePhase } = input;
+  const { raw, targetCountry, source, backpressure, observePhase, activeJobTypesByChannel } = input;
   const existingLookupStart = Date.now();
   let existing = input.existing === undefined ? await getChannelById(raw.channelId) : input.existing;
   if (input.existing === undefined) observePhase?.('existingLookup', Date.now() - existingLookupStart);
@@ -1759,7 +1766,9 @@ export async function admitDiscoveredChannel(input: {
       });
       observePhase?.('admissionPersist', Date.now() - persistStart);
       const activeLookupStart = Date.now();
-      const activeAdmissionJob = await hasActiveAdmissionJob(raw.channelId);
+      const activeAdmissionJob = activeJobTypesByChannel
+        ? (activeJobTypesByChannel.get(raw.channelId)?.has('VERIFY_CHANNEL_ADMISSION') ?? false)
+        : await hasActiveAdmissionJob(raw.channelId);
       observePhase?.('admissionEnqueue', Date.now() - activeLookupStart);
       const disposition = admissionRediscoveryDisposition(row.status, activeAdmissionJob);
       if (disposition === 'TERMINAL') {
@@ -1871,7 +1880,18 @@ export async function admitDiscoveredChannel(input: {
     }
     let activeEnrichmentJob = false;
     if (existing.trading_status === 'TRADING_CONFIRMED') {
-      try { activeEnrichmentJob = await hasActiveEnrichmentJob(existing.channel_id); } catch { activeEnrichmentJob = true; }
+      if (activeJobTypesByChannel) {
+        const types = activeJobTypesByChannel.get(existing.channel_id);
+        activeEnrichmentJob = Boolean(types && ACTIVE_ENRICHMENT_JOB_TYPES.some(type => types.has(type)));
+        // Never overwrite an active scan to terminal from a potentially stale
+        // page-start snapshot: only hit the live DB when the transition would
+        // actually change scan_status.
+        if (!activeEnrichmentJob && terminalScanStatusForConfirmedRediscovery(existing.scan_status, false) !== existing.scan_status) {
+          try { activeEnrichmentJob = await hasActiveEnrichmentJob(existing.channel_id); } catch { activeEnrichmentJob = true; }
+        }
+      } else {
+        try { activeEnrichmentJob = await hasActiveEnrichmentJob(existing.channel_id); } catch { activeEnrichmentJob = true; }
+      }
     }
     const confirmedScanStatus = existing.trading_status === 'TRADING_CONFIRMED'
       ? terminalScanStatusForConfirmedRediscovery(existing.scan_status, activeEnrichmentJob)
@@ -1916,7 +1936,13 @@ export async function admitDiscoveredChannel(input: {
   // A durable job already owns this channel. Check it before the backpressure
   // decision: at a cap, rediscovery must reuse the in-flight work instead of
   // running a second inline pipeline that races the job's writes.
-  if (await hasActiveClassificationJob(raw.channelId)) {
+  const hasActiveClassification = activeJobTypesByChannel
+    ? Boolean((() => {
+      const types = activeJobTypesByChannel.get(raw.channelId);
+      return types && ACTIVE_CLASSIFICATION_JOB_TYPES.some(type => types.has(type));
+    })())
+    : await hasActiveClassificationJob(raw.channelId);
+  if (hasActiveClassification) {
     const channel = existing || await getChannelById(raw.channelId);
     return { outcome: classificationPendingOutcome(raw, channel), pending: true };
   }
@@ -3391,6 +3417,45 @@ export async function processNextSearchJob(
     // so they still take the fresh per-channel lookup / admission path.
     let prefetchedChannels: Map<string, ChannelRecord> | null = null;
     let refreshExistingChannel: RefreshExistingChannel | undefined;
+    const pageBatchingEnabled = stage1PageBatchingEnabled();
+    let pageSettings: Map<string, string> | null = null;
+    let pageLedgerEnabled: boolean | undefined;
+    let pageAdmissionMode: AdmissionMode | undefined;
+    let activeJobTypesByChannel: Map<string, Set<string>> | undefined;
+    if (pageBatchingEnabled && (loopChannels.length || (queryRunId && queryId))) {
+      const settingsStart = Date.now();
+      try {
+        pageSettings = await getAppSettings([
+          'nomination_ledger_enabled',
+          'channel_admission_mode',
+          'autonomous_pagination_max_pages',
+          'autonomous_pagination_max_low_yield_pages',
+          'autonomous_pagination_max_duplicate_pages',
+          'autonomous_pagination_max_wrong_country_pages',
+          'autonomous_pagination_exploration_pages',
+          'autonomous_pagination_v2_enabled',
+          'autonomous_pagination_enabled',
+          'country_discovery_loop_enabled',
+        ]);
+        pageLedgerEnabled = (pageSettings.get('nomination_ledger_enabled') ?? 'false') === 'true';
+        pageAdmissionMode = String(process.env.CHANNEL_ADMISSION_MODE || '').trim()
+          ? admissionModeFromOverrides(process.env.CHANNEL_ADMISSION_MODE, null)
+          : admissionModeFromOverrides(null, pageSettings.get('channel_admission_mode') ?? 'OFF');
+      } catch (error) {
+        pageSettings = null;
+        pageLedgerEnabled = undefined;
+        pageAdmissionMode = undefined;
+        console.warn(JSON.stringify({
+          event: 'search_page_settings_prefetch_failed',
+          jobId: job.id,
+          queryRunId: queryRunId || null,
+          reason: String(error instanceof Error ? error.message : error).slice(0, 300),
+          timestamp: new Date().toISOString(),
+        }));
+      } finally {
+        searchPhaseTimingsMs.nominationSettingMs += Date.now() - settingsStart;
+      }
+    }
     if (loopChannels.length) {
       refreshExistingChannel = createPageChannelRefresh(loopChannels.map(channel => channel.channelId), {
         onBatchError: (error) => {
@@ -3405,9 +3470,27 @@ export async function processNextSearchJob(
       });
       const prefetchStart = Date.now();
       try {
-        prefetchedChannels = await getChannelsByIds(loopChannels.map(channel => channel.channelId));
+        const channelIds = loopChannels.map(channel => channel.channelId);
+        const [channelsMap, activeJobsMap] = await Promise.all([
+          getChannelsByIds(channelIds),
+          pageBatchingEnabled
+            ? getActiveJobsForChannels(channelIds).catch((error) => {
+              console.warn(JSON.stringify({
+                event: 'search_page_active_jobs_prefetch_failed',
+                jobId: job.id,
+                queryRunId: queryRunId || null,
+                reason: String(error instanceof Error ? error.message : error).slice(0, 300),
+                timestamp: new Date().toISOString(),
+              }));
+              return undefined;
+            })
+            : Promise.resolve(undefined),
+        ]);
+        prefetchedChannels = channelsMap;
+        activeJobTypesByChannel = activeJobsMap;
       } catch (error) {
         prefetchedChannels = null;
+        activeJobTypesByChannel = undefined;
         console.warn(JSON.stringify({
           event: 'search_page_channel_prefetch_failed',
           jobId: job.id,
@@ -3434,7 +3517,8 @@ export async function processNextSearchJob(
           else if (phase === 'stage1Observation') searchPhaseTimingsMs.nominationStage1Ms += elapsedMs;
           else if (phase === 'ledgerSetting') searchPhaseTimingsMs.nominationSettingMs += elapsedMs;
           else if (phase === 'nominationWrite') searchPhaseTimingsMs.nominationWriteMs += elapsedMs;
-        });
+        },
+        pageLedgerEnabled === undefined ? undefined : { ledgerEnabled: pageLedgerEnabled });
       searchPhaseTimingsMs.nominationMs += Date.now() - nominationStartedAt;
       raw.nominationId=nomination.id||undefined;raw.queryRunId=queryRunId;raw.queryPageNumber=pageNumber;raw.discoveryJobId=job.id;
       let outcome: ProcessDiscoveredChannelOutcome | null;
@@ -3471,6 +3555,8 @@ export async function processNextSearchJob(
             backpressure: classificationBackpressure,
             existing: prefetchedExisting,
             refreshExistingChannel,
+            admissionMode: pageAdmissionMode,
+            activeJobTypesByChannel,
             observePhase: (phase, elapsedMs) => {
               if (phase === 'existingLookup') searchPhaseTimingsMs.channelLookupMs += elapsedMs;
               else if (phase === 'admissionMode') searchPhaseTimingsMs.admissionModeMs += elapsedMs;
@@ -3542,7 +3628,10 @@ export async function processNextSearchJob(
       }
       searchPhaseTimingsMs.sightingsPersistMs += Date.now() - sightingsPersistStartedAt;
       const pageInputsStartedAt = Date.now();
-      const configuredMaxPages = Number(await getAppSetting('autonomous_pagination_max_pages', '50'));
+      const pageSetting = async (key: string, defaultValue: string): Promise<string> => (
+        pageSettings ? (pageSettings.get(key) ?? defaultValue) : await getAppSetting(key, defaultValue)
+      );
+      const configuredMaxPages = Number(await pageSetting('autonomous_pagination_max_pages', '50'));
       // A malformed setting must not become an unbounded (or NaN) page
       // ceiling. Fall back to the same 50-page default the migration seeds;
       // finite values below one clamp to a single page rather than silently
@@ -3550,15 +3639,15 @@ export async function processNextSearchJob(
       const safetyMaxPages = Number.isFinite(configuredMaxPages)
         ? Math.max(1, Math.floor(configuredMaxPages))
         : 50;
-      const maxLow = Math.max(1, Number(await getAppSetting('autonomous_pagination_max_low_yield_pages', '2')));
-      const maxDuplicate = Math.max(1, Number(await getAppSetting('autonomous_pagination_max_duplicate_pages', '2')));
-      const maxWrongCountry = Math.max(1, Number(await getAppSetting('autonomous_pagination_max_wrong_country_pages', '2')));
-      const explorationSetting = Math.max(0, Number(await getAppSetting('autonomous_pagination_exploration_pages', '1')));
-      const v2Enabled = await getAppSetting('autonomous_pagination_v2_enabled', 'true') === 'true';
-      const enabled = await getAppSetting('autonomous_pagination_enabled', 'true') === 'true';
+      const maxLow = Math.max(1, Number(await pageSetting('autonomous_pagination_max_low_yield_pages', '2')));
+      const maxDuplicate = Math.max(1, Number(await pageSetting('autonomous_pagination_max_duplicate_pages', '2')));
+      const maxWrongCountry = Math.max(1, Number(await pageSetting('autonomous_pagination_max_wrong_country_pages', '2')));
+      const explorationSetting = Math.max(0, Number(await pageSetting('autonomous_pagination_exploration_pages', '1')));
+      const v2Enabled = await pageSetting('autonomous_pagination_v2_enabled', 'true') === 'true';
+      const enabled = await pageSetting('autonomous_pagination_enabled', 'true') === 'true';
       // CDL master switch: turning it off must stop new continuation work
       // without requiring every pagination sub-flag to be flipped too.
-      const cdlEnabled = await getAppSetting('country_discovery_loop_enabled', 'true') === 'true';
+      const cdlEnabled = await pageSetting('country_discovery_loop_enabled', 'true') === 'true';
       const continuationEnabled = enabled && cdlEnabled;
       const providerKey = allocatedProvider.providerKey;
       const providerMaxPages = providerPageCap(providerKey, safetyMaxPages);
