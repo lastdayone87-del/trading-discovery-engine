@@ -1353,6 +1353,64 @@ async function ensurePendingTypePriorityClockIndex(client: { query: (text: strin
 }
 
 /**
+ * Time-window indexes on job_attempts (migration 227): allow PostgreSQL 18
+ * BitmapOr over the existing 6-hour OR predicate in
+ * enrichmentBacklogDiagnostics.ts without a UNION rewrite.
+ */
+async function ensureJobAttemptsTimeWindowIndexes(client: { query: (text: string, values?: unknown[]) => Promise<{ rows: any[]; rowCount?: number | null }> }): Promise<void> {
+  const target = await client.query(`SELECT to_regclass('public.job_attempts')::oid AS oid`);
+  if (!target.rows[0]?.oid) return;
+  const cols = await client.query(
+    `SELECT attname FROM pg_attribute WHERE attrelid = $1 AND attname IN ('started_at', 'finished_at') AND NOT attisdropped`,
+    [target.rows[0].oid],
+  );
+  if ((cols.rowCount || 0) < 2) return;
+
+  const specs: Array<{ name: string; createSql: string; expected: ExpectedConcurrentIndex }> = [
+    {
+      name: 'idx_job_attempts_started_at',
+      createSql: `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_job_attempts_started_at ON public.job_attempts (started_at)`,
+      expected: {
+        keyAttributes: 1,
+        columns: ['started_at'],
+        predicate: null,
+      },
+    },
+    {
+      name: 'idx_job_attempts_finished_at',
+      createSql: `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_job_attempts_finished_at ON public.job_attempts (finished_at) WHERE finished_at IS NOT NULL`,
+      expected: {
+        keyAttributes: 1,
+        columns: ['finished_at'],
+        predicate: '(finished_at IS NOT NULL)',
+      },
+    },
+  ];
+
+  for (const spec of specs) {
+    const directionOk = async (): Promise<boolean> => {
+      const res = await client.query(
+        `SELECT (i.indoption[0] & 3) AS k1_opts
+           FROM pg_class c
+           JOIN pg_index i ON i.indexrelid = c.oid
+          WHERE c.oid = to_regclass($1)
+            AND i.indisvalid AND i.indisready`,
+        [`public.${spec.name}`],
+      );
+      return Number(res.rows[0]?.k1_opts) === 0;
+    };
+    const existing = await loadConcurrentIndexState(client, spec.name, 'job_attempts');
+    if (existing?.oid && (!concurrentIndexDefinitionMatches(existing, spec.expected) || !(await directionOk()))) {
+      await client.query(`DROP INDEX CONCURRENTLY IF EXISTS public.${spec.name}`);
+    }
+    await ensureConcurrentIndex(client, spec.name, 'job_attempts', spec.createSql, spec.expected);
+    if (!(await directionOk())) {
+      throw new Error(`Index ${spec.name} on public.job_attempts does not match expected valid/ready ASC NULLS LAST definition after concurrent build.`);
+    }
+  }
+}
+
+/**
  * Confirmed-sighting reward index (migration 223): the selector and reward
  * queries count distinct confirmed channels per run. The partial covering
  * predicate turns the per-run lookup into a tiny index; rows outside the
@@ -1489,6 +1547,8 @@ export async function runMigrations(): Promise<Array<{ version: number; name: st
     if (!migration225.rowCount) await ensureJobsAdjudicatorDeferralIndex(client);
     const migration226 = await client.query('SELECT 1 FROM schema_migrations WHERE version=226');
     if (!migration226.rowCount) await ensurePendingTypePriorityClockIndex(client);
+    const migration227 = await client.query('SELECT 1 FROM schema_migrations WHERE version=227');
+    if (!migration227.rowCount) await ensureJobAttemptsTimeWindowIndexes(client);
     const migration185 = await client.query('SELECT 1 FROM schema_migrations WHERE version=185');
     if (!migration185.rowCount) await ensureQuerySaturationIndexes(client);
     const migration206 = await client.query('SELECT 1 FROM schema_migrations WHERE version=206');
@@ -1512,6 +1572,11 @@ export async function runMigrations(): Promise<Array<{ version: number; name: st
       // transaction.
       if (version === 226) {
         await ensurePendingTypePriorityClockIndex(client);
+      }
+      // Build migration 227's job_attempts indexes CONCURRENTLY after all
+      // prior migrations (including 226 and job_attempts creation) commit.
+      if (version === 227) {
+        await ensureJobAttemptsTimeWindowIndexes(client);
       }
       const sql = fs.readFileSync(path.join(MIGRATIONS_DIR, file), 'utf8');
       await client.query('BEGIN');
