@@ -187,13 +187,21 @@ test('raw 429 provider failover releases failed key immediately and retries on a
 test('corroborated shared cooling pause delays retry and blocks sibling dispatches until expiry', async () => {
   let now = 0;
   const events: string[] = [];
+  let releaseSleep!: () => void;
+  const sleepGate = new Promise<void>(resolve => { releaseSleep = resolve; });
   const scheduler = new YouTubeRequestScheduler({
     minIntervalMs: 0,
     initialRateLimitBackoffMs: 1_000,
     maxRateLimitBackoffMs: 5_000,
     perKeyConcurrency: true,
     now: () => now,
-    sleep: async (ms) => { now += ms; },
+    sleep: async (ms) => {
+      const target = now + ms;
+      if (ms === 500) {
+        await sleepGate;
+      }
+      now = Math.max(now, target);
+    },
   });
   let firstAttempt = true;
   const p1 = scheduler.run(
@@ -213,10 +221,175 @@ test('corroborated shared cooling pause delays retry and blocks sibling dispatch
     'enrichment',
     { claimKey: (ok) => ok('k1') ? { kind: 'claimed', key: 'k1' } : { kind: 'busy', retryAfterMs: 50 } },
   );
-  await p1;
-  assert.equal(events[0], 'p1:k1@0');
-  assert.equal(events[1], 'p1:k1@500');
+  // Queue a sibling on a distinct key while runtimeCoolingUntilMs is active.
+  await Promise.resolve();
+  const p2 = scheduler.run(
+    async (k) => {
+      events.push(`p2:${k}@${now}`);
+      return 'done2';
+    },
+    undefined,
+    'enrichment',
+    { claimKey: (ok) => ok('k2') ? { kind: 'claimed', key: 'k2' } : { kind: 'busy', retryAfterMs: 50 } },
+  );
+  assert.deepEqual(events, ['p1:k1@0'], 'sibling must not dispatch while shared cooling pause is active');
+  releaseSleep();
+  await Promise.all([p1, p2]);
+  assert.ok(events.includes('p1:k1@500'), `expected p1 retry at 500, got ${JSON.stringify(events)}`);
+  assert.ok(events.includes('p2:k2@500'), `expected sibling dispatch at 500, got ${JSON.stringify(events)}`);
   assert.equal(scheduler.getInFlightCount(), 0);
+});
+
+test('saturated pool with allKeysBusy short-circuits dispatch scan without quadratic claimKey calls', async () => {
+  const pool = ['sat-1', 'sat-2'];
+  const cursor = { idx: 0 };
+  let claimCalls = 0;
+  const scheduler = new YouTubeRequestScheduler({
+    minIntervalMs: 0,
+    initialRateLimitBackoffMs: 1_000,
+    maxRateLimitBackoffMs: 5_000,
+    perKeyConcurrency: true,
+  });
+  const resolvers: Array<() => void> = [];
+  const tasks = Array.from({ length: 200 }, () =>
+    scheduler.run(
+      async (k) => {
+        await new Promise<void>(resolve => resolvers.push(resolve));
+        return k;
+      },
+      undefined,
+      'enrichment',
+      {
+        claimKey: (isKeyAvailable) => {
+          claimCalls += 1;
+          for (let offset = 0; offset < pool.length; offset += 1) {
+            const index = (cursor.idx + offset) % pool.length;
+            const candidate = pool[index];
+            if (isKeyAvailable(candidate)) {
+              cursor.idx = (index + 1) % pool.length;
+              return { kind: 'claimed', key: candidate };
+            }
+          }
+          return { kind: 'busy', retryAfterMs: 50, allKeysBusy: true };
+        },
+      },
+    ),
+  );
+  // 2 initial claims + 198 saturated enqueues * 1 probe each = 200 (linear, never O(N^2)).
+  assert.equal(claimCalls, 200, 'each saturated enqueue must short-circuit after the first allKeysBusy claim');
+  assert.equal(scheduler.getInFlightCount(), 2);
+  while (resolvers.length) {
+    resolvers.shift()!();
+    if (!resolvers.length) await Promise.resolve();
+  }
+  // Drain remaining tasks cleanly.
+  const drain = setInterval(() => {
+    while (resolvers.length) resolvers.shift()!();
+  }, 1);
+  try {
+    await Promise.all(tasks);
+  } finally {
+    clearInterval(drain);
+  }
+  assert.equal(scheduler.getInFlightCount(), 0);
+});
+
+test('all-cooling pool absorbs short cooldown once and fails fast on long cooldown without unclaimed dispatches', async () => {
+  let now = 0;
+  let calls = 0;
+  let isCooling = true;
+  const scheduler = new YouTubeRequestScheduler({
+    minIntervalMs: 0,
+    initialRateLimitBackoffMs: 1_000,
+    maxRateLimitBackoffMs: 5_000,
+    perKeyConcurrency: true,
+    now: () => now,
+    sleep: async (ms) => {
+      now += ms;
+      if (now >= 400) isCooling = false;
+    },
+  });
+  const shortRes = await Promise.all([
+    scheduler.run(async (k) => { calls += 1; return `ok:${k}@${now}`; }, undefined, 'enrichment', {
+      claimKey: (ok) => isCooling
+        ? { kind: 'cooling', retryAfterMs: 400 }
+        : (ok('c1') ? { kind: 'claimed', key: 'c1' } : { kind: 'busy', retryAfterMs: 25 }),
+    }),
+    scheduler.run(async (k) => { calls += 1; return `ok:${k}@${now}`; }, undefined, 'enrichment', {
+      claimKey: (ok) => isCooling
+        ? { kind: 'cooling', retryAfterMs: 400 }
+        : (ok('c2') ? { kind: 'claimed', key: 'c2' } : { kind: 'busy', retryAfterMs: 25 }),
+    }),
+  ]);
+  assert.equal(calls, 2, 'must not launch unclaimed failing calls during short cooling');
+  assert.deepEqual(shortRes, ['ok:c1@400', 'ok:c2@400']);
+
+  let longCalls = 0;
+  const longError = Object.assign(new Error('All providers cooling long'), { code: 'YOUTUBE_PROVIDERS_COOLING_DOWN' });
+  await assert.rejects(
+    scheduler.run(async () => { longCalls += 1; return 'nope'; }, undefined, 'enrichment', {
+      claimKey: () => ({ kind: 'cooling', retryAfterMs: 30_000, makeError: () => longError }),
+    }),
+    longError,
+  );
+  assert.equal(longCalls, 0, 'long cooling must reject immediately without invoking call');
+});
+
+test('scheduleWake reschedules shorter delays instead of dropping them', async () => {
+  let now = 0;
+  const sleeps: number[] = [];
+  const scheduler = new YouTubeRequestScheduler({
+    minIntervalMs: 0,
+    initialRateLimitBackoffMs: 1_000,
+    maxRateLimitBackoffMs: 5_000,
+    perKeyConcurrency: true,
+    now: () => now,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+      // Do not resolve the 5000ms timer before the 50ms timer is queued.
+      if (ms >= 5000) await new Promise<void>(() => undefined);
+      now += ms;
+    },
+  });
+  let fastReady = false;
+  const slow = scheduler.run(async () => 'slow', undefined, 'enrichment', {
+    claimKey: () => ({ kind: 'busy', retryAfterMs: 5000 }),
+  });
+  assert.deepEqual(sleeps, [5000]);
+  const fast = scheduler.run(async (k) => `fast:${k}@${now}`, undefined, 'enrichment', {
+    claimKey: () => {
+      if (fastReady) return { kind: 'claimed', key: 'fk' };
+      fastReady = true;
+      return { kind: 'busy', retryAfterMs: 50 };
+    },
+  });
+  const res = await fast;
+  assert.equal(res, 'fast:fk@50');
+  assert.deepEqual(sleeps.slice(0, 2), [5000, 50], 'shorter 50ms wake must supersede pending 5000ms wake');
+  void slow;
+});
+
+test('default-key busy path uses minIntervalMs instead of collapsing negative remainingMs to 1ms', () => {
+  let now = 1_000;
+  const sleeps: number[] = [];
+  const scheduler = new YouTubeRequestScheduler({
+    minIntervalMs: 250,
+    initialRateLimitBackoffMs: 1_000,
+    maxRateLimitBackoffMs: 5_000,
+    perKeyConcurrency: true,
+    now: () => now,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+      await new Promise<void>(() => undefined);
+    },
+  });
+  let releaseFirst!: () => void;
+  void scheduler.run(() => new Promise<void>(resolve => { releaseFirst = resolve; }));
+  // Advance clock well past nextAllowedAt (1250ms) while default key is still in flight.
+  now = 5_000;
+  void scheduler.run(async () => undefined);
+  assert.deepEqual(sleeps, [250], 'negative nextAllowedAt - now must fall back to minIntervalMs, not 1ms');
+  releaseFirst();
 });
 
 test('preserves enqueue-time quotaOrigin across concurrent per-key dispatches', async () => {

@@ -728,38 +728,76 @@ export async function youtubeFetch(url:string,operation:string,actualCost:number
             const livePool = getYouTubeKeyPool();
             if (!livePool.length) return { kind: 'none' };
             const failedProviders = failedDispatchProviders(acquisition);
-            const eligibleKeys = livePool.filter(key => youtubeProviderCooldown.eligible(key));
-            if (!eligibleKeys.length) return { kind: 'none' };
-            let dispatchIndex = selectYouTubeDispatchProviderIndex(
-              livePool,
-              providerKey,
-              key => youtubeProviderCooldown.eligible(key)
-                && !failedProviders?.has(key)
-                && isKeyAvailable(fingerprintYouTubeKey(key)),
-            );
-            if (dispatchIndex < 0) {
-              dispatchIndex = selectYouTubeDispatchProviderIndex(
+            const isKeyDispatchEligible = (key: string) =>
+              youtubeProviderCooldown.eligible(key)
+              && !isYouTubeProjectSuspended(getYouTubeQuotaGroupForKey(key));
+            const eligibleKeys = livePool.filter(isKeyDispatchEligible);
+            if (!eligibleKeys.length) {
+              const retryCandidates = livePool.map(key => {
+                const group = getYouTubeQuotaGroupForKey(key);
+                const projectRetryAt = group && isYouTubeProjectSuspended(group)
+                  ? (earliestYouTubeProjectRetryAt([group]) ?? 0)
+                  : 0;
+                return Math.max(youtubeProviderCooldown.retryAt(key), projectRetryAt);
+              }).filter(t => Number.isFinite(t) && t > nowMs);
+              const retryAt = retryCandidates.length ? Math.min(...retryCandidates) : nowMs + 60_000;
+              return {
+                kind: 'cooling',
+                retryAfterMs: Math.max(1, retryAt - nowMs),
+                makeError: () => new YouTubeProvidersCoolingDownError(retryAt),
+              };
+            }
+            const computeBusyRetryMs = (keys: string[]) => {
+              let earliestWaitMs = Number.POSITIVE_INFINITY;
+              for (const key of keys) {
+                const fp = fingerprintYouTubeKey(key);
+                if (youtubeRequestScheduler.isKeyInFlight(fp)) continue;
+                const remaining = youtubeRequestScheduler.getKeyNextAllowedAt(fp) - nowMs;
+                if (remaining > 0 && remaining < earliestWaitMs) earliestWaitMs = remaining;
+              }
+              const fallbackWaitMs = Math.max(1, youtubeRequestScheduler.getRatePressureSnapshot().adaptiveIntervalMs || 250);
+              return Number.isFinite(earliestWaitMs) ? earliestWaitMs : fallbackWaitMs;
+            };
+            const nonFailedEligible = eligibleKeys.filter(key => !failedProviders?.has(key));
+            if (nonFailedEligible.length > 0) {
+              const dispatchIndex = selectYouTubeDispatchProviderIndex(
                 livePool,
                 providerKey,
-                key => youtubeProviderCooldown.eligible(key) && isKeyAvailable(fingerprintYouTubeKey(key)),
+                key => isKeyDispatchEligible(key)
+                  && !failedProviders?.has(key)
+                  && isKeyAvailable(fingerprintYouTubeKey(key)),
               );
+              if (dispatchIndex >= 0) {
+                const chosenKey = livePool[dispatchIndex];
+                const fp = fingerprintYouTubeKey(chosenKey);
+                activeKeyIndex = advanceYouTubeRotation(livePool.length, dispatchIndex);
+                claimedRawKeys.set(fp, chosenKey);
+                return { kind: 'claimed', key: fp };
+              }
+              const anyEligibleAvailable = eligibleKeys.some(key => isKeyAvailable(fingerprintYouTubeKey(key)));
+              return {
+                kind: 'busy',
+                retryAfterMs: computeBusyRetryMs(nonFailedEligible),
+                allKeysBusy: !anyEligibleAvailable,
+              };
             }
-            if (dispatchIndex >= 0) {
-              const chosenKey = livePool[dispatchIndex];
+            const fallbackIndex = selectYouTubeDispatchProviderIndex(
+              livePool,
+              providerKey,
+              key => isKeyDispatchEligible(key) && isKeyAvailable(fingerprintYouTubeKey(key)),
+            );
+            if (fallbackIndex >= 0) {
+              const chosenKey = livePool[fallbackIndex];
               const fp = fingerprintYouTubeKey(chosenKey);
-              activeKeyIndex = advanceYouTubeRotation(livePool.length, dispatchIndex);
+              activeKeyIndex = advanceYouTubeRotation(livePool.length, fallbackIndex);
               claimedRawKeys.set(fp, chosenKey);
               return { kind: 'claimed', key: fp };
             }
-            let earliestWaitMs = Number.POSITIVE_INFINITY;
-            for (const key of eligibleKeys) {
-              const fp = fingerprintYouTubeKey(key);
-              if (youtubeRequestScheduler.isKeyInFlight(fp)) continue;
-              const remaining = youtubeRequestScheduler.getKeyNextAllowedAt(fp) - nowMs;
-              if (remaining > 0 && remaining < earliestWaitMs) earliestWaitMs = remaining;
-            }
-            const fallbackWaitMs = Math.max(1, youtubeRequestScheduler.getRatePressureSnapshot().adaptiveIntervalMs || 250);
-            return { kind: 'busy', retryAfterMs: Number.isFinite(earliestWaitMs) ? earliestWaitMs : fallbackWaitMs };
+            return {
+              kind: 'busy',
+              retryAfterMs: computeBusyRetryMs(eligibleKeys),
+              allKeysBusy: true,
+            };
           },
         }
       : undefined;

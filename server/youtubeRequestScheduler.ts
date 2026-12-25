@@ -36,7 +36,8 @@ export interface YouTubeRequestSchedulerOptions {
 
 export type YouTubeSchedulerKeyClaimResult =
   | { kind: 'claimed'; key: string }
-  | { kind: 'busy'; retryAfterMs: number }
+  | { kind: 'busy'; retryAfterMs: number; allKeysBusy?: boolean }
+  | { kind: 'cooling'; retryAfterMs: number; makeError?: () => Error }
   | { kind: 'none' };
 
 export interface YouTubeSchedulerDispatchOptions {
@@ -184,7 +185,9 @@ export class YouTubeRequestScheduler {
   private readonly lastDispatchAtByKey = new Map<string, number>();
   private runtimeCoolingUntilMs = 0;
   private wakeTimer: ReturnType<typeof setTimeout> | undefined;
+  private wakeAtMs = 0;
   private wakePending = false;
+  private wakeGeneration = 0;
   private readonly releaseWaiters: Array<() => void> = [];
 
   constructor(private readonly options: YouTubeRequestSchedulerOptions) {}
@@ -417,24 +420,39 @@ export class YouTubeRequestScheduler {
         clearTimeout(this.wakeTimer);
         this.wakeTimer = undefined;
       }
+      this.wakeAtMs = 0;
+      this.wakeGeneration += 1;
+      this.wakePending = false;
       this.dispatchAvailable();
     }
   }
 
   private scheduleWake(delayMs: number): void {
     const boundedMs = Math.max(1, Math.ceil(delayMs));
+    const now = (this.options.now ?? Date.now)();
+    const targetAtMs = now + boundedMs;
     if (this.options.sleep) {
-      if (this.wakePending) return;
+      if (this.wakePending && this.wakeAtMs > 0 && this.wakeAtMs <= targetAtMs) return;
+      const gen = ++this.wakeGeneration;
       this.wakePending = true;
+      this.wakeAtMs = targetAtMs;
       void this.wait(boundedMs).then(() => {
+        if (this.wakeGeneration !== gen) return;
         this.wakePending = false;
+        this.wakeAtMs = 0;
         this.dispatchAvailable();
       });
       return;
     }
-    if (this.wakeTimer) return;
+    if (this.wakeTimer && this.wakeAtMs > 0 && this.wakeAtMs <= targetAtMs) return;
+    if (this.wakeTimer) {
+      clearTimeout(this.wakeTimer);
+      this.wakeTimer = undefined;
+    }
+    this.wakeAtMs = targetAtMs;
     this.wakeTimer = setTimeout(() => {
       this.wakeTimer = undefined;
+      this.wakeAtMs = 0;
       this.dispatchAvailable();
     }, boundedMs);
     this.wakeTimer.unref?.();
@@ -471,7 +489,11 @@ export class YouTubeRequestScheduler {
       if (!this.inFlightKeys.has(defaultKey) && now >= nextAllowedAt) {
         return { kind: 'claimed', key: defaultKey };
       }
-      return { kind: 'busy', retryAfterMs: Math.max(1, nextAllowedAt - now || this.currentIntervalMs() || 1) };
+      const remainingMs = nextAllowedAt - now;
+      return {
+        kind: 'busy',
+        retryAfterMs: remainingMs > 0 ? remainingMs : Math.max(1, this.currentIntervalMs() || 1),
+      };
     }
     return claimKey(
       key => !this.inFlightKeys.has(key) && now >= (this.nextAllowedAtByKey.get(key) ?? 0),
@@ -498,6 +520,18 @@ export class YouTubeRequestScheduler {
       if (claim.kind === 'claimed') {
         this.reserveKey(claim.key, now);
         return claim.key;
+      }
+      if (claim.kind === 'cooling') {
+        if (claim.retryAfterMs > this.sharedCoolingAbsorbLimitMs()) {
+          throw claim.makeError?.() ?? Object.assign(new Error('Every configured YouTube provider is cooling down'), {
+            code: 'YOUTUBE_PROVIDERS_COOLING_DOWN',
+            retryable: true,
+            retryAfterMs: claim.retryAfterMs,
+          });
+        }
+        this.runtimeCoolingUntilMs = Math.max(this.runtimeCoolingUntilMs, now + claim.retryAfterMs);
+        await this.wait(claim.retryAfterMs);
+        continue;
       }
       if (claim.kind === 'none') {
         return undefined;
@@ -582,9 +616,29 @@ export class YouTubeRequestScheduler {
           currentKey = await this.claimKeyForRetry(request);
         }
       }
+    } catch (error) {
+      request.reject(error);
     } finally {
       this.releaseKey(currentKey);
     }
+  }
+
+  private orderQueueForDispatch(now: number): QueuedRequest<unknown>[] {
+    const starvationMs = Math.max(0, this.options.starvationMs ?? 2_000);
+    const tier = (request: QueuedRequest<unknown>): number => {
+      if (request.priority === 'manual') return 0;
+      if (now - request.enqueuedAt >= starvationMs) return 1;
+      return 2;
+    };
+    return [...this.queue].sort((left, right) => {
+      const tierDiff = tier(left) - tier(right);
+      if (tierDiff !== 0) return tierDiff;
+      if (tier(left) === 2) {
+        const priorityDiff = PRIORITY[left.priority] - PRIORITY[right.priority];
+        if (priorityDiff !== 0) return priorityDiff;
+      }
+      return left.sequence - right.sequence;
+    });
   }
 
   private dispatchAvailable(): void {
@@ -596,12 +650,17 @@ export class YouTubeRequestScheduler {
       return;
     }
 
-    const deferred: QueuedRequest<unknown>[] = [];
+    const ordered = this.orderQueueForDispatch(now);
+    const remaining: QueuedRequest<unknown>[] = [];
     let earliestRetryMs = Number.POSITIVE_INFINITY;
+    let poolSaturated = false;
 
-    while (this.queue.length) {
-      const request = this.takeNextRequest();
-      if (!request) break;
+    for (let i = 0; i < ordered.length; i += 1) {
+      const request = ordered[i];
+      if (poolSaturated) {
+        remaining.push(request);
+        continue;
+      }
       const claim = this.tryClaimKey(request, now);
       if (claim.kind === 'claimed') {
         this.reserveKey(claim.key, now);
@@ -609,19 +668,40 @@ export class YouTubeRequestScheduler {
         void this.runPerKeyRequest(request, claim.key);
         continue;
       }
+      if (claim.kind === 'cooling') {
+        if (claim.retryAfterMs > this.sharedCoolingAbsorbLimitMs()) {
+          request.trace?.(`provider-cooling-surfaced ${claim.retryAfterMs}ms`);
+          request.reject(claim.makeError?.() ?? Object.assign(new Error('Every configured YouTube provider is cooling down'), {
+            code: 'YOUTUBE_PROVIDERS_COOLING_DOWN',
+            retryable: true,
+            retryAfterMs: claim.retryAfterMs,
+          }));
+          continue;
+        }
+        const waitMs = Math.max(1, claim.retryAfterMs);
+        this.runtimeCoolingUntilMs = Math.max(this.runtimeCoolingUntilMs, now + waitMs);
+        earliestRetryMs = Math.min(earliestRetryMs, waitMs);
+        remaining.push(request);
+        poolSaturated = true;
+        continue;
+      }
       if (claim.kind === 'none') {
         request.trace?.('scheduler-tail-released');
         void this.runPerKeyRequest(request, undefined);
         continue;
       }
-      deferred.push(request);
+      remaining.push(request);
       if (Number.isFinite(claim.retryAfterMs)) {
         earliestRetryMs = Math.min(earliestRetryMs, Math.max(1, claim.retryAfterMs));
       }
+      if (claim.allKeysBusy) {
+        poolSaturated = true;
+      }
     }
 
-    if (deferred.length) {
-      this.queue.push(...deferred);
+    this.queue.length = 0;
+    if (remaining.length) {
+      this.queue.push(...remaining);
       if (Number.isFinite(earliestRetryMs)) {
         this.scheduleWake(earliestRetryMs);
       }
