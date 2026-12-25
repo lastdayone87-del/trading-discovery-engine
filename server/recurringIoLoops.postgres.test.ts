@@ -189,6 +189,12 @@ maybe('reconcileStaleClassificationSightings preserves exact semantics, per-kind
   }
 });
 
+test.after(async () => {
+  if (!TEST_DB_URL) return;
+  const dbCore = await import('./dbCore');
+  await (await dbCore.getDb()).end().catch(() => undefined);
+});
+
 maybe('recordQueryArmOutcome and reconcileQueryArmOutcomes preserve exact metrics, skip unchanged work, and detect delayed confirmations on PG18', async () => {
   process.env.DATABASE_URL = TEST_DB_URL;
   process.env.PGSSL = 'disable';
@@ -293,10 +299,17 @@ maybe('recordQueryArmOutcome and reconcileQueryArmOutcomes preserve exact metric
       },
     };
     await recordQueryArmOutcome(rSettled, spyRunner);
-    assert.equal(queryCount, 3, 'unchanged call with existing summary must only run outcome SELECT, previous+EXISTS SELECT, and arm_runs upsert');
+    assert.equal(queryCount, 4, 'unchanged PRODUCTIVE call with existing summary must only run outcome SELECT, previous+status SELECT, arm_runs upsert, and conditional cooldown cleanup');
     const armRun2 = (await pool.query(`SELECT recorded_at, last_checked_at FROM query_discovery_arm_runs WHERE query_run_id = $1::uuid`, [rSettled])).rows[0];
     assert.equal(armRun2.recorded_at.getTime(), recordedAtBefore);
     assert.ok(armRun2.last_checked_at.getTime() > recordedAtBefore);
+
+    // Unchanged PRODUCTIVE run repairs a stale query-level cooldown installed after the summary was written.
+    await pool.query(`UPDATE query_library SET novelty_cooldown_until = now() + interval '7 days', novelty_state = 'LOW_NOVELTY' WHERE id = $1`, [qSettled]);
+    await recordQueryArmOutcome(rSettled, pool);
+    const repairedQuery = (await pool.query(`SELECT novelty_cooldown_until, novelty_state FROM query_library WHERE id = $1`, [qSettled])).rows[0];
+    assert.equal(repairedQuery.novelty_cooldown_until, null);
+    assert.equal(repairedQuery.novelty_state, 'PRODUCTIVE');
 
     // Deleting the summary row forces repair even when run metrics are unchanged.
     await pool.query(`DELETE FROM query_discovery_arms WHERE query_id = $1`, [qSettled]);
@@ -313,11 +326,35 @@ maybe('recordQueryArmOutcome and reconcileQueryArmOutcomes preserve exact metric
     assert.equal((await pool.query(`SELECT novelty_observed FROM query_discovery_arm_runs WHERE query_run_id = $1::uuid`, [rNoNov])).rows[0].novelty_observed, false);
     assert.equal((await pool.query(`SELECT 1 FROM query_discovery_arms WHERE query_id = $1`, [qNoNov])).rowCount, 0);
 
+    // 3b. No-novelty run checked 5 minutes ago must be SKIPPED by the 30-min cadence gate.
+    const qNoNovRecent = await makeQuery('nonovelty_recent');
+    const rNoNovRecent = await makeRun(qNoNovRecent, '3 hours', 50);
+    await addPage(rNoNovRecent, 1, 10, false);
+    await recordQueryArmOutcome(rNoNovRecent, pool);
+    await pool.query(`UPDATE query_discovery_arm_runs SET last_checked_at = now() - interval '5 minutes' WHERE query_run_id = $1::uuid`, [rNoNovRecent]);
+
     // 4. Verify reconcileQueryArmOutcomes eligibility rules on PG18.
     // 4a. Settled zero-confirmation run checked 45m ago must be SKIPPED.
     await pool.query(`UPDATE query_discovery_arm_runs SET last_checked_at = now() - interval '45 minutes' WHERE query_run_id = $1::uuid`, [rSettled]);
-    // 4b. Make rNoNov checked 45m ago -> must be INCLUDED (novelty_observed = false).
+    // 4b. Make rNoNov checked 45m ago -> must be INCLUDED (novelty_observed = false past 30m).
     await pool.query(`UPDATE query_discovery_arm_runs SET last_checked_at = now() - interval '45 minutes' WHERE query_run_id = $1::uuid`, [rNoNov]);
+
+    // 4b2. Measured run missing summary checked 5m ago -> SKIPPED; checked 45m ago -> INCLUDED.
+    const qMissRecent = await makeQuery('miss_recent');
+    const rMissRecent = await makeRun(qMissRecent, '3 hours', 100);
+    await addPage(rMissRecent, 1, 20, true);
+    await addSighting(rMissRecent, qMissRecent, channelIds[0], 'UNCERTAIN', true, '3 hours');
+    await recordQueryArmOutcome(rMissRecent, pool);
+    await pool.query(`DELETE FROM query_discovery_arms WHERE query_id = $1`, [qMissRecent]);
+    await pool.query(`UPDATE query_discovery_arm_runs SET last_checked_at = now() - interval '5 minutes' WHERE query_run_id = $1::uuid`, [rMissRecent]);
+
+    const qMissOld = await makeQuery('miss_old');
+    const rMissOld = await makeRun(qMissOld, '3 hours', 100);
+    await addPage(rMissOld, 1, 20, true);
+    await addSighting(rMissOld, qMissOld, channelIds[0], 'UNCERTAIN', true, '3 hours');
+    await recordQueryArmOutcome(rMissOld, pool);
+    await pool.query(`DELETE FROM query_discovery_arms WHERE query_id = $1`, [qMissOld]);
+    await pool.query(`UPDATE query_discovery_arm_runs SET last_checked_at = now() - interval '45 minutes' WHERE query_run_id = $1::uuid`, [rMissOld]);
 
     // 4c. Recent completed run (<= 60m) checked 45m ago -> INCLUDED.
     const qRecent = await makeQuery('recent');
@@ -327,7 +364,7 @@ maybe('recordQueryArmOutcome and reconcileQueryArmOutcomes preserve exact metric
     await recordQueryArmOutcome(rRecent, pool);
     await pool.query(`UPDATE query_discovery_arm_runs SET last_checked_at = now() - interval '45 minutes' WHERE query_run_id = $1::uuid`, [rRecent]);
 
-    // 4d. Delayed confirmation run (0 -> 1) checked 45m ago -> INCLUDED.
+    // 4d. Delayed confirmation run (0 -> 1) on a fresh channel checked 45m ago -> INCLUDED.
     const qDelayed = await makeQuery('delayed');
     const rDelayed = await makeRun(qDelayed, '4 hours', 100);
     await addPage(rDelayed, 1, 20, true);
@@ -335,6 +372,14 @@ maybe('recordQueryArmOutcome and reconcileQueryArmOutcomes preserve exact metric
     await recordQueryArmOutcome(rDelayed, pool);
     await pool.query(`UPDATE query_discovery_arm_runs SET last_checked_at = now() - interval '45 minutes' WHERE query_run_id = $1::uuid`, [rDelayed]);
     await pool.query(`UPDATE channel_sightings SET funnel_outcome = 'TRADING_CONFIRMED', trading_outcome = 'TRADING_CONFIRMED' WHERE query_run_id = $1::uuid`, [rDelayed]);
+
+    // 4d2. Confirmed sighting on an already globally-seen channel stays SKIPPED at 45m (6h backstop).
+    const qSeenConfirmed = await makeQuery('seen_confirmed');
+    const rSeenConfirmed = await makeRun(qSeenConfirmed, '4 hours', 100);
+    await addPage(rSeenConfirmed, 1, 20, true);
+    await addSighting(rSeenConfirmed, qSeenConfirmed, channelIds[1], 'TRADING_CONFIRMED', true, '4 hours');
+    await recordQueryArmOutcome(rSeenConfirmed, pool);
+    await pool.query(`UPDATE query_discovery_arm_runs SET last_checked_at = now() - interval '45 minutes' WHERE query_run_id = $1::uuid`, [rSeenConfirmed]);
 
     // 4e. Settled zero-confirmation run checked 7h ago (6h safety backstop) -> INCLUDED.
     const qBackstop = await makeQuery('backstop');
@@ -364,9 +409,13 @@ maybe('recordQueryArmOutcome and reconcileQueryArmOutcomes preserve exact metric
       },
     };
     const reconciled = await reconcileQueryArmOutcomes(50, captureRunner);
-    assert.ok(reconciled >= 5);
+    assert.ok(reconciled >= 6);
     assert.equal(seenIds.has(rSettled), false, 'settled zero-confirmation run checked 45m ago must be skipped');
-    assert.equal(seenIds.has(rNoNov), true, 'no-novelty run must stay on 30-min cadence');
+    assert.equal(seenIds.has(rNoNovRecent), false, 'no-novelty run checked 5m ago must be skipped until 30m elapse');
+    assert.equal(seenIds.has(rMissRecent), false, 'measured missing-summary run checked 5m ago must be skipped until 30m elapse');
+    assert.equal(seenIds.has(rSeenConfirmed), false, 'confirmed sighting on globally-seen channel must stay on 6h backstop');
+    assert.equal(seenIds.has(rNoNov), true, 'no-novelty run checked 45m ago must be eligible');
+    assert.equal(seenIds.has(rMissOld), true, 'measured missing-summary run checked 45m ago must be repaired');
     assert.equal(seenIds.has(rRecent), true, 'recently completed run (<=60m) must stay on 30-min cadence');
     assert.equal(seenIds.has(rDelayed), true, '0->1 delayed confirmation must be picked up immediately');
     assert.equal(seenIds.has(rBackstop), true, '7h-old settled run must hit 6-hour safety backstop');

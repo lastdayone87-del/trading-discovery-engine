@@ -403,7 +403,8 @@ test('pending-sighting sweep is indexed and bounded for post-rollback repair', (
   // migration loop, and the migration itself only adopts it.
   assert.match(db, /await ensureClassificationSightingIndex\(client\)/);
   assert.match(db, /CREATE INDEX CONCURRENTLY IF NOT EXISTS \$\{name\}/);
-  // The orphan sweep is bounded so maintenance cannot rewrite the whole history.
-  assert.match(db, /FROM orphans\s+WHERE s\.id=orphans\.id/);
-  assert.match(db, /LIMIT \$2/);
+  // The orphan sweep is bounded per kind so maintenance cannot rewrite the whole history.
+  assert.match(db, /ROW_NUMBER\(\) OVER \(PARTITION BY kind ORDER BY observed_at, id\)/);
+  assert.match(db, /WHERE rn <= \$1::int/);
+  assert.match(db, /updated_orphans AS \(/);
 });

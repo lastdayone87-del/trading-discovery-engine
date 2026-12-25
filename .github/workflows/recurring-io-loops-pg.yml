@@ -12,6 +12,7 @@ on:
       - 'server/operationalMaintenanceScheduler.test.ts'
       - 'server/recurringIoLoops.test.ts'
       - 'server/recurringIoLoops.postgres.test.ts'
+      - 'server/classificationDecoupling.test.ts'
       - 'scripts/runMigrations.ts'
       - 'package.json'
       - 'package-lock.json'
@@ -55,6 +56,6 @@ jobs:
       - name: Apply migrations to isolated PostgreSQL 18 test database
         run: npx tsx scripts/runMigrations.ts
       - name: Recurring IO loops unit tests
-        run: node --import tsx --test server/recurringIoLoops.test.ts server/queryDiscoveryArms.test.ts server/operationalMaintenanceScheduler.test.ts
+        run: node --import tsx --test server/recurringIoLoops.test.ts server/queryDiscoveryArms.test.ts server/operationalMaintenanceScheduler.test.ts server/classificationDecoupling.test.ts
       - name: Recurring IO loops PostgreSQL 18 integration tests
         run: node --import tsx --test server/recurringIoLoops.postgres.test.ts
