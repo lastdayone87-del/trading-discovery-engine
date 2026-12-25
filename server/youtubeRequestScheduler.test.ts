@@ -295,16 +295,17 @@ test('country metadata does not overwrite validated dispatched provider pin', ()
   assert.doesNotMatch(block, /activeKeyIndex\s*=\s*index/);
 });
 
-test('preferred YouTube provider advances only after validated response success', () => {
+test('preferred YouTube provider advances at dispatch in per-key mode and after validated success in serial mode', () => {
   const source = fs.readFileSync(new URL('./youtube.ts', import.meta.url), 'utf8');
   const youtubeFetch = source.slice(source.indexOf('async function youtubeFetch'), source.indexOf('export type YouTubeAdditionalQuotaCallback'));
   const reader = source.slice(source.indexOf('export async function readYouTubeJsonObject'), source.indexOf('/** A request-rate limit'));
   assert.doesNotMatch(youtubeFetch, /activeKeyIndex=dispatchIndex/);
+  assert.match(youtubeFetch, /activeKeyIndex = advanceYouTubeRotation\(livePool\.length, dispatchIndex\)/);
   assert.match(reader, /providerSuccessIsCurrent=youtubeProviderCooldown\.succeeded\(context\.providerKey,context\.providerFailureGeneration\)/);
   assert.match(reader, /if\(providerSuccessIsCurrent\)/);
   assert.match(reader, /const validatedPool=getYouTubeKeyPool\(\)/);
   assert.match(reader, /const validatedIndex=validatedPool\.indexOf\(context\.providerKey\)/);
-  assert.match(reader, /if\(validatedIndex>=0\)activeKeyIndex=advanceYouTubeRotation\(validatedPool\.length,validatedIndex\)/);
+  assert.match(reader, /if\(validatedIndex>=0 && !isYouTubeSchedulerPerKeyEnabled\(\)\)activeKeyIndex=advanceYouTubeRotation\(validatedPool\.length,validatedIndex\)/);
 });
 
 test('provider-loop requests carry the selected API key into scheduler dispatch', () => {

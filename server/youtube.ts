@@ -66,7 +66,12 @@ import { assertYouTubeRelevanceLanguage } from './youtubeLanguageSupport';
 import { youtubeRequestSignature } from './youtubeQuarantineSignature';
 import { isQuotaExceeded, youtubePoolBackoff, type YouTubePoolAcquisition } from './youtubePoolBackoff';
 import { recordExecutionStage, recordFirstYouTubeRequest } from './executionTrace';
-import { youtubeRequestScheduler, type YouTubeRequestPriority } from './youtubeRequestScheduler';
+import {
+  isYouTubeSchedulerPerKeyEnabled,
+  youtubeRequestScheduler,
+  type YouTubeRequestPriority,
+  type YouTubeSchedulerDispatchOptions,
+} from './youtubeRequestScheduler';
 import { youtubeProviderCooldown, YouTubeProvidersCoolingDownError } from './youtubeProviderCooldown';
 import { earliestYouTubeProjectRetryAt, isYouTubeProjectSuspended, suspendYouTubeProject } from './youtubeProjectSuspension';
 import { bumpInvalidApiKeyQuarantine } from './operationsTelemetry';
@@ -716,25 +721,80 @@ export async function youtubeFetch(url:string,operation:string,actualCost:number
   let shadowAbort:AbortController|undefined;
   trace('before scheduler-run at server/youtube.ts:126');
   try {
-    const response=await youtubeRequestScheduler.run(()=>{
+    const claimedRawKeys = new Map<string, string>();
+    const dispatchOptions: YouTubeSchedulerDispatchOptions | undefined = providerKey && isYouTubeSchedulerPerKeyEnabled()
+      ? {
+          claimKey: (isKeyAvailable, nowMs) => {
+            const livePool = getYouTubeKeyPool();
+            if (!livePool.length) return { kind: 'none' };
+            const failedProviders = failedDispatchProviders(acquisition);
+            const eligibleKeys = livePool.filter(key => youtubeProviderCooldown.eligible(key));
+            if (!eligibleKeys.length) return { kind: 'none' };
+            let dispatchIndex = selectYouTubeDispatchProviderIndex(
+              livePool,
+              providerKey,
+              key => youtubeProviderCooldown.eligible(key)
+                && !failedProviders?.has(key)
+                && isKeyAvailable(fingerprintYouTubeKey(key)),
+            );
+            if (dispatchIndex < 0) {
+              dispatchIndex = selectYouTubeDispatchProviderIndex(
+                livePool,
+                providerKey,
+                key => youtubeProviderCooldown.eligible(key) && isKeyAvailable(fingerprintYouTubeKey(key)),
+              );
+            }
+            if (dispatchIndex >= 0) {
+              const chosenKey = livePool[dispatchIndex];
+              const fp = fingerprintYouTubeKey(chosenKey);
+              activeKeyIndex = advanceYouTubeRotation(livePool.length, dispatchIndex);
+              claimedRawKeys.set(fp, chosenKey);
+              return { kind: 'claimed', key: fp };
+            }
+            let earliestWaitMs = Number.POSITIVE_INFINITY;
+            for (const key of eligibleKeys) {
+              const fp = fingerprintYouTubeKey(key);
+              if (youtubeRequestScheduler.isKeyInFlight(fp)) continue;
+              const remaining = youtubeRequestScheduler.getKeyNextAllowedAt(fp) - nowMs;
+              if (remaining > 0 && remaining < earliestWaitMs) earliestWaitMs = remaining;
+            }
+            const fallbackWaitMs = Math.max(1, youtubeRequestScheduler.getRatePressureSnapshot().adaptiveIntervalMs || 250);
+            return { kind: 'busy', retryAfterMs: Number.isFinite(earliestWaitMs) ? earliestWaitMs : fallbackWaitMs };
+          },
+        }
+      : undefined;
+    const response=await youtubeRequestScheduler.run((claimedKeyId)=>{
       const dispatchAttempt = ++providerDispatchAttempt;
       let dispatchedUrl=url;
       if(providerKey){
-        const livePool=getYouTubeKeyPool();
-        if(!livePool.length)throw new Error('YouTube provider pool became unavailable before request dispatch.');
-        const failedProviders=failedDispatchProviders(acquisition);
-        let dispatchIndex=selectYouTubeDispatchProviderIndex(livePool,providerKey,key=>youtubeProviderCooldown.eligible(key)&&!failedProviders?.has(key));
-        if(dispatchIndex<0) dispatchIndex=selectYouTubeDispatchProviderIndex(livePool,providerKey);
-        if(dispatchIndex<0){
-          throwIfAllProvidersCoolingDown(livePool);
-          throw new Error('No eligible YouTube provider is available at request dispatch.');
-        }
-        dispatchedProviderKey=livePool[dispatchIndex];
-        if(dispatchedProviderKey!==providerKey){
-          const rebuiltUrl=new URL(url);
-          rebuiltUrl.searchParams.set('key',dispatchedProviderKey);
-          dispatchedUrl=rebuiltUrl.toString();
-          trace(`reselected provider at dispatch (key #${dispatchIndex+1})`);
+        const claimedKey = claimedKeyId ? claimedRawKeys.get(claimedKeyId) : undefined;
+        if (claimedKeyId) claimedRawKeys.delete(claimedKeyId);
+        if (claimedKey) {
+          dispatchedProviderKey = claimedKey;
+          if (dispatchedProviderKey !== providerKey) {
+            const rebuiltUrl = new URL(url);
+            rebuiltUrl.searchParams.set('key', dispatchedProviderKey);
+            dispatchedUrl = rebuiltUrl.toString();
+            const claimedIndex = getYouTubeKeyPool().indexOf(dispatchedProviderKey);
+            trace(`reselected provider at dispatch (key #${claimedIndex >= 0 ? claimedIndex + 1 : '?'})`);
+          }
+        } else {
+          const livePool=getYouTubeKeyPool();
+          if(!livePool.length)throw new Error('YouTube provider pool became unavailable before request dispatch.');
+          const failedProviders=failedDispatchProviders(acquisition);
+          let dispatchIndex=selectYouTubeDispatchProviderIndex(livePool,providerKey,key=>youtubeProviderCooldown.eligible(key)&&!failedProviders?.has(key));
+          if(dispatchIndex<0) dispatchIndex=selectYouTubeDispatchProviderIndex(livePool,providerKey);
+          if(dispatchIndex<0){
+            throwIfAllProvidersCoolingDown(livePool);
+            throw new Error('No eligible YouTube provider is available at request dispatch.');
+          }
+          dispatchedProviderKey=livePool[dispatchIndex];
+          if(dispatchedProviderKey!==providerKey){
+            const rebuiltUrl=new URL(url);
+            rebuiltUrl.searchParams.set('key',dispatchedProviderKey);
+            dispatchedUrl=rebuiltUrl.toString();
+            trace(`reselected provider at dispatch (key #${dispatchIndex+1})`);
+          }
         }
       }
       const providerRequestId = buildYouTubeProviderRequestId(lifecycle?.requestId, dispatchAttempt);
@@ -1014,7 +1074,7 @@ export async function youtubeFetch(url:string,operation:string,actualCost:number
         if (isYouTubeKeyCapError(wrappedCause)) throw wrappedCause;
         throw error;
       });
-    }, trace, priority);
+    }, trace, priority, dispatchOptions);
     if(shadowObservation&&shadowAbort&&shadowOperationId){
       // The provider call (and its deadline) is complete and the scheduler
       // slot is already released. The caller receives the operation id so its
@@ -1120,8 +1180,10 @@ export async function readYouTubeJsonObject<T extends Record<string, any> = Reco
         const validatedIndex=validatedPool.indexOf(context.providerKey);
         // Round-robin advance (not sticky): the next call starts at the
         // following eligible key so healthy keys share the workload instead
-        // of one key absorbing everything until it fails.
-        if(validatedIndex>=0)activeKeyIndex=advanceYouTubeRotation(validatedPool.length,validatedIndex);
+        // of one key absorbing everything until it fails. In per-key mode,
+        // rotation advances synchronously at dispatch claim time so concurrent
+        // completions arriving out of order cannot clobber the cursor.
+        if(validatedIndex>=0 && !isYouTubeSchedulerPerKeyEnabled())activeKeyIndex=advanceYouTubeRotation(validatedPool.length,validatedIndex);
       }
       if (shouldClearYouTubeSuspension(providerSuccessIsCurrent, wasSuspended)) {
         // Generation-gated, awaited clear: another request may have

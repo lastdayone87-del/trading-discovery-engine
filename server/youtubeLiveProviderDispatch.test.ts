@@ -19,11 +19,13 @@ test('dispatch provider selection reselects a currently healthy key when the que
 
 test('youtubeFetch performs live reselection inside scheduler dispatch and rebuilds the provider URL', () => {
   const source=fs.readFileSync(new URL('./youtube.ts',import.meta.url),'utf8');
-  const schedulerStart=source.indexOf('youtubeRequestScheduler.run(()=>{');
+  const schedulerStart=source.indexOf('youtubeRequestScheduler.run(');
+  const claimStart=source.indexOf('const dispatchOptions',source.indexOf('async function youtubeFetch'));
   const selection=source.indexOf('selectYouTubeDispatchProviderIndex(livePool,providerKey)',schedulerStart);
+  const claimRotation=source.indexOf('activeKeyIndex = advanceYouTubeRotation(livePool.length, dispatchIndex)',claimStart);
   const rewrite=source.indexOf("rebuiltUrl.searchParams.set('key',dispatchedProviderKey)",selection);
   const outbound=source.indexOf('fetch(dispatchedUrl,{signal})',rewrite);
-  assert.ok(schedulerStart>=0&&selection>schedulerStart&&rewrite>selection&&outbound>rewrite);
+  assert.ok(claimStart>=0&&claimRotation>claimStart&&schedulerStart>claimRotation&&selection>schedulerStart&&rewrite>selection&&outbound>rewrite);
   assert.match(source,/recordProviderFailure\(key: string, error: unknown\)[\s\S]*providerKey/);
   const readerStart=source.indexOf('export async function readYouTubeJsonObject');
   const reader=source.slice(readerStart,source.indexOf('/** A request-rate limit',readerStart));
@@ -33,7 +35,7 @@ test('youtubeFetch performs live reselection inside scheduler dispatch and rebui
   assert.match(reader,/youtubeProviderCooldown\.succeeded\(context\.providerKey,context\.providerFailureGeneration\)/);
   assert.match(youtubeFetch,/dispatchFailureGeneration=dispatchedProviderKey\?youtubeProviderCooldown\.failureGeneration\(dispatchedProviderKey\):undefined/);
   assert.match(reader,/validatedIndex=validatedPool\.indexOf\(context\.providerKey\)/);
-  assert.match(reader,/if\(validatedIndex>=0\)activeKeyIndex=advanceYouTubeRotation\(validatedPool\.length,validatedIndex\)/);
+  assert.match(reader,/if\(validatedIndex>=0 && !isYouTubeSchedulerPerKeyEnabled\(\)\)activeKeyIndex=advanceYouTubeRotation\(validatedPool\.length,validatedIndex\)/);
 });
 
 test('featured-channel inspection fails over across healthy keys', () => {
