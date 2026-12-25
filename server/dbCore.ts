@@ -1257,16 +1257,30 @@ async function ensureActiveChannelTypeIndex(client: { query: (text: string, valu
  * higher-priority PENDING rows in idx_jobs_pending_queue_age.
  */
 async function ensurePendingTypePriorityClockIndex(client: { query: (text: string, values?: unknown[]) => Promise<{ rows: any[]; rowCount?: number | null }> }): Promise<void> {
-  await ensureConcurrentIndex(client,
-    'idx_jobs_pending_type_priority_clock',
-    'jobs',
-    `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_jobs_pending_type_priority_clock ON public.jobs (type, priority DESC, first_enqueued_at ASC) WHERE status = 'PENDING'`,
-    {
-      keyAttributes: 3,
-      columns: ['type', 'priority DESC', 'first_enqueued_at'],
-      predicate: "(status = 'PENDING'::text)",
-    },
-  );
+  const createSql = `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_jobs_pending_type_priority_clock ON public.jobs (type, priority DESC, first_enqueued_at ASC) WHERE status = 'PENDING'`;
+  const expected: ExpectedConcurrentIndex = {
+    keyAttributes: 3,
+    columns: ['type', 'priority', 'first_enqueued_at'],
+    predicate: "(status = 'PENDING'::text)",
+  };
+  const directionOk = async (): Promise<boolean> => {
+    const res = await client.query(`
+      SELECT (i.indoption[1] & 1) AS p_desc, (i.indoption[2] & 1) AS c_desc
+        FROM pg_class c
+        JOIN pg_index i ON i.indexrelid = c.oid
+       WHERE c.oid = to_regclass('public.idx_jobs_pending_type_priority_clock')
+         AND i.indisvalid AND i.indisready
+    `);
+    return Number(res.rows[0]?.p_desc) === 1 && Number(res.rows[0]?.c_desc) === 0;
+  };
+  const existing = await loadConcurrentIndexState(client, 'idx_jobs_pending_type_priority_clock', 'jobs');
+  if (existing?.oid && (!concurrentIndexDefinitionMatches(existing, expected) || !(await directionOk()))) {
+    await client.query(`DROP INDEX CONCURRENTLY IF EXISTS public.idx_jobs_pending_type_priority_clock`);
+  }
+  await ensureConcurrentIndex(client, 'idx_jobs_pending_type_priority_clock', 'jobs', createSql, expected);
+  if (!(await directionOk())) {
+    throw new Error('Index idx_jobs_pending_type_priority_clock on public.jobs does not match expected (type, priority DESC, first_enqueued_at ASC) ordering after concurrent build.');
+  }
 }
 
 /**

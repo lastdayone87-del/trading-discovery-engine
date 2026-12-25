@@ -17,7 +17,9 @@ maybe('migration 226 index exists, is valid, and PG 18 uses it without sorting b
            pg_get_expr(i.indpred, i.indrelid) AS pred,
            pg_get_indexdef(i.indexrelid, 1, true) AS k1,
            pg_get_indexdef(i.indexrelid, 2, true) AS k2,
-           pg_get_indexdef(i.indexrelid, 3, true) AS k3
+           pg_get_indexdef(i.indexrelid, 3, true) AS k3,
+           (i.indoption[1] & 1) AS k2_desc,
+           (i.indoption[2] & 1) AS k3_desc
     FROM pg_class c
     JOIN pg_index i ON i.indexrelid = c.oid
     WHERE c.oid = to_regclass('public.idx_jobs_pending_type_priority_clock')
@@ -27,8 +29,10 @@ maybe('migration 226 index exists, is valid, and PG 18 uses it without sorting b
   assert.equal(idx.rows[0].indisready, true);
   assert.equal(idx.rows[0].pred, "(status = 'PENDING'::text)");
   assert.equal(idx.rows[0].k1, 'type');
-  assert.equal(idx.rows[0].k2, 'priority DESC');
+  assert.equal(idx.rows[0].k2, 'priority');
+  assert.equal(Number(idx.rows[0].k2_desc), 1, 'priority must be DESC');
   assert.equal(idx.rows[0].k3, 'first_enqueued_at');
+  assert.equal(Number(idx.rows[0].k3_desc), 0, 'first_enqueued_at must be ASC');
 
   // 2. Seed 10,000 unrelated priority-40 rows + 1 target priority-23 row.
   const targetType = 'EXPLAIN_TARGET_TYPE_226';

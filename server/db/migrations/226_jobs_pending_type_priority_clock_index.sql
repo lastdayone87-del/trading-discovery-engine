@@ -43,8 +43,10 @@ BEGIN
          AND i.indnatts = 3
          AND pg_get_expr(i.indpred, i.indrelid) = '(status = ''PENDING''::text)'
          AND pg_get_indexdef(i.indexrelid, 1, true) = 'type'
-         AND pg_get_indexdef(i.indexrelid, 2, true) = 'priority DESC'
+         AND pg_get_indexdef(i.indexrelid, 2, true) = 'priority'
+         AND (i.indoption[1] & 1) = 1
          AND pg_get_indexdef(i.indexrelid, 3, true) = 'first_enqueued_at'
+         AND (i.indoption[2] & 1) = 0
     ) THEN
       RAISE EXCEPTION 'idx_jobs_pending_type_priority_clock exists with an unexpected definition; rebuild it CONCURRENTLY out-of-band before applying migration 226';
     END IF;
