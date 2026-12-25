@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { ChannelRecord, DiscoverySource } from '../../src/types';
 import { enqueueJob, getDb, getChannelById, hasActiveClassificationJob, insertChannelIfAbsent, upsertChannel, upsertChannelWithResult } from '../db';
-import { CLASSIFICATION_JOB_TYPE, buildClassificationJobPayload, classificationQueryScopeKey, enrichmentJobIdempotencyKey, resolveClassificationDecouplingConfig } from '../classificationDecoupling';
+import { CLASSIFICATION_JOB_TYPE, buildClassificationJobPayload, classificationHandoffPriority, classificationQueryScopeKey, enrichmentJobIdempotencyKey, resolveClassificationDecouplingConfig } from '../classificationDecoupling';
 import { enqueueClassificationJobAtomic } from '../dbCore';
 import { validateChannelCountry } from '../countryValidator';
 import { assertCountryAllowed } from '../countryExclusion';
@@ -258,7 +258,7 @@ async function enqueueClassificationAfterAdmission(input: {
     forceExtraction: false,
   });
   const job = await enqueueClassificationJobAtomic(candidate.channelId, payload, {
-    priority: resolveClassificationDecouplingConfig().priority,
+    priority: classificationHandoffPriority(payload),
     maxAttempts: 4,
     idempotencyKey: `admission-classify:${candidate.channelId}:${input.admissionDecisionId || 'v1'}`,
     preventCompletedReopen: true,

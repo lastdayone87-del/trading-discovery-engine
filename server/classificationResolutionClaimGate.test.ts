@@ -11,10 +11,11 @@ test('semantic cooldown still allows a bounded evidence-acquisition probe', () =
   assert.equal(semanticCooldownProbeAllowed(now - 1_000, now, 1_000), true);
 });
 
-test('classification remains gated while enrichment gets only the probe', () => {
+test('classification admits only verified non-AI handoffs during cooldown while enrichment gets only the probe', () => {
   const source = readFileSync(new URL('./queueManager.ts', import.meta.url), 'utf8');
   assert.match(source, /enrichmentFullyClaimable \|\| enrichmentProbe/);
-  assert.match(source, /enrichmentFullyClaimable && claimableOverride\?\.includes\(CLASSIFICATION_JOB_TYPE\)/);
+  assert.match(source, /classificationCooldownNonAiOnly = !classificationSemanticHealthy;/);
+  assert.match(source, /classificationCooldownNonAiOnly \? \{ nonAiOnly: true, admissionModeActive \} : undefined/);
   assert.match(source, /stage-1\/2 evidence is persisted before the semantic attempt/);
 });
 
@@ -23,6 +24,7 @@ test('probe-only claims are restricted to unhydrated stage-1/2 jobs', () => {
   const queue = readFileSync(new URL('./queueManager.ts', import.meta.url), 'utf8');
   assert.match(dbCore, /enrichProbeOnly=false/);
   assert.match(dbCore, /NOT \$5::boolean OR type <> 'ENRICH_CHANNEL'/);
+  assert.match(dbCore, /NOT \$6::boolean OR type <> '\$\{CLASSIFICATION_JOB_TYPE\}' OR \$\{nonAiSql\}/);
   assert.match(queue, /enrichProbeOnly = enrichmentProbe && !enrichmentFullyClaimable/);
-  assert.match(queue, /RESOLUTION_CLAIM_BUDGET_GUARDS\], enrichProbeOnly/);
+  assert.match(queue, /RESOLUTION_CLAIM_BUDGET_GUARDS\],\s*enrichProbeOnly/);
 });

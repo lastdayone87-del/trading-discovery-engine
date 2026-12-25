@@ -168,6 +168,7 @@ import {
   classificationJobIdempotencyKey,
   classificationDayBucket,
   classificationQueryScopeKey,
+  isNonAiClassificationJob,
   mapClassificationOutcomeToFunnelOutcome,
   resolveClassificationDecouplingConfig,
   resolveDiscoveryWorkerLanePlan,
@@ -2208,7 +2209,6 @@ export async function processNextSearchJob(
   const claimableTypes: string[] = [];
   const semanticGateNeeded = !claimableOverride
     || claimableOverride.includes(CLASSIFICATION_JOB_TYPE)
-    || claimableOverride.includes(ADMISSION_VERIFICATION_JOB_TYPE)
     || claimableOverride.includes('PROCESS_DISCOVERED_CHANNEL')
     || claimableOverride.includes('ENRICH_CHANNEL');
   // Build the eligible route set from configuration, not from whatever rows
@@ -2327,9 +2327,14 @@ export async function processNextSearchJob(
     'FORCE_REVIEW_RESCAN',
     'RESOLVE_STAGED_CANDIDATE',
   ]);
-  const releaseUnusedCapacityProbe = async (jobType?: string): Promise<void> => {
+  const releaseUnusedCapacityProbe = async (
+    jobType?: string,
+    options?: { jobPayload?: unknown; admissionModeActive?: boolean },
+  ): Promise<void> => {
     if (!takenCapacityProbe) return;
-    if (jobType && semanticJobTypes.has(jobType)) return;
+    const isNonAiClassification = jobType === CLASSIFICATION_JOB_TYPE
+      && isNonAiClassificationJob(options?.jobPayload, { admissionModeActive: options?.admissionModeActive === true });
+    if (jobType && semanticJobTypes.has(jobType) && !isNonAiClassification) return;
     const probe = takenCapacityProbe;
     takenCapacityProbe = null;
     await releaseProviderCapacityProbe(probe).catch(error => {
@@ -2352,6 +2357,7 @@ export async function processNextSearchJob(
   // process-local cooldown still allows the claim so jobs can reach the
   // already-working fallback.
   let enrichProbeOnly = false;
+  let classificationCooldownNonAiOnly = false;
   const admissionModeActive = (await getAdmissionMode()) === 'ACTIVE';
   const admissionSemanticClaimable = admissionModeActive;
   if (!qStatus.channelProcessing.isPaused && (!claimableOverride || claimableOverride.includes('ENRICH_CHANNEL') || claimableOverride.includes(CLASSIFICATION_JOB_TYPE) || claimableOverride.includes('PROCESS_DISCOVERED_CHANNEL'))) {
@@ -2399,16 +2405,15 @@ export async function processNextSearchJob(
     }
     // Classification and process lanes are separate from ENRICH backfill, so
     // their own overrides must be accepted outside the ENRICH-only block.
-    // GLM-direct handoffs (payload marker) need no semantic call: allow the
-    // classification type during semantic cooldown when one is pending, so
-    // a recorded GLM T verdict is never parked behind an unrelated cooldown.
-    // Handoff jobs carry the lane's highest priority, so they claim first;
-    // any other classification work claimed in this window still goes
-    // through the existing in-pipeline provider-deferral paths.
-    const glmDirectHandoffPending = claimableOverride?.includes(CLASSIFICATION_JOB_TYPE)
-      ? await (await getDb()).query(`SELECT 1 FROM jobs WHERE type=$1 AND status='PENDING' AND run_after<=now() AND payload->>'glmCascadeDirect'='true' LIMIT 1`, [CLASSIFICATION_JOB_TYPE]).then((res) => res.rowCount > 0).catch(() => false)
-      : false;
-    if (claimableOverride?.includes(CLASSIFICATION_JOB_TYPE) && ((!(await semanticRoutesCooling()) && await semanticCapacity()) || glmDirectHandoffPending)) {
+    // Option A (deterministic-first, local-before-cloud): keep Stage 2
+    // claimable during semantic cooldowns, but enforce a per-job SQL filter
+    // restricting claims strictly to verified non-AI handoffs (DETERMINISTIC,
+    // CLASSIFIER_V13, CLASSIFIER_V12, Stage-1 QWEN, checksum-bearing GLM, and
+    // glmCascadeDirect). Raw NONE rows remain blocked during cooldown even
+    // when an eligible handoff is pending.
+    if (claimableOverride?.includes(CLASSIFICATION_JOB_TYPE)) {
+      const classificationSemanticHealthy = !(await semanticRoutesCooling()) && await semanticCapacity();
+      classificationCooldownNonAiOnly = !classificationSemanticHealthy;
       claimableTypes.push(CLASSIFICATION_JOB_TYPE);
     }
     // Dedicated process lane: separate worker capacity removes classification
@@ -2421,7 +2426,7 @@ export async function processNextSearchJob(
   }
   // Fix #1 (admission resilience): VERIFY jobs are claimable whenever
   // admission is active and channel processing is not paused, regardless of
-  // semantic-provider health. Country, deterministic, Qwen-row and v12
+  // semantic-provider health. Country, deterministic, Qwen-row and v13
   // stages need no external provider; semantic stages check capacity inside
   // verifyAdmissionCandidate and hold attempt-free instead of spending
   // calls (Guardrail 1). Semantic health no longer freezes the whole lane.
@@ -2457,11 +2462,20 @@ export async function processNextSearchJob(
   if (claimableTypes.length === 0) { await releaseUnusedCapacityProbe(); return false; }
 
   const browserBlockedRetryPatterns = browserCapabilityIsUnavailable() ? ['%BROWSER_RUNTIME_UNAVAILABLE%'] : undefined;
-  const job = await claimNextJob(workerId, claimableTypes, browserBlockedRetryPatterns, ['RECONCILIATION_REQUIRED'], [...CORPUS_CLAIM_BUDGET_GUARDS, ...RESOLUTION_CLAIM_BUDGET_GUARDS], enrichProbeOnly);
+  const job = await claimNextJob(
+    workerId,
+    claimableTypes,
+    browserBlockedRetryPatterns,
+    ['RECONCILIATION_REQUIRED'],
+    [...CORPUS_CLAIM_BUDGET_GUARDS, ...RESOLUTION_CLAIM_BUDGET_GUARDS],
+    enrichProbeOnly,
+    classificationCooldownNonAiOnly ? { nonAiOnly: true, admissionModeActive } : undefined,
+  );
   if (!job) { await releaseUnusedCapacityProbe(); return false; }
   // A probe is permission for semantic work only. If this tick claimed a
-  // search/enrichment job instead, release the lease immediately.
-  await releaseUnusedCapacityProbe(job.type);
+  // search/enrichment job or a non-AI classification handoff instead, release
+  // the lease immediately.
+  await releaseUnusedCapacityProbe(job.type, { jobPayload: job.payload, admissionModeActive });
   const investigationId=String(job.payload?.investigationId||''),investigationStepId=String(job.payload?.investigationStepId||'');
   const traceId=String(job.payload?.traceId||'');
   return withExecutionTrace(traceId, async()=>{

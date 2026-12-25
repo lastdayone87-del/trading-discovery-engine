@@ -11,7 +11,7 @@ import {
   rescheduleJob,
   type DurableJob,
 } from '../dbCore';
-import { buildClassificationJobPayload } from '../classificationDecoupling';
+import { buildClassificationJobPayload, classificationHandoffPriority } from '../classificationDecoupling';
 import type { DiscoverySource } from '../../src/types';
 import type { DiscoveredChannelRaw } from '../youtube';
 import {
@@ -528,8 +528,9 @@ export async function enqueueGlmHandoff(
     : builtPayload;
   const day = new Date().toISOString().slice(0, 10);
   const baseKey = `glm-handoff-classify:${channelId}:${day}:${glmJobId || 'manual'}`;
+  const handoffPriority = classificationHandoffPriority(payload);
   let queued = await enqueueAtomic(channelId, payload, {
-    priority: 21,
+    priority: handoffPriority,
     maxAttempts: 4,
     idempotencyKey: baseKey,
     preventReopen: true,
@@ -567,7 +568,7 @@ export async function enqueueGlmHandoff(
   }
   if (queued.status === 'FAILED') {
     queued = await enqueueAtomic(channelId, payload, {
-      priority: 21,
+      priority: handoffPriority,
       maxAttempts: 4,
       idempotencyKey: `${baseKey}:retry-${Date.now()}`,
       preventReopen: true,

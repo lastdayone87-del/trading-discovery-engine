@@ -36,6 +36,99 @@ export const CLASSIFICATION_MAX_PER_QUERY_DEFAULT = 50;
  */
 export const CLASSIFICATION_JOB_PRIORITY_DEFAULT = 21;
 
+/**
+ * Verified non-AI-ready Stage 2 handoffs (DETERMINISTIC, CLASSIFIER_V13,
+ * CLASSIFIER_V12, Stage-1 QWEN, checksum-bearing GLM, and glmCascadeDirect)
+ * outrank raw un-admitted NONE rows (21) while staying below manual/operator
+ * work (25) and Stage 1 admission verification (30).
+ */
+export const CLASSIFICATION_NON_AI_HANDOFF_PRIORITY_DEFAULT = 23;
+
+export const NON_AI_ADMISSION_SOURCES = [
+  'DETERMINISTIC',
+  'CLASSIFIER_V13',
+  'CLASSIFIER_V12',
+  'QWEN',
+] as const;
+
+function nonEmptyTrimmed(value: unknown): boolean {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+/**
+ * Pure mirror of `nonAiClassificationEligibilitySql`: true only when a
+ * CLASSIFY_DISCOVERED_CHANNEL payload carries a verified non-AI handoff path
+ * that can resolve without calling a cloud semantic provider.
+ *
+ * - Admission shortcuts (`DETERMINISTIC`, `CLASSIFIER_V13`, `CLASSIFIER_V12`,
+ *   `QWEN`) require `admissionModeActive === true`, `admissionConfirmedTrading
+ *   === true`, and a non-empty `admissionDecisionId` (matching
+ *   `admissionShortcutEligible` in `ingestionPipeline.ts`).
+ * - Stage-1 `GLM` handoffs additionally require `admissionClassified === true`
+ *   and a non-empty `admissionEvidenceHash` so the shortcut check applies
+ *   (if runtime evidence drifted afterward, pipeline safeguards still hold
+ *   instead of confirming stale evidence).
+ * - `glmCascadeDirect === true` marks a recorded GLM `DIRECT_TRADING` handoff
+ *   from `glmLane/worker.ts` (replayed by `findGlmDecisionForSnapshot`).
+ *
+ * Untyped/plain `NONE` payloads (including `qwenLane/worker.ts` untagged
+ * handoffs that can also be cloud fallbacks) return `false`.
+ */
+export function isNonAiClassificationJob(
+  payload: unknown,
+  options: { admissionModeActive: boolean },
+): boolean {
+  if (!payload || typeof payload !== 'object') return false;
+  const record = payload as Record<string, unknown>;
+  if (record.glmCascadeDirect === true) return true;
+  if (!options.admissionModeActive) return false;
+  const candidate = record.candidate;
+  if (!candidate || typeof candidate !== 'object') return false;
+  const c = candidate as Record<string, unknown>;
+  if (c.admissionConfirmedTrading !== true) return false;
+  if (!nonEmptyTrimmed(c.admissionDecisionId)) return false;
+  const source = String(c.admissionDecisionSource || '');
+  if ((NON_AI_ADMISSION_SOURCES as readonly string[]).includes(source)) return true;
+  if (source === 'GLM') {
+    return c.admissionClassified === true && nonEmptyTrimmed(c.admissionEvidenceHash);
+  }
+  return false;
+}
+
+/** Priority for enqueuing/re-enqueuing a CLASSIFY_DISCOVERED_CHANNEL job. */
+export function classificationHandoffPriority(
+  payload: unknown,
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  return isNonAiClassificationJob(payload, { admissionModeActive: true })
+    ? CLASSIFICATION_NON_AI_HANDOFF_PRIORITY_DEFAULT
+    : resolveClassificationDecouplingConfig(env).priority;
+}
+
+/**
+ * SQL boolean predicate matching `isNonAiClassificationJob` for per-job
+ * cooldown claim filtering inside `claimNextJob`.
+ */
+export function nonAiClassificationEligibilitySql(admissionModeParam: string): string {
+  const sourceList = NON_AI_ADMISSION_SOURCES.map((source) => `'${source}'`).join(',');
+  return `(
+    (
+      ${admissionModeParam}::boolean
+      AND COALESCE(payload->'candidate'->>'admissionConfirmedTrading','') = 'true'
+      AND NULLIF(btrim(COALESCE(payload->'candidate'->>'admissionDecisionId','')),'') IS NOT NULL
+      AND (
+        COALESCE(payload->'candidate'->>'admissionDecisionSource','') IN (${sourceList})
+        OR (
+          COALESCE(payload->'candidate'->>'admissionDecisionSource','') = 'GLM'
+          AND COALESCE(payload->'candidate'->>'admissionClassified','') = 'true'
+          AND NULLIF(btrim(COALESCE(payload->'candidate'->>'admissionEvidenceHash','')),'') IS NOT NULL
+        )
+      )
+    )
+    OR COALESCE(payload->>'glmCascadeDirect','') = 'true'
+  )`;
+}
+
 /** Classification + first ENRICH attempt per classification job. */
 export const CLASSIFICATION_JOB_MAX_ATTEMPTS_DEFAULT = 4;
 
