@@ -1257,6 +1257,8 @@ async function ensureActiveChannelTypeIndex(client: { query: (text: string, valu
  * higher-priority PENDING rows in idx_jobs_pending_queue_age.
  */
 async function ensurePendingTypePriorityClockIndex(client: { query: (text: string, values?: unknown[]) => Promise<{ rows: any[]; rowCount?: number | null }> }): Promise<void> {
+  const target = await client.query(`SELECT to_regclass('public.jobs') AS oid`);
+  if (!target.rows[0]?.oid) return;
   const createSql = `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_jobs_pending_type_priority_clock ON public.jobs (type, priority DESC, first_enqueued_at ASC) WHERE status = 'PENDING'`;
   const expected: ExpectedConcurrentIndex = {
     keyAttributes: 3,
