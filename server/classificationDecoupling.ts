@@ -38,9 +38,10 @@ export const CLASSIFICATION_JOB_PRIORITY_DEFAULT = 21;
 
 /**
  * Verified non-AI-ready Stage 2 handoffs (DETERMINISTIC, CLASSIFIER_V13,
- * CLASSIFIER_V12, Stage-1 QWEN, checksum-bearing GLM, and glmCascadeDirect)
- * outrank raw un-admitted NONE rows (21) while staying below manual/operator
- * work (25) and Stage 1 admission verification (30).
+ * CLASSIFIER_V12, Stage-1 QWEN, HUMAN, checksum-verified unified sources
+ * GLM / GEMINI_DECISION_2 / GLYPH_CLUSTER, checksum-verified SEMANTIC, and
+ * verified glmCascadeDirect) outrank raw un-admitted NONE rows (21) while
+ * staying below manual/operator work (25) and Stage 1 admission verification (30).
  */
 export const CLASSIFICATION_NON_AI_HANDOFF_PRIORITY_DEFAULT = 23;
 
@@ -52,23 +53,36 @@ export const NON_AI_ADMISSION_SOURCES = [
   'HUMAN',
 ] as const;
 
+export const UNIFIED_VERIFIED_ADMISSION_SOURCES = [
+  'GLM',
+  'GEMINI_DECISION_2',
+  'GLYPH_CLUSTER',
+] as const;
+
 function nonEmptyTrimmed(value: unknown): boolean {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
 /**
  * Pure mirror of `nonAiClassificationEligibilitySql`: true only when a
- * CLASSIFY_DISCOVERED_CHANNEL payload carries a verified non-AI handoff path
+ * CLASSIFY_DISCOVERED_CHANNEL payload carries a verified Stage 1 handoff path
  * that can resolve without calling a cloud semantic provider.
  *
  * - Admission shortcuts (`DETERMINISTIC`, `CLASSIFIER_V13`, `CLASSIFIER_V12`,
  *   `QWEN`, `HUMAN`) require `admissionModeActive === true`,
  *   `admissionConfirmedTrading === true`, and a non-empty `admissionDecisionId`
  *   (matching `admissionShortcutEligible` in `ingestionPipeline.ts`).
- * - Stage-1 `GLM` handoffs additionally require `admissionClassified === true`,
+ * - Verified unified Stage-1 handoffs (`GLM`, `GEMINI_DECISION_2`,
+ *   `GLYPH_CLUSTER`) additionally require `admissionClassified === true`,
  *   a non-empty `admissionEvidenceHash`, AND `admissionEvidenceHashVerified === true`
  *   (computed against the exact canonical snapshot serialized in the job payload
  *   at enqueue/re-enqueue time, so drifted rows never bypass cooldown).
+ * - Verified `SEMANTIC` handoffs use a separate branch with the same strict
+ *   requirements (`admissionClassified === true`, non-empty
+ *   `admissionEvidenceHash`, AND `admissionEvidenceHashVerified === true`).
+ *   Legacy hashless `SEMANTIC` rows and defaulted `SEMANTIC` labels without
+ *   explicit semantic provenance never set `admissionEvidenceHashVerified` and
+ *   stay blocked during cooldown, preserving their existing fallback behavior.
  * - `glmCascadeDirect === true` requires `glmOperational !== false`,
  *   `glmDirectVerified === true`, and a non-empty `glmDirectChecksum` (computed
  *   at enqueue/retry time against the serialized candidate snapshot, so
@@ -99,7 +113,12 @@ export function isNonAiClassificationJob(
   if (!nonEmptyTrimmed(c.admissionDecisionId)) return false;
   const source = String(c.admissionDecisionSource || '');
   if ((NON_AI_ADMISSION_SOURCES as readonly string[]).includes(source)) return true;
-  if (source === 'GLM') {
+  if ((UNIFIED_VERIFIED_ADMISSION_SOURCES as readonly string[]).includes(source)) {
+    return c.admissionClassified === true
+      && c.admissionEvidenceHashVerified === true
+      && nonEmptyTrimmed(c.admissionEvidenceHash);
+  }
+  if (source === 'SEMANTIC') {
     return c.admissionClassified === true
       && c.admissionEvidenceHashVerified === true
       && nonEmptyTrimmed(c.admissionEvidenceHash);
@@ -126,6 +145,7 @@ export function nonAiClassificationEligibilitySql(
   glmOperationalParam: string,
 ): string {
   const sourceList = NON_AI_ADMISSION_SOURCES.map((source) => `'${source}'`).join(',');
+  const unifiedSourceList = UNIFIED_VERIFIED_ADMISSION_SOURCES.map((source) => `'${source}'`).join(',');
   return `(
     (
       ${admissionModeParam}::boolean
@@ -134,7 +154,13 @@ export function nonAiClassificationEligibilitySql(
       AND (
         COALESCE(payload->'candidate'->>'admissionDecisionSource','') IN (${sourceList})
         OR (
-          COALESCE(payload->'candidate'->>'admissionDecisionSource','') = 'GLM'
+          COALESCE(payload->'candidate'->>'admissionDecisionSource','') IN (${unifiedSourceList})
+          AND COALESCE(payload->'candidate'->>'admissionClassified','') = 'true'
+          AND COALESCE(payload->'candidate'->>'admissionEvidenceHashVerified','') = 'true'
+          AND NULLIF(btrim(COALESCE(payload->'candidate'->>'admissionEvidenceHash','')),'') IS NOT NULL
+        )
+        OR (
+          COALESCE(payload->'candidate'->>'admissionDecisionSource','') = 'SEMANTIC'
           AND COALESCE(payload->'candidate'->>'admissionClassified','') = 'true'
           AND COALESCE(payload->'candidate'->>'admissionEvidenceHashVerified','') = 'true'
           AND NULLIF(btrim(COALESCE(payload->'candidate'->>'admissionEvidenceHash','')),'') IS NOT NULL

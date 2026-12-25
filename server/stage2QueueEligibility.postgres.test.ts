@@ -45,7 +45,10 @@ maybe('claimNextJob enforces per-job cooldown eligibility across all job classes
     const unverifiedGlmAdmId = await insertJob(db, ids, CDC, 21, { channelId: 'UCglmu', candidate: { channelId: 'UCglmu', admissionConfirmedTrading: true, admissionDecisionId: 'd-gu', admissionDecisionSource: 'GLM', admissionClassified: true, admissionEvidenceHash: 'sha256:x' } }, 800, 'glm-unverified');
     const driftedGlmAdmId = await insertJob(db, ids, CDC, 21, { channelId: 'UCglmd', candidate: { channelId: 'UCglmd', admissionConfirmedTrading: true, admissionDecisionId: 'd-gd', admissionDecisionSource: 'GLM', admissionClassified: true, admissionEvidenceHash: 'sha256:x', admissionEvidenceHashVerified: false } }, 790, 'glm-drifted');
     const unverifiedGlmDirectId = await insertJob(db, ids, CDC, 23, { channelId: 'UCgd-u', candidate: { channelId: 'UCgd-u' }, glmCascadeDirect: true }, 780, 'glmdir-unverified');
-    const semanticAdmId = await insertJob(db, ids, CDC, 21, { channelId: 'UCsem', candidate: { channelId: 'UCsem', admissionConfirmedTrading: true, admissionDecisionId: 'd-sem', admissionDecisionSource: 'SEMANTIC', admissionClassified: true } }, 770, 'semantic');
+    const semanticLegacyId = await insertJob(db, ids, CDC, 21, { channelId: 'UCsem', candidate: { channelId: 'UCsem', admissionConfirmedTrading: true, admissionDecisionId: 'd-sem', admissionDecisionSource: 'SEMANTIC', admissionClassified: true } }, 770, 'semantic-legacy');
+    const semanticDriftedId = await insertJob(db, ids, CDC, 21, { channelId: 'UCsemd', candidate: { channelId: 'UCsemd', admissionConfirmedTrading: true, admissionDecisionId: 'd-semd', admissionDecisionSource: 'SEMANTIC', admissionClassified: true, admissionEvidenceHash: 'sha256:stale', admissionEvidenceHashVerified: false } }, 760, 'semantic-drifted');
+    const d2UnverifiedId = await insertJob(db, ids, CDC, 21, { channelId: 'UCd2u', candidate: { channelId: 'UCd2u', admissionConfirmedTrading: true, admissionDecisionId: 'd-d2u', admissionDecisionSource: 'GEMINI_DECISION_2', admissionClassified: true, admissionEvidenceHash: 'sha256:x' } }, 750, 'd2-unverified');
+    const glyphNoHashId = await insertJob(db, ids, CDC, 21, { channelId: 'UCglnh', candidate: { channelId: 'UCglnh', admissionConfirmedTrading: true, admissionDecisionId: 'd-glnh', admissionDecisionSource: 'GLYPH_CLUSTER', admissionClassified: true, admissionEvidenceHash: '', admissionEvidenceHashVerified: true } }, 740, 'glyph-nohash');
 
     const detId = await insertJob(db, ids, CDC, 23, { channelId: 'UCdet', candidate: { channelId: 'UCdet', admissionConfirmedTrading: true, admissionDecisionId: 'd-det', admissionDecisionSource: 'DETERMINISTIC' } }, 500, 'det');
     const v13Id = await insertJob(db, ids, CDC, 23, { channelId: 'UCv13', candidate: { channelId: 'UCv13', admissionConfirmedTrading: true, admissionDecisionId: 'd-v13', admissionDecisionSource: 'CLASSIFIER_V13' } }, 490, 'v13');
@@ -53,10 +56,13 @@ maybe('claimNextJob enforces per-job cooldown eligibility across all job classes
     const qwenAdmId = await insertJob(db, ids, CDC, 23, { channelId: 'UCqwen', candidate: { channelId: 'UCqwen', admissionConfirmedTrading: true, admissionDecisionId: 'd-qwen', admissionDecisionSource: 'QWEN' } }, 470, 'qwen-adm');
     const humanAdmId = await insertJob(db, ids, CDC, 23, { channelId: 'UChuman', candidate: { channelId: 'UChuman', admissionConfirmedTrading: true, admissionDecisionId: 'd-hum', admissionDecisionSource: 'HUMAN' } }, 460, 'human');
     const glmVerifiedAdmId = await insertJob(db, ids, CDC, 23, { channelId: 'UCglmv', candidate: { channelId: 'UCglmv', admissionConfirmedTrading: true, admissionDecisionId: 'd-gv', admissionDecisionSource: 'GLM', admissionClassified: true, admissionEvidenceHash: 'sha256:ok', admissionEvidenceHashVerified: true } }, 450, 'glm-verified');
+    const d2VerifiedAdmId = await insertJob(db, ids, CDC, 23, { channelId: 'UCd2v', candidate: { channelId: 'UCd2v', admissionConfirmedTrading: true, admissionDecisionId: 'd-d2v', admissionDecisionSource: 'GEMINI_DECISION_2', admissionClassified: true, admissionEvidenceHash: 'sha256:ok', admissionEvidenceHashVerified: true } }, 445, 'd2-verified');
+    const glyphVerifiedAdmId = await insertJob(db, ids, CDC, 23, { channelId: 'UCglv', candidate: { channelId: 'UCglv', admissionConfirmedTrading: true, admissionDecisionId: 'd-glv', admissionDecisionSource: 'GLYPH_CLUSTER', admissionClassified: true, admissionEvidenceHash: 'sha256:ok', admissionEvidenceHashVerified: true } }, 442, 'glyph-verified');
+    const semanticVerifiedAdmId = await insertJob(db, ids, CDC, 23, { channelId: 'UCsemv', candidate: { channelId: 'UCsemv', admissionConfirmedTrading: true, admissionDecisionId: 'd-semv', admissionDecisionSource: 'SEMANTIC', admissionClassified: true, admissionEvidenceHash: 'sha256:ok', admissionEvidenceHashVerified: true } }, 441, 'semantic-verified');
     const glmDirectVerifiedId = await insertJob(db, ids, CDC, 23, { channelId: 'UCgd-v', candidate: { channelId: 'UCgd-v' }, glmCascadeDirect: true, glmDirectVerified: true, glmDirectChecksum: 'abc123' }, 440, 'glmdir-verified');
 
     const claimedIds: string[] = [];
-    for (let i = 0; i < 10; i += 1) {
+    for (let i = 0; i < 15; i += 1) {
       const job = await claimNextJob('pg-elig-worker', [CDC], undefined, undefined, [], false, {
         nonAiOnly: true,
         admissionModeActive: true,
@@ -68,15 +74,15 @@ maybe('claimNextJob enforces per-job cooldown eligibility across all job classes
 
     assert.deepEqual(
       claimedIds,
-      [detId, v13Id, v12Id, qwenAdmId, humanAdmId, glmVerifiedAdmId, glmDirectVerifiedId],
-      'only verified non-AI handoffs should be claimed during cooldown, in priority/age order',
+      [detId, v13Id, v12Id, qwenAdmId, humanAdmId, glmVerifiedAdmId, d2VerifiedAdmId, glyphVerifiedAdmId, semanticVerifiedAdmId, glmDirectVerifiedId],
+      'only verified Stage 1/direct handoffs should be claimed during cooldown, in priority/age order',
     );
 
-    // Every blocked row (including raw NONE and untagged Qwen) must stay PENDING even though glmDirectVerified was present.
+    // Every blocked row (including raw NONE, untagged Qwen, unverified/drifted unified, and legacy hashless/drifted SEMANTIC) must stay PENDING.
     const pendingRes = await db.query(`SELECT id FROM jobs WHERE id = ANY($1::uuid[]) AND status = 'PENDING'`, [ids]);
     assert.deepEqual(
       pendingRes.rows.map((r: any) => String(r.id)).sort(),
-      [rawNoneId, untaggedQwenId, unverifiedGlmAdmId, driftedGlmAdmId, unverifiedGlmDirectId, semanticAdmId].sort(),
+      [rawNoneId, untaggedQwenId, unverifiedGlmAdmId, driftedGlmAdmId, unverifiedGlmDirectId, semanticLegacyId, semanticDriftedId, d2UnverifiedId, glyphNoHashId].sort(),
     );
   } finally {
     await cleanup(db, ids);

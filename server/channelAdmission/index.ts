@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { ChannelRecord, DiscoverySource } from '../../src/types';
 import { enqueueJob, getDb, getChannelById, hasActiveClassificationJob, insertChannelIfAbsent, upsertChannel, upsertChannelWithResult } from '../db';
-import { CLASSIFICATION_JOB_TYPE, buildClassificationJobPayload, classificationHandoffPriority, classificationQueryScopeKey, enrichmentJobIdempotencyKey, resolveClassificationDecouplingConfig } from '../classificationDecoupling';
+import { CLASSIFICATION_JOB_TYPE, UNIFIED_VERIFIED_ADMISSION_SOURCES, buildClassificationJobPayload, classificationHandoffPriority, classificationQueryScopeKey, enrichmentJobIdempotencyKey, resolveClassificationDecouplingConfig } from '../classificationDecoupling';
 import { enqueueClassificationJobAtomic } from '../dbCore';
 import { validateChannelCountry } from '../countryValidator';
 import { assertCountryAllowed } from '../countryExclusion';
@@ -209,6 +209,33 @@ export async function markChannelAdmitted(input: {
   });
 }
 
+const SEMANTIC_ADMISSION_PROVIDERS = new Set([
+  'gemini_semantic',
+  'groq_semantic',
+  'gemini_free_semantic',
+  'qwen_semantic',
+]);
+
+/**
+ * Guard against `resumeAdmissionDecisionSource()`'s defaulted `'SEMANTIC'`
+ * label: a row that lost provider, raw.source, and model provenance must never
+ * be treated as a verified completed semantic decision during cooldown.
+ */
+export function hasExplicitSemanticProvenance(input: {
+  decisionSource?: string | null;
+  provider?: string | null;
+  model?: string | null;
+  rawSource?: string | null;
+}): boolean {
+  if (input.decisionSource !== 'SEMANTIC') return false;
+  const provider = String(input.provider || '').trim().toLowerCase();
+  if (SEMANTIC_ADMISSION_PROVIDERS.has(provider)) return true;
+  const rawSource = String(input.rawSource || '').trim().toUpperCase();
+  if (rawSource === 'SEMANTIC') return true;
+  const model = String(input.model || '').trim().toLowerCase();
+  return Boolean(model) && model !== 'unknown';
+}
+
 async function enqueueClassificationAfterAdmission(input: {
   candidate: DiscoveredChannelRaw;
   /** Stage that produced the admission evidence snapshot (1 on first
@@ -223,6 +250,12 @@ async function enqueueClassificationAfterAdmission(input: {
   discoveryJobId?: string;
   pageNumber?: number;
   admissionDecisionId?: string;
+  /** Set on resume from the decision ledger's own evidence_hash so a stale
+   * candidate row hash can never authorize cooldown bypass. */
+  evidenceHashAuthoritative?: boolean;
+  /** Set on resume from the decision ledger's semantic_output so a defaulted
+   * SEMANTIC source label can never authorize cooldown bypass. */
+  semanticProvenanceExplicit?: boolean;
 }): Promise<boolean> {
   // Admission has already completed its evidence-acquisition side effect when
   // it captured a video or playlist sample. Record that acquisition stage on
@@ -241,7 +274,18 @@ async function enqueueClassificationAfterAdmission(input: {
       enrichmentStage: Math.max(1, input.candidate.enrichmentStage || 0, Number(input.evidenceStage || 0)),
     } : {}),
   };
-  if (candidate.admissionDecisionSource === 'GLM' && candidate.admissionEvidenceHash) {
+  const decisionSource = String(candidate.admissionDecisionSource || '');
+  const isUnifiedHashSource = (UNIFIED_VERIFIED_ADMISSION_SOURCES as readonly string[]).includes(decisionSource);
+  const isSemanticHashSource = decisionSource === 'SEMANTIC';
+  const hashAuthoritative = input.evidenceHashAuthoritative !== false;
+  const semanticProvenanceOk = !isSemanticHashSource
+    || (input.semanticProvenanceExplicit ?? hasExplicitSemanticProvenance({
+      decisionSource,
+      provider: candidate.admissionProvider,
+      model: candidate.admissionModel,
+    }));
+  const hasEvidenceHash = typeof candidate.admissionEvidenceHash === 'string' && candidate.admissionEvidenceHash.trim().length > 0;
+  if ((isUnifiedHashSource || isSemanticHashSource) && hashAuthoritative && semanticProvenanceOk && hasEvidenceHash) {
     const computedChecksum = unifiedEvidenceChecksum({
       channel_id: candidate.channelId,
       channel_name: candidate.channelName,
@@ -766,10 +810,14 @@ export async function resumeAdmittedCandidate(input: AdmissionCandidateInput, ro
     : Number(savedConfidence);
   input.candidate.admissionCitations = Array.isArray(semanticOutput?.citations) ? semanticOutput.citations : [];
   input.candidate.admissionModel = semanticOutput?.model || undefined;
-  input.candidate.admissionProvider = ['gemini_semantic', 'groq_semantic', 'gemini_free_semantic', 'gemini_decision2', 'glyph_cluster', 'glm_cascade'].includes(String(semanticOutput?.provider || ''))
+  input.candidate.admissionProvider = ['gemini_semantic', 'groq_semantic', 'gemini_free_semantic', 'qwen_semantic', 'gemini_decision2', 'glyph_cluster', 'glm_cascade'].includes(String(semanticOutput?.provider || ''))
     ? semanticOutput.provider
     : undefined;
-  input.candidate.admissionEvidenceHash = decision?.rows[0]?.evidence_hash || row.evidence_hash || undefined;
+  const decisionRow = decision?.rows[0] || null;
+  const authoritativeDecisionHash = typeof decisionRow?.evidence_hash === 'string' && decisionRow.evidence_hash.trim()
+    ? decisionRow.evidence_hash
+    : undefined;
+  input.candidate.admissionEvidenceHash = authoritativeDecisionHash || row.evidence_hash || undefined;
   input.candidate.admissionCategory = 'General Trading';
   if (admissionStatus === 'ADMITTED_AMBIGUOUS' && decisionSource === 'DETERMINISTIC') {
     const evidence = (row.evidence_snapshot || null) as AdmissionEvidence | null;
@@ -799,6 +847,13 @@ export async function resumeAdmittedCandidate(input: AdmissionCandidateInput, ro
     discoveryJobId: input.discoveryJobId,
     pageNumber: input.pageNumber,
     admissionDecisionId: channel.admission_decision_id || undefined,
+    evidenceHashAuthoritative: Boolean(authoritativeDecisionHash),
+    semanticProvenanceExplicit: hasExplicitSemanticProvenance({
+      decisionSource,
+      provider: (decisionRow?.semantic_output as Record<string, any> | null)?.provider,
+      model: (decisionRow?.semantic_output as Record<string, any> | null)?.model,
+      rawSource: (decisionRow?.semantic_output as Record<string, any> | null)?.raw?.source,
+    }),
   });
   if (!queued) throw new Error('ADMISSION_CLASSIFICATION_ENQUEUE_FAILED');
   return true;
