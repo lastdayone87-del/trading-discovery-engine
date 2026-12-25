@@ -1882,6 +1882,12 @@ export async function admitDiscoveredChannel(input: {
       if (activeJobTypesByChannel) {
         const types = activeJobTypesByChannel.get(existing.channel_id);
         activeEnrichmentJob = Boolean(types && ACTIVE_ENRICHMENT_JOB_TYPES.some(type => types.has(type)));
+        // Never overwrite an active scan to terminal from a potentially stale
+        // page-start snapshot: only hit the live DB when the transition would
+        // actually change scan_status.
+        if (!activeEnrichmentJob && terminalScanStatusForConfirmedRediscovery(existing.scan_status, false) !== existing.scan_status) {
+          try { activeEnrichmentJob = await hasActiveEnrichmentJob(existing.channel_id); } catch { activeEnrichmentJob = true; }
+        }
       } else {
         try { activeEnrichmentJob = await hasActiveEnrichmentJob(existing.channel_id); } catch { activeEnrichmentJob = true; }
       }

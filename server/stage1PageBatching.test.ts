@@ -27,11 +27,17 @@ test('stage1PageBatchingEnabled defaults on and honors explicit rollback tokens'
 });
 
 test('batch helpers short-circuit cleanly on empty inputs without touching DB', async () => {
-  assert.equal((await getActiveJobsForChannels([])).size, 0);
-  assert.equal((await getActiveJobsForChannels(['', '   '])).size, 0);
-  assert.equal((await getActiveJobsForChannels(['UC1'], [])).size, 0);
-  assert.equal((await getAppSettings([])).size, 0);
-  assert.equal((await getAppSettings(['', '   '])).size, 0);
+  const prevUrl = process.env.DATABASE_URL;
+  delete process.env.DATABASE_URL;
+  try {
+    assert.equal((await getActiveJobsForChannels([])).size, 0);
+    assert.equal((await getActiveJobsForChannels(['', '   '])).size, 0);
+    assert.equal((await getActiveJobsForChannels(['UC1'], [])).size, 0);
+    assert.equal((await getAppSettings([])).size, 0);
+    assert.equal((await getAppSettings(['', '   '])).size, 0);
+  } finally {
+    if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
+  }
 });
 
 test('STAGE1_ACTIVE_JOB_TYPES covers admission, classification, and enrichment active lookups', () => {
@@ -55,19 +61,29 @@ test('migration 224 follows concurrent pre-builder pattern and matches ensureAct
   assert.match(dbCoreSource, /if \(!migration224\.rowCount\) await ensureActiveChannelTypeIndex\(client\);/);
 });
 
-test('queueManager batches page settings and active jobs once per page while preserving fallbacks and line-30 nomination lookup', () => {
-  assert.match(queueSource, /const pageBatchingEnabled = stage1PageBatchingEnabled\(\);/);
-  assert.match(queueSource, /pageSettings = await getAppSettings\(\[/);
-  assert.match(queueSource, /admissionModeFromOverrides\(process\.env\.CHANNEL_ADMISSION_MODE, null\)/);
-  assert.match(queueSource, /getActiveJobsForChannels\(channelIds\)/);
-  assert.match(queueSource, /pageLedgerEnabled === undefined \? undefined : \{ ledgerEnabled: pageLedgerEnabled \}/);
-  assert.match(queueSource, /admissionMode:\s*pageAdmissionMode,/);
-  assert.match(queueSource, /activeJobTypesByChannel,/);
+test('queueManager batches page settings and active jobs once per page while preserving fallbacks, live terminal recheck, and line-30 nomination lookup', () => {
+  const prefetchStart = queueSource.indexOf('const pageBatchingEnabled = stage1PageBatchingEnabled();');
+  const loopStart = queueSource.indexOf('for (const [index, raw] of loopChannels.entries()) {', prefetchStart);
+  assert.ok(prefetchStart > 0 && loopStart > prefetchStart);
+  const prefetchBlock = queueSource.slice(prefetchStart, loopStart);
+  assert.match(prefetchBlock, /pageSettings = await getAppSettings\(\[/);
+  assert.match(prefetchBlock, /admissionModeFromOverrides\(process\.env\.CHANNEL_ADMISSION_MODE, null\)/);
+  assert.match(prefetchBlock, /getActiveJobsForChannels\(channelIds\)/);
 
-  // Single-channel fallback calls must stay intact for rollback / batch errors.
-  assert.match(queueSource, /await hasActiveAdmissionJob\(raw\.channelId\)/);
-  assert.match(queueSource, /await hasActiveEnrichmentJob\(existing\.channel_id\)/);
-  assert.match(queueSource, /await hasActiveClassificationJob\(raw\.channelId\)/);
+  const loopEnd = queueSource.indexOf('const channelLoopEndMs = Date.now();', loopStart);
+  const loopBlock = queueSource.slice(loopStart, loopEnd);
+  assert.match(loopBlock, /pageLedgerEnabled === undefined \? undefined : \{ ledgerEnabled: pageLedgerEnabled \}/);
+  assert.match(loopBlock, /admissionMode:\s*pageAdmissionMode,/);
+  assert.match(loopBlock, /activeJobTypesByChannel,/);
+  assert.doesNotMatch(loopBlock, /getAppSettings\(|getActiveJobsForChannels\(/);
+
+  const admitStart = queueSource.indexOf('export async function admitDiscoveredChannel(');
+  const admitEnd = queueSource.indexOf('export async function processClassificationJob(', admitStart);
+  const admitBlock = queueSource.slice(admitStart, admitEnd > admitStart ? admitEnd : undefined);
+  assert.match(admitBlock, /await hasActiveAdmissionJob\(raw\.channelId\)/);
+  assert.match(admitBlock, /if \(!activeEnrichmentJob && terminalScanStatusForConfirmedRediscovery\(existing\.scan_status, false\) !== existing\.scan_status\) \{[\s\S]*?await hasActiveEnrichmentJob\(existing\.channel_id\)/);
+  assert.match(admitBlock, /await hasActiveClassificationJob\(raw\.channelId\)/);
+
   assert.match(queueSource, /pageSettings \? \(pageSettings\.get\(key\) \?\? defaultValue\) : await getAppSetting\(key, defaultValue\)/);
 
   // Phase 1 decision: keep fresh per-channel channels lookup in recordNomination untouched.
