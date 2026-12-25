@@ -130,16 +130,18 @@ test('confirmed admission branch precedes the legacy classifier in the pipeline 
   // (RSS-before-engine for sparse channels), selected last in the ternary.
   const classifier = slice.indexOf('await classifyWithCascadeRss()');
   assert.ok(confirmed > -1 && classifier > confirmed, 'confirmed admission must be selected before the full classifier');
-  // Validated Qwen direct and v12 auto-T keep precedence over unified
-  // semantic re-evaluation, mirroring admission (validated row -> v12 ->
+  // Validated Qwen direct and v13 auto-T keep precedence over unified
+  // semantic re-evaluation, mirroring admission (validated row -> v13 ->
   // semantic judge). The Qwen guard keys on whether the shortcut will
   // actually fire (checksum match), so a changed-evidence candidate still
   // reaches the validated tiers.
   assert.match(slice, /const qwenDirect = !admissionShortcutWillUse/);
   const qwen = slice.indexOf('const qwenDirect =');
-  const v12 = slice.indexOf('scoreClassifierV12Snapshot(buildClassifierV12Snapshot(scoringInput))');
+  const v13 = slice.indexOf('evaluateGate2V13Direct(scoringInput');
   const unified = slice.indexOf('findUnifiedEvaluation(candidate.channelId');
-  assert.ok(qwen > -1 && v12 > qwen && unified > v12, 'validated Qwen and v12 must precede unified re-evaluation');
+  assert.ok(qwen > -1 && v13 > qwen && unified > v13, 'validated Qwen and v13 must precede unified re-evaluation');
+  assert.match(slice, /qwenLookupFailed = true/, 'Qwen lookup failure must be distinguished from an absent row');
+  assert.match(slice, /!qwenDirect && !qwenLookupFailed && cascadeV13Enabled/, 'Gate-2 v13 must not run when higher-priority Qwen lookup failed');
   assert.match(slice, /buildAdmissionConfirmedClassification/);
   assert.match(slice, /classifyTradingRelevanceDetailed\(enrichedInput\)/, 'legacy engine still invoked after RSS enrichment');
   assert.match(slice, /admissionShortcutEligible\(candidate, await getAdmissionMode\(\)\)/);
