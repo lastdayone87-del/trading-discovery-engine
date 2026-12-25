@@ -50,6 +50,15 @@ function makeRow(
 const NOW_MS = Date.parse('2026-12-25T12:00:00.000Z');
 
 test('reuses fresh checksum-verified COMPLETE snapshots for all four eligible semantic/GLM reasons', () => {
+  assert.deepEqual(
+    [...ELIGIBLE_SNAPSHOT_REUSE_REASON_CODES],
+    [
+      'GLM_BATCH_PENDING',
+      'GLM_FALLTHROUGH',
+      'DECISION2_CAPACITY_EXHAUSTED',
+      'UNIFIED_SEMANTIC_HOLD',
+    ],
+  );
   for (const reason of ELIGIBLE_SNAPSHOT_REUSE_REASON_CODES) {
     const row = makeRow({ reason_codes: [reason] });
     assert.equal(
@@ -89,13 +98,25 @@ test('refuses snapshot reuse when candidate status is not PROVIDER_DEFERRED', ()
   }
 });
 
-test('refuses snapshot reuse for incomplete, missing, mismatched, stale, future, or tampered snapshots', () => {
+test('refuses snapshot reuse for incomplete, missing, malformed, mismatched, stale, future, or tampered snapshots', () => {
   // Incomplete snapshot
   const partial = makeEvidence({ evidenceCoverage: 'PARTIAL', failureReason: 'TIMEOUT' });
   assert.equal(canReuseAdmissionEvidenceSnapshot(makeRow({ evidence_snapshot: partial }), 'UC_REUSE_TEST_1', NOW_MS), false);
 
   // Missing snapshot
   assert.equal(canReuseAdmissionEvidenceSnapshot(makeRow({ evidence_snapshot: null }), 'UC_REUSE_TEST_1', NOW_MS), false);
+
+  // Malformed links, playlists, or country must return false instead of throwing
+  const base = makeEvidence();
+  const validHash = admissionEvidenceChecksum(base);
+  const badLinks = { ...base, links: null } as unknown as AdmissionEvidence;
+  assert.equal(canReuseAdmissionEvidenceSnapshot(makeRow({ evidence_snapshot: badLinks, evidence_hash: validHash }), 'UC_REUSE_TEST_1', NOW_MS), false);
+  const badPlaylists = { ...base, playlists: 'oops' } as unknown as AdmissionEvidence;
+  assert.equal(canReuseAdmissionEvidenceSnapshot(makeRow({ evidence_snapshot: badPlaylists, evidence_hash: validHash }), 'UC_REUSE_TEST_1', NOW_MS), false);
+  const badCountry = { ...base, country: 42 } as unknown as AdmissionEvidence;
+  assert.equal(canReuseAdmissionEvidenceSnapshot(makeRow({ evidence_snapshot: badCountry, evidence_hash: validHash }), 'UC_REUSE_TEST_1', NOW_MS), false);
+  const badVideos = { ...base, videos: [null] } as unknown as AdmissionEvidence;
+  assert.equal(canReuseAdmissionEvidenceSnapshot(makeRow({ evidence_snapshot: badVideos, evidence_hash: validHash }), 'UC_REUSE_TEST_1', NOW_MS), false);
 
   // Channel ID mismatch
   const wrongChannel = makeEvidence({ channelId: 'UC_OTHER' });
@@ -133,7 +154,14 @@ test('preserves evidenceHash checksum equality when reusing a snapshot', () => {
 });
 
 test('admissionEvidenceReuseTtlMs defaults safely and honors explicit env override including 0', () => {
-  assert.equal(admissionEvidenceReuseTtlMs(undefined), DEFAULT_ADMISSION_EVIDENCE_REUSE_TTL_MS);
+  const previous = process.env.ADMISSION_EVIDENCE_REUSE_TTL_MS;
+  try {
+    delete process.env.ADMISSION_EVIDENCE_REUSE_TTL_MS;
+    assert.equal(admissionEvidenceReuseTtlMs(undefined), DEFAULT_ADMISSION_EVIDENCE_REUSE_TTL_MS);
+  } finally {
+    if (previous === undefined) delete process.env.ADMISSION_EVIDENCE_REUSE_TTL_MS;
+    else process.env.ADMISSION_EVIDENCE_REUSE_TTL_MS = previous;
+  }
   assert.equal(admissionEvidenceReuseTtlMs(''), DEFAULT_ADMISSION_EVIDENCE_REUSE_TTL_MS);
   assert.equal(admissionEvidenceReuseTtlMs('invalid'), DEFAULT_ADMISSION_EVIDENCE_REUSE_TTL_MS);
   assert.equal(admissionEvidenceReuseTtlMs('-100'), DEFAULT_ADMISSION_EVIDENCE_REUSE_TTL_MS);

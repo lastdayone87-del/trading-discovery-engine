@@ -100,7 +100,9 @@ export function canReuseAdmissionEvidenceSnapshot(
   if (!snapshot || typeof snapshot !== 'object') return false;
   if (snapshot.evidenceCoverage !== 'COMPLETE') return false;
   if (snapshot.channelId !== channelId) return false;
-  if (typeof snapshot.channelName !== 'string' || !Array.isArray(snapshot.videos)) return false;
+  if (typeof snapshot.channelName !== 'string' || !Array.isArray(snapshot.videos) || !Array.isArray(snapshot.links)) return false;
+  if (snapshot.playlists !== undefined && !Array.isArray(snapshot.playlists)) return false;
+  if (snapshot.country !== undefined && typeof snapshot.country !== 'string') return false;
   if (typeof snapshot.fetchedAt !== 'string' || !snapshot.fetchedAt.trim()) return false;
   const fetchedAtMs = Date.parse(snapshot.fetchedAt);
   if (!Number.isFinite(fetchedAtMs)) return false;
@@ -108,7 +110,11 @@ export function canReuseAdmissionEvidenceSnapshot(
   if (nowMs - fetchedAtMs > ttlMs) return false;
   const persistedHash = typeof row.evidence_hash === 'string' ? row.evidence_hash.trim() : '';
   if (!persistedHash) return false;
-  if (admissionEvidenceChecksum(snapshot) !== persistedHash) return false;
+  try {
+    if (admissionEvidenceChecksum(snapshot) !== persistedHash) return false;
+  } catch {
+    return false;
+  }
   return true;
 }
 
