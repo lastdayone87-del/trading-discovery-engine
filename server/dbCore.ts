@@ -1411,6 +1411,45 @@ async function ensureJobAttemptsTimeWindowIndexes(client: { query: (text: string
 }
 
 /**
+ * Pending/processing queue-listing index (migration 228): supports
+ * loadQueueStatus()'s ORDER BY priority DESC, created_at ASC LIMIT 100 query
+ * without Gather Merge + top-N heapsort over all active jobs.
+ */
+async function ensureActivePriorityCreatedIndex(client: { query: (text: string, values?: unknown[]) => Promise<{ rows: any[]; rowCount?: number | null }> }): Promise<void> {
+  const target = await client.query(`SELECT to_regclass('public.jobs')::oid AS oid`);
+  if (!target.rows[0]?.oid) return;
+  const cols = await client.query(
+    `SELECT attname FROM pg_attribute WHERE attrelid = $1 AND attname IN ('status', 'priority', 'created_at') AND NOT attisdropped`,
+    [target.rows[0].oid],
+  );
+  if ((cols.rowCount || 0) < 3) return;
+  const createSql = `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_jobs_active_priority_created ON public.jobs (priority DESC, created_at ASC) WHERE status IN ('PENDING', 'PROCESSING')`;
+  const expected: ExpectedConcurrentIndex = {
+    keyAttributes: 2,
+    columns: ['priority', 'created_at'],
+    predicate: "(status = ANY (ARRAY['PENDING'::text, 'PROCESSING'::text]))",
+  };
+  const directionOk = async (): Promise<boolean> => {
+    const res = await client.query(`
+      SELECT (i.indoption[0] & 3) AS p_opts, (i.indoption[1] & 3) AS c_opts
+        FROM pg_class c
+        JOIN pg_index i ON i.indexrelid = c.oid
+       WHERE c.oid = to_regclass('public.idx_jobs_active_priority_created')
+         AND i.indisvalid AND i.indisready
+    `);
+    return Number(res.rows[0]?.p_opts) === 3 && Number(res.rows[0]?.c_opts) === 0;
+  };
+  const existing = await loadConcurrentIndexState(client, 'idx_jobs_active_priority_created', 'jobs');
+  if (existing?.oid && (!concurrentIndexDefinitionMatches(existing, expected) || !(await directionOk()))) {
+    await client.query(`DROP INDEX CONCURRENTLY IF EXISTS public.idx_jobs_active_priority_created`);
+  }
+  await ensureConcurrentIndex(client, 'idx_jobs_active_priority_created', 'jobs', createSql, expected);
+  if (!(await directionOk())) {
+    throw new Error('Index idx_jobs_active_priority_created on public.jobs does not match expected valid/ready (priority DESC NULLS FIRST, created_at ASC NULLS LAST) definition after concurrent build.');
+  }
+}
+
+/**
  * Confirmed-sighting reward index (migration 223): the selector and reward
  * queries count distinct confirmed channels per run. The partial covering
  * predicate turns the per-run lookup into a tiny index; rows outside the
@@ -1549,6 +1588,8 @@ export async function runMigrations(): Promise<Array<{ version: number; name: st
     if (!migration226.rowCount) await ensurePendingTypePriorityClockIndex(client);
     const migration227 = await client.query('SELECT 1 FROM schema_migrations WHERE version=227');
     if (!migration227.rowCount) await ensureJobAttemptsTimeWindowIndexes(client);
+    const migration228 = await client.query('SELECT 1 FROM schema_migrations WHERE version=228');
+    if (!migration228.rowCount) await ensureActivePriorityCreatedIndex(client);
     const migration185 = await client.query('SELECT 1 FROM schema_migrations WHERE version=185');
     if (!migration185.rowCount) await ensureQuerySaturationIndexes(client);
     const migration206 = await client.query('SELECT 1 FROM schema_migrations WHERE version=206');
@@ -1577,6 +1618,11 @@ export async function runMigrations(): Promise<Array<{ version: number; name: st
       // prior migrations (including 226 and job_attempts creation) commit.
       if (version === 227) {
         await ensureJobAttemptsTimeWindowIndexes(client);
+      }
+      // Build migration 228's active queue-listing index CONCURRENTLY after all
+      // prior migrations (including 227 and jobs creation) commit.
+      if (version === 228) {
+        await ensureActivePriorityCreatedIndex(client);
       }
       const sql = fs.readFileSync(path.join(MIGRATIONS_DIR, file), 'utf8');
       await client.query('BEGIN');
