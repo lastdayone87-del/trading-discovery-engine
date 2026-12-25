@@ -2684,64 +2684,71 @@ export async function upsertChannel(channel: ChannelRecord, options?: Omit<Upser
 export async function reconcileStaleClassificationSightings(limit = 200): Promise<{reconciled:number;orphaned:number}> {
   const db = await getDb();
   const bounded = Math.min(Math.max(Math.trunc(Number(limit) || 200), 1), 1000);
-  const stale = await db.query(
-    `WITH stale AS (
-       SELECT s.id
-         FROM channel_sightings s
-         JOIN channels c ON c.channel_id=s.channel_id
-        WHERE s.funnel_outcome='CLASSIFICATION_PENDING'
-          AND s.observed_at > now()-interval '14 days'
-          AND c.scan_status <> 'CLASSIFICATION_PENDING'
-          AND NOT EXISTS (
-            SELECT 1 FROM jobs j
-             WHERE j.type=ANY($2::text[]) AND j.status IN ('PENDING','PROCESSING')
-               AND j.payload->>'channelId'=s.channel_id
-          )
-        ORDER BY s.observed_at, s.id
-        LIMIT $1
-     )
-     UPDATE channel_sightings s
-        SET funnel_outcome=CASE
-              WHEN c.country_status='REJECTED' THEN 'COUNTRY_REJECTED'
-              WHEN c.trading_status IN ('HUMAN_REJECTED','NON_TRADING') THEN 'NON_TRADING'
-              WHEN c.trading_status IS NULL THEN 'UNCERTAIN'
-              ELSE c.trading_status
-            END,
-            country_outcome=c.country_status,
-            trading_outcome=COALESCE(c.trading_status,'UNCERTAIN'),
-            persisted=true,
-            metadata=s.metadata||jsonb_build_object('classificationReconciledAt',now()::text,'reconciledBy','MAINTENANCE_SWEEP')
-       FROM stale, channels c
-      WHERE s.id=stale.id AND c.channel_id=s.channel_id`,
-    [String(bounded), [CLASSIFICATION_JOB_TYPE, 'PROCESS_DISCOVERED_CHANNEL', 'ENRICH_CHANNEL']],
-  );
-  // A withheld candidate has no channel row by design (the search worker's
-  // placeholder is deleted). Reconcile those after a grace period once no
-  // classification is in flight, so they cannot stay pending forever.
-  const orphaned = await db.query(
-    `WITH orphans AS (
-       SELECT s.id
+  // Single pass over active jobs (materialized once for a Hash Anti Join
+  // instead of per-sighting index probes) and pending sightings, joining
+  // channels only for rows with no active job. Stale and orphan candidates are
+  // disjoint (channel exists vs missing) and independently capped at `bounded`
+  // in (observed_at, id) order, matching the prior two-query semantics.
+  const res = await db.query(
+    `WITH active_jobs AS MATERIALIZED (
+       SELECT DISTINCT j.payload->>'channelId' AS channel_id
+         FROM jobs j
+        WHERE j.type=ANY($2::text[]) AND j.status IN ('PENDING','PROCESSING')
+          AND j.payload->>'channelId' IS NOT NULL
+     ), pending_sightings AS MATERIALIZED (
+       SELECT s.id, s.channel_id, s.observed_at
          FROM channel_sightings s
         WHERE s.funnel_outcome='CLASSIFICATION_PENDING'
-          AND s.observed_at < now()-interval '5 minutes'
           AND s.observed_at > now()-interval '14 days'
-          AND NOT EXISTS (SELECT 1 FROM channels c WHERE c.channel_id=s.channel_id)
-          AND NOT EXISTS (
-            SELECT 1 FROM jobs j
-             WHERE j.type=ANY($1::text[]) AND j.status IN ('PENDING','PROCESSING')
-               AND j.payload->>'channelId'=s.channel_id
+     ), candidates AS (
+       SELECT ps.id, ps.observed_at,
+              CASE WHEN c.channel_id IS NULL THEN 'ORPHAN' ELSE 'STALE' END AS kind,
+              c.country_status, c.trading_status
+         FROM pending_sightings ps
+         LEFT JOIN channels c ON c.channel_id=ps.channel_id
+        WHERE NOT EXISTS (SELECT 1 FROM active_jobs aj WHERE aj.channel_id=ps.channel_id)
+          AND (
+            (c.channel_id IS NOT NULL AND c.scan_status <> 'CLASSIFICATION_PENDING')
+            OR (c.channel_id IS NULL AND ps.observed_at < now()-interval '5 minutes')
           )
-        ORDER BY s.observed_at, s.id
-        LIMIT $2
+     ), bounded AS (
+       SELECT id, kind, country_status, trading_status
+         FROM (
+           SELECT id, kind, country_status, trading_status,
+                  ROW_NUMBER() OVER (PARTITION BY kind ORDER BY observed_at, id) AS rn
+             FROM candidates
+         ) ranked
+        WHERE rn <= $1::int
+     ), updated_stale AS (
+       UPDATE channel_sightings s
+          SET funnel_outcome=CASE
+                WHEN b.country_status='REJECTED' THEN 'COUNTRY_REJECTED'
+                WHEN b.trading_status IN ('HUMAN_REJECTED','NON_TRADING') THEN 'NON_TRADING'
+                WHEN b.trading_status IS NULL THEN 'UNCERTAIN'
+                ELSE b.trading_status
+              END,
+              country_outcome=b.country_status,
+              trading_outcome=COALESCE(b.trading_status,'UNCERTAIN'),
+              persisted=true,
+              metadata=s.metadata||jsonb_build_object('classificationReconciledAt',now()::text,'reconciledBy','MAINTENANCE_SWEEP')
+         FROM bounded b
+        WHERE b.kind='STALE' AND s.id=b.id
+        RETURNING s.id
+     ), updated_orphans AS (
+       UPDATE channel_sightings s
+          SET funnel_outcome='UNCERTAIN',persisted=false,
+              metadata=s.metadata||jsonb_build_object('classificationReconciledAt',now()::text,'reconciledBy','MAINTENANCE_SWEEP')
+         FROM bounded b
+        WHERE b.kind='ORPHAN' AND s.id=b.id
+        RETURNING s.id
      )
-     UPDATE channel_sightings s
-        SET funnel_outcome='UNCERTAIN',persisted=false,
-            metadata=s.metadata||jsonb_build_object('classificationReconciledAt',now()::text,'reconciledBy','MAINTENANCE_SWEEP')
-       FROM orphans
-      WHERE s.id=orphans.id`,
-    [[CLASSIFICATION_JOB_TYPE, 'PROCESS_DISCOVERED_CHANNEL', 'ENRICH_CHANNEL'], String(bounded)],
+     SELECT
+       (SELECT COUNT(*)::int FROM updated_stale) AS reconciled,
+       (SELECT COUNT(*)::int FROM updated_orphans) AS orphaned`,
+    [bounded, [CLASSIFICATION_JOB_TYPE, 'PROCESS_DISCOVERED_CHANNEL', 'ENRICH_CHANNEL']],
   );
-  return { reconciled: stale.rowCount || 0, orphaned: orphaned.rowCount || 0 };
+  const row = res.rows[0] || {};
+  return { reconciled: Number(row.reconciled || 0), orphaned: Number(row.orphaned || 0) };
 }
 
 export async function getCountryVocabularies(): Promise<CountryVocabulary[]> {
