@@ -231,7 +231,7 @@ async function runPacedInnertubeCall<T>(
   } finally {
     if (timing) timing.pacingWaitMs += Date.now() - paceStartedAt;
   }
-  if (!acquired) throw innertubeTimeoutError();
+  if (!acquired || Date.now() >= deadlineAtMs) throw innertubeTimeoutError();
   if (timing) timing.rpcAttempted = true;
   const rpcStartedAt = Date.now();
   try {
@@ -280,7 +280,7 @@ async function pacedTokenContinuation(
   } finally {
     if (timing) timing.pacingWaitMs += Date.now() - paceStartedAt;
   }
-  if (!acquired) throw innertubeTimeoutError();
+  if (!acquired || Date.now() >= deadlineAtMs) throw innertubeTimeoutError();
   if (typeof session.resumeSearch !== 'function') {
     throw Object.assign(
       new Error('InnerTube session cannot resume a persisted continuation token.'),
@@ -658,6 +658,11 @@ export function resetInnertubeSessionStateForTests(): void {
   lastSessionRotationAtMs = 0;
 }
 
+/** Test-only: drop the cached session promise without clearing consecutiveTimeouts. */
+export function clearInnertubeSessionPromiseForTests(): void {
+  sessionPromise = null;
+}
+
 export function innertubeSessionDiagnosticsForTests(): {
   currentAttemptId: number;
   consecutiveTimeouts: number;
@@ -980,10 +985,7 @@ export async function executeInnertubeRetrievalPage(request: RetrievalRequest): 
         // empty (null/undefined) continuation becomes CONTINUATION_UNAVAILABLE.
         // The walk shares the page deadline, so a stalled continuation cannot
         // stack another full timeout on top of the search that preceded it.
-        const next = (await withInnertubeRemaining(
-          pacedContinuation(feed, deadlineAtMs, timing),
-          deadlineAtMs,
-        )) as InnertubeFeedLike | null;
+        const next = (await pacedContinuation(feed, deadlineAtMs, timing)) as InnertubeFeedLike | null;
         if (!next) {
           throw Object.assign(
             new Error(`YouTube.js InnerTube continuation returned no feed for page ${pageNumber}.`),
@@ -1152,6 +1154,14 @@ export async function fetchChannelAboutViaInnertube(
     const channel = await pacedCall<any>(() => getChannel.call(session, channelId) as Promise<any>);
     if (!channel) {
       recordInnertubeSessionSuccess(sessionAttempt);
+      await emit({
+        ...base,
+        status: 'SUCCESS',
+        latencyMs: Date.now() - started,
+        actualCost: 0,
+        occurredAt: new Date().toISOString(),
+        requestMetadata: { ...base.requestMetadata, ...stageTimingMetadata(timing), acquisitionStatus: 'NOT_FOUND' },
+      }).catch(() => undefined);
       return { status: 'NOT_FOUND', reason: 'CHANNEL_NOT_FOUND' };
     }
     let aboutNode: any = null;
@@ -1212,7 +1222,18 @@ export async function fetchChannelAboutViaInnertube(
       return { status: 'TEMPORARY_FAILURE', reason: typed.message };
     }
     const notFound = /not.?found|404/i.test(typed.message);
-    if (notFound) recordInnertubeSessionSuccess(sessionAttempt);
+    if (notFound) {
+      recordInnertubeSessionSuccess(sessionAttempt);
+      await emit({
+        ...base,
+        status: 'SUCCESS',
+        latencyMs: Date.now() - started,
+        actualCost: 0,
+        occurredAt: new Date().toISOString(),
+        requestMetadata: { ...base.requestMetadata, ...stageTimingMetadata(timing), acquisitionStatus: 'NOT_FOUND', errorClass: String(typed.code || 'UNKNOWN') },
+      }).catch(() => undefined);
+      return { status: 'NOT_FOUND', reason: typed.message };
+    }
     await emit({
       ...base,
       status: 'TRANSIENT_ERROR' as const,
@@ -1222,7 +1243,7 @@ export async function fetchChannelAboutViaInnertube(
       errorClass: 'TRANSIENT' as const,
       requestMetadata: { ...base.requestMetadata, ...stageTimingMetadata(timing), errorClass: String(typed.code || 'UNKNOWN') },
     }).catch(() => undefined);
-    return { status: notFound ? 'NOT_FOUND' : 'TEMPORARY_FAILURE', reason: typed.message };
+    return { status: 'TEMPORARY_FAILURE', reason: typed.message };
   }
 }
 

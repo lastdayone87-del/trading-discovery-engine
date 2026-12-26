@@ -1227,10 +1227,32 @@ test('channel mapping drops handle-shaped subscriber nodes', () => {
   assert.equal(mapped[0].subscriberCount, undefined);
 });
 
-test('getInnertubeSession passes retrieve_player: false to Innertube.create()', async () => {
-  const fs = await import('node:fs');
-  const source = fs.readFileSync(new URL('./youtubeInnertubeProvider.ts', import.meta.url), 'utf8');
-  assert.match(source, /Innertube\.create\(\{\s*retrieve_player:\s*false\s*\}\)/);
+test('getInnertubeSession passes retrieve_player: false to Innertube.create()', async (t) => {
+  const { Innertube } = await import('youtubei.js');
+  const { executeInnertubeRetrievalPage, resetInnertubeSessionStateForTests } = await import('./youtubeInnertubeProvider');
+  const receivedArgs: unknown[] = [];
+  const createMock = t.mock.method(Innertube, 'create', async (config?: unknown) => {
+    receivedArgs.push(config);
+    return {
+      actions: { execute: async () => null },
+      search: async () => ({ channels: [], videos: [], has_continuation: false }),
+    } as any;
+  });
+  resetInnertubeSessionStateForTests();
+  resetInnertubeCooldownForTests();
+  resetInnertubePacingForTests();
+  setInnertubeSessionFactoryForTests(null);
+  setInnertubeEmitSinkForTests(async () => undefined);
+  try {
+    await executeInnertubeRetrievalPage({ query: 'test', lane: 'VIDEO', ordering: 'RELEVANCE', cursor: null, country: 'US', provider: YOUTUBE_INNERTUBE_PROVIDER });
+    assert.equal(createMock.mock.calls.length, 1);
+    assert.deepEqual(receivedArgs[0], { retrieve_player: false });
+  } finally {
+    setInnertubeEmitSinkForTests(null);
+    resetInnertubeSessionStateForTests();
+    resetInnertubeCooldownForTests();
+    resetInnertubePacingForTests();
+  }
 });
 
 test('executeInnertubeRetrievalPage emits stage-timing telemetry on success and timeout', async () => {
@@ -1394,6 +1416,7 @@ test('pacing-only timeouts do not trigger session rotation and new session attem
   const {
     executeInnertubeRetrievalPage,
     resetInnertubeSessionStateForTests,
+    clearInnertubeSessionPromiseForTests,
     innertubeSessionDiagnosticsForTests,
     paceInnertubeRequest,
   } = await import('./youtubeInnertubeProvider');
@@ -1432,14 +1455,16 @@ test('pacing-only timeouts do not trigger session rotation and new session attem
     assert.equal(innertubeSessionDiagnosticsForTests().hasSession, true);
     assert.ok(events.every((e) => !e.requestMetadata?.sessionRotated));
 
-    // One real RPC timeout raises consecutiveTimeouts to 1; creating a new session attempt after stuck invalidation must reset it to 0.
+    // One real RPC timeout raises consecutiveTimeouts to 1; dropping ONLY sessionPromise keeps counter=1
+    // so the next getInnertubeSession() call proves it resets the counter itself.
     resetInnertubePacingForTests();
     process.env.YOUTUBE_INNERTUBE_MIN_INTERVAL_MS = '0';
     await assert.rejects(() => executeInnertubeRetrievalPage({ query: 'r1', lane: 'VIDEO', ordering: 'RELEVANCE', cursor: null, country: 'US', provider: YOUTUBE_INNERTUBE_PROVIDER }));
     assert.equal(searchCalls, 1);
     assert.equal(innertubeSessionDiagnosticsForTests().consecutiveTimeouts, 1);
 
-    resetInnertubeSessionStateForTests();
+    clearInnertubeSessionPromiseForTests();
+    assert.equal(innertubeSessionDiagnosticsForTests().consecutiveTimeouts, 1);
     hangCreate = true;
     await assert.rejects(() => executeInnertubeRetrievalPage({ query: 's1', lane: 'VIDEO', ordering: 'RELEVANCE', cursor: null, country: 'US', provider: YOUTUBE_INNERTUBE_PROVIDER }));
     assert.equal(innertubeSessionDiagnosticsForTests().consecutiveTimeouts, 0);
@@ -1490,13 +1515,17 @@ test('about and playlists emit stage timing metadata on cooldown and reset conse
     getChannel: async () => (mode === 'NOT_FOUND' ? (null as any) : ({})),
   }));
   try {
-    // 1. Timeout bumps counter, then about NOT_FOUND resets it.
+    // 1. Timeout bumps counter, then about NOT_FOUND resets it and emits zero-cost SUCCESS/NOT_FOUND.
     await assert.rejects(() => executeInnertubeRetrievalPage({ query: 't1', lane: 'VIDEO', ordering: 'RELEVANCE', cursor: null, country: 'US', provider: YOUTUBE_INNERTUBE_PROVIDER }));
     assert.equal(innertubeSessionDiagnosticsForTests().consecutiveTimeouts, 1);
     mode = 'NOT_FOUND';
+    const beforeAbout = events.length;
     const aboutNotFound = await fetchChannelAboutViaInnertube('UC1234567890123456789012');
     assert.equal(aboutNotFound.status, 'NOT_FOUND');
     assert.equal(innertubeSessionDiagnosticsForTests().consecutiveTimeouts, 0);
+    assert.equal(events[beforeAbout]?.status, 'SUCCESS');
+    assert.equal(events[beforeAbout]?.actualCost, 0);
+    assert.equal(events[beforeAbout]?.requestMetadata?.acquisitionStatus, 'NOT_FOUND');
 
     // 2. Timeout bumps counter, then playlists NOT_FOUND resets it.
     mode = 'HANG';
