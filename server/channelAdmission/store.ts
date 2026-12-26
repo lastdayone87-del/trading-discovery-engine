@@ -141,7 +141,7 @@ export async function upsertAdmissionCandidate(input: AdmissionCandidateInput): 
        END,
        declared_language=COALESCE(EXCLUDED.declared_language,semantic_admission_candidates.declared_language),
        status=CASE
-         WHEN semantic_admission_candidates.status IN ('REJECTED_UNRELATED','REJECTED_COUNTRY','ADMITTED','ADMITTED_AMBIGUOUS','EXPIRED_MISSING_EVIDENCE','NEEDS_REVIEW')
+         WHEN semantic_admission_candidates.status IN ('REJECTED_UNRELATED','REJECTED_COUNTRY','ADMITTED','ADMITTED_AMBIGUOUS','EXPIRED_MISSING_EVIDENCE','SKIPPED_LOW_AUDIENCE','NEEDS_REVIEW')
            THEN semantic_admission_candidates.status
          -- Evidence/provider holds survive rediscovery (including a semantic
          -- hold with no scheduled retry); only a terminal outcome or an
@@ -348,6 +348,7 @@ const ADMISSION_SIGHTING_DISPOSITIONS: Partial<Record<AdmissionStatus, Admission
   NEEDS_REVIEW: { persisted: false, funnelOutcome: 'NEEDS_REVIEW', countryOutcome: null, tradingOutcome: 'UNCERTAIN' },
   WAITING_EVIDENCE: { persisted: false, funnelOutcome: 'UNCERTAIN', countryOutcome: null, tradingOutcome: 'UNCERTAIN' },
   EXPIRED_MISSING_EVIDENCE: { persisted: false, funnelOutcome: 'UNCERTAIN', countryOutcome: null, tradingOutcome: 'UNCERTAIN' },
+  SKIPPED_LOW_AUDIENCE: { persisted: false, funnelOutcome: 'UNCERTAIN', countryOutcome: null, tradingOutcome: 'UNCERTAIN' },
 };
 
 export async function reconcileAdmissionSightings(input: {
@@ -486,7 +487,7 @@ export async function replayAdmissionOutcomesForPage(input: {
         AND cs.was_known=false
         AND lc.status IN (
           'ADMITTED','ADMITTED_AMBIGUOUS','REJECTED_COUNTRY','REJECTED_UNRELATED',
-          'NEEDS_REVIEW','WAITING_EVIDENCE','EXPIRED_MISSING_EVIDENCE'
+          'NEEDS_REVIEW','WAITING_EVIDENCE','EXPIRED_MISSING_EVIDENCE','SKIPPED_LOW_AUDIENCE'
         )
         -- A repeat replay of the same terminal outcome is a no-op; only a
         -- changed candidate status may replace an admission-owned projection.
@@ -543,7 +544,7 @@ export async function updateAdmissionCandidate(input: {
        attempts=COALESCE($9,attempts),
        next_check_at=$10,
        expires_at=$11,
-       decided_at=CASE WHEN $2 IN ('ADMITTED','ADMITTED_AMBIGUOUS','REJECTED_UNRELATED','REJECTED_COUNTRY','EXPIRED_MISSING_EVIDENCE','NEEDS_REVIEW') THEN now() ELSE decided_at END,
+       decided_at=CASE WHEN $2 IN ('ADMITTED','ADMITTED_AMBIGUOUS','REJECTED_UNRELATED','REJECTED_COUNTRY','EXPIRED_MISSING_EVIDENCE','SKIPPED_LOW_AUDIENCE','NEEDS_REVIEW') THEN now() ELSE decided_at END,
        updated_at=now()
      WHERE id=$1
        AND ($12::text IS NULL OR status=$12)
@@ -644,14 +645,14 @@ export async function getAdmissionRunOutcomes(queryRunId: string): Promise<{
      SELECT
        COUNT(*) FILTER (WHERE status='ADMITTED')::int admitted,
        COUNT(*) FILTER (WHERE status='ADMITTED_AMBIGUOUS')::int ambiguous,
-       COUNT(*) FILTER (WHERE status IN ('REJECTED_UNRELATED','REJECTED_COUNTRY'))::int rejected,
+       COUNT(*) FILTER (WHERE status IN ('REJECTED_UNRELATED','REJECTED_COUNTRY','SKIPPED_LOW_AUDIENCE'))::int rejected,
        COUNT(*) FILTER (WHERE status IN ('WAITING_EVIDENCE','EXPIRED_MISSING_EVIDENCE'))::int held,
        COUNT(*) FILTER (WHERE status='PROVIDER_DEFERRED')::int deferred,
        COUNT(*) FILTER (WHERE status='NEEDS_REVIEW')::int review,
        COUNT(*) FILTER (WHERE status IN ('PENDING','VERIFYING'))::int pending,
        COUNT(*) FILTER (WHERE status='WAITING_EVIDENCE')::int evidence_pending,
        COUNT(*) FILTER (WHERE status='EXPIRED_MISSING_EVIDENCE')::int evidence_unavailable,
-       COUNT(*) FILTER (WHERE status IN ('ADMITTED','ADMITTED_AMBIGUOUS','REJECTED_UNRELATED','REJECTED_COUNTRY','WAITING_EVIDENCE','EXPIRED_MISSING_EVIDENCE','PROVIDER_DEFERRED','NEEDS_REVIEW'))::int total
+       COUNT(*) FILTER (WHERE status IN ('ADMITTED','ADMITTED_AMBIGUOUS','REJECTED_UNRELATED','REJECTED_COUNTRY','SKIPPED_LOW_AUDIENCE','WAITING_EVIDENCE','EXPIRED_MISSING_EVIDENCE','PROVIDER_DEFERRED','NEEDS_REVIEW'))::int total
      FROM scoped`,
     [queryRunId],
   );
@@ -693,14 +694,14 @@ export async function getAdmissionPageOutcomes(queryRunId: string, pageNumber: n
      SELECT
        COUNT(*) FILTER (WHERE status='ADMITTED')::int admitted,
        COUNT(*) FILTER (WHERE status='ADMITTED_AMBIGUOUS')::int ambiguous,
-       COUNT(*) FILTER (WHERE status IN ('REJECTED_UNRELATED','REJECTED_COUNTRY'))::int rejected,
+       COUNT(*) FILTER (WHERE status IN ('REJECTED_UNRELATED','REJECTED_COUNTRY','SKIPPED_LOW_AUDIENCE'))::int rejected,
        COUNT(*) FILTER (WHERE status IN ('WAITING_EVIDENCE','EXPIRED_MISSING_EVIDENCE'))::int held,
        COUNT(*) FILTER (WHERE status='PROVIDER_DEFERRED')::int deferred,
        COUNT(*) FILTER (WHERE status='NEEDS_REVIEW')::int review,
        COUNT(*) FILTER (WHERE status IN ('PENDING','VERIFYING'))::int pending,
        COUNT(*) FILTER (WHERE status='WAITING_EVIDENCE')::int evidence_pending,
        COUNT(*) FILTER (WHERE status='EXPIRED_MISSING_EVIDENCE')::int evidence_unavailable,
-       COUNT(*) FILTER (WHERE status IN ('ADMITTED','ADMITTED_AMBIGUOUS','REJECTED_UNRELATED','REJECTED_COUNTRY','WAITING_EVIDENCE','EXPIRED_MISSING_EVIDENCE','PROVIDER_DEFERRED','NEEDS_REVIEW'))::int total
+       COUNT(*) FILTER (WHERE status IN ('ADMITTED','ADMITTED_AMBIGUOUS','REJECTED_UNRELATED','REJECTED_COUNTRY','SKIPPED_LOW_AUDIENCE','WAITING_EVIDENCE','EXPIRED_MISSING_EVIDENCE','PROVIDER_DEFERRED','NEEDS_REVIEW'))::int total
      FROM scoped`,
     [queryRunId, pageNumber],
   );

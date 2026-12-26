@@ -13,7 +13,8 @@ export type AdmissionStatus =
   | 'ADMITTED_AMBIGUOUS'
   | 'REJECTED_UNRELATED'
   | 'REJECTED_COUNTRY'
-  | 'EXPIRED_MISSING_EVIDENCE';
+  | 'EXPIRED_MISSING_EVIDENCE'
+  | 'SKIPPED_LOW_AUDIENCE';
 
 /**
  * Terminal admission outcomes. Rejected and review outcomes must not reopen
@@ -24,6 +25,7 @@ export const TERMINAL_ADMISSION_STATUSES: readonly AdmissionStatus[] = [
   'REJECTED_UNRELATED',
   'REJECTED_COUNTRY',
   'EXPIRED_MISSING_EVIDENCE',
+  'SKIPPED_LOW_AUDIENCE',
   'NEEDS_REVIEW',
   'ADMITTED',
   'ADMITTED_AMBIGUOUS',
@@ -41,6 +43,7 @@ export const REJECTED_ADMISSION_STATUSES: readonly AdmissionStatus[] = [
   'REJECTED_UNRELATED',
   'REJECTED_COUNTRY',
   'EXPIRED_MISSING_EVIDENCE',
+  'SKIPPED_LOW_AUDIENCE',
   'NEEDS_REVIEW',
 ];
 
@@ -99,7 +102,8 @@ export type AdmissionDecision =
   | 'REJECT_COUNTRY'
   | 'HOLD_MISSING_EVIDENCE'
   | 'PROVIDER_DEFERRED'
-  | 'NEEDS_REVIEW';
+  | 'NEEDS_REVIEW'
+  | 'SKIP_LOW_AUDIENCE';
 
 export interface AdmissionVideo {
   videoId?: string;
