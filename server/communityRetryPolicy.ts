@@ -215,6 +215,8 @@ export interface CommunityCachedMetadata {
   videoTitles?: string[];
   videoDescriptions?: string[];
   videoDescriptionsAuthoritative?: boolean;
+  aboutEvidenceAuthoritative?: boolean;
+  aboutEvidenceObservedAt?: string;
   videos?: Array<{ id?: string; title?: string; description?: string }>;
   channelLinks?: string[];
   playlists?: Array<{ id?: string; name: string; description?: string }>;
@@ -245,19 +247,47 @@ function trimText(value: unknown, maxChars: number): string {
   return text.length > maxChars ? text.slice(0, maxChars) : text;
 }
 
-function prioritizeCommunityLinks(rawLinks: unknown[]): string[] {
+export const ADMISSION_ABOUT_EVIDENCE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+export function isFreshAuthoritativeAboutEvidence(input: {
+  aboutEvidenceAuthoritative?: unknown;
+  aboutEvidenceObservedAt?: unknown;
+  nowMs?: number;
+  maxAgeMs?: number;
+}): boolean {
+  if (input.aboutEvidenceAuthoritative !== true) return false;
+  if (typeof input.aboutEvidenceObservedAt !== 'string' || !input.aboutEvidenceObservedAt.trim()) return false;
+  const observedMs = Date.parse(input.aboutEvidenceObservedAt);
+  if (!Number.isFinite(observedMs)) return false;
+  const nowMs = typeof input.nowMs === 'number' && Number.isFinite(input.nowMs) ? input.nowMs : Date.now();
+  const maxAgeMs = typeof input.maxAgeMs === 'number' && Number.isFinite(input.maxAgeMs) && input.maxAgeMs > 0
+    ? input.maxAgeMs
+    : ADMISSION_ABOUT_EVIDENCE_MAX_AGE_MS;
+  const ageMs = nowMs - observedMs;
+  return ageMs >= 0 && ageMs <= maxAgeMs;
+}
+
+function prioritizeCommunityLinksWithStatus(rawLinks: unknown[]): { links: string[]; truncated: boolean } {
   const cleaned: string[] = [];
   const seen = new Set<string>();
+  let truncated = false;
   for (const item of rawLinks) {
     if (typeof item !== 'string') continue;
     const link = item.trim();
-    if (!link || link.length > MAX_CACHED_LINK_CHARS || seen.has(link)) continue;
+    if (!link) continue;
+    if (link.length > MAX_CACHED_LINK_CHARS) {
+      truncated = true;
+      continue;
+    }
+    if (seen.has(link)) continue;
     seen.add(link);
     cleaned.push(link);
   }
   const priority = cleaned.filter(link => COMMUNITY_URL_PRIORITY_PATTERN.test(link));
   const rest = cleaned.filter(link => !COMMUNITY_URL_PRIORITY_PATTERN.test(link));
-  return [...priority, ...rest].slice(0, MAX_CACHED_LINKS);
+  const merged = [...priority, ...rest];
+  if (merged.length > MAX_CACHED_LINKS) truncated = true;
+  return { links: merged.slice(0, MAX_CACHED_LINKS), truncated };
 }
 
 /**
@@ -265,7 +295,9 @@ function prioritizeCommunityLinks(rawLinks: unknown[]): string[] {
  * so Gate 3 can reuse cached bio/video/link metadata (avoiding forceLiveFetch)
  * without bloating the jobs table. If any video description had to be
  * truncated, `videoDescriptionsAuthoritative` is cleared so Gate 3 never
- * treats truncated text as complete acquisition evidence.
+ * treats truncated text as complete acquisition evidence. Likewise, if the
+ * channel bio or links list was truncated (or timestamp invalid),
+ * `aboutEvidenceAuthoritative` is cleared so Gate 3 still fetches live About.
  */
 export function boundCommunityCachedRawDetails(candidate: {
   channelName?: string;
@@ -274,6 +306,8 @@ export function boundCommunityCachedRawDetails(candidate: {
   videoTitles?: string[];
   videoDescriptions?: string[];
   videoDescriptionsAuthoritative?: boolean;
+  aboutEvidenceAuthoritative?: boolean;
+  aboutEvidenceObservedAt?: string;
   videos?: Array<{ id?: string; title?: string; description?: string }>;
   channelLinks?: string[];
   playlists?: Array<{ id?: string; name: string; description?: string }>;
@@ -286,6 +320,8 @@ export function boundCommunityCachedRawDetails(candidate: {
   queryPageNumber?: number;
 }): CommunityCachedMetadata {
   let descriptionsTruncated = false;
+  const rawDescription = typeof candidate.description === 'string' ? candidate.description.trim() : '';
+  const descriptionTruncated = rawDescription.length > MAX_CACHED_DESCRIPTION_CHARS;
   const description = trimText(candidate.description, MAX_CACHED_DESCRIPTION_CHARS);
   const videoTitles = Array.isArray(candidate.videoTitles)
     ? candidate.videoTitles
@@ -323,9 +359,10 @@ export function boundCommunityCachedRawDetails(candidate: {
       };
     })
     : undefined;
-  const channelLinks = Array.isArray(candidate.channelLinks)
-    ? prioritizeCommunityLinks(candidate.channelLinks)
-    : [];
+  const linkResult = Array.isArray(candidate.channelLinks)
+    ? prioritizeCommunityLinksWithStatus(candidate.channelLinks)
+    : { links: [], truncated: false };
+  const channelLinks = linkResult.links;
   const playlists = Array.isArray(candidate.playlists)
     ? candidate.playlists
       .filter(p => p && typeof p === 'object' && typeof p.name === 'string' && p.name.trim())
@@ -347,6 +384,14 @@ export function boundCommunityCachedRawDetails(candidate: {
       }))
     : [];
   const authoritativePreserved = candidate.videoDescriptionsAuthoritative === true && !descriptionsTruncated;
+  const observedAtValid = typeof candidate.aboutEvidenceObservedAt === 'string'
+    && candidate.aboutEvidenceObservedAt.trim().length > 0
+    && Number.isFinite(Date.parse(candidate.aboutEvidenceObservedAt));
+  const aboutAuthoritativePreserved =
+    candidate.aboutEvidenceAuthoritative === true
+    && observedAtValid
+    && !descriptionTruncated
+    && !linkResult.truncated;
   return {
     ...(candidate.channelName ? { channelName: trimText(candidate.channelName, 200) } : {}),
     ...(candidate.youtubeUrl ? { youtubeUrl: trimText(String(candidate.youtubeUrl), MAX_CACHED_URL_CHARS) } : {}),
@@ -354,6 +399,12 @@ export function boundCommunityCachedRawDetails(candidate: {
     ...(videoTitles.length ? { videoTitles } : {}),
     ...(videoDescriptions.length ? { videoDescriptions } : {}),
     ...(authoritativePreserved ? { videoDescriptionsAuthoritative: true } : {}),
+    ...(aboutAuthoritativePreserved
+      ? {
+          aboutEvidenceAuthoritative: true,
+          aboutEvidenceObservedAt: new Date(Date.parse(candidate.aboutEvidenceObservedAt!)).toISOString(),
+        }
+      : {}),
     ...(videos && videos.length ? { videos } : {}),
     ...(channelLinks.length ? { channelLinks } : {}),
     ...(playlists && playlists.length ? { playlists } : {}),
@@ -418,6 +469,15 @@ export function rawDetailsFromCommunityRetryPayload(
     videoTitles: stringArray(cached.videoTitles),
     videoDescriptions: stringArray(cached.videoDescriptions),
     videoDescriptionsAuthoritative: cached.videoDescriptionsAuthoritative === true,
+    ...(cached.aboutEvidenceAuthoritative === true
+      && typeof cached.aboutEvidenceObservedAt === 'string'
+      && cached.aboutEvidenceObservedAt.trim().length > 0
+      && Number.isFinite(Date.parse(cached.aboutEvidenceObservedAt))
+      ? {
+          aboutEvidenceAuthoritative: true,
+          aboutEvidenceObservedAt: new Date(Date.parse(cached.aboutEvidenceObservedAt)).toISOString(),
+        }
+      : {}),
     ...(videos && videos.length ? { videos } : {}),
     channelLinks: stringArray(cached.channelLinks),
     ...(playlists && playlists.length ? { playlists } : {}),

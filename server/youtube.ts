@@ -176,6 +176,14 @@ export interface DiscoveredChannelRaw {
    * are non-authoritative and can never vote for a country rejection.
    */
   videoDescriptionsAuthoritative?: boolean;
+  /**
+   * True ONLY when YouTube About and its external-links surface were actually
+   * fetched without truncation or incomplete-links markers (not regex-only
+   * links extracted from Data API snippet.description).
+   */
+  aboutEvidenceAuthoritative?: boolean;
+  /** ISO timestamp when authoritative About/links evidence was observed. */
+  aboutEvidenceObservedAt?: string;
   subscriberCount?: string;
   channelThumbnailUrl?: string;
   countryMetadataStatus?: CountryMetadataStatus;
@@ -3011,6 +3019,18 @@ export async function fetchYouTubeChannelEnrichment(
         ? withoutTranscriptLanguages(fallback.transcriptExcerpts)
         : fallback.transcriptExcerpts;
 
+      const publicAboutIncomplete = Boolean(
+        publicAboutCheckpoint
+        && (
+          publicAboutCheckpoint.about?.truncated === true
+          || publicAboutCheckpoint.about?.externalLinksIncomplete === true
+          || (publicAboutCheckpoint.status !== 'AVAILABLE' && !['AUTHORITATIVE_EMPTY', 'NOT_FOUND'].includes(String(publicAboutCheckpoint.status)))
+        ),
+      );
+      const aboutEvidenceAuthoritative = !publicAboutIncomplete && (
+        publicAboutCheckpoint?.status === 'AVAILABLE'
+        || innertubeAboutCheckpoint?.status === 'AVAILABLE'
+      );
       return {
         ...fallback,
         channelId,
@@ -3024,6 +3044,9 @@ export async function fetchYouTubeChannelEnrichment(
         // the only discovery-side descriptions permitted to vote in the
         // aggregated-content-language country path.
         videoDescriptionsAuthoritative: true,
+        ...(aboutEvidenceAuthoritative
+          ? { aboutEvidenceAuthoritative: true, aboutEvidenceObservedAt: observedAt.toISOString() }
+          : {}),
         locationTag: officialCountry || fallback.locationTag,
         countryMetadataStatus: officialCountry ? 'AVAILABLE_DECLARED' : 'AVAILABLE_NOT_DECLARED',
         countryMetadataCheckedAt: observedAt.toISOString(),

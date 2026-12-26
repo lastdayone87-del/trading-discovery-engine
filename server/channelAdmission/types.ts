@@ -140,6 +140,10 @@ export interface AdmissionEvidence {
   evidenceSample?: 'VIDEO_SAMPLE' | 'PLAYLIST_SAMPLE' | 'METADATA_ONLY' | 'NONE';
   /** Acquisition stage that produced this snapshot. */
   evidenceStage?: 1 | 2 | 3;
+  /** True only when About/links were acquired authoritatively without truncation. */
+  aboutEvidenceAuthoritative?: boolean;
+  /** ISO timestamp when authoritative About/links evidence was observed. */
+  aboutEvidenceObservedAt?: string;
   fetchedAt: string;
   failureReason?: string;
 }

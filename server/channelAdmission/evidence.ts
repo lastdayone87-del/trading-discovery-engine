@@ -263,6 +263,9 @@ async function fetchAdmissionEvidenceUnbounded(input: AdmissionEvidenceInput, de
       topics: enriched.channelTopics || base.topics,
       evidenceSample: assessment.evidenceSample,
       evidenceCoverage: assessment.coverage,
+      ...(enriched.aboutEvidenceAuthoritative === true && enriched.aboutEvidenceObservedAt
+        ? { aboutEvidenceAuthoritative: true, aboutEvidenceObservedAt: enriched.aboutEvidenceObservedAt }
+        : {}),
       failureReason: assessment.failureReason,
     };
   } catch (error) {
@@ -311,6 +314,18 @@ async function fetchAdmissionEvidenceUnbounded(input: AdmissionEvidenceInput, de
           videoSampleFailure,
         });
         if (Date.now() >= deadlineAtMs) return evidenceTimeoutResult(input);
+        const publicAboutIncomplete = Boolean(
+          about
+          && (
+            about.about?.truncated === true
+            || about.about?.externalLinksIncomplete === true
+            || (about.status !== 'AVAILABLE' && !['AUTHORITATIVE_EMPTY', 'NOT_FOUND'].includes(String(about.status)))
+          ),
+        );
+        const aboutEvidenceAuthoritative = !publicAboutIncomplete && (
+          about?.status === 'AVAILABLE'
+          || innertubeAbout?.status === 'AVAILABLE'
+        );
         return {
           ...base,
           description: fallback.description,
@@ -319,6 +334,9 @@ async function fetchAdmissionEvidenceUnbounded(input: AdmissionEvidenceInput, de
           videos: fallbackVideos,
           evidenceCoverage: assessment.coverage,
           evidenceSample: assessment.evidenceSample,
+          ...(aboutEvidenceAuthoritative
+            ? { aboutEvidenceAuthoritative: true, aboutEvidenceObservedAt: new Date().toISOString() }
+            : {}),
           failureReason: assessment.failureReason,
         };
       }

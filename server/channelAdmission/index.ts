@@ -952,6 +952,12 @@ export function candidateFromAdmissionRow(row: AdmissionCandidateRow): Discovere
     // Only snapshot video descriptions may vote. A bio-only COMPLETE snapshot
     // has no authoritative video sample, so the flag must stay false.
     videoDescriptionsAuthoritative: hasSnapshot && videos.length > 0 && snapshot?.evidenceCoverage === 'COMPLETE',
+    ...(hasSnapshot
+      && snapshot?.evidenceCoverage === 'COMPLETE'
+      && snapshot?.aboutEvidenceAuthoritative === true
+      && typeof snapshot?.aboutEvidenceObservedAt === 'string'
+      ? { aboutEvidenceAuthoritative: true, aboutEvidenceObservedAt: snapshot.aboutEvidenceObservedAt }
+      : {}),
     channelLinks: links.length ? links : undefined,
     externalLinkDetails: links.length ? links.map(url => ({ url })) : undefined,
     playlists: Array.isArray(snapshot?.playlists) ? snapshot.playlists : undefined,
@@ -1033,6 +1039,8 @@ export function classificationCandidateForAdmission(
     videoTitles: evidence.videoTitles,
     videoDescriptions: evidence.videoDescriptions,
     videoDescriptionsAuthoritative: evidence.videoDescriptionsAuthoritative,
+    aboutEvidenceAuthoritative: evidence.aboutEvidenceAuthoritative,
+    aboutEvidenceObservedAt: evidence.aboutEvidenceObservedAt,
     playlists: evidence.playlists,
     channelLinks: evidence.channelLinks,
     externalLinkDetails: evidence.externalLinkDetails,

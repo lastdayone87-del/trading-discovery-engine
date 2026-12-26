@@ -5601,6 +5601,8 @@ export async function inspectAndValidateChannel(
       // Carry its provenance and video IDs so Gate 3 can reuse it instead of
       // repeating the 100-unit recent-videos search.
       videoDescriptionsAuthoritative: rawDetails?.videoDescriptionsAuthoritative,
+      aboutEvidenceAuthoritative: rawDetails?.aboutEvidenceAuthoritative,
+      aboutEvidenceObservedAt: rawDetails?.aboutEvidenceObservedAt,
       recentVideoDescriptions: rawDetails?.videoDescriptionsAuthoritative
         ? (rawDetails.videos?.length
             ? rawDetails.videos.map(video => ({ videoId: video.id, description: video.description }))
