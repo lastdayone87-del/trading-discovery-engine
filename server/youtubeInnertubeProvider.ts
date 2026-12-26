@@ -126,6 +126,7 @@ export interface InnertubeStageTiming {
   pacingWaitMs: number;
   rpcMs: number;
   pacingQueueDepth: number;
+  rpcAttempted: boolean;
 }
 
 function createInnertubeStageTiming(): InnertubeStageTiming {
@@ -135,6 +136,7 @@ function createInnertubeStageTiming(): InnertubeStageTiming {
     pacingWaitMs: 0,
     rpcMs: 0,
     pacingQueueDepth: 0,
+    rpcAttempted: false,
   };
 }
 
@@ -230,6 +232,7 @@ async function runPacedInnertubeCall<T>(
     if (timing) timing.pacingWaitMs += Date.now() - paceStartedAt;
   }
   if (!acquired) throw innertubeTimeoutError();
+  if (timing) timing.rpcAttempted = true;
   const rpcStartedAt = Date.now();
   try {
     return await withInnertubeRemaining(work(), deadlineAtMs);
@@ -284,6 +287,7 @@ async function pacedTokenContinuation(
       { code: INNERTUBE_CONTINUATION_UNAVAILABLE_CODE, retryable: true },
     );
   }
+  if (timing) timing.rpcAttempted = true;
   const rpcStartedAt = Date.now();
   const resumed = await withInnertubeRemaining(
     session.resumeSearch(continuationToken),
@@ -740,6 +744,7 @@ function wrapInnertubeSession(session: Innertube): InnertubeSession {
 function getInnertubeSession(): Promise<InnertubeSession> {
   if (!sessionPromise) {
     const attemptId = ++currentSessionAttemptId;
+    consecutiveInnertubeTimeouts = 0;
     const attempt: Promise<InnertubeSession> = (sessionFactory
       ? sessionFactory()
       : Innertube.create({ retrieve_player: false }).then((session) => wrapInnertubeSession(session))
@@ -1039,7 +1044,7 @@ export async function executeInnertubeRetrievalPage(request: RetrievalRequest): 
     if (typed.code === INNERTUBE_RATE_LIMITED_CODE && !String(typed.message).includes('cooling down')) {
       innertubeCooldownUntilMs = Date.now() + innertubeCooldownMs();
     }
-    const rotated = typed.code === INNERTUBE_TIMEOUT_CODE && recordInnertubeSessionTimeout(sessionAttempt);
+    const rotated = typed.code === INNERTUBE_TIMEOUT_CODE && timing.rpcAttempted && recordInnertubeSessionTimeout(sessionAttempt);
     await emit({
       ...base,
       status: typed.code === INNERTUBE_RATE_LIMITED_CODE ? 'RATE_LIMITED' : 'TRANSIENT_ERROR',
@@ -1104,6 +1109,7 @@ export async function fetchChannelAboutViaInnertube(
     reservedCost: 0,
     policyVersion: 'provider-resilience-v1',
   };
+  const timing = createInnertubeStageTiming();
   const remainingMs = innertubeCooldownRemainingMs();
   if (remainingMs > 0) {
     await emit({
@@ -1113,12 +1119,11 @@ export async function fetchChannelAboutViaInnertube(
       actualCost: 0,
       occurredAt: new Date().toISOString(),
       errorClass: 'RATE_LIMIT' as const,
-      requestMetadata: { ...base.requestMetadata, errorClass: 'COOLDOWN' },
+      requestMetadata: { ...base.requestMetadata, ...stageTimingMetadata(timing), errorClass: 'COOLDOWN' },
     }).catch(() => undefined);
     return { status: 'RATE_LIMITED', reason: `COOLDOWN_${remainingMs}MS` };
   }
   const deadlineAtMs = Date.now() + innertubeTimeoutMs();
-  const timing = createInnertubeStageTiming();
   let sessionAttempt: Promise<InnertubeSession> | null = null;
   const pacedCall = <T>(work: () => Promise<T>): Promise<T> => runPacedInnertubeCall(work, deadlineAtMs, timing);
   try {
@@ -1145,7 +1150,10 @@ export async function fetchChannelAboutViaInnertube(
       return { status: 'TEMPORARY_FAILURE', reason: 'INNERTUBE_CHANNEL_UNAVAILABLE' };
     }
     const channel = await pacedCall<any>(() => getChannel.call(session, channelId) as Promise<any>);
-    if (!channel) return { status: 'NOT_FOUND', reason: 'CHANNEL_NOT_FOUND' };
+    if (!channel) {
+      recordInnertubeSessionSuccess(sessionAttempt);
+      return { status: 'NOT_FOUND', reason: 'CHANNEL_NOT_FOUND' };
+    }
     let aboutNode: any = null;
     if (typeof channel.getAbout === 'function') {
       try {
@@ -1194,7 +1202,7 @@ export async function fetchChannelAboutViaInnertube(
       return { status: 'RATE_LIMITED', reason: typed.message };
     }
     if (typed.code === INNERTUBE_TIMEOUT_CODE) {
-      const rotated = recordInnertubeSessionTimeout(sessionAttempt);
+      const rotated = timing.rpcAttempted && recordInnertubeSessionTimeout(sessionAttempt);
       await emit({
         ...base, status: 'TRANSIENT_ERROR' as const, latencyMs: Date.now() - started,
         actualCost: 0, occurredAt: new Date().toISOString(),
@@ -1203,6 +1211,8 @@ export async function fetchChannelAboutViaInnertube(
       }).catch(() => undefined);
       return { status: 'TEMPORARY_FAILURE', reason: typed.message };
     }
+    const notFound = /not.?found|404/i.test(typed.message);
+    if (notFound) recordInnertubeSessionSuccess(sessionAttempt);
     await emit({
       ...base,
       status: 'TRANSIENT_ERROR' as const,
@@ -1212,7 +1222,7 @@ export async function fetchChannelAboutViaInnertube(
       errorClass: 'TRANSIENT' as const,
       requestMetadata: { ...base.requestMetadata, ...stageTimingMetadata(timing), errorClass: String(typed.code || 'UNKNOWN') },
     }).catch(() => undefined);
-    return { status: /not.?found|404/i.test(typed.message) ? 'NOT_FOUND' : 'TEMPORARY_FAILURE', reason: typed.message };
+    return { status: notFound ? 'NOT_FOUND' : 'TEMPORARY_FAILURE', reason: typed.message };
   }
 }
 
@@ -1307,6 +1317,7 @@ export async function fetchChannelPlaylistsViaInnertube(
     reservedCost: 0,
     policyVersion: 'provider-resilience-v1',
   };
+  const timing = createInnertubeStageTiming();
   const remainingMs = innertubeCooldownRemainingMs();
   if (remainingMs > 0) {
     await emit({
@@ -1316,12 +1327,11 @@ export async function fetchChannelPlaylistsViaInnertube(
       actualCost: 0,
       occurredAt: new Date().toISOString(),
       errorClass: 'RATE_LIMIT' as const,
-      requestMetadata: { ...base.requestMetadata, errorClass: 'COOLDOWN' },
+      requestMetadata: { ...base.requestMetadata, ...stageTimingMetadata(timing), errorClass: 'COOLDOWN' },
     }).catch(() => undefined);
     return { status: 'RATE_LIMITED', items: [], reason: `COOLDOWN_${remainingMs}MS` };
   }
   const deadlineAtMs = Date.now() + innertubeTimeoutMs();
-  const timing = createInnertubeStageTiming();
   let sessionAttempt: Promise<InnertubeSession> | null = null;
   const pacedCall = <T>(work: () => Promise<T>): Promise<T> => runPacedInnertubeCall(work, deadlineAtMs, timing);
   try {
@@ -1345,6 +1355,7 @@ export async function fetchChannelPlaylistsViaInnertube(
     }
     const channel = await pacedCall<any>(() => session.getChannel!.call(session, channelId) as Promise<any>);
     if (!channel) {
+      recordInnertubeSessionSuccess(sessionAttempt);
       await emit({
         ...base,
         status: 'SUCCESS',
@@ -1407,8 +1418,9 @@ export async function fetchChannelPlaylistsViaInnertube(
     if (typed.code === INNERTUBE_RATE_LIMITED_CODE && !String(typed.message).includes('cooling down')) {
       innertubeCooldownUntilMs = Date.now() + innertubeCooldownMs();
     }
-    const rotated = typed.code === INNERTUBE_TIMEOUT_CODE && recordInnertubeSessionTimeout(sessionAttempt);
+    const rotated = typed.code === INNERTUBE_TIMEOUT_CODE && timing.rpcAttempted && recordInnertubeSessionTimeout(sessionAttempt);
     const notFound = typed.code !== INNERTUBE_RATE_LIMITED_CODE && /not.?found|404/i.test(String(typed.message || ''));
+    if (notFound) recordInnertubeSessionSuccess(sessionAttempt);
     await emit({
       ...base,
       status: typed.code === INNERTUBE_RATE_LIMITED_CODE ? 'RATE_LIMITED' : notFound ? 'SUCCESS' : 'TRANSIENT_ERROR',
@@ -1576,7 +1588,7 @@ export async function fetchChannelVideoDescriptionsViaInnertube(
     if (typed.code === INNERTUBE_RATE_LIMITED_CODE && !String(typed.message).includes('cooling down')) {
       innertubeCooldownUntilMs = Date.now() + innertubeCooldownMs();
     }
-    const rotated = typed.code === INNERTUBE_TIMEOUT_CODE && recordInnertubeSessionTimeout(sessionAttempt);
+    const rotated = typed.code === INNERTUBE_TIMEOUT_CODE && timing.rpcAttempted && recordInnertubeSessionTimeout(sessionAttempt);
     await emit({
       ...base,
       status: typed.code === INNERTUBE_RATE_LIMITED_CODE ? 'RATE_LIMITED' : 'TRANSIENT_ERROR',
