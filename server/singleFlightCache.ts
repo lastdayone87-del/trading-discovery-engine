@@ -55,7 +55,7 @@ export function createSingleFlightCache<T>(options: SingleFlightCacheOptions): S
   const now = options.now || Date.now;
   const getEnv = options.env || (() => process.env);
   const entries = new Map<string, { value: T; cachedAtMs: number }>();
-  const failureBackoffs = new Map<string, { untilMs: number; error: unknown }>();
+  const failureBackoffs = new Map<string, { failedAtMs: number; error: unknown }>();
   const inFlight = new Map<string, { generation: number; promise: Promise<T> }>();
   let generation = 0;
 
@@ -71,7 +71,7 @@ export function createSingleFlightCache<T>(options: SingleFlightCacheOptions): S
 
       if (!disabled && cached && failureBackoffMs > 0) {
         const backoff = failureBackoffs.get(key);
-        if (backoff && currentMs < backoff.untilMs) {
+        if (backoff && currentMs - backoff.failedAtMs >= 0 && currentMs - backoff.failedAtMs < failureBackoffMs) {
           return attachStaleMetadata(cached.value, cached.cachedAtMs, backoff.error);
         }
       }
@@ -93,7 +93,7 @@ export function createSingleFlightCache<T>(options: SingleFlightCacheOptions): S
         } catch (error) {
           if (!disabled && cached && generation === loadGeneration) {
             if (failureBackoffMs > 0) {
-              failureBackoffs.set(key, { untilMs: now() + failureBackoffMs, error });
+              failureBackoffs.set(key, { failedAtMs: now(), error });
             }
             return attachStaleMetadata(cached.value, cached.cachedAtMs, error);
           }

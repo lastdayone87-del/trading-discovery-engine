@@ -137,6 +137,15 @@ test('singleFlightCache applies 30s default failure backoff, preserves staleSinc
   const afterReset = await cache.getOrLoad('k', async () => ({ ok: true, v: ++calls }));
   assert.equal(calls, 6);
   assert.equal(afterReset.v, 6);
+
+  // Backward wall-clock jump must not extend failure backoff indefinitely.
+  currentMs += 45_000;
+  await cache.getOrLoad('k', async () => { calls++; throw new Error('clock test'); });
+  assert.equal(calls, 7);
+  currentMs -= 10_000;
+  const afterClockJump = await cache.getOrLoad('k', async () => ({ ok: true, v: ++calls }));
+  assert.equal(calls, 8);
+  assert.equal(afterClockJump.v, 8);
 });
 
 test('singleFlightCache rethrows when no cached value exists and does not cache the failure', async () => {

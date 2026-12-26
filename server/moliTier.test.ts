@@ -262,7 +262,7 @@ describe('Moli runtime fail-closed and bounded cleanup', () => {
     assert.notEqual((second.outcome as { reason?: string }).reason, 'semaphore-timeout');
   });
 
-  it('absorbs post-timeout page.evaluate navigation rejections without crashing Node', async () => {
+  it('absorbs rejected Playwright promises when bounded() times out before or during Promise.race', async () => {
     const unhandled: unknown[] = [];
     const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
     process.on('unhandledRejection', onUnhandled);
@@ -277,6 +277,20 @@ describe('Moli runtime fail-closed and bounded cleanup', () => {
       rejectProbe(new Error('page.evaluate: Execution context was destroyed, most likely because of a navigation.'));
       await new Promise((resolve) => setTimeout(resolve, 25));
       assert.equal(unhandled.length, 0, `expected zero unhandled rejections, got: ${String(unhandled[0])}`);
+
+      // Already-expired budget path: bounded() throws MOLI_PAGE_TIMEOUT before Promise.race,
+      // so without the unconditional pending.catch() sink this rejection crashes Node.
+      let rejectExpired: ((err: Error) => void) | undefined;
+      const expired = await runMoli({
+        waitForTimeout: async () => { await new Promise((resolve) => setTimeout(resolve, 260)); },
+        probe: () => new Promise<boolean>((_resolve, reject) => { rejectExpired = reject; }),
+      }, { totalTimeoutMs: 200 });
+      assert.equal((expired.outcome as { kind: string }).kind, 'transient-failure');
+      if (rejectExpired) {
+        rejectExpired(new Error('page.evaluate: Execution context was destroyed, most likely because of a navigation.'));
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      assert.equal(unhandled.length, 0, `expected zero unhandled rejections on expired-budget path, got: ${String(unhandled[0])}`);
     } finally {
       process.off('unhandledRejection', onUnhandled);
     }
