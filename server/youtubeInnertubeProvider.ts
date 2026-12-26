@@ -120,8 +120,39 @@ export function innertubeMinIntervalMs(env: NodeJS.ProcessEnv = process.env): nu
   return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : 500;
 }
 
+export interface InnertubeStageTiming {
+  sessionAttemptId: number | null;
+  sessionWaitMs: number;
+  pacingWaitMs: number;
+  rpcMs: number;
+  pacingQueueDepth: number;
+  rpcAttempted: boolean;
+}
+
+function createInnertubeStageTiming(): InnertubeStageTiming {
+  return {
+    sessionAttemptId: null,
+    sessionWaitMs: 0,
+    pacingWaitMs: 0,
+    rpcMs: 0,
+    pacingQueueDepth: 0,
+    rpcAttempted: false,
+  };
+}
+
+function stageTimingMetadata(timing: InnertubeStageTiming): Record<string, string> {
+  return {
+    sessionAttemptId: timing.sessionAttemptId == null ? 'none' : String(timing.sessionAttemptId),
+    sessionWaitMs: String(Math.max(0, Math.round(timing.sessionWaitMs))),
+    pacingWaitMs: String(Math.max(0, Math.round(timing.pacingWaitMs))),
+    rpcMs: String(Math.max(0, Math.round(timing.rpcMs))),
+    pacingQueueDepth: String(Math.max(0, timing.pacingQueueDepth)),
+  };
+}
+
 let innertubeNextAllowedAtMs = 0;
 let innertubePacingChain: Promise<void> = Promise.resolve();
+let innertubePacingQueueDepth = 0;
 /** Test-only count of pacing-gate acquisitions since the last reset. */
 let innertubePacingGatePasses = 0;
 /**
@@ -134,6 +165,7 @@ let innertubePacingGeneration = 0;
 export function resetInnertubePacingForTests(): void {
   innertubeNextAllowedAtMs = 0;
   innertubePacingChain = Promise.resolve();
+  innertubePacingQueueDepth = 0;
   innertubePacingGatePasses = 0;
   innertubePacingGeneration += 1;
 }
@@ -141,22 +173,72 @@ export function resetInnertubePacingForTests(): void {
 export function innertubePacingGatePassesForTests(): number {
   return innertubePacingGatePasses;
 }
-function paceInnertubeRequest(minIntervalMs: number): Promise<void> {
-  // One gate acquisition per call; every caller below is an actual outbound
-  // provider request (initial search or continuation), so the count proves
-  // each request is paced exactly once — no duplicate waits per page.
+/** Test-only read of the current process-wide pacing deadline timestamp. */
+export function innertubeNextAllowedAtMsForTests(): number {
+  return innertubeNextAllowedAtMs;
+}
+/** Test-only read of waiters currently queued on the pacing chain. */
+export function innertubePacingQueueDepthForTests(): number {
+  return innertubePacingQueueDepth;
+}
+export function paceInnertubeRequest(minIntervalMs: number, deadlineAtMs?: number): Promise<boolean> {
+  // Already expired before entering the chain: skip immediately without
+  // incrementing gate passes, sleeping, or pushing innertubeNextAllowedAtMs.
+  if (deadlineAtMs !== undefined && Date.now() >= deadlineAtMs) {
+    return Promise.resolve(false);
+  }
+  // One gate acquisition per non-expired call; every caller below is an actual
+  // outbound provider request (initial search, continuation, or metadata call).
   innertubePacingGatePasses += 1;
+  innertubePacingQueueDepth += 1;
   const generation = innertubePacingGeneration;
   const run = innertubePacingChain.then(async () => {
-    const waitMs = Math.max(0, innertubeNextAllowedAtMs - Date.now());
-    if (waitMs > 0) await new Promise<void>((resolve) => setTimeout(resolve, waitMs));
-    if (generation === innertubePacingGeneration) {
-      innertubeNextAllowedAtMs = Date.now() + minIntervalMs;
+    try {
+      const nowMs = Date.now();
+      // Caller timed out while queued behind an earlier link: exit immediately
+      // without sleeping or advancing innertubeNextAllowedAtMs.
+      if (deadlineAtMs !== undefined && nowMs >= deadlineAtMs) return false;
+      const waitMs = Math.max(0, innertubeNextAllowedAtMs - nowMs);
+      if (deadlineAtMs !== undefined && nowMs + waitMs >= deadlineAtMs) return false;
+      if (waitMs > 0) await new Promise<void>((resolve) => setTimeout(resolve, waitMs));
+      const wakeMs = Date.now();
+      if (deadlineAtMs !== undefined && wakeMs >= deadlineAtMs) return false;
+      if (generation === innertubePacingGeneration) {
+        innertubeNextAllowedAtMs = wakeMs + minIntervalMs;
+      }
+      return true;
+    } finally {
+      if (generation === innertubePacingGeneration) {
+        innertubePacingQueueDepth = Math.max(0, innertubePacingQueueDepth - 1);
+      }
     }
   });
   // Chain stays alive across rejections; callers observe only their own run.
-  innertubePacingChain = run.catch(() => undefined);
+  innertubePacingChain = run.then(() => undefined, () => undefined);
   return run;
+}
+
+async function runPacedInnertubeCall<T>(
+  work: () => Promise<T>,
+  deadlineAtMs: number,
+  timing?: InnertubeStageTiming,
+): Promise<T> {
+  const paceStartedAt = Date.now();
+  if (timing) timing.pacingQueueDepth = Math.max(timing.pacingQueueDepth, innertubePacingQueueDepth);
+  let acquired = false;
+  try {
+    acquired = await withInnertubeRemaining(paceInnertubeRequest(innertubeMinIntervalMs(), deadlineAtMs), deadlineAtMs);
+  } finally {
+    if (timing) timing.pacingWaitMs += Date.now() - paceStartedAt;
+  }
+  if (!acquired || Date.now() >= deadlineAtMs) throw innertubeTimeoutError();
+  if (timing) timing.rpcAttempted = true;
+  const rpcStartedAt = Date.now();
+  try {
+    return await withInnertubeRemaining(work(), deadlineAtMs);
+  } finally {
+    if (timing) timing.rpcMs += Date.now() - rpcStartedAt;
+  }
 }
 
 /**
@@ -171,35 +253,48 @@ async function pacedSearch(
   query: string,
   searchType: string,
   deadlineAtMs: number,
+  timing?: InnertubeStageTiming,
 ): Promise<InnertubeFeedLike> {
-  await withInnertubeRemaining(paceInnertubeRequest(innertubeMinIntervalMs()), deadlineAtMs);
-  return withInnertubeRemaining(session.search(query, { type: searchType }), deadlineAtMs);
+  return runPacedInnertubeCall(() => session.search(query, { type: searchType }), deadlineAtMs, timing);
 }
 
 async function pacedContinuation(
   feed: InnertubeFeedLike,
   deadlineAtMs: number,
+  timing?: InnertubeStageTiming,
 ): Promise<unknown> {
-  await withInnertubeRemaining(paceInnertubeRequest(innertubeMinIntervalMs()), deadlineAtMs);
-  return withInnertubeRemaining(feed.getContinuation!(), deadlineAtMs);
+  return runPacedInnertubeCall(() => feed.getContinuation!(), deadlineAtMs, timing);
 }
 
 async function pacedTokenContinuation(
   session: InnertubeSession,
   continuationToken: string,
   deadlineAtMs: number,
+  timing?: InnertubeStageTiming,
 ): Promise<InnertubeFeedLike> {
-  await withInnertubeRemaining(paceInnertubeRequest(innertubeMinIntervalMs()), deadlineAtMs);
+  const paceStartedAt = Date.now();
+  if (timing) timing.pacingQueueDepth = Math.max(timing.pacingQueueDepth, innertubePacingQueueDepth);
+  let acquired = false;
+  try {
+    acquired = await withInnertubeRemaining(paceInnertubeRequest(innertubeMinIntervalMs(), deadlineAtMs), deadlineAtMs);
+  } finally {
+    if (timing) timing.pacingWaitMs += Date.now() - paceStartedAt;
+  }
+  if (!acquired || Date.now() >= deadlineAtMs) throw innertubeTimeoutError();
   if (typeof session.resumeSearch !== 'function') {
     throw Object.assign(
       new Error('InnerTube session cannot resume a persisted continuation token.'),
       { code: INNERTUBE_CONTINUATION_UNAVAILABLE_CODE, retryable: true },
     );
   }
+  if (timing) timing.rpcAttempted = true;
+  const rpcStartedAt = Date.now();
   const resumed = await withInnertubeRemaining(
     session.resumeSearch(continuationToken),
     deadlineAtMs,
-  );
+  ).finally(() => {
+    if (timing) timing.rpcMs += Date.now() - rpcStartedAt;
+  });
   if (!resumed) {
     throw Object.assign(
       new Error('InnerTube token continuation returned no feed.'),
@@ -532,13 +627,74 @@ type InnertubeSession = {
 };
 
 let sessionPromise: Promise<InnertubeSession> | null = null;
+let currentSessionAttemptId = 0;
+let consecutiveInnertubeTimeouts = 0;
+let lastSessionRotationAtMs = 0;
 /** Attempts that already settled (success or failure) — never invalidated. */
 const settledSessionAttempts = new WeakSet<Promise<InnertubeSession>>();
+const sessionAttemptIds = new WeakMap<Promise<InnertubeSession>, number>();
 let sessionFactory: (() => Promise<InnertubeSession>) | null = null;
 /** Test seam: inject a stub session so no test ever touches the network. */
 export function setInnertubeSessionFactoryForTests(factory: (() => Promise<InnertubeSession>) | null): void {
   sessionFactory = factory;
   sessionPromise = null;
+  consecutiveInnertubeTimeouts = 0;
+  lastSessionRotationAtMs = 0;
+}
+
+export function innertubeSessionTimeoutRotateThreshold(env: NodeJS.ProcessEnv = process.env): number {
+  const parsed = Number(env.YOUTUBE_INNERTUBE_SESSION_ROTATE_TIMEOUTS || '5');
+  return Number.isFinite(parsed) && parsed >= 1 ? Math.floor(parsed) : 5;
+}
+
+export function innertubeSessionRotateCooldownMs(env: NodeJS.ProcessEnv = process.env): number {
+  const parsed = Number(env.YOUTUBE_INNERTUBE_SESSION_ROTATE_COOLDOWN_MS || '60000');
+  return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : 60_000;
+}
+
+export function resetInnertubeSessionStateForTests(): void {
+  sessionPromise = null;
+  consecutiveInnertubeTimeouts = 0;
+  lastSessionRotationAtMs = 0;
+}
+
+/** Test-only: drop the cached session promise without clearing consecutiveTimeouts. */
+export function clearInnertubeSessionPromiseForTests(): void {
+  sessionPromise = null;
+}
+
+export function innertubeSessionDiagnosticsForTests(): {
+  currentAttemptId: number;
+  consecutiveTimeouts: number;
+  lastRotationAtMs: number;
+  hasSession: boolean;
+} {
+  return {
+    currentAttemptId: currentSessionAttemptId,
+    consecutiveTimeouts: consecutiveInnertubeTimeouts,
+    lastRotationAtMs: lastSessionRotationAtMs,
+    hasSession: sessionPromise !== null,
+  };
+}
+
+function recordInnertubeSessionSuccess(attempt: Promise<InnertubeSession> | null): void {
+  if (attempt && sessionPromise === attempt) {
+    consecutiveInnertubeTimeouts = 0;
+  }
+}
+
+function recordInnertubeSessionTimeout(attempt: Promise<InnertubeSession> | null): boolean {
+  if (!attempt || sessionPromise !== attempt) return false;
+  consecutiveInnertubeTimeouts += 1;
+  const threshold = innertubeSessionTimeoutRotateThreshold();
+  const cooldownMs = innertubeSessionRotateCooldownMs();
+  const nowMs = Date.now();
+  if (consecutiveInnertubeTimeouts < threshold) return false;
+  if (lastSessionRotationAtMs > 0 && nowMs - lastSessionRotationAtMs < cooldownMs) return false;
+  sessionPromise = null;
+  consecutiveInnertubeTimeouts = 0;
+  lastSessionRotationAtMs = nowMs;
+  return true;
 }
 
 type EmitSink = (event: Parameters<typeof appendProviderCallEvent>[0]) => Promise<void>;
@@ -592,9 +748,11 @@ function wrapInnertubeSession(session: Innertube): InnertubeSession {
  */
 function getInnertubeSession(): Promise<InnertubeSession> {
   if (!sessionPromise) {
+    const attemptId = ++currentSessionAttemptId;
+    consecutiveInnertubeTimeouts = 0;
     const attempt: Promise<InnertubeSession> = (sessionFactory
       ? sessionFactory()
-      : Innertube.create().then((session) => wrapInnertubeSession(session))
+      : Innertube.create({ retrieve_player: false }).then((session) => wrapInnertubeSession(session))
     ).then(
       (session) => {
         settledSessionAttempts.add(attempt);
@@ -606,9 +764,14 @@ function getInnertubeSession(): Promise<InnertubeSession> {
         throw error;
       },
     );
+    sessionAttemptIds.set(attempt, attemptId);
     sessionPromise = attempt;
   }
   return sessionPromise;
+}
+
+function sessionAttemptIdOf(attempt: Promise<InnertubeSession>): number | null {
+  return sessionAttemptIds.get(attempt) ?? null;
 }
 
 /**
@@ -617,7 +780,8 @@ function getInnertubeSession(): Promise<InnertubeSession> {
  * promise (which would disable InnerTube until process restart). Narrow by
  * construction: only the still-current attempt is cleared (an older timed-out
  * request can never clear a newer attempt), and settled attempts — including
- * a successfully initialized shared session — are always preserved.
+ * a successfully initialized shared session — are always preserved here
+ * (settled rotation is gated separately by recordInnertubeSessionTimeout).
  */
 function invalidateStuckSessionAttempt(attempt: Promise<InnertubeSession>): void {
   if (sessionPromise === attempt && !settledSessionAttempts.has(attempt)) {
@@ -758,6 +922,8 @@ export async function executeInnertubeRetrievalPage(request: RetrievalRequest): 
     reservedCost: 0,
     policyVersion: 'provider-resilience-v1',
   };
+  const timing = createInnertubeStageTiming();
+  let sessionAttempt: Promise<InnertubeSession> | null = null;
   try {
     // A cursor that claims to be a token cursor but cannot be decoded must
     // never silently rewalk page 1 and persist its results as page N.
@@ -773,7 +939,9 @@ export async function executeInnertubeRetrievalPage(request: RetrievalRequest): 
     // pacedContinuation. No pacing here — a second admission would halve
     // throughput and could expire queued pages before they search. Session
     // creation still consumes the page deadline below.
-    const sessionAttempt = getInnertubeSession();
+    sessionAttempt = getInnertubeSession();
+    timing.sessionAttemptId = sessionAttemptIdOf(sessionAttempt);
+    const sessionWaitStarted = Date.now();
     let session: InnertubeSession;
     try {
       session = await withInnertubeRemaining(sessionAttempt, deadlineAtMs);
@@ -784,6 +952,8 @@ export async function executeInnertubeRetrievalPage(request: RetrievalRequest): 
       // (never a newer attempt, never a settled session).
       invalidateStuckSessionAttempt(sessionAttempt);
       throw error;
+    } finally {
+      timing.sessionWaitMs = Date.now() - sessionWaitStarted;
     }
     // Page N resumes directly from the persisted continuation token: ONE
     // provider request, independent of depth. Re-walking from page 1 would
@@ -800,9 +970,9 @@ export async function executeInnertubeRetrievalPage(request: RetrievalRequest): 
     const searchType = lane === 'VIDEO' ? 'video' : 'channel';
     let feed: InnertubeFeedLike | null;
     if (cursor.continuationToken) {
-      feed = await pacedTokenContinuation(session, cursor.continuationToken, deadlineAtMs);
+      feed = await pacedTokenContinuation(session, cursor.continuationToken, deadlineAtMs, timing);
     } else {
-      feed = await pacedSearch(session, request.query, searchType, deadlineAtMs);
+      feed = await pacedSearch(session, request.query, searchType, deadlineAtMs, timing);
       for (let walked = 1; walked < pageNumber; walked++) {
         if (!feed?.has_continuation || typeof feed.getContinuation !== 'function') {
           throw Object.assign(
@@ -815,10 +985,7 @@ export async function executeInnertubeRetrievalPage(request: RetrievalRequest): 
         // empty (null/undefined) continuation becomes CONTINUATION_UNAVAILABLE.
         // The walk shares the page deadline, so a stalled continuation cannot
         // stack another full timeout on top of the search that preceded it.
-        const next = (await withInnertubeRemaining(
-          pacedContinuation(feed, deadlineAtMs),
-          deadlineAtMs,
-        )) as InnertubeFeedLike | null;
+        const next = (await pacedContinuation(feed, deadlineAtMs, timing)) as InnertubeFeedLike | null;
         if (!next) {
           throw Object.assign(
             new Error(`YouTube.js InnerTube continuation returned no feed for page ${pageNumber}.`),
@@ -856,9 +1023,11 @@ export async function executeInnertubeRetrievalPage(request: RetrievalRequest): 
         timestamp: new Date().toISOString(),
       }));
     }
+    recordInnertubeSessionSuccess(sessionAttempt);
     await emit({
       ...base, status: 'SUCCESS', latencyMs: Date.now() - started,
       actualCost: 0, occurredAt: new Date().toISOString(),
+      requestMetadata: { ...base.requestMetadata, ...stageTimingMetadata(timing) },
     });
     return {
       channels,
@@ -877,13 +1046,15 @@ export async function executeInnertubeRetrievalPage(request: RetrievalRequest): 
     if (typed.code === INNERTUBE_RATE_LIMITED_CODE && !String(typed.message).includes('cooling down')) {
       innertubeCooldownUntilMs = Date.now() + innertubeCooldownMs();
     }
+    const rotated = typed.code === INNERTUBE_TIMEOUT_CODE && timing.rpcAttempted && recordInnertubeSessionTimeout(sessionAttempt);
     await emit({
       ...base,
       status: typed.code === INNERTUBE_RATE_LIMITED_CODE ? 'RATE_LIMITED' : 'TRANSIENT_ERROR',
       latencyMs: Date.now() - started,
       actualCost: 0,
-      errorClass: typed.code === INNERTUBE_RATE_LIMITED_CODE ? 'RATE_LIMIT' : 'TRANSIENT',
+      errorClass: typed.code === INNERTUBE_RATE_LIMITED_CODE ? 'RATE_LIMIT' : typed.code === INNERTUBE_TIMEOUT_CODE ? 'TIMEOUT' : 'TRANSIENT',
       occurredAt: new Date().toISOString(),
+      requestMetadata: { ...base.requestMetadata, ...stageTimingMetadata(timing), ...(rotated ? { sessionRotated: 'true' } : {}) },
     });
     throw typed;
   }
@@ -940,6 +1111,7 @@ export async function fetchChannelAboutViaInnertube(
     reservedCost: 0,
     policyVersion: 'provider-resilience-v1',
   };
+  const timing = createInnertubeStageTiming();
   const remainingMs = innertubeCooldownRemainingMs();
   if (remainingMs > 0) {
     await emit({
@@ -949,23 +1121,25 @@ export async function fetchChannelAboutViaInnertube(
       actualCost: 0,
       occurredAt: new Date().toISOString(),
       errorClass: 'RATE_LIMIT' as const,
-      requestMetadata: { ...base.requestMetadata, errorClass: 'COOLDOWN' },
+      requestMetadata: { ...base.requestMetadata, ...stageTimingMetadata(timing), errorClass: 'COOLDOWN' },
     }).catch(() => undefined);
     return { status: 'RATE_LIMITED', reason: `COOLDOWN_${remainingMs}MS` };
   }
   const deadlineAtMs = Date.now() + innertubeTimeoutMs();
-  const pacedCall = async <T>(work: () => Promise<T>): Promise<T> => {
-    await withInnertubeRemaining(paceInnertubeRequest(innertubeMinIntervalMs()), deadlineAtMs);
-    return withInnertubeRemaining(work(), deadlineAtMs);
-  };
+  let sessionAttempt: Promise<InnertubeSession> | null = null;
+  const pacedCall = <T>(work: () => Promise<T>): Promise<T> => runPacedInnertubeCall(work, deadlineAtMs, timing);
   try {
-    const sessionAttempt = getInnertubeSession();
+    sessionAttempt = getInnertubeSession();
+    timing.sessionAttemptId = sessionAttemptIdOf(sessionAttempt);
+    const sessionWaitStarted = Date.now();
     let session: InnertubeSession;
     try {
       session = await withInnertubeRemaining(sessionAttempt, deadlineAtMs);
     } catch (error) {
       invalidateStuckSessionAttempt(sessionAttempt);
       throw error;
+    } finally {
+      timing.sessionWaitMs = Date.now() - sessionWaitStarted;
     }
     const getChannel = session.getChannel;
     if (typeof getChannel !== 'function') {
@@ -973,12 +1147,23 @@ export async function fetchChannelAboutViaInnertube(
         ...base, status: 'TRANSIENT_ERROR' as const, latencyMs: Date.now() - started,
         actualCost: 0, occurredAt: new Date().toISOString(),
         errorClass: 'TRANSIENT' as const,
-        requestMetadata: { ...base.requestMetadata, errorClass: 'CHANNEL_UNAVAILABLE' },
+        requestMetadata: { ...base.requestMetadata, ...stageTimingMetadata(timing), errorClass: 'CHANNEL_UNAVAILABLE' },
       }).catch(() => undefined);
       return { status: 'TEMPORARY_FAILURE', reason: 'INNERTUBE_CHANNEL_UNAVAILABLE' };
     }
     const channel = await pacedCall<any>(() => getChannel.call(session, channelId) as Promise<any>);
-    if (!channel) return { status: 'NOT_FOUND', reason: 'CHANNEL_NOT_FOUND' };
+    if (!channel) {
+      recordInnertubeSessionSuccess(sessionAttempt);
+      await emit({
+        ...base,
+        status: 'SUCCESS',
+        latencyMs: Date.now() - started,
+        actualCost: 0,
+        occurredAt: new Date().toISOString(),
+        requestMetadata: { ...base.requestMetadata, ...stageTimingMetadata(timing), acquisitionStatus: 'NOT_FOUND' },
+      }).catch(() => undefined);
+      return { status: 'NOT_FOUND', reason: 'CHANNEL_NOT_FOUND' };
+    }
     let aboutNode: any = null;
     if (typeof channel.getAbout === 'function') {
       try {
@@ -1004,13 +1189,14 @@ export async function fetchChannelAboutViaInnertube(
     const status: InnertubeAcquisitionStatus = description || links.length || subscriberCount || country
       ? 'AVAILABLE'
       : 'AUTHORITATIVE_EMPTY';
+    recordInnertubeSessionSuccess(sessionAttempt);
     await emit({
       ...base,
       status: 'SUCCESS',
       latencyMs: Date.now() - started,
       actualCost: 0,
       occurredAt: new Date().toISOString(),
-      requestMetadata: { ...base.requestMetadata, acquisitionStatus: status },
+      requestMetadata: { ...base.requestMetadata, ...stageTimingMetadata(timing), acquisitionStatus: status },
     });
     return { status, description: description || undefined, links: links.length ? links : undefined, country, subscriberCount };
   } catch (error) {
@@ -1021,18 +1207,32 @@ export async function fetchChannelAboutViaInnertube(
         ...base, status: 'RATE_LIMITED', latencyMs: Date.now() - started,
         actualCost: 0, occurredAt: new Date().toISOString(),
         errorClass: 'RATE_LIMIT' as const,
-        requestMetadata: { ...base.requestMetadata, errorClass: 'RATE_LIMIT' },
+        requestMetadata: { ...base.requestMetadata, ...stageTimingMetadata(timing), errorClass: 'RATE_LIMIT' },
       }).catch(() => undefined);
       return { status: 'RATE_LIMITED', reason: typed.message };
     }
     if (typed.code === INNERTUBE_TIMEOUT_CODE) {
+      const rotated = timing.rpcAttempted && recordInnertubeSessionTimeout(sessionAttempt);
       await emit({
         ...base, status: 'TRANSIENT_ERROR' as const, latencyMs: Date.now() - started,
         actualCost: 0, occurredAt: new Date().toISOString(),
         errorClass: 'TIMEOUT' as const,
-        requestMetadata: { ...base.requestMetadata, errorClass: 'TIMEOUT' },
+        requestMetadata: { ...base.requestMetadata, ...stageTimingMetadata(timing), errorClass: 'TIMEOUT', ...(rotated ? { sessionRotated: 'true' } : {}) },
       }).catch(() => undefined);
       return { status: 'TEMPORARY_FAILURE', reason: typed.message };
+    }
+    const notFound = typed.code !== INNERTUBE_NETWORK_FAILURE_CODE && /not.?found|404/i.test(typed.message);
+    if (notFound) {
+      recordInnertubeSessionSuccess(sessionAttempt);
+      await emit({
+        ...base,
+        status: 'SUCCESS',
+        latencyMs: Date.now() - started,
+        actualCost: 0,
+        occurredAt: new Date().toISOString(),
+        requestMetadata: { ...base.requestMetadata, ...stageTimingMetadata(timing), acquisitionStatus: 'NOT_FOUND', errorClass: String(typed.code || 'UNKNOWN') },
+      }).catch(() => undefined);
+      return { status: 'NOT_FOUND', reason: typed.message };
     }
     await emit({
       ...base,
@@ -1041,9 +1241,9 @@ export async function fetchChannelAboutViaInnertube(
       actualCost: 0,
       occurredAt: new Date().toISOString(),
       errorClass: 'TRANSIENT' as const,
-      requestMetadata: { ...base.requestMetadata, errorClass: String(typed.code || 'UNKNOWN') },
+      requestMetadata: { ...base.requestMetadata, ...stageTimingMetadata(timing), errorClass: String(typed.code || 'UNKNOWN') },
     }).catch(() => undefined);
-    return { status: /not.?found|404/i.test(typed.message) ? 'NOT_FOUND' : 'TEMPORARY_FAILURE', reason: typed.message };
+    return { status: 'TEMPORARY_FAILURE', reason: typed.message };
   }
 }
 
@@ -1138,6 +1338,7 @@ export async function fetchChannelPlaylistsViaInnertube(
     reservedCost: 0,
     policyVersion: 'provider-resilience-v1',
   };
+  const timing = createInnertubeStageTiming();
   const remainingMs = innertubeCooldownRemainingMs();
   if (remainingMs > 0) {
     await emit({
@@ -1147,23 +1348,25 @@ export async function fetchChannelPlaylistsViaInnertube(
       actualCost: 0,
       occurredAt: new Date().toISOString(),
       errorClass: 'RATE_LIMIT' as const,
-      requestMetadata: { ...base.requestMetadata, errorClass: 'COOLDOWN' },
+      requestMetadata: { ...base.requestMetadata, ...stageTimingMetadata(timing), errorClass: 'COOLDOWN' },
     }).catch(() => undefined);
     return { status: 'RATE_LIMITED', items: [], reason: `COOLDOWN_${remainingMs}MS` };
   }
   const deadlineAtMs = Date.now() + innertubeTimeoutMs();
-  const pacedCall = async <T>(work: () => Promise<T>): Promise<T> => {
-    await withInnertubeRemaining(paceInnertubeRequest(innertubeMinIntervalMs()), deadlineAtMs);
-    return withInnertubeRemaining(work(), deadlineAtMs);
-  };
+  let sessionAttempt: Promise<InnertubeSession> | null = null;
+  const pacedCall = <T>(work: () => Promise<T>): Promise<T> => runPacedInnertubeCall(work, deadlineAtMs, timing);
   try {
-    const sessionAttempt = getInnertubeSession();
+    sessionAttempt = getInnertubeSession();
+    timing.sessionAttemptId = sessionAttemptIdOf(sessionAttempt);
+    const sessionWaitStarted = Date.now();
     let session: InnertubeSession;
     try {
       session = await withInnertubeRemaining(sessionAttempt, deadlineAtMs);
     } catch (error) {
       invalidateStuckSessionAttempt(sessionAttempt);
       throw error;
+    } finally {
+      timing.sessionWaitMs = Date.now() - sessionWaitStarted;
     }
     if (typeof session.getChannel !== 'function') {
       throw Object.assign(new Error('InnerTube session cannot list channel playlists.'), {
@@ -1173,13 +1376,14 @@ export async function fetchChannelPlaylistsViaInnertube(
     }
     const channel = await pacedCall<any>(() => session.getChannel!.call(session, channelId) as Promise<any>);
     if (!channel) {
+      recordInnertubeSessionSuccess(sessionAttempt);
       await emit({
         ...base,
         status: 'SUCCESS',
         latencyMs: Date.now() - started,
         actualCost: 0,
         occurredAt: new Date().toISOString(),
-        requestMetadata: { ...base.requestMetadata, acquisitionStatus: 'NOT_FOUND' },
+        requestMetadata: { ...base.requestMetadata, ...stageTimingMetadata(timing), acquisitionStatus: 'NOT_FOUND' },
       }).catch(() => undefined);
       return { status: 'NOT_FOUND', items: [], reason: 'CHANNEL_NOT_FOUND' };
     }
@@ -1205,6 +1409,7 @@ export async function fetchChannelPlaylistsViaInnertube(
           occurredAt: new Date().toISOString(),
           requestMetadata: {
             ...base.requestMetadata,
+            ...stageTimingMetadata(timing),
             acquisitionStatus: 'INCOMPLETE_RESPONSE',
             errorClass: 'PLAYLISTS_PAYLOAD_MISSING',
           },
@@ -1219,13 +1424,14 @@ export async function fetchChannelPlaylistsViaInnertube(
     }
     const items = mapInnertubePlaylistsToEvidence(nodes, opts.maxPlaylists ?? 10);
     const status: InnertubeAcquisitionStatus = items.length ? 'AVAILABLE' : 'AUTHORITATIVE_EMPTY';
+    recordInnertubeSessionSuccess(sessionAttempt);
     await emit({
       ...base,
       status: 'SUCCESS',
       latencyMs: Date.now() - started,
       actualCost: 0,
       occurredAt: new Date().toISOString(),
-      requestMetadata: { ...base.requestMetadata, acquisitionStatus: status, playlistsFound: String(items.length) },
+      requestMetadata: { ...base.requestMetadata, ...stageTimingMetadata(timing), acquisitionStatus: status, playlistsFound: String(items.length) },
     });
     return { status, items };
   } catch (error) {
@@ -1233,17 +1439,23 @@ export async function fetchChannelPlaylistsViaInnertube(
     if (typed.code === INNERTUBE_RATE_LIMITED_CODE && !String(typed.message).includes('cooling down')) {
       innertubeCooldownUntilMs = Date.now() + innertubeCooldownMs();
     }
-    const notFound = typed.code !== INNERTUBE_RATE_LIMITED_CODE && /not.?found|404/i.test(String(typed.message || ''));
+    const rotated = typed.code === INNERTUBE_TIMEOUT_CODE && timing.rpcAttempted && recordInnertubeSessionTimeout(sessionAttempt);
+    const notFound =
+      typed.code !== INNERTUBE_RATE_LIMITED_CODE &&
+      typed.code !== INNERTUBE_TIMEOUT_CODE &&
+      typed.code !== INNERTUBE_NETWORK_FAILURE_CODE &&
+      /not.?found|404/i.test(String(typed.message || ''));
+    if (notFound) recordInnertubeSessionSuccess(sessionAttempt);
     await emit({
       ...base,
       status: typed.code === INNERTUBE_RATE_LIMITED_CODE ? 'RATE_LIMITED' : notFound ? 'SUCCESS' : 'TRANSIENT_ERROR',
       latencyMs: Date.now() - started,
       actualCost: 0,
-      ...(notFound ? {} : { errorClass: typed.code === INNERTUBE_RATE_LIMITED_CODE ? 'RATE_LIMIT' as const : 'TRANSIENT' as const }),
+      ...(notFound ? {} : { errorClass: typed.code === INNERTUBE_RATE_LIMITED_CODE ? 'RATE_LIMIT' as const : typed.code === INNERTUBE_TIMEOUT_CODE ? 'TIMEOUT' as const : 'TRANSIENT' as const }),
       occurredAt: new Date().toISOString(),
       requestMetadata: notFound
-        ? { ...base.requestMetadata, acquisitionStatus: 'NOT_FOUND', errorClass: typed.code }
-        : { ...base.requestMetadata, errorClass: typed.code },
+        ? { ...base.requestMetadata, ...stageTimingMetadata(timing), acquisitionStatus: 'NOT_FOUND', errorClass: typed.code }
+        : { ...base.requestMetadata, ...stageTimingMetadata(timing), errorClass: typed.code, ...(rotated ? { sessionRotated: 'true' } : {}) },
     }).catch(() => undefined);
     return {
       status: typed.code === INNERTUBE_RATE_LIMITED_CODE ? 'RATE_LIMITED' : notFound ? 'NOT_FOUND' : 'TEMPORARY_FAILURE',
@@ -1305,24 +1517,24 @@ export async function fetchChannelVideoDescriptionsViaInnertube(
     reservedCost: 0,
     policyVersion: 'provider-resilience-v1',
   };
-  const pacedCall = async <T>(work: () => Promise<T>): Promise<T> => {
-    // Deadline-checked pacing first, then invoke: work must never start
-    // after the absolute deadline already expired (same shape as the
-    // retrieval-page paced helpers — no detached background traffic).
-    await withInnertubeRemaining(paceInnertubeRequest(innertubeMinIntervalMs()), deadlineAtMs);
-    return withInnertubeRemaining(work(), deadlineAtMs);
-  };
+  const timing = createInnertubeStageTiming();
+  let sessionAttempt: Promise<InnertubeSession> | null = null;
+  const pacedCall = <T>(work: () => Promise<T>): Promise<T> => runPacedInnertubeCall(work, deadlineAtMs, timing);
   let videosListed = 0;
   let videosAttempted = 0;
   const items: InnertubeVideoDescription[] = [];
   try {
-    const sessionAttempt = getInnertubeSession();
+    sessionAttempt = getInnertubeSession();
+    timing.sessionAttemptId = sessionAttemptIdOf(sessionAttempt);
+    const sessionWaitStarted = Date.now();
     let session: InnertubeSession;
     try {
       session = await withInnertubeRemaining(sessionAttempt, deadlineAtMs);
     } catch (error) {
       invalidateStuckSessionAttempt(sessionAttempt);
       throw error;
+    } finally {
+      timing.sessionWaitMs = Date.now() - sessionWaitStarted;
     }
     const rawChannel = session.getChannel;
     const rawBasicInfo = session.getBasicInfo;
@@ -1389,10 +1601,11 @@ export async function fetchChannelVideoDescriptionsViaInnertube(
         throw error;
       }
     }
+    recordInnertubeSessionSuccess(sessionAttempt);
     await emit({
       ...base, status: 'SUCCESS', latencyMs: Date.now() - started,
       actualCost: 0, occurredAt: new Date().toISOString(),
-      requestMetadata: { ...base.requestMetadata, videosListed: String(videosListed), videosAttempted: String(videosAttempted), descriptionsRecovered: String(items.length) },
+      requestMetadata: { ...base.requestMetadata, ...stageTimingMetadata(timing), videosListed: String(videosListed), videosAttempted: String(videosAttempted), descriptionsRecovered: String(items.length) },
     });
     return { items, videosListed, videosAttempted };
   } catch (error) {
@@ -1400,14 +1613,15 @@ export async function fetchChannelVideoDescriptionsViaInnertube(
     if (typed.code === INNERTUBE_RATE_LIMITED_CODE && !String(typed.message).includes('cooling down')) {
       innertubeCooldownUntilMs = Date.now() + innertubeCooldownMs();
     }
+    const rotated = typed.code === INNERTUBE_TIMEOUT_CODE && timing.rpcAttempted && recordInnertubeSessionTimeout(sessionAttempt);
     await emit({
       ...base,
       status: typed.code === INNERTUBE_RATE_LIMITED_CODE ? 'RATE_LIMITED' : 'TRANSIENT_ERROR',
       latencyMs: Date.now() - started,
       actualCost: 0,
-      errorClass: typed.code === INNERTUBE_RATE_LIMITED_CODE ? 'RATE_LIMIT' : 'TRANSIENT',
+      errorClass: typed.code === INNERTUBE_RATE_LIMITED_CODE ? 'RATE_LIMIT' : typed.code === INNERTUBE_TIMEOUT_CODE ? 'TIMEOUT' : 'TRANSIENT',
       occurredAt: new Date().toISOString(),
-      requestMetadata: { ...base.requestMetadata, videosListed: String(videosListed), videosAttempted: String(videosAttempted), descriptionsRecovered: String(items.length) },
+      requestMetadata: { ...base.requestMetadata, ...stageTimingMetadata(timing), videosListed: String(videosListed), videosAttempted: String(videosAttempted), descriptionsRecovered: String(items.length), ...(rotated ? { sessionRotated: 'true' } : {}) },
     });
     throw typed;
   }

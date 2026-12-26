@@ -24,7 +24,7 @@ test('InnerTube deep pages resume from a persisted token instead of a page-1 rew
   assert.match(provider, /export function encodeInnertubeCursor/);
   assert.match(provider, /export function parseInnertubeCursorState/);
   assert.match(provider, /session\.actions\.execute\('search', \{\s*continuation: continuationToken/);
-  assert.match(provider, /pacedTokenContinuation\(session, cursor\.continuationToken, deadlineAtMs\)/);
+  assert.match(provider, /pacedTokenContinuation\(session, cursor\.continuationToken, deadlineAtMs(?:, timing)?\)/);
   assert.match(provider, /nextPageToken: hasMore\s*\? encodeInnertubeCursor\(pageNumber \+ 1, continuationToken\)/);
   assert.match(provider, /innertube_continuation_token_missing/);
   assert.match(provider, /innertubeCursorMode/);
