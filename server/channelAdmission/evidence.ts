@@ -278,9 +278,25 @@ async function fetchAdmissionEvidenceUnbounded(input: AdmissionEvidenceInput, de
       const { fetchChannelAboutViaInnertube, fetchChannelVideoDescriptionsViaInnertube } = await import('../youtubeInnertubeProvider');
       let fallbackVideos: AdmissionEvidence['videos'] = [];
       let videoSampleFailure: string | undefined;
+      let publicAboutObservedAt: string | undefined;
+      let innertubeAboutObservedAt: string | undefined;
       const [about, innertubeAbout] = await Promise.all([
-        fetchPublicAboutEvidence(`https://www.youtube.com/channel/${input.candidate.channelId}`).catch(() => null),
-        fetchChannelAboutViaInnertube(input.candidate.channelId).catch(() => null),
+        fetchPublicAboutEvidence(`https://www.youtube.com/channel/${input.candidate.channelId}`)
+          .then(res => {
+            if (res?.status === 'AVAILABLE' && res.about?.truncated !== true && res.about?.externalLinksIncomplete !== true) {
+              publicAboutObservedAt = new Date().toISOString();
+            }
+            return res;
+          })
+          .catch(() => null),
+        fetchChannelAboutViaInnertube(input.candidate.channelId)
+          .then(res => {
+            if (res?.status === 'AVAILABLE' && (Boolean(res.description?.trim()) || Boolean(res.links?.length))) {
+              innertubeAboutObservedAt = new Date().toISOString();
+            }
+            return res;
+          })
+          .catch(() => null),
         fetchChannelVideoDescriptionsViaInnertube(input.candidate.channelId, { maxVideos: 10 })
           .then(sample => {
             fallbackVideos = sample.items
@@ -322,10 +338,18 @@ async function fetchAdmissionEvidenceUnbounded(input: AdmissionEvidenceInput, de
             || (about.status !== 'AVAILABLE' && !['AUTHORITATIVE_EMPTY', 'NOT_FOUND'].includes(String(about.status)))
           ),
         );
-        const aboutEvidenceAuthoritative = !publicAboutIncomplete && (
-          about?.status === 'AVAILABLE'
-          || innertubeAbout?.status === 'AVAILABLE'
+        const innertubeHasAboutContent = Boolean(
+          innertubeAbout?.status === 'AVAILABLE'
+          && (Boolean(innertubeAbout.description?.trim()) || Boolean(innertubeAbout.links?.length)),
         );
+        const fetchedLinks = new Set([...(about?.status === 'AVAILABLE' ? (about.about?.channelLinks || []) : []), ...(innertubeAbout?.status === 'AVAILABLE' ? (innertubeAbout.links || []) : [])]);
+        const baseLinksCovered = base.links.every(link => fetchedLinks.has(link));
+        const aboutObservedAt = publicAboutObservedAt || innertubeAboutObservedAt;
+        const aboutEvidenceAuthoritative =
+          !publicAboutIncomplete
+          && baseLinksCovered
+          && Boolean(aboutObservedAt)
+          && (about?.status === 'AVAILABLE' || innertubeHasAboutContent);
         return {
           ...base,
           description: fallback.description,
@@ -335,7 +359,7 @@ async function fetchAdmissionEvidenceUnbounded(input: AdmissionEvidenceInput, de
           evidenceCoverage: assessment.coverage,
           evidenceSample: assessment.evidenceSample,
           ...(aboutEvidenceAuthoritative
-            ? { aboutEvidenceAuthoritative: true, aboutEvidenceObservedAt: new Date().toISOString() }
+            ? { aboutEvidenceAuthoritative: true, aboutEvidenceObservedAt: aboutObservedAt! }
             : {}),
           failureReason: assessment.failureReason,
         };

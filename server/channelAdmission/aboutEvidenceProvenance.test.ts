@@ -89,14 +89,20 @@ test('runChannelInspection skips live About fetch only for fresh authoritative u
     return { bio: 'Live fetched bio with trading details', channelLinks: [] };
   };
   const recentVideoDescriptionsLoader = async () => [];
+  const eightVideos = Array.from({ length: 8 }, (_, i) => ({
+    videoId: `vid-${i}`,
+    description: `Daily ES futures recap #${i}`,
+  }));
 
-  // 1. Fresh + authoritative + untruncated + forceLiveFetch=false skips live About even when creatorLikelyTrading=true.
+  // 1. Fresh + authoritative + untruncated + forceLiveFetch=false skips live About even when creatorLikelyTrading=true,
+  // and resolves a no-invite scan to INSPECTED_NO_MATCH (never PARTIALLY_INSPECTED / FAILED_OPERATIONAL).
   const reused = await runChannelInspection({
     channelId: 'UCabouttest000000000001',
     channelName: 'Orderflow Lab',
     channelBio: 'Cached authoritative trading creator bio.',
     channelLinks: [],
-    videoDescriptions: ['Daily ES recap'],
+    videoDescriptions: eightVideos.map(v => v.description),
+    recentVideoDescriptions: eightVideos,
     videoDescriptionsAuthoritative: true,
     aboutEvidenceAuthoritative: true,
     aboutEvidenceObservedAt: freshAt,
@@ -105,15 +111,40 @@ test('runChannelInspection skips live About fetch only for fresh authoritative u
     creatorLikelyTrading: true,
     liveChannelDataLoader,
     recentVideoDescriptionsLoader,
+    urlFailureHistoryLoader: async () => [],
   });
   assert.equal(liveCalls, 0, 'fresh authoritative About evidence must skip live About fetch');
+  assert.equal(reused.acquisitionStatus, 'INSPECTED_NO_MATCH', 'cached no-invite scan must remain definitive INSPECTED_NO_MATCH');
   const extObs = reused.acquisitionOutcomes?.find(o => o.surface === 'CHANNEL_EXTERNAL_LINKS');
   const aboutObs = reused.acquisitionOutcomes?.find(o => o.surface === 'YOUTUBE_ABOUT');
   assert.equal(extObs?.outcome, 'INSPECTED_NO_MATCH');
   assert.equal(extObs?.observedAt, freshAt);
   assert.equal(extObs?.telemetry?.pagesInspected, 0);
+  assert.ok(extObs?.sharedEvidenceFrom?.startsWith('admission-about:UCabouttest000000000001:'));
   assert.equal(aboutObs?.outcome, 'INSPECTED_NO_MATCH');
   assert.equal(aboutObs?.observedAt, freshAt);
+
+  // 1b. Direct-bio FOUND observation from cached authoritative About also retains original observedAt.
+  const reusedFound = await runChannelInspection({
+    channelId: 'UCabouttest000000000001',
+    channelName: 'Orderflow Lab',
+    channelBio: 'Cached authoritative bio with https://discord.gg/alpha123 invite.',
+    channelLinks: [],
+    videoDescriptions: eightVideos.map(v => v.description),
+    recentVideoDescriptions: eightVideos,
+    videoDescriptionsAuthoritative: true,
+    aboutEvidenceAuthoritative: true,
+    aboutEvidenceObservedAt: freshAt,
+    youtubeUrl: ytUrl,
+    forceLiveFetch: false,
+    creatorLikelyTrading: true,
+    liveChannelDataLoader,
+    recentVideoDescriptionsLoader,
+    urlFailureHistoryLoader: async () => [],
+  });
+  assert.equal(liveCalls, 0);
+  const foundObs = reusedFound.acquisitionOutcomes?.find(o => o.surface === 'YOUTUBE_ABOUT' && o.outcome === 'FOUND');
+  assert.equal(foundObs?.observedAt, freshAt);
 
   // 2. Stale timestamp still fetches live About.
   await runChannelInspection({
@@ -121,7 +152,8 @@ test('runChannelInspection skips live About fetch only for fresh authoritative u
     channelName: 'Orderflow Lab',
     channelBio: 'Cached stale trading creator bio.',
     channelLinks: [],
-    videoDescriptions: ['Daily ES recap'],
+    videoDescriptions: eightVideos.map(v => v.description),
+    recentVideoDescriptions: eightVideos,
     videoDescriptionsAuthoritative: true,
     aboutEvidenceAuthoritative: true,
     aboutEvidenceObservedAt: staleAt,
@@ -130,6 +162,7 @@ test('runChannelInspection skips live About fetch only for fresh authoritative u
     creatorLikelyTrading: true,
     liveChannelDataLoader,
     recentVideoDescriptionsLoader,
+    urlFailureHistoryLoader: async () => [],
   });
   assert.equal(liveCalls, 1, 'stale About evidence must trigger live About fetch');
 
@@ -139,7 +172,8 @@ test('runChannelInspection skips live About fetch only for fresh authoritative u
     channelName: 'Orderflow Lab',
     channelBio: 'Regex-only bio with https://example.com link.',
     channelLinks: ['https://example.com'],
-    videoDescriptions: ['Daily ES recap'],
+    videoDescriptions: eightVideos.map(v => v.description),
+    recentVideoDescriptions: eightVideos,
     videoDescriptionsAuthoritative: true,
     aboutEvidenceAuthoritative: false,
     aboutEvidenceObservedAt: freshAt,
@@ -148,6 +182,7 @@ test('runChannelInspection skips live About fetch only for fresh authoritative u
     creatorLikelyTrading: true,
     liveChannelDataLoader,
     recentVideoDescriptionsLoader,
+    urlFailureHistoryLoader: async () => [],
   });
   assert.equal(liveCalls, 2, 'non-authoritative About evidence must trigger live About fetch');
 
@@ -157,7 +192,8 @@ test('runChannelInspection skips live About fetch only for fresh authoritative u
     channelName: 'Orderflow Lab',
     channelBio: 'Manual scan overrides cached About.',
     channelLinks: [],
-    videoDescriptions: ['Daily ES recap'],
+    videoDescriptions: eightVideos.map(v => v.description),
+    recentVideoDescriptions: eightVideos,
     videoDescriptionsAuthoritative: true,
     aboutEvidenceAuthoritative: true,
     aboutEvidenceObservedAt: freshAt,
@@ -166,6 +202,7 @@ test('runChannelInspection skips live About fetch only for fresh authoritative u
     creatorLikelyTrading: true,
     liveChannelDataLoader,
     recentVideoDescriptionsLoader,
+    urlFailureHistoryLoader: async () => [],
   });
   assert.equal(liveCalls, 3, 'forceLiveFetch=true must always fetch live About');
 });
