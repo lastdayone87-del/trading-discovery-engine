@@ -176,6 +176,14 @@ export interface DiscoveredChannelRaw {
    * are non-authoritative and can never vote for a country rejection.
    */
   videoDescriptionsAuthoritative?: boolean;
+  /**
+   * True ONLY when YouTube About and its external-links surface were actually
+   * fetched without truncation or incomplete-links markers (not regex-only
+   * links extracted from Data API snippet.description).
+   */
+  aboutEvidenceAuthoritative?: boolean;
+  /** ISO timestamp when authoritative About/links evidence was observed. */
+  aboutEvidenceObservedAt?: string;
   subscriberCount?: string;
   channelThumbnailUrl?: string;
   countryMetadataStatus?: CountryMetadataStatus;
@@ -2712,7 +2720,9 @@ export async function fetchYouTubeChannelEnrichment(
   let videoDetailsCheckpoint:Record<string,any>|null=null;
   let quotaAdmissionError:unknown;
   let innertubeAboutCheckpoint: any | undefined;
+  let innertubeAboutObservedAt: string | undefined;
   let publicAboutCheckpoint: any | undefined;
+  let publicAboutObservedAt: string | undefined;
   let innertubePlaylistCheckpoint: { items: Array<{id?:string;name:string;description?:string}>; failed: boolean } | undefined;
   let playlistOfficialFallbackAttempted = false;
   let evidenceAcquisitionFailure: string | undefined;
@@ -2725,6 +2735,9 @@ export async function fetchYouTubeChannelEnrichment(
     innertubeAboutCheckpoint = await import('./youtubeInnertubeProvider')
       .then(module => module.fetchChannelAboutViaInnertube(channelId))
       .catch(error => ({ status: 'TEMPORARY_FAILURE', reason: error instanceof Error ? error.message : String(error) }));
+    if (innertubeAboutCheckpoint?.status === 'AVAILABLE' && (hasMeaningfulCreatorText(innertubeAboutCheckpoint.description) || innertubeAboutCheckpoint.links?.length)) {
+      innertubeAboutObservedAt = new Date().toISOString();
+    }
     if (!['AVAILABLE', 'AUTHORITATIVE_EMPTY', 'NOT_FOUND'].includes(String(innertubeAboutCheckpoint?.status))) {
       rememberAcquisitionFailure(`INNERTUBE_ABOUT_${String(innertubeAboutCheckpoint?.status || 'FAILED')}:${String(innertubeAboutCheckpoint?.reason || '')}`);
     }
@@ -2734,6 +2747,14 @@ export async function fetchYouTubeChannelEnrichment(
     if (publicAboutCheckpoint !== undefined) return publicAboutCheckpoint;
     publicAboutCheckpoint = await fetchPublicAboutEvidence(`https://www.youtube.com/channel/${channelId}`)
       .catch(error => ({ status: 'TEMPORARY_FAILURE', reason: error instanceof Error ? error.message : String(error) }));
+    if (
+      publicAboutCheckpoint?.status === 'AUTHORITATIVE_EMPTY'
+      || (publicAboutCheckpoint?.status === 'AVAILABLE'
+        && publicAboutCheckpoint.about?.truncated !== true
+        && publicAboutCheckpoint.about?.externalLinksIncomplete !== true)
+    ) {
+      publicAboutObservedAt = new Date().toISOString();
+    }
     if (!['AVAILABLE', 'AUTHORITATIVE_EMPTY', 'NOT_FOUND'].includes(String(publicAboutCheckpoint?.status))) {
       rememberAcquisitionFailure(`PUBLIC_ABOUT_${String(publicAboutCheckpoint?.status || 'FAILED')}:${String(publicAboutCheckpoint?.reason || '')}`);
     }
@@ -2854,7 +2875,9 @@ export async function fetchYouTubeChannelEnrichment(
       const activityBand: ChannelActivityBand = !latestUploadAt ? 'UNKNOWN' : ageDays <= 30 ? 'VERY_ACTIVE' : ageDays <= 90 ? 'ACTIVE' : ageDays <= 365 ? 'OCCASIONAL' : 'DORMANT';
       const activityScore = !latestUploadAt ? 50 : Math.max(5, Math.round(100 * Math.exp(-ageDays / 365)));
       const officialCountry = channel.brandingSettings?.channel?.country;
-      let extractedLinks = description.match(/https?:\/\/[^\s)\]}]+/g) || [];
+      const snippetExtractedLinks = description.match(/https?:\/\/[^\s)\]}]+/g) || [];
+      let extractedLinks = [...snippetExtractedLinks];
+      const fetchedAboutLinks = new Set<string>();
       // Public About is creator-owned fallback, not a replacement for the
       // Data API. A temporary About failure leaves the API evidence intact.
       const hasUsableRecentVideo = recentItems.some((item: any) => String(item.snippet?.title || '').trim() || String(item.snippet?.description || '').trim());
@@ -2868,6 +2891,7 @@ export async function fetchYouTubeChannelEnrichment(
             description = innertubeAbout.description.trim();
           }
           if (innertubeAbout.links?.length) {
+            for (const link of innertubeAbout.links) fetchedAboutLinks.add(link);
             extractedLinks = Array.from(new Set([...extractedLinks, ...innertubeAbout.links]));
           }
           publicAboutSubscriber = publicAboutSubscriber || innertubeAbout.subscriberCount;
@@ -2881,6 +2905,7 @@ export async function fetchYouTubeChannelEnrichment(
               description = publicAbout.about.bio.trim();
             }
             if (publicAbout.about.channelLinks?.length) {
+              for (const link of publicAbout.about.channelLinks) fetchedAboutLinks.add(link);
               extractedLinks = Array.from(new Set([...extractedLinks, ...publicAbout.about.channelLinks]));
             }
             publicAboutSubscriber = publicAbout.about.subscriberCountText || publicAboutSubscriber;
@@ -3011,6 +3036,27 @@ export async function fetchYouTubeChannelEnrichment(
         ? withoutTranscriptLanguages(fallback.transcriptExcerpts)
         : fallback.transcriptExcerpts;
 
+      const publicAboutIncomplete = Boolean(
+        publicAboutCheckpoint
+        && (
+          publicAboutCheckpoint.about?.truncated === true
+          || publicAboutCheckpoint.about?.externalLinksIncomplete === true
+          || (publicAboutCheckpoint.status !== 'AVAILABLE' && !['AUTHORITATIVE_EMPTY', 'NOT_FOUND'].includes(String(publicAboutCheckpoint.status)))
+        ),
+      );
+      const innertubeHasAboutContent = Boolean(
+        innertubeAboutCheckpoint?.status === 'AVAILABLE'
+        && (hasMeaningfulCreatorText(innertubeAboutCheckpoint.description) || innertubeAboutCheckpoint.links?.length),
+      );
+      const fallbackLinksCovered = (fallback.channelLinks || []).every(
+        link => fetchedAboutLinks.has(link) || snippetExtractedLinks.includes(link),
+      );
+      const aboutFetchCompletedAt = publicAboutObservedAt || innertubeAboutObservedAt;
+      const aboutEvidenceAuthoritative =
+        !publicAboutIncomplete
+        && fallbackLinksCovered
+        && Boolean(aboutFetchCompletedAt)
+        && (publicAboutCheckpoint?.status === 'AVAILABLE' || publicAboutCheckpoint?.status === 'AUTHORITATIVE_EMPTY' || innertubeHasAboutContent);
       return {
         ...fallback,
         channelId,
@@ -3024,6 +3070,8 @@ export async function fetchYouTubeChannelEnrichment(
         // the only discovery-side descriptions permitted to vote in the
         // aggregated-content-language country path.
         videoDescriptionsAuthoritative: true,
+        aboutEvidenceAuthoritative: aboutEvidenceAuthoritative ? true : undefined,
+        aboutEvidenceObservedAt: aboutEvidenceAuthoritative ? aboutFetchCompletedAt : undefined,
         locationTag: officialCountry || fallback.locationTag,
         countryMetadataStatus: officialCountry ? 'AVAILABLE_DECLARED' : 'AVAILABLE_NOT_DECLARED',
         countryMetadataCheckedAt: observedAt.toISOString(),

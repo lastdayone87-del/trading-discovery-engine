@@ -183,6 +183,8 @@ export function effectiveAcquisitionOutcomes<T extends AcquisitionObservationLik
   });
 
   const hasProcessedEvidence = (entry: { item: T }): boolean => {
+    const sharedFrom = (entry.item as { sharedEvidenceFrom?: unknown }).sharedEvidenceFrom;
+    if (typeof sharedFrom === 'string' && sharedFrom !== '') return true;
     const telemetry = (
       entry.item as {
         telemetry?: { pagesInspected?: unknown; requestsStarted?: unknown; redirectsFollowed?: unknown };

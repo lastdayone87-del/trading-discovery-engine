@@ -216,7 +216,7 @@ import {recordAdmissionShadow} from './candidateAdmission/shadowEvaluator';
 import { bumpCommunitySaturationDeferral } from './operationsTelemetry';
 import { acquisitionEvidenceFromObservations } from './acquisitionFailureClassification';
 import { canContinueCommunityInspectionAfterDegradedManualClassification } from './manualRecheckPolicy';
-import {COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE, COMMUNITY_ACQUISITION_REQUIRED, COMMUNITY_ACQUISITION_RETRY_PRIORITY, COMMUNITY_RETRY_REASON, FOUND_GAP_RETRYABLE_FAILURE_CLASSES, buildCommunityRetryJobMetadata, communityAcquisitionRetryKey, isAttemptFreeCommunityFailure, attemptFreeDiscordValidation, communityDeferralCodeForError, communityRetryDirectiveOwnsDurableWork, rawDetailsFromCommunityRetryPayload, retryAtFromUnknown, retryReasonFromError, type CommunityRetryDirective} from './communityRetryPolicy';
+import {COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE, COMMUNITY_ACQUISITION_REQUIRED, COMMUNITY_ACQUISITION_RETRY_PRIORITY, COMMUNITY_RETRY_REASON, FOUND_GAP_RETRYABLE_FAILURE_CLASSES, buildCommunityRetryJobMetadata, communityAcquisitionRetryKey, isAttemptFreeCommunityFailure, isFreshAuthoritativeAboutEvidence, attemptFreeDiscordValidation, communityDeferralCodeForError, communityRetryDirectiveOwnsDurableWork, rawDetailsFromCommunityRetryPayload, retryAtFromUnknown, retryReasonFromError, type CommunityRetryDirective} from './communityRetryPolicy';
 export { communityAcquisitionRetryKey } from './communityRetryPolicy';
 import { classifyProviderRunOutcome, type ProviderRunOutcome } from './providerCapacityDiagnostics';
 import { discordCandidateCompositeRank } from './discordOwnershipSelection';
@@ -5601,6 +5601,8 @@ export async function inspectAndValidateChannel(
       // Carry its provenance and video IDs so Gate 3 can reuse it instead of
       // repeating the 100-unit recent-videos search.
       videoDescriptionsAuthoritative: rawDetails?.videoDescriptionsAuthoritative,
+      aboutEvidenceAuthoritative: rawDetails?.aboutEvidenceAuthoritative,
+      aboutEvidenceObservedAt: rawDetails?.aboutEvidenceObservedAt,
       recentVideoDescriptions: rawDetails?.videoDescriptionsAuthoritative
         ? (rawDetails.videos?.length
             ? rawDetails.videos.map(video => ({ videoId: video.id, description: video.description }))
@@ -5608,7 +5610,10 @@ export async function inspectAndValidateChannel(
         : undefined,
       socialLinks: rawDetails?.channelLinks || [],
       youtubeUrl: channel.youtube_url,
-      forceLiveFetch: isManualScan || !rawDetails?.description,
+      forceLiveFetch: isManualScan || (!rawDetails?.description && !isFreshAuthoritativeAboutEvidence({
+        aboutEvidenceAuthoritative: rawDetails?.aboutEvidenceAuthoritative,
+        aboutEvidenceObservedAt: rawDetails?.aboutEvidenceObservedAt,
+      })),
       scanAttempts: inspectionClickOffsetForRetry(channel.scan_attempts, executionMarker),
       clickOffsets: executionMarker?.isRetryOwnedReacquire ? resolveInspectionClickOffsets(executionMarker.clickOffsets) : undefined,
       bypassBorrowedCoverage: resolveBorrowBypassForInspectionMarker(executionMarker),
