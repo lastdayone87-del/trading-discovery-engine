@@ -255,7 +255,7 @@ async function main(): Promise<void> {
     return { persisted: normalRow.raw_observation.quotaOrigin, resolved, jobOrigin: (job!.payload as any).quotaOrigin };
   });
 
-  await check('deterministic ADMIT persists ledger, candidate, channel and classification once', async () => {
+  await check('deterministic ADMIT persists ledger, candidate, channel and Gate 3 job once without CLASSIFY', async () => {
     const input = candidateInput(tradingEvidence);
     const row = await upsertAdmissionCandidate(input);
     const result = await verifyAdmissionCandidate(input, { row, evidenceOverride: tradingEvidence });
@@ -268,14 +268,19 @@ async function main(): Promise<void> {
     assert.ok(ledger.rows[0]?.evidence_hash);
     const channel = await getChannelById(tradingEvidence.channelId);
     assert.equal(channel?.admission_status, 'ADMITTED');
+    assert.equal(channel?.trading_status, 'TRADING_CONFIRMED');
     assert.ok(channel?.admission_decision_id);
-    const jobs = await db.query(`SELECT id,status,idempotency_key FROM jobs WHERE payload->>'channelId'=$1 AND type='CLASSIFY_DISCOVERED_CHANNEL'`, [tradingEvidence.channelId]);
-    assert.equal(jobs.rowCount, 1);
+    const classifyJobs = await db.query(`SELECT id FROM jobs WHERE payload->>'channelId'=$1 AND type='CLASSIFY_DISCOVERED_CHANNEL'`, [tradingEvidence.channelId]);
+    assert.equal(classifyJobs.rowCount, 0);
+    const gate3Jobs = await db.query(`SELECT id,status,priority,payload FROM jobs WHERE payload->>'channelId'=$1 AND type='RETRY_COMMUNITY_ACQUISITION'`, [tradingEvidence.channelId]);
+    assert.equal(gate3Jobs.rowCount, 1);
+    assert.equal(Number(gate3Jobs.rows[0]?.priority), 20);
+    assert.equal(gate3Jobs.rows[0]?.payload?.postAdmissionSettle, true);
     await resumeAdmittedCandidate(input, candidate!);
     await resumeAdmittedCandidate(input, candidate!);
-    const jobsAgain = await db.query(`SELECT id FROM jobs WHERE payload->>'channelId'=$1 AND type='CLASSIFY_DISCOVERED_CHANNEL'`, [tradingEvidence.channelId]);
-    assert.equal(jobsAgain.rowCount, 1);
-    return { candidateStatus: candidate?.status, channelAdmissionStatus: channel?.admission_status, classificationJobs: jobsAgain.rowCount };
+    const gate3Again = await db.query(`SELECT id FROM jobs WHERE payload->>'channelId'=$1 AND type='RETRY_COMMUNITY_ACQUISITION'`, [tradingEvidence.channelId]);
+    assert.equal(gate3Again.rowCount, 1);
+    return { candidateStatus: candidate?.status, channelAdmissionStatus: channel?.admission_status, gate3Jobs: gate3Again.rowCount };
   });
 
   await check('deterministic REJECT is terminal, cited and never creates a channel or classification job', async () => {
@@ -296,13 +301,13 @@ async function main(): Promise<void> {
     return { citations: result.judgment?.citations.length || 0, channel: null };
   });
 
-  await check('resume rebuilds a missing admitted channel from the durable decision', async () => {
+  await check('resume rebuilds a missing admitted channel from the durable decision and queues Gate 3', async () => {
     const evidence = { ...tradingEvidence, channelId: `${PREFIX}RESUME`, channelName: 'Resume Trader', youtubeUrl: `https://youtube.com/channel/${PREFIX}RESUME` };
     const input = candidateInput(evidence);
     const row = await upsertAdmissionCandidate(input);
     const result = await verifyAdmissionCandidate(input, { row, evidenceOverride: evidence });
     assert.equal(result.status, 'ADMITTED');
-    await db.query(`DELETE FROM jobs WHERE payload->>'channelId'=$1 AND type='CLASSIFY_DISCOVERED_CHANNEL'`, [evidence.channelId]);
+    await db.query(`DELETE FROM jobs WHERE payload->>'channelId'=$1 AND type IN ('CLASSIFY_DISCOVERED_CHANNEL','RETRY_COMMUNITY_ACQUISITION')`, [evidence.channelId]);
     await db.query(`DELETE FROM channels WHERE channel_id=$1`, [evidence.channelId]);
     await db.query(
       `UPDATE semantic_admission_candidates
@@ -322,13 +327,16 @@ async function main(): Promise<void> {
     assert.equal(resumed, true);
     const channel = await getChannelById(evidence.channelId);
     assert.equal(channel?.admission_status, 'ADMITTED');
-    const jobs = await db.query(`SELECT payload FROM jobs WHERE payload->>'channelId'=$1 AND type='CLASSIFY_DISCOVERED_CHANNEL'`, [evidence.channelId]);
-    assert.equal(jobs.rowCount, 1);
-    assert.equal(jobs.rows[0].payload.candidate?.admissionConfirmedTrading, true);
-    assert.equal(jobs.rows[0].payload.candidate?.admissionDecisionSource, 'DETERMINISTIC');
-    assert.equal(jobs.rows[0].payload.candidate?.admissionTradingConfidence, 77);
-    assert.equal(jobs.rows[0].payload.quotaOrigin, 'NORMAL');
-    return { channel: channel?.admission_status, classificationJobs: jobs.rowCount };
+    assert.equal(channel?.trading_status, 'TRADING_CONFIRMED');
+    assert.equal(channel?.trading_confidence_score, 77);
+    const classifyJobs = await db.query(`SELECT id FROM jobs WHERE payload->>'channelId'=$1 AND type='CLASSIFY_DISCOVERED_CHANNEL'`, [evidence.channelId]);
+    assert.equal(classifyJobs.rowCount, 0);
+    const gate3Jobs = await db.query(`SELECT priority,payload FROM jobs WHERE payload->>'channelId'=$1 AND type='RETRY_COMMUNITY_ACQUISITION'`, [evidence.channelId]);
+    assert.equal(gate3Jobs.rowCount, 1);
+    assert.equal(Number(gate3Jobs.rows[0].priority), 20);
+    assert.equal(gate3Jobs.rows[0].payload?.postAdmissionSettle, true);
+    assert.equal(gate3Jobs.rows[0].payload?.quotaOrigin, 'NORMAL');
+    return { channel: channel?.admission_status, gate3Jobs: gate3Jobs.rowCount };
   });
 
   await check('deterministic ambiguity stays in the ledger without a catalog row or enrichment judgment', async () => {

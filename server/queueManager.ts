@@ -103,10 +103,10 @@ import { isYouTubeSearchQueryQuarantineFailure } from './youtubeInputQuarantine'
 import {buildProviderRequestBaseId,executeAllocatedRetrievalPage,providerSnapshot,YOUTUBE_SEARCH_PROVIDER,type ProviderAllocation} from './providerAwareRetrieval';
 import './braveSearch';
 import './youtubeInnertubeProvider';
-import { calculateCreatorQualityScore, evaluateQueryPerformance, extractVocabularyFromCreator, isExtractedStandaloneQueryRow, loadExtractedQueryDiscoveryEnabled, replayVocabularyForRetry } from './queryIntelligence';
+import { calculateCreatorQualityScore, evaluateQueryPerformance, extractVocabularyFromCreator, invokeChannelVocabularyExtraction, isExtractedStandaloneQueryRow, loadExtractedQueryDiscoveryEnabled, replayVocabularyForRetry } from './queryIntelligence';
 import { calculateQueryFunnel, countDeferredRawResults, manualSearchContinuationMetrics, type FunnelOutcome, type QueryFunnelMetrics, type QueryObservation } from './queryPerformance';
 import { resolveScopeEligibility } from './scopeEligibility';
-import { processChannelThroughPipeline, isTerminalState, applyGate1CountryRejectionToExisting, type PipelineExecutionOptions } from './ingestionPipeline';
+import { processChannelThroughPipeline, isTerminalState, applyGate1CountryRejectionToExisting, resolveNativeExtractionEligibility, type PipelineExecutionOptions } from './ingestionPipeline';
 import { evaluateLowAudienceGate, shouldReclassifyPreservedCompletedChannel } from './lowAudienceGate';
 import { applyPublicAboutToCandidate, fetchLiveYouTubeChannelData } from './youtubePublicAbout';
 import { countryPolicySnapshotFromRow, shouldBypassPreservationForDiscordEvidence, shouldPreserveExistingChannel, shouldRevalidateConfirmedCountry, terminalScanStatusForConfirmedRediscovery } from './terminalPreservationPolicy';
@@ -216,7 +216,8 @@ import {recordAdmissionShadow} from './candidateAdmission/shadowEvaluator';
 import { bumpCommunitySaturationDeferral } from './operationsTelemetry';
 import { acquisitionEvidenceFromObservations } from './acquisitionFailureClassification';
 import { canContinueCommunityInspectionAfterDegradedManualClassification } from './manualRecheckPolicy';
-import {COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE, COMMUNITY_ACQUISITION_REQUIRED, COMMUNITY_RETRY_REASON, FOUND_GAP_RETRYABLE_FAILURE_CLASSES, buildCommunityRetryJobMetadata, isAttemptFreeCommunityFailure, attemptFreeDiscordValidation, communityDeferralCodeForError, communityRetryDirectiveOwnsDurableWork, retryAtFromUnknown, retryReasonFromError, type CommunityRetryDirective} from './communityRetryPolicy';
+import {COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE, COMMUNITY_ACQUISITION_REQUIRED, COMMUNITY_ACQUISITION_RETRY_PRIORITY, COMMUNITY_RETRY_REASON, FOUND_GAP_RETRYABLE_FAILURE_CLASSES, buildCommunityRetryJobMetadata, communityAcquisitionRetryKey, isAttemptFreeCommunityFailure, attemptFreeDiscordValidation, communityDeferralCodeForError, communityRetryDirectiveOwnsDurableWork, rawDetailsFromCommunityRetryPayload, retryAtFromUnknown, retryReasonFromError, type CommunityRetryDirective} from './communityRetryPolicy';
+export { communityAcquisitionRetryKey } from './communityRetryPolicy';
 import { classifyProviderRunOutcome, type ProviderRunOutcome } from './providerCapacityDiagnostics';
 import { discordCandidateCompositeRank } from './discordOwnershipSelection';
 import { admitDiscordCandidates, buildLegacyDiscordCandidate, canonicalDiscordInviteId, detectDiscordInviteCaseCollisions, discordInviteCodeOf, extractDiscordInviteCodeRaw, inferDiscordOwnership, isUnownedSurfaceDiscordCandidate, mergeDiscordCandidates, type DiscordCandidate } from './discordCandidates';
@@ -2138,6 +2139,8 @@ async function runCommunityLedgerRetrySlice(channel: ChannelRecord, job: Durable
     // would bypass the ledger's capacity parking.
     if (refreshed && urlWorkTerminal && communityValidationStillPending(refreshed, job)) return false;
     if (summary.total > 0 && urlWorkTerminal) {
+      const ledgerRawDetails = rawDetailsFromCommunityRetryPayload(refreshed || channel, job.payload) as DiscoveredChannelRaw | undefined;
+      await settlePostAdmissionCommunityJob(refreshed || channel, job, ledgerRawDetails);
       await completeJob(job.id);
       return true;
     }
@@ -2195,6 +2198,8 @@ async function runCommunityLedgerRetrySlice(channel: ChannelRecord, job: Durable
       );
       return false;
     }
+    const ledgerRawDetails = rawDetailsFromCommunityRetryPayload(refreshed || channel, job.payload) as DiscoveredChannelRaw | undefined;
+    await settlePostAdmissionCommunityJob(refreshed || channel, job, ledgerRawDetails);
     await completeJob(job.id);
     return true;
   }
@@ -2541,10 +2546,17 @@ export async function processNextSearchJob(
     if(job.type==='RETRY_COMMUNITY_ACQUISITION'){
       const channel=await getChannelById(String(job.payload.channelId||''));
       if(!channel){await completeJob(job.id);return true;}
+      if (job.payload?.gate3CrawlCompleted === true) {
+        const rawDetails = rawDetailsFromCommunityRetryPayload(channel, job.payload) as DiscoveredChannelRaw | undefined;
+        await settlePostAdmissionCommunityJob(channel, job, rawDetails);
+        await completeJob(job.id);
+        return true;
+      }
       // Phase 1: once the URL ledger exists, the channel job is a batch owner
       // and a bounded slice owns the actual crawl/attempt budget. A false
       // return means no ledger rows are available, so legacy behavior runs.
       if (await runCommunityLedgerRetrySlice(channel, job)) return true;
+      const rawDetails=rawDetailsFromCommunityRetryPayload(channel,job.payload) as DiscoveredChannelRaw|undefined;
       // job.attempts is the post-claim number matching this attempt's
       // job_attempts row; the marker call throws on a stale/recovered claim so
       // inspection never starts unmarked.
@@ -2552,7 +2564,7 @@ export async function processNextSearchJob(
       // unresolved acquisition for the same channel: its inspection must
       // re-acquire rather than borrow its own incomplete coverage in a loop.
       // First-time inspections leave the flag unset and borrow normally.
-      const inspectionResult=await inspectAndValidateChannel(channel,undefined,false,false,false,{jobId:job.id,attemptNumber:job.attempts,generation:job.reopen_generation,isRetryOwnedReacquire:true,clickOffsets:resolveInspectionClickOffsets(job.payload.clickOffsets)},{lane:acquisitionLaneForJobType(job.type),jobType:job.type,jobId:job.id,slicePass:1});
+      const inspectionResult=await inspectAndValidateChannel(channel,rawDetails,false,false,false,{jobId:job.id,attemptNumber:job.attempts,generation:job.reopen_generation,isRetryOwnedReacquire:true,clickOffsets:resolveInspectionClickOffsets(job.payload.clickOffsets)},{lane:acquisitionLaneForJobType(job.type),jobType:job.type,jobId:job.id,slicePass:1});
       // The retry worker replaces this inspection result with a bare error
       // below. Lift the execution counters now so the shadow classifier can
       // distinguish a post-work browser/runtime failure from an unstarted
@@ -2582,7 +2594,11 @@ export async function processNextSearchJob(
       // ownership away. Completing normally instead of re-entering the same
       // work through the generic unresolved-failure path below.
       // Browser-capacity attempt-free deferral throws above and is untouched.
-      if(shouldCompleteSuppressedRetryJob(inspectionResult,refreshed?.scan_status)){await completeJob(job.id);return true;}
+      if(shouldCompleteSuppressedRetryJob(inspectionResult,refreshed?.scan_status)){
+        await settlePostAdmissionCommunityJob(refreshed||channel,job,rawDetails);
+        await completeJob(job.id);
+        return true;
+      }
       const outstandingRetryDirective=inspectionResult&&typeof inspectionResult==='object'&&Boolean(inspectionResult.retryDirective);
       if(refreshed?.scan_status==='FAILED'||refreshed?.scan_status==='FAILED_PERMANENT'||outstandingRetryDirective
         ||(refreshed&&communityValidationStillPending(refreshed,job))){
@@ -2591,6 +2607,7 @@ export async function processNextSearchJob(
           inspectionAcquisitionEvidence?{acquisitionEvidence:inspectionAcquisitionEvidence}:{},
         );
       }
+      await settlePostAdmissionCommunityJob(refreshed||channel,job,rawDetails);
       await completeJob(job.id);return true;
     }
     if(job.type==='TERM_HARVEST'){await processTermHarvestJob(job);return true;}
@@ -4228,10 +4245,14 @@ export async function processNextSearchJob(
         await reconcileClassificationResult({channelId,jobId:job.id,channel,persisted:Boolean(channel)});
       }
     }
-    if (job.type === 'RETRY_COMMUNITY_ACQUISITION' && terminal) {
-      const channelId=String(job.payload?.channelId||'');
-      const channel=channelId?await getChannelById(channelId):null;
-      if(channel)await upsertChannel(projectTerminalCommunityRetryFailure(channel,job.attempts,new Date().toISOString()));
+    if (job.type === 'RETRY_COMMUNITY_ACQUISITION' && terminal && job.payload?.gate3CrawlCompleted !== true && err?.code !== 'POST_ADMISSION_SETTLE_FAILED') {
+      const db = await getDb();
+      const markerRes = await db.query(`SELECT payload->>'gate3CrawlCompleted' AS done FROM jobs WHERE id = $1`, [job.id]).catch(() => null);
+      if (markerRes?.rows?.[0]?.done !== 'true') {
+        const channelId=String(job.payload?.channelId||'');
+        const channel=channelId?await getChannelById(channelId):null;
+        if(channel)await upsertChannel(projectTerminalCommunityRetryFailure(channel,job.attempts,new Date().toISOString()));
+      }
     }
     const runId = job.type === CLASSIFICATION_JOB_TYPE || job.type === 'PROCESS_DISCOVERED_CHANNEL' ? '' : String(job.payload?.queryRunId || '');
     if (runId) await failQueryRun(runId, err, terminal);
@@ -6056,7 +6077,123 @@ export async function inspectAndValidateChannel(
   return { debugLog: enableDebug ? finalDebugLog : undefined, inspection, retryDirective };
 }
 
-export function communityAcquisitionRetryKey(channelId:string):string{return `community-acquisition-retry:${channelId}`;}
+/**
+ * Post-admission Gate 3 settlement for direct-confirmed ADMITTED channels:
+ * recompute quality_score and run CDL-gated term harvest + native vocabulary
+ * extraction once when RETRY_COMMUNITY_ACQUISITION finishes cleanly.
+ * Idempotency is tracked via jobs.payload.postAdmissionSettled so retries never
+ * double-enqueue extraction or term harvest.
+ */
+export async function settlePostAdmissionCommunityJob(
+  finalChannel: ChannelRecord,
+  job: DurableJob,
+  rawDetails?: DiscoveredChannelRaw,
+): Promise<boolean> {
+  const db = await getDb();
+  // Reload durable payload so a concurrent admission upgrade adding
+  // postAdmissionSettle/cachedMetadata while this retry was PROCESSING is
+  // never missed by the stale in-memory job snapshot.
+  const latestJob = await db.query(`SELECT payload FROM jobs WHERE id = $1`, [job.id]);
+  const payload = (latestJob.rows?.[0]?.payload && typeof latestJob.rows[0].payload === 'object'
+    ? latestJob.rows[0].payload
+    : job.payload) as Record<string, any> | undefined;
+  if (payload?.postAdmissionSettle !== true || payload?.postAdmissionSettled === true) {
+    return false;
+  }
+  try {
+    // Persist gate3CrawlCompleted BEFORE running settlement side effects so any
+    // transient settlement failure (e.g. app_settings read outage) retries ONLY
+    // settlement and never re-runs YouTube/Discord/Moli crawling or lets
+    // projectTerminalCommunityRetryFailure mark a confirmed channel FAILED.
+    if (payload?.gate3CrawlCompleted !== true) {
+      await db.query(
+        `UPDATE jobs SET payload = payload || '{"gate3CrawlCompleted":true}'::jsonb, updated_at = now() WHERE id = $1`,
+        [job.id],
+      );
+      if (job.payload && typeof job.payload === 'object') {
+        (job.payload as Record<string, unknown>).gate3CrawlCompleted = true;
+      }
+    }
+    const effectiveRawDetails = rawDetails
+      ?? (rawDetailsFromCommunityRetryPayload(finalChannel, payload) as DiscoveredChannelRaw | undefined);
+    const description = typeof effectiveRawDetails?.description === 'string' ? effectiveRawDetails.description : '';
+    const videoTitles = Array.isArray(effectiveRawDetails?.videoTitles) ? effectiveRawDetails.videoTitles : [];
+    const source = (String(payload?.source || finalChannel.discovery_source || 'automated_query')) as DiscoverySource;
+    const candidate: DiscoveredChannelRaw = effectiveRawDetails || {
+      channelId: finalChannel.channel_id,
+      channelName: finalChannel.channel_name,
+      youtubeUrl: finalChannel.youtube_url,
+      description,
+      videoTitles,
+    };
+
+    const qualityResult = calculateCreatorQualityScore(finalChannel, videoTitles, description);
+    finalChannel.quality_score = qualityResult.score;
+    finalChannel.quality_breakdown = qualityResult.breakdown;
+    await upsertChannel(finalChannel, { preserveDiscordOnUpdate: true });
+
+    let extractionValues: Map<string, string>;
+    try {
+      const extractionSettings = await db.query(
+        `SELECT setting_key,setting_value FROM app_settings WHERE setting_key = ANY($1)`,
+        [['country_discovery_loop_enabled', 'native_vocabulary_extraction_enabled', 'native_evidence_promotion_v2_enabled']],
+      );
+      extractionValues = new Map<string, string>((extractionSettings.rows || []).map(
+        (row: Record<string, unknown>) => [String(row.setting_key), String(row.setting_value)],
+      ));
+    } catch (error) {
+      // Throw (tagged below as POST_ADMISSION_SETTLE_FAILED) so callers retry
+      // ONLY settlement instead of completing unsettled or re-running Gate 3.
+      console.warn('[CommunityGate3] CDL extraction settings read failed; deferring settlement marker:', error);
+      throw error;
+    }
+    const extractionFlag = (key: string): boolean => (extractionValues.get(key) ?? 'false') === 'true';
+    const extraction = resolveNativeExtractionEligibility({
+      cdlEnabled: extractionFlag('country_discovery_loop_enabled'),
+      nativeExtractionFlagEnabled: extractionFlag('native_vocabulary_extraction_enabled'),
+      promotionV2Enabled: extractionFlag('native_evidence_promotion_v2_enabled'),
+      qualityScore: qualityResult.score,
+      source,
+      countryStatus: finalChannel.country_status,
+      countryInScope: resolveScopeEligibility(finalChannel.country) === 'IN_SCOPE',
+      tradingStatus: finalChannel.trading_status,
+    });
+
+    if (extraction.termHarvestEnabled) {
+      await enqueueTermHarvest({
+        channelId: finalChannel.channel_id,
+        text: [description, ...videoTitles].filter(Boolean).join('\n'),
+        lineage: 'AUTONOMOUS',
+      });
+    }
+    if (extraction.nativeEligible) {
+      await invokeChannelVocabularyExtraction(
+        finalChannel,
+        candidate,
+        selectExplicitTerminologyLanguageContext(candidate),
+        undefined,
+        {
+          promotionEligible: extraction.promotionEligible,
+          persistLegacyTerm: extraction.persistLegacyTerm,
+          queryRunId: typeof payload?.queryRunId === 'string' ? payload.queryRunId : candidate.queryRunId,
+          queryPageNumber: typeof payload?.queryPageNumber === 'number' ? payload.queryPageNumber : candidate.queryPageNumber,
+        },
+      );
+    }
+
+    // Propagate marker-write failures instead of swallowing them so retries do
+    // not silently report settlement complete when persistence failed.
+    await db.query(
+      `UPDATE jobs SET payload = payload || '{"postAdmissionSettled":true}'::jsonb, updated_at = now() WHERE id = $1`,
+      [job.id],
+    );
+    return true;
+  } catch (error) {
+    const tagged = error instanceof Error ? error : new Error(String(error));
+    (tagged as Error & { code?: string }).code = 'POST_ADMISSION_SETTLE_FAILED';
+    throw tagged;
+  }
+}
 
 /**
  * Operator-triggered bounded relationship-canary run. Validates the cohort
@@ -6366,7 +6503,7 @@ export async function enqueueCommunityAcquisitionRetry(channelId:string,directiv
   // Saturation deferrals scheduled from a fresh inspection never pass through
   // the retry-worker deferral branch; count them at the durable enqueue point.
   if(String(directive?.reason||'').includes('RENDERED_FALLBACK_SATURATED'))bumpCommunitySaturationDeferral();
-  const job=await enqueueJob('RETRY_COMMUNITY_ACQUISITION',{channelId,...metadata},{idempotencyKey:communityAcquisitionRetryKey(channelId),priority:15,maxAttempts:5,runAfter:directive?.retryAt?new Date(directive.retryAt).toISOString():undefined,clientOverride});
+  const job=await enqueueJob('RETRY_COMMUNITY_ACQUISITION',{channelId,...metadata},{idempotencyKey:communityAcquisitionRetryKey(channelId),priority:COMMUNITY_ACQUISITION_RETRY_PRIORITY,maxAttempts:5,runAfter:directive?.retryAt?new Date(directive.retryAt).toISOString():undefined,clientOverride});
   // A capped reopen leaves the durable owner terminal. Callers that project a
   // channel state (recovery sweeps) must not treat this as a runnable enqueue.
   if(job.reopen_blocked)return false;
