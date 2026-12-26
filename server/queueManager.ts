@@ -17,6 +17,7 @@ import {
   getQueriesByCountry,
   upsertChannel,
   upsertChannelWithResult,
+  updateChannelQuality,
   getCountryVocabularies,
   getQueuePauseStates,
   getQueryById,
@@ -2099,7 +2100,11 @@ function communityValidationStillPending(channel: ChannelRecord, job: DurableJob
  * when the slice is complete but more URL work remains; failJob will refund
  * the batch attempt because the per-URL ledger owns the real attempt budget.
  */
-async function runCommunityLedgerRetrySlice(channel: ChannelRecord, job: DurableJob): Promise<boolean> {
+async function runCommunityLedgerRetrySlice(
+  channel: ChannelRecord,
+  job: DurableJob,
+  rawDetails?: DiscoveredChannelRaw,
+): Promise<boolean> {
   const db = await getDb();
   // A terminal channel cannot acquire anything. Retire its active ledger work
   // before closing the batch owner so no PENDING/PARKED rows are left orphaned
@@ -2139,7 +2144,8 @@ async function runCommunityLedgerRetrySlice(channel: ChannelRecord, job: Durable
     // would bypass the ledger's capacity parking.
     if (refreshed && urlWorkTerminal && communityValidationStillPending(refreshed, job)) return false;
     if (summary.total > 0 && urlWorkTerminal) {
-      const ledgerRawDetails = rawDetailsFromCommunityRetryPayload(refreshed || channel, job.payload) as DiscoveredChannelRaw | undefined;
+      const ledgerRawDetails = rawDetails
+        ?? (rawDetailsFromCommunityRetryPayload(refreshed || channel, job.payload) as DiscoveredChannelRaw | undefined);
       await settlePostAdmissionCommunityJob(refreshed || channel, job, ledgerRawDetails);
       await completeJob(job.id);
       return true;
@@ -2153,7 +2159,7 @@ async function runCommunityLedgerRetrySlice(channel: ChannelRecord, job: Durable
   try {
     inspectionResult = await inspectAndValidateChannel(
       channel,
-      undefined,
+      rawDetails,
       false,
       false,
       false,
@@ -2546,8 +2552,8 @@ export async function processNextSearchJob(
     if(job.type==='RETRY_COMMUNITY_ACQUISITION'){
       const channel=await getChannelById(String(job.payload.channelId||''));
       if(!channel){await completeJob(job.id);return true;}
+      const rawDetails=rawDetailsFromCommunityRetryPayload(channel,job.payload) as DiscoveredChannelRaw|undefined;
       if (job.payload?.gate3CrawlCompleted === true) {
-        const rawDetails = rawDetailsFromCommunityRetryPayload(channel, job.payload) as DiscoveredChannelRaw | undefined;
         await settlePostAdmissionCommunityJob(channel, job, rawDetails);
         await completeJob(job.id);
         return true;
@@ -2555,8 +2561,7 @@ export async function processNextSearchJob(
       // Phase 1: once the URL ledger exists, the channel job is a batch owner
       // and a bounded slice owns the actual crawl/attempt budget. A false
       // return means no ledger rows are available, so legacy behavior runs.
-      if (await runCommunityLedgerRetrySlice(channel, job)) return true;
-      const rawDetails=rawDetailsFromCommunityRetryPayload(channel,job.payload) as DiscoveredChannelRaw|undefined;
+      if (await runCommunityLedgerRetrySlice(channel, job, rawDetails)) return true;
       // job.attempts is the post-claim number matching this attempt's
       // job_attempts row; the marker call throws on a stale/recovered claim so
       // inspection never starts unmarked.
@@ -4245,10 +4250,49 @@ export async function processNextSearchJob(
         await reconcileClassificationResult({channelId,jobId:job.id,channel,persisted:Boolean(channel)});
       }
     }
-    if (job.type === 'RETRY_COMMUNITY_ACQUISITION' && terminal && job.payload?.gate3CrawlCompleted !== true && err?.code !== 'POST_ADMISSION_SETTLE_FAILED') {
+    if (job.type === 'RETRY_COMMUNITY_ACQUISITION' && terminal) {
       const db = await getDb();
       const markerRes = await db.query(`SELECT payload->>'gate3CrawlCompleted' AS done FROM jobs WHERE id = $1`, [job.id]).catch(() => null);
-      if (markerRes?.rows?.[0]?.done !== 'true') {
+      const settleExhausted = job.payload?.gate3CrawlCompleted === true
+        || err?.code === 'POST_ADMISSION_SETTLE_FAILED'
+        || markerRes?.rows?.[0]?.done === 'true';
+      if (settleExhausted) {
+        const channelId = String(job.payload?.channelId || '');
+        try {
+          const markerUpdate = await db.query(
+            `UPDATE jobs SET payload = payload || jsonb_build_object('postAdmissionSettleFailed', true, 'postAdmissionSettleFailedAt', $2::text), updated_at = now() WHERE id = $1`,
+            [job.id, new Date().toISOString()],
+          );
+          if (!markerUpdate.rowCount) {
+            console.error(JSON.stringify({
+              event: 'admission_post_settlement_marker_write_failed',
+              jobId: job.id,
+              channelId: channelId || null,
+              attempts: job.attempts,
+              reason: 'zero_rows_updated',
+              timestamp: new Date().toISOString(),
+            }));
+          }
+        } catch (markerError) {
+          console.error(JSON.stringify({
+            event: 'admission_post_settlement_marker_write_failed',
+            jobId: job.id,
+            channelId: channelId || null,
+            attempts: job.attempts,
+            reason: String(markerError instanceof Error ? markerError.message : markerError).slice(0, 300),
+            stack: markerError instanceof Error ? markerError.stack?.slice(0, 500) : undefined,
+            timestamp: new Date().toISOString(),
+          }));
+        }
+        console.warn(JSON.stringify({
+          event: 'admission_post_settlement_exhausted',
+          jobId: job.id,
+          channelId: channelId || null,
+          attempts: job.attempts,
+          reason: String(err instanceof Error ? err.message : err).slice(0, 300),
+          timestamp: new Date().toISOString(),
+        }));
+      } else {
         const channelId=String(job.payload?.channelId||'');
         const channel=channelId?await getChannelById(channelId):null;
         if(channel)await upsertChannel(projectTerminalCommunityRetryFailure(channel,job.attempts,new Date().toISOString()));
@@ -6095,27 +6139,39 @@ export async function settlePostAdmissionCommunityJob(
   rawDetails?: DiscoveredChannelRaw,
 ): Promise<boolean> {
   const db = await getDb();
-  // Reload durable payload so a concurrent admission upgrade adding
-  // postAdmissionSettle/cachedMetadata while this retry was PROCESSING is
-  // never missed by the stale in-memory job snapshot.
-  const latestJob = await db.query(`SELECT payload FROM jobs WHERE id = $1`, [job.id]);
-  const payload = (latestJob.rows?.[0]?.payload && typeof latestJob.rows[0].payload === 'object'
-    ? latestJob.rows[0].payload
-    : job.payload) as Record<string, any> | undefined;
-  if (payload?.postAdmissionSettle !== true || payload?.postAdmissionSettled === true) {
-    return false;
-  }
+  let isPostAdmissionSettlement = job.payload?.postAdmissionSettle === true || job.payload?.gate3CrawlCompleted === true;
   try {
-    // Persist gate3CrawlCompleted BEFORE running settlement side effects so any
-    // transient settlement failure (e.g. app_settings read outage) retries ONLY
-    // settlement and never re-runs YouTube/Discord/Moli crawling or lets
-    // projectTerminalCommunityRetryFailure mark a confirmed channel FAILED.
-    if (payload?.gate3CrawlCompleted !== true) {
-      await db.query(
-        `UPDATE jobs SET payload = payload || '{"gate3CrawlCompleted":true}'::jsonb, updated_at = now() WHERE id = $1`,
-        [job.id],
+    // Persist gate3CrawlCompleted BEFORE reading the durable payload when this
+    // claimed job already carries postAdmissionSettle=true so even a repeated
+    // payload-read outage leaves gate3CrawlCompleted durable for reopen.
+    if (job.payload?.postAdmissionSettle === true && job.payload?.gate3CrawlCompleted !== true) {
+      const preMark = await db.query(
+        `UPDATE jobs SET payload = payload || '{"gate3CrawlCompleted":true}'::jsonb, updated_at = now() WHERE id = $1 AND status = 'PROCESSING' AND COALESCE(reopen_generation, 0) = $2 AND COALESCE(payload->>'postAdmissionSettle','') = 'true' AND COALESCE(payload->>'postAdmissionSettled','') <> 'true'`,
+        [job.id, job.reopen_generation ?? 0],
       );
-      if (job.payload && typeof job.payload === 'object') {
+      if (preMark.rowCount && job.payload && typeof job.payload === 'object') {
+        (job.payload as Record<string, unknown>).gate3CrawlCompleted = true;
+      }
+    }
+    // Reload durable payload inside the tagged settlement try so a transient
+    // reload failure never loses POST_ADMISSION_SETTLE_FAILED and lets the
+    // terminal handler project a confirmed channel to FAILED.
+    const latestJob = await db.query(`SELECT payload FROM jobs WHERE id = $1`, [job.id]);
+    const payload = (latestJob.rows?.[0]?.payload && typeof latestJob.rows[0].payload === 'object'
+      ? latestJob.rows[0].payload
+      : job.payload) as Record<string, any> | undefined;
+    if (payload?.postAdmissionSettle !== true || payload?.postAdmissionSettled === true) {
+      return false;
+    }
+    isPostAdmissionSettlement = true;
+    // Also persist gate3CrawlCompleted when a concurrent admission upgrade
+    // attached postAdmissionSettle while this retry was PROCESSING.
+    if (payload?.gate3CrawlCompleted !== true) {
+      const mark = await db.query(
+        `UPDATE jobs SET payload = payload || '{"gate3CrawlCompleted":true}'::jsonb, updated_at = now() WHERE id = $1 AND status = 'PROCESSING' AND COALESCE(reopen_generation, 0) = $2 AND COALESCE(payload->>'postAdmissionSettle','') = 'true' AND COALESCE(payload->>'postAdmissionSettled','') <> 'true'`,
+        [job.id, job.reopen_generation ?? 0],
+      );
+      if (mark.rowCount && job.payload && typeof job.payload === 'object') {
         (job.payload as Record<string, unknown>).gate3CrawlCompleted = true;
       }
     }
@@ -6133,9 +6189,12 @@ export async function settlePostAdmissionCommunityJob(
     };
 
     const qualityResult = calculateCreatorQualityScore(finalChannel, videoTitles, description);
-    finalChannel.quality_score = qualityResult.score;
-    finalChannel.quality_breakdown = qualityResult.breakdown;
-    await upsertChannel(finalChannel, { preserveDiscordOnUpdate: true });
+    await updateChannelQuality(finalChannel.channel_id, qualityResult.score, qualityResult.breakdown);
+    const durableChannel = (await getChannelById(finalChannel.channel_id)) || {
+      ...finalChannel,
+      quality_score: qualityResult.score,
+      quality_breakdown: qualityResult.breakdown,
+    };
 
     let extractionValues: Map<string, string>;
     try {
@@ -6159,21 +6218,21 @@ export async function settlePostAdmissionCommunityJob(
       promotionV2Enabled: extractionFlag('native_evidence_promotion_v2_enabled'),
       qualityScore: qualityResult.score,
       source,
-      countryStatus: finalChannel.country_status,
-      countryInScope: resolveScopeEligibility(finalChannel.country) === 'IN_SCOPE',
-      tradingStatus: finalChannel.trading_status,
+      countryStatus: durableChannel.country_status,
+      countryInScope: resolveScopeEligibility(durableChannel.country) === 'IN_SCOPE',
+      tradingStatus: durableChannel.trading_status,
     });
 
     if (extraction.termHarvestEnabled) {
       await enqueueTermHarvest({
-        channelId: finalChannel.channel_id,
+        channelId: durableChannel.channel_id,
         text: [description, ...videoTitles].filter(Boolean).join('\n'),
         lineage: 'AUTONOMOUS',
       });
     }
     if (extraction.nativeEligible) {
       await invokeChannelVocabularyExtraction(
-        finalChannel,
+        durableChannel,
         candidate,
         selectExplicitTerminologyLanguageContext(candidate),
         undefined,
@@ -6189,14 +6248,17 @@ export async function settlePostAdmissionCommunityJob(
     // Propagate marker-write failures instead of swallowing them so retries do
     // not silently report settlement complete when persistence failed.
     await db.query(
-      `UPDATE jobs SET payload = payload || '{"postAdmissionSettled":true}'::jsonb, updated_at = now() WHERE id = $1`,
+      `UPDATE jobs SET payload = (payload - 'postAdmissionSettleFailed' - 'postAdmissionSettleFailedAt') || '{"postAdmissionSettled":true}'::jsonb, updated_at = now() WHERE id = $1`,
       [job.id],
     );
     return true;
   } catch (error) {
-    const tagged = error instanceof Error ? error : new Error(String(error));
-    (tagged as Error & { code?: string }).code = 'POST_ADMISSION_SETTLE_FAILED';
-    throw tagged;
+    if (isPostAdmissionSettlement) {
+      const tagged = error instanceof Error ? error : new Error(String(error));
+      (tagged as Error & { code?: string }).code = 'POST_ADMISSION_SETTLE_FAILED';
+      throw tagged;
+    }
+    throw error;
   }
 }
 
