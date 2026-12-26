@@ -131,6 +131,7 @@ describe('Moli runtime fail-closed and bounded cleanup', () => {
   const originalConnect = chromium.connectOverCDP;
   let behavior: {
     html?: string;
+    content?: () => Promise<string>;
     hrefs?: string[];
     probe?: unknown | (() => unknown);
     title?: () => Promise<string>;
@@ -148,7 +149,7 @@ describe('Moli runtime fail-closed and bounded cleanup', () => {
         waitForTimeout: async (ms: number) => {
           if (behavior.waitForTimeout) return behavior.waitForTimeout(ms);
         },
-        content: async () => behavior.html ?? '<html><body>Creator page without invites</body></html>',
+        content: async () => behavior.content ? behavior.content() : (behavior.html ?? '<html><body>Creator page without invites</body></html>'),
         evaluate: async (fn: () => unknown) => {
           const source = String(fn);
           if (source.includes('a[href]')) return behavior.hrefs ?? [];
@@ -171,14 +172,14 @@ describe('Moli runtime fail-closed and bounded cleanup', () => {
 
   async function runMoli(
     nextBehavior: typeof behavior,
-    options: { totalTimeoutMs?: number } = {},
+    options: { totalTimeoutMs?: number; connectTimeoutMs?: number; resolveHost?: () => Promise<string[]> } = {},
   ) {
     behavior = { ...nextBehavior, closeCalls: 0 };
     for (const [key, value] of Object.entries({
       MOLI_ENABLED: 'true',
       MOLI_CDP_URL: 'http://127.0.0.1:9',
       MOLI_EGRESS_PROXY_PORT: String(20000 + (process.pid % 20000)),
-      MOLI_CONNECT_TIMEOUT_MS: '1000',
+      MOLI_CONNECT_TIMEOUT_MS: String(options.connectTimeoutMs ?? 1000),
       MOLI_PAGE_TIMEOUT_MS: '5000',
       MOLI_CONCURRENCY: '1',
     })) {
@@ -191,7 +192,7 @@ describe('Moli runtime fail-closed and bounded cleanup', () => {
     }) as unknown as typeof chromium.connectOverCDP;
     try {
       const outcome = await attemptMoliTier('https://creator.example/community', {
-        resolveHost: publicResolver,
+        resolveHost: options.resolveHost ?? publicResolver,
         totalTimeoutMs: options.totalTimeoutMs ?? 5000,
       });
       return { outcome, closeCalls: behavior.closeCalls ?? 0, connectCalls };
@@ -278,18 +279,31 @@ describe('Moli runtime fail-closed and bounded cleanup', () => {
       await new Promise((resolve) => setTimeout(resolve, 25));
       assert.equal(unhandled.length, 0, `expected zero unhandled rejections, got: ${String(unhandled[0])}`);
 
-      // Already-expired budget path: bounded() throws MOLI_PAGE_TIMEOUT before Promise.race,
-      // so without the unconditional pending.catch() sink this rejection crashes Node.
+      // Already-expired budget path: exhaust deadlineAt in resolveHost(finalUrl)
+      // right before bounded(page.content()) so bounded() throws MOLI_PAGE_TIMEOUT
+      // before Promise.race; without the unconditional pending.catch() sink,
+      // rejecting the orphaned content promise crashes Node.
+      let settleDone = false;
       let rejectExpired: ((err: Error) => void) | undefined;
       const expired = await runMoli({
-        waitForTimeout: async () => { await new Promise((resolve) => setTimeout(resolve, 260)); },
-        probe: () => new Promise<boolean>((_resolve, reject) => { rejectExpired = reject; }),
-      }, { totalTimeoutMs: 200 });
-      assert.equal((expired.outcome as { kind: string }).kind, 'transient-failure');
-      if (rejectExpired) {
-        rejectExpired(new Error('page.evaluate: Execution context was destroyed, most likely because of a navigation.'));
-        await new Promise((resolve) => setTimeout(resolve, 25));
-      }
+        waitForTimeout: async () => { settleDone = true; },
+        content: () => new Promise<string>((_resolve, reject) => { rejectExpired = reject; }),
+      }, {
+        totalTimeoutMs: 100,
+        connectTimeoutMs: 100,
+        resolveHost: async () => {
+          if (settleDone) await new Promise((resolve) => setTimeout(resolve, 260));
+          return ['93.184.216.1'];
+        },
+      });
+      assert.deepEqual(expired.outcome, {
+        kind: 'incomplete',
+        reason: 'extract-failed',
+        finalUrl: 'https://creator.example/community',
+      });
+      assert.ok(rejectExpired, 'expired-budget path must invoke bounded(page.content()) after deadlineAt');
+      rejectExpired(new Error('page.content: Execution context was destroyed, most likely because of a navigation.'));
+      await new Promise((resolve) => setTimeout(resolve, 25));
       assert.equal(unhandled.length, 0, `expected zero unhandled rejections on expired-budget path, got: ${String(unhandled[0])}`);
     } finally {
       process.off('unhandledRejection', onUnhandled);
