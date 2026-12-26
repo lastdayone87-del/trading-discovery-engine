@@ -1000,7 +1000,7 @@ export type AdmissionLowAudienceDecision =
  */
 export function evaluateAdmissionLowAudienceSkip(
   evidence: { subscriberCount?: string | null },
-  existing?: Pick<ChannelRecord, 'trading_status' | 'scan_status'> | null,
+  existing?: Pick<ChannelRecord, 'country_status' | 'trading_status' | 'scan_status'> | null,
   threshold = 30,
 ): AdmissionLowAudienceDecision {
   const sanitizedSubscriberCount = sanitizeSubscriberCountText(evidence.subscriberCount);
@@ -1010,7 +1010,12 @@ export function evaluateAdmissionLowAudienceSkip(
   }
   const preservedConfirmed = existing?.trading_status === 'TRADING_CONFIRMED';
   const alreadyTerminalRejected = Boolean(
-    existing && ['SKIPPED_EXCLUDED', 'SKIPPED_NON_TRADING'].includes(existing.scan_status),
+    existing && (
+      existing.country_status === 'REJECTED'
+      || existing.trading_status === 'NON_TRADING'
+      || existing.trading_status === 'HUMAN_REJECTED'
+      || ['SKIPPED_EXCLUDED', 'SKIPPED_NON_TRADING', 'FAILED_PERMANENT'].includes(existing.scan_status)
+    ),
   );
   return {
     skip: true,
@@ -1113,73 +1118,93 @@ export async function verifyAdmissionCandidate(
         evidence,
       };
     }
-  }
 
-  // Low-Audience Budget Gate (<30 subscribers): run right after metadata fetch
-  // and country rejection, BEFORE evidence retries or any Decision 2 / Glyph /
-  // GLM / v13 / deterministic evaluation. Only skip when the subscriber count is
-  // explicitly present, numeric, and parseable — missing, null, empty, hidden,
-  // or handle-shaped values always fail open and proceed normally.
-  const preReadExisting = options.existingChannel;
-  const preliminarySkip = evaluateAdmissionLowAudienceSkip(evidence, preReadExisting);
-  if (preliminarySkip.skip) {
-    const existing = preReadExisting === undefined ? await getChannelById(evidence.channelId) : preReadExisting;
-    const lowAudienceSkip = evaluateAdmissionLowAudienceSkip(evidence, existing);
-    if (!lowAudienceSkip.skip) {
-      throw new Error('LOW_AUDIENCE_EVALUATION_INCONSISTENT');
-    }
-    const { sanitizedSubscriberCount, subscriberCountNumber, preservedConfirmed, shouldUpdateExistingChannel, reasonCodes } = lowAudienceSkip;
-    console.log(
-      `[ChannelAdmission] Skipping low-audience candidate '${evidence.channelName}' (${evidence.channelId}): subscribers=${sanitizedSubscriberCount} (${subscriberCountNumber} < 30)${preservedConfirmed ? ' [preserving existing TRADING_CONFIRMED channel]' : ''}`,
-    );
-    if (!options.dryRun) {
-      if (existing && shouldUpdateExistingChannel) {
-        const now = new Date().toISOString();
-        existing.subscriber_count = sanitizedSubscriberCount;
-        existing.scan_status = 'SKIPPED_LOW_AUDIENCE';
-        existing.last_checked = now;
-        existing.inspection_trail = [
-          ...(existing.inspection_trail || []),
-          {
-            step: 'BIO',
-            title: 'Low-Audience Budget Gate',
-            status: 'SKIPPED',
-            details: `Subscribers: ${sanitizedSubscriberCount} (< 30). Skipped in VERIFY_CHANNEL_ADMISSION before semantic/v13 evaluation.`,
-            timestamp: now,
-          },
-        ];
-        await upsertChannel(existing, { preserveDiscordOnUpdate: true });
+    // Low-Audience Budget Gate (<30 subscribers): run strictly after COMPLETE
+    // evidence has cleared country rejection, BEFORE deterministic, Decision 2,
+    // Glyph, GLM, or v13 evaluation. Requiring COMPLETE evidence guarantees
+    // country policy is never bypassed on a partial fetch (and partial fetches
+    // never call semantic/v13 evaluators anyway). Missing, null, empty, hidden,
+    // or handle-shaped values always fail open.
+    const preReadExisting = options.existingChannel;
+    const preliminarySkip = evaluateAdmissionLowAudienceSkip(evidence, preReadExisting);
+    if (preliminarySkip.skip) {
+      const existing = preReadExisting === undefined ? await getChannelById(evidence.channelId) : preReadExisting;
+      const lowAudienceSkip = evaluateAdmissionLowAudienceSkip(evidence, existing);
+      if (!lowAudienceSkip.skip) {
+        throw new Error('LOW_AUDIENCE_EVALUATION_INCONSISTENT');
       }
-      await recordAdmissionOutcome({
-        decision: {
-          candidateId: row.id,
-          decisionKey: `${row.id}:SKIP_LOW_AUDIENCE:${hash}`,
-          channelId: evidence.channelId,
-          decision: 'SKIP_LOW_AUDIENCE',
-          reasonCodes,
-          evidenceHash: hash,
-        },
-        candidate: {
-          id: row.id,
-          status: 'SKIPPED_LOW_AUDIENCE',
-          decision: 'SKIP_LOW_AUDIENCE',
-          reasonCodes,
-          evidence,
-          evidenceHash: hash,
-          attempts: nextAdmissionEvidenceAttempt(row.attempts, options.evidenceAttemptsPreserved === true),
-          expectedStatus: row.status,
-          expectedAttempts: row.attempts,
-        },
-      });
+      const { sanitizedSubscriberCount, subscriberCountNumber, preservedConfirmed, shouldUpdateExistingChannel, reasonCodes } = lowAudienceSkip;
+      console.log(
+        `[ChannelAdmission] Skipping low-audience candidate '${evidence.channelName}' (${evidence.channelId}): subscribers=${sanitizedSubscriberCount} (${subscriberCountNumber} < 30)${preservedConfirmed ? ' [preserving existing TRADING_CONFIRMED channel]' : ''}`,
+      );
+      if (!options.dryRun) {
+        if (existing && shouldUpdateExistingChannel) {
+          const snapshot = {
+            country_status: existing.country_status,
+            scan_status: existing.scan_status,
+            trading_status: existing.trading_status,
+          };
+          const now = new Date().toISOString();
+          existing.subscriber_count = sanitizedSubscriberCount;
+          existing.scan_status = 'SKIPPED_LOW_AUDIENCE';
+          existing.last_checked = now;
+          existing.inspection_trail = [
+            ...(existing.inspection_trail || []),
+            {
+              step: 'BIO',
+              title: 'Low-Audience Budget Gate',
+              status: 'SKIPPED',
+              details: `Subscribers: ${sanitizedSubscriberCount} (< 30). Skipped in VERIFY_CHANNEL_ADMISSION before semantic/v13 evaluation.`,
+              timestamp: now,
+            },
+          ];
+          const applied = await upsertChannelWithResult(existing, {
+            preserveDiscordOnUpdate: true,
+            requireStatusSnapshot: snapshot,
+          });
+          if (!applied) {
+            const latest = await getChannelById(evidence.channelId);
+            console.warn(JSON.stringify({
+              event: 'admission_low_audience_channel_snapshot_stale',
+              channelId: evidence.channelId,
+              latestCountryStatus: latest?.country_status ?? null,
+              latestTradingStatus: latest?.trading_status ?? null,
+              latestScanStatus: latest?.scan_status ?? null,
+              timestamp: now,
+            }));
+          }
+        }
+        await recordAdmissionOutcome({
+          decision: {
+            candidateId: row.id,
+            decisionKey: `${row.id}:SKIP_LOW_AUDIENCE:${hash}`,
+            channelId: evidence.channelId,
+            decision: 'SKIP_LOW_AUDIENCE',
+            reasonCodes,
+            evidenceHash: hash,
+          },
+          candidate: {
+            id: row.id,
+            status: 'SKIPPED_LOW_AUDIENCE',
+            decision: 'SKIP_LOW_AUDIENCE',
+            reasonCodes,
+            evidence,
+            evidenceHash: hash,
+            attempts: nextAdmissionEvidenceAttempt(row.attempts, options.evidenceAttemptsPreserved === true || Boolean(reusedEvidence)),
+            expectedStatus: row.status,
+            expectedAttempts: row.attempts,
+          },
+        });
+      }
+      return {
+        channelId: evidence.channelId,
+        channelName: evidence.channelName,
+        decision: 'SKIP_LOW_AUDIENCE',
+        status: 'SKIPPED_LOW_AUDIENCE',
+        reasonCodes,
+        evidence,
+      };
     }
-    return {
-      channelId: evidence.channelId,
-      channelName: evidence.channelName,
-      decision: 'SKIP_LOW_AUDIENCE',
-      status: 'SKIPPED_LOW_AUDIENCE',
-      reasonCodes,
-      evidence,
-    };
   }
 
   if (evidence.evidenceCoverage !== 'COMPLETE') {

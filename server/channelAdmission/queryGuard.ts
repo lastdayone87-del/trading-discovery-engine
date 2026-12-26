@@ -5,6 +5,8 @@ export interface AdmissionOutcomeCounts {
   held: number;
   /** Provider/budget waits are infrastructure, not query contamination. */
   deferred?: number;
+  /** Audience-budget (<30 sub) skips are distinct from trading/country rejections. */
+  skippedLowAudience?: number;
   /** Genuine ambiguity is a retained outcome, not query contamination. */
   review?: number;
   pending?: number;

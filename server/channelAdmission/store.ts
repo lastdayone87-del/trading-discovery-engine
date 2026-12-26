@@ -626,6 +626,7 @@ export async function getAdmissionRunOutcomes(queryRunId: string): Promise<{
   admitted: number;
   ambiguous: number;
   rejected: number;
+  skippedLowAudience: number;
   held: number;
   deferred: number;
   review: number;
@@ -645,14 +646,15 @@ export async function getAdmissionRunOutcomes(queryRunId: string): Promise<{
      SELECT
        COUNT(*) FILTER (WHERE status='ADMITTED')::int admitted,
        COUNT(*) FILTER (WHERE status='ADMITTED_AMBIGUOUS')::int ambiguous,
-       COUNT(*) FILTER (WHERE status IN ('REJECTED_UNRELATED','REJECTED_COUNTRY','SKIPPED_LOW_AUDIENCE'))::int rejected,
+       COUNT(*) FILTER (WHERE status IN ('REJECTED_UNRELATED','REJECTED_COUNTRY'))::int rejected,
+       COUNT(*) FILTER (WHERE status='SKIPPED_LOW_AUDIENCE')::int skipped_low_audience,
        COUNT(*) FILTER (WHERE status IN ('WAITING_EVIDENCE','EXPIRED_MISSING_EVIDENCE'))::int held,
        COUNT(*) FILTER (WHERE status='PROVIDER_DEFERRED')::int deferred,
        COUNT(*) FILTER (WHERE status='NEEDS_REVIEW')::int review,
        COUNT(*) FILTER (WHERE status IN ('PENDING','VERIFYING'))::int pending,
        COUNT(*) FILTER (WHERE status='WAITING_EVIDENCE')::int evidence_pending,
        COUNT(*) FILTER (WHERE status='EXPIRED_MISSING_EVIDENCE')::int evidence_unavailable,
-       COUNT(*) FILTER (WHERE status IN ('ADMITTED','ADMITTED_AMBIGUOUS','REJECTED_UNRELATED','REJECTED_COUNTRY','SKIPPED_LOW_AUDIENCE','WAITING_EVIDENCE','EXPIRED_MISSING_EVIDENCE','PROVIDER_DEFERRED','NEEDS_REVIEW'))::int total
+       COUNT(*) FILTER (WHERE status IN ('ADMITTED','ADMITTED_AMBIGUOUS','REJECTED_UNRELATED','REJECTED_COUNTRY','WAITING_EVIDENCE','EXPIRED_MISSING_EVIDENCE','PROVIDER_DEFERRED','NEEDS_REVIEW'))::int total
      FROM scoped`,
     [queryRunId],
   );
@@ -661,6 +663,7 @@ export async function getAdmissionRunOutcomes(queryRunId: string): Promise<{
     admitted: Number(row.admitted || 0),
     ambiguous: Number(row.ambiguous || 0),
     rejected: Number(row.rejected || 0),
+    skippedLowAudience: Number(row.skipped_low_audience || 0),
     held: Number(row.held || 0),
     deferred: Number(row.deferred || 0),
     review: Number(row.review || 0),
@@ -675,6 +678,7 @@ export async function getAdmissionPageOutcomes(queryRunId: string, pageNumber: n
   admitted: number;
   ambiguous: number;
   rejected: number;
+  skippedLowAudience: number;
   held: number;
   deferred: number;
   review: number;
@@ -694,14 +698,15 @@ export async function getAdmissionPageOutcomes(queryRunId: string, pageNumber: n
      SELECT
        COUNT(*) FILTER (WHERE status='ADMITTED')::int admitted,
        COUNT(*) FILTER (WHERE status='ADMITTED_AMBIGUOUS')::int ambiguous,
-       COUNT(*) FILTER (WHERE status IN ('REJECTED_UNRELATED','REJECTED_COUNTRY','SKIPPED_LOW_AUDIENCE'))::int rejected,
+       COUNT(*) FILTER (WHERE status IN ('REJECTED_UNRELATED','REJECTED_COUNTRY'))::int rejected,
+       COUNT(*) FILTER (WHERE status='SKIPPED_LOW_AUDIENCE')::int skipped_low_audience,
        COUNT(*) FILTER (WHERE status IN ('WAITING_EVIDENCE','EXPIRED_MISSING_EVIDENCE'))::int held,
        COUNT(*) FILTER (WHERE status='PROVIDER_DEFERRED')::int deferred,
        COUNT(*) FILTER (WHERE status='NEEDS_REVIEW')::int review,
        COUNT(*) FILTER (WHERE status IN ('PENDING','VERIFYING'))::int pending,
        COUNT(*) FILTER (WHERE status='WAITING_EVIDENCE')::int evidence_pending,
        COUNT(*) FILTER (WHERE status='EXPIRED_MISSING_EVIDENCE')::int evidence_unavailable,
-       COUNT(*) FILTER (WHERE status IN ('ADMITTED','ADMITTED_AMBIGUOUS','REJECTED_UNRELATED','REJECTED_COUNTRY','SKIPPED_LOW_AUDIENCE','WAITING_EVIDENCE','EXPIRED_MISSING_EVIDENCE','PROVIDER_DEFERRED','NEEDS_REVIEW'))::int total
+       COUNT(*) FILTER (WHERE status IN ('ADMITTED','ADMITTED_AMBIGUOUS','REJECTED_UNRELATED','REJECTED_COUNTRY','WAITING_EVIDENCE','EXPIRED_MISSING_EVIDENCE','PROVIDER_DEFERRED','NEEDS_REVIEW'))::int total
      FROM scoped`,
     [queryRunId, pageNumber],
   );
@@ -710,6 +715,7 @@ export async function getAdmissionPageOutcomes(queryRunId: string, pageNumber: n
     admitted: Number(row.admitted || 0),
     ambiguous: Number(row.ambiguous || 0),
     rejected: Number(row.rejected || 0),
+    skippedLowAudience: Number(row.skipped_low_audience || 0),
     held: Number(row.held || 0),
     deferred: Number(row.deferred || 0),
     review: Number(row.review || 0),
