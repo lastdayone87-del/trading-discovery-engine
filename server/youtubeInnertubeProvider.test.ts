@@ -1226,3 +1226,166 @@ test('channel mapping drops handle-shaped subscriber nodes', () => {
   assert.equal(mapped.length, 1);
   assert.equal(mapped[0].subscriberCount, undefined);
 });
+
+test('getInnertubeSession passes retrieve_player: false to Innertube.create()', async () => {
+  const fs = await import('node:fs');
+  const source = fs.readFileSync(new URL('./youtubeInnertubeProvider.ts', import.meta.url), 'utf8');
+  assert.match(source, /Innertube\.create\(\{\s*retrieve_player:\s*false\s*\}\)/);
+});
+
+test('executeInnertubeRetrievalPage emits stage-timing telemetry on success and timeout', async () => {
+  const {
+    executeInnertubeRetrievalPage,
+    resetInnertubeSessionStateForTests,
+  } = await import('./youtubeInnertubeProvider');
+  const savedTimeout = process.env.YOUTUBE_INNERTUBE_TIMEOUT_MS;
+  const savedInterval = process.env.YOUTUBE_INNERTUBE_MIN_INTERVAL_MS;
+  process.env.YOUTUBE_INNERTUBE_TIMEOUT_MS = '120';
+  process.env.YOUTUBE_INNERTUBE_MIN_INTERVAL_MS = '0';
+  const events: Array<any> = [];
+  resetInnertubeCooldownForTests();
+  resetInnertubePacingForTests();
+  resetInnertubeSessionStateForTests();
+  setInnertubeEmitSinkForTests(async (event) => { events.push(event); });
+  let shouldHang = false;
+  setInnertubeSessionFactoryForTests(async () => ({
+    search: async () => {
+      if (shouldHang) return new Promise(() => undefined);
+      await new Promise((r) => setTimeout(r, 15));
+      return { channels: [], videos: [], has_continuation: false };
+    },
+  }));
+  try {
+    await executeInnertubeRetrievalPage({ query: 'forex', lane: 'VIDEO', ordering: 'RELEVANCE', cursor: null, country: 'US', provider: YOUTUBE_INNERTUBE_PROVIDER });
+    assert.equal(events.length, 1);
+    const okMeta = events[0].requestMetadata;
+    for (const key of ['sessionAttemptId', 'sessionWaitMs', 'pacingWaitMs', 'rpcMs', 'pacingQueueDepth']) {
+      assert.ok(key in okMeta, `missing telemetry key ${key} on SUCCESS`);
+    }
+    assert.ok(Number(okMeta.sessionAttemptId) >= 1);
+    assert.ok(Number(okMeta.rpcMs) >= 10);
+
+    shouldHang = true;
+    await assert.rejects(() => executeInnertubeRetrievalPage({ query: 'forex', lane: 'VIDEO', ordering: 'RELEVANCE', cursor: null, country: 'US', provider: YOUTUBE_INNERTUBE_PROVIDER }));
+    assert.equal(events.length, 2);
+    assert.equal(events[1].errorClass, 'TIMEOUT');
+    const errMeta = events[1].requestMetadata;
+    for (const key of ['sessionAttemptId', 'sessionWaitMs', 'pacingWaitMs', 'rpcMs', 'pacingQueueDepth']) {
+      assert.ok(key in errMeta, `missing telemetry key ${key} on TIMEOUT`);
+    }
+    assert.ok(Number(errMeta.rpcMs) >= 80);
+  } finally {
+    if (savedTimeout === undefined) delete process.env.YOUTUBE_INNERTUBE_TIMEOUT_MS;
+    else process.env.YOUTUBE_INNERTUBE_TIMEOUT_MS = savedTimeout;
+    if (savedInterval === undefined) delete process.env.YOUTUBE_INNERTUBE_MIN_INTERVAL_MS;
+    else process.env.YOUTUBE_INNERTUBE_MIN_INTERVAL_MS = savedInterval;
+    setInnertubeSessionFactoryForTests(null);
+    setInnertubeEmitSinkForTests(null);
+    resetInnertubeCooldownForTests();
+    resetInnertubePacingForTests();
+    resetInnertubeSessionStateForTests();
+  }
+});
+
+test('paceInnertubeRequest skips expired waiters without sleeping or advancing innertubeNextAllowedAtMs', async () => {
+  const {
+    paceInnertubeRequest,
+    innertubeNextAllowedAtMsForTests,
+    innertubePacingGatePassesForTests,
+    innertubePacingQueueDepthForTests,
+  } = await import('./youtubeInnertubeProvider');
+  resetInnertubePacingForTests();
+  const baseDeadline = Date.now() + 500;
+  await paceInnertubeRequest(200, baseDeadline);
+  const afterFirst = innertubeNextAllowedAtMsForTests();
+  assert.ok(afterFirst >= Date.now() + 100);
+  assert.equal(innertubePacingGatePassesForTests(), 1);
+
+  // Already expired before entering chain: must return immediately without changing gatePasses or nextAllowedAtMs.
+  const t0 = Date.now();
+  await paceInnertubeRequest(500, Date.now() - 10);
+  assert.ok(Date.now() - t0 < 50);
+  assert.equal(innertubePacingGatePassesForTests(), 1);
+  assert.equal(innertubeNextAllowedAtMsForTests(), afterFirst);
+
+  // Deadline shorter than required pacing wait: must skip sleep and leave nextAllowedAtMs untouched.
+  const t1 = Date.now();
+  await paceInnertubeRequest(500, Date.now() + 50);
+  assert.ok(Date.now() - t1 < 50);
+  assert.equal(innertubeNextAllowedAtMsForTests(), afterFirst);
+  assert.equal(innertubePacingQueueDepthForTests(), 0);
+  resetInnertubePacingForTests();
+});
+
+test('session rotation triggers after consecutive timeouts, respects cooldown, and resets on success', async () => {
+  const {
+    executeInnertubeRetrievalPage,
+    resetInnertubeSessionStateForTests,
+    innertubeSessionDiagnosticsForTests,
+  } = await import('./youtubeInnertubeProvider');
+  const savedTimeout = process.env.YOUTUBE_INNERTUBE_TIMEOUT_MS;
+  const savedInterval = process.env.YOUTUBE_INNERTUBE_MIN_INTERVAL_MS;
+  const savedThreshold = process.env.YOUTUBE_INNERTUBE_SESSION_ROTATE_TIMEOUTS;
+  const savedCooldown = process.env.YOUTUBE_INNERTUBE_SESSION_ROTATE_COOLDOWN_MS;
+  process.env.YOUTUBE_INNERTUBE_TIMEOUT_MS = '60';
+  process.env.YOUTUBE_INNERTUBE_MIN_INTERVAL_MS = '0';
+  process.env.YOUTUBE_INNERTUBE_SESSION_ROTATE_TIMEOUTS = '2';
+  process.env.YOUTUBE_INNERTUBE_SESSION_ROTATE_COOLDOWN_MS = '60000';
+  const events: Array<any> = [];
+  let factoryCalls = 0;
+  let shouldHang = true;
+  resetInnertubeCooldownForTests();
+  resetInnertubePacingForTests();
+  resetInnertubeSessionStateForTests();
+  setInnertubeEmitSinkForTests(async (event) => { events.push(event); });
+  setInnertubeSessionFactoryForTests(async () => {
+    factoryCalls += 1;
+    return {
+      search: async () => {
+        if (shouldHang) return new Promise(() => undefined);
+        return { channels: [], videos: [], has_continuation: false };
+      },
+    };
+  });
+  try {
+    // 1st timeout: below threshold (2), must NOT rotate.
+    await assert.rejects(() => executeInnertubeRetrievalPage({ query: 'a', lane: 'VIDEO', ordering: 'RELEVANCE', cursor: null, country: 'US', provider: YOUTUBE_INNERTUBE_PROVIDER }));
+    assert.equal(factoryCalls, 1);
+    assert.equal(innertubeSessionDiagnosticsForTests().consecutiveTimeouts, 1);
+    assert.equal(innertubeSessionDiagnosticsForTests().hasSession, true);
+
+    // Success resets consecutive timeout counter.
+    shouldHang = false;
+    await executeInnertubeRetrievalPage({ query: 'b', lane: 'VIDEO', ordering: 'RELEVANCE', cursor: null, country: 'US', provider: YOUTUBE_INNERTUBE_PROVIDER });
+    assert.equal(innertubeSessionDiagnosticsForTests().consecutiveTimeouts, 0);
+
+    // 2 consecutive timeouts trigger rotation once.
+    shouldHang = true;
+    await assert.rejects(() => executeInnertubeRetrievalPage({ query: 'c', lane: 'VIDEO', ordering: 'RELEVANCE', cursor: null, country: 'US', provider: YOUTUBE_INNERTUBE_PROVIDER }));
+    assert.equal(innertubeSessionDiagnosticsForTests().hasSession, true);
+    await assert.rejects(() => executeInnertubeRetrievalPage({ query: 'd', lane: 'VIDEO', ordering: 'RELEVANCE', cursor: null, country: 'US', provider: YOUTUBE_INNERTUBE_PROVIDER }));
+    assert.equal(innertubeSessionDiagnosticsForTests().hasSession, false);
+    assert.equal(events.at(-1)?.requestMetadata?.sessionRotated, 'true');
+
+    // Next call creates session #2; 2 more timeouts within cooldown must NOT rotate again.
+    await assert.rejects(() => executeInnertubeRetrievalPage({ query: 'e', lane: 'VIDEO', ordering: 'RELEVANCE', cursor: null, country: 'US', provider: YOUTUBE_INNERTUBE_PROVIDER }));
+    assert.equal(factoryCalls, 2);
+    await assert.rejects(() => executeInnertubeRetrievalPage({ query: 'f', lane: 'VIDEO', ordering: 'RELEVANCE', cursor: null, country: 'US', provider: YOUTUBE_INNERTUBE_PROVIDER }));
+    assert.equal(innertubeSessionDiagnosticsForTests().hasSession, true, 'cooldown must block immediate re-rotation');
+    assert.equal(events.at(-1)?.requestMetadata?.sessionRotated, undefined);
+  } finally {
+    if (savedTimeout === undefined) delete process.env.YOUTUBE_INNERTUBE_TIMEOUT_MS;
+    else process.env.YOUTUBE_INNERTUBE_TIMEOUT_MS = savedTimeout;
+    if (savedInterval === undefined) delete process.env.YOUTUBE_INNERTUBE_MIN_INTERVAL_MS;
+    else process.env.YOUTUBE_INNERTUBE_MIN_INTERVAL_MS = savedInterval;
+    if (savedThreshold === undefined) delete process.env.YOUTUBE_INNERTUBE_SESSION_ROTATE_TIMEOUTS;
+    else process.env.YOUTUBE_INNERTUBE_SESSION_ROTATE_TIMEOUTS = savedThreshold;
+    if (savedCooldown === undefined) delete process.env.YOUTUBE_INNERTUBE_SESSION_ROTATE_COOLDOWN_MS;
+    else process.env.YOUTUBE_INNERTUBE_SESSION_ROTATE_COOLDOWN_MS = savedCooldown;
+    setInnertubeSessionFactoryForTests(null);
+    setInnertubeEmitSinkForTests(null);
+    resetInnertubeCooldownForTests();
+    resetInnertubePacingForTests();
+    resetInnertubeSessionStateForTests();
+  }
+});
