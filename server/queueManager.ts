@@ -93,6 +93,7 @@ import { trialContinuationCap } from './discoveryFrontierTrials';
 import { aggregatedLanguageCandidateSet, mergeCountryValidationResults, validateChannelCountry } from './countryValidator';
 import { runChannelInspection, hasProcessedAcquisitionEvidence, creatorWebsiteHostsFromLinks } from './inspector';
 import { hasRetryableCommunityAcquisitionFailure } from './communityRetryPolicy';
+import { stringifyWellFormedJson } from './unicodeSafety';
 import { recordAcquisitionInspectionEvent } from './acquisitionLaneTelemetry';
 import { acquisitionLaneForJobType, summarizeAcquisitionInspection, type AcquisitionAttribution, type AcquisitionLane, type AcquisitionLaneInspection } from './acquisitionLaneTaxonomy';
 import { applyCommunityIntentEvidence } from './communityIntent';
@@ -2099,7 +2100,11 @@ function communityValidationStillPending(channel: ChannelRecord, job: DurableJob
  * when the slice is complete but more URL work remains; failJob will refund
  * the batch attempt because the per-URL ledger owns the real attempt budget.
  */
-async function runCommunityLedgerRetrySlice(channel: ChannelRecord, job: DurableJob): Promise<boolean> {
+async function runCommunityLedgerRetrySlice(
+  channel: ChannelRecord,
+  job: DurableJob,
+  rawDetails?: DiscoveredChannelRaw,
+): Promise<boolean> {
   const db = await getDb();
   // A terminal channel cannot acquire anything. Retire its active ledger work
   // before closing the batch owner so no PENDING/PARKED rows are left orphaned
@@ -2139,7 +2144,8 @@ async function runCommunityLedgerRetrySlice(channel: ChannelRecord, job: Durable
     // would bypass the ledger's capacity parking.
     if (refreshed && urlWorkTerminal && communityValidationStillPending(refreshed, job)) return false;
     if (summary.total > 0 && urlWorkTerminal) {
-      const ledgerRawDetails = rawDetailsFromCommunityRetryPayload(refreshed || channel, job.payload) as DiscoveredChannelRaw | undefined;
+      const ledgerRawDetails = rawDetails
+        ?? (rawDetailsFromCommunityRetryPayload(refreshed || channel, job.payload) as DiscoveredChannelRaw | undefined);
       await settlePostAdmissionCommunityJob(refreshed || channel, job, ledgerRawDetails);
       await completeJob(job.id);
       return true;
@@ -2153,7 +2159,7 @@ async function runCommunityLedgerRetrySlice(channel: ChannelRecord, job: Durable
   try {
     inspectionResult = await inspectAndValidateChannel(
       channel,
-      undefined,
+      rawDetails,
       false,
       false,
       false,
@@ -2546,8 +2552,8 @@ export async function processNextSearchJob(
     if(job.type==='RETRY_COMMUNITY_ACQUISITION'){
       const channel=await getChannelById(String(job.payload.channelId||''));
       if(!channel){await completeJob(job.id);return true;}
+      const rawDetails=rawDetailsFromCommunityRetryPayload(channel,job.payload) as DiscoveredChannelRaw|undefined;
       if (job.payload?.gate3CrawlCompleted === true) {
-        const rawDetails = rawDetailsFromCommunityRetryPayload(channel, job.payload) as DiscoveredChannelRaw | undefined;
         await settlePostAdmissionCommunityJob(channel, job, rawDetails);
         await completeJob(job.id);
         return true;
@@ -2555,8 +2561,7 @@ export async function processNextSearchJob(
       // Phase 1: once the URL ledger exists, the channel job is a batch owner
       // and a bounded slice owns the actual crawl/attempt budget. A false
       // return means no ledger rows are available, so legacy behavior runs.
-      if (await runCommunityLedgerRetrySlice(channel, job)) return true;
-      const rawDetails=rawDetailsFromCommunityRetryPayload(channel,job.payload) as DiscoveredChannelRaw|undefined;
+      if (await runCommunityLedgerRetrySlice(channel, job, rawDetails)) return true;
       // job.attempts is the post-claim number matching this attempt's
       // job_attempts row; the marker call throws on a stale/recovered claim so
       // inspection never starts unmarked.
@@ -4245,10 +4250,27 @@ export async function processNextSearchJob(
         await reconcileClassificationResult({channelId,jobId:job.id,channel,persisted:Boolean(channel)});
       }
     }
-    if (job.type === 'RETRY_COMMUNITY_ACQUISITION' && terminal && job.payload?.gate3CrawlCompleted !== true && err?.code !== 'POST_ADMISSION_SETTLE_FAILED') {
+    if (job.type === 'RETRY_COMMUNITY_ACQUISITION' && terminal) {
       const db = await getDb();
       const markerRes = await db.query(`SELECT payload->>'gate3CrawlCompleted' AS done FROM jobs WHERE id = $1`, [job.id]).catch(() => null);
-      if (markerRes?.rows?.[0]?.done !== 'true') {
+      const settleExhausted = job.payload?.gate3CrawlCompleted === true
+        || err?.code === 'POST_ADMISSION_SETTLE_FAILED'
+        || markerRes?.rows?.[0]?.done === 'true';
+      if (settleExhausted) {
+        const channelId = String(job.payload?.channelId || '');
+        await db.query(
+          `UPDATE jobs SET payload = payload || '{"postAdmissionSettleFailed":true}'::jsonb, updated_at = now() WHERE id = $1`,
+          [job.id],
+        ).catch(() => null);
+        console.warn(JSON.stringify({
+          event: 'admission_post_settlement_exhausted',
+          jobId: job.id,
+          channelId: channelId || null,
+          attempts: job.attempts,
+          reason: String(err instanceof Error ? err.message : err).slice(0, 300),
+          timestamp: new Date().toISOString(),
+        }));
+      } else {
         const channelId=String(job.payload?.channelId||'');
         const channel=channelId?await getChannelById(channelId):null;
         if(channel)await upsertChannel(projectTerminalCommunityRetryFailure(channel,job.attempts,new Date().toISOString()));
@@ -6133,9 +6155,19 @@ export async function settlePostAdmissionCommunityJob(
     };
 
     const qualityResult = calculateCreatorQualityScore(finalChannel, videoTitles, description);
-    finalChannel.quality_score = qualityResult.score;
-    finalChannel.quality_breakdown = qualityResult.breakdown;
-    await upsertChannel(finalChannel, { preserveDiscordOnUpdate: true });
+    await db.query(
+      `UPDATE channels SET quality_score = $2, quality_breakdown = $3, updated_at = now() WHERE channel_id = $1`,
+      [
+        finalChannel.channel_id,
+        qualityResult.score,
+        qualityResult.breakdown ? stringifyWellFormedJson(qualityResult.breakdown) : null,
+      ],
+    );
+    const durableChannel = (await getChannelById(finalChannel.channel_id)) || {
+      ...finalChannel,
+      quality_score: qualityResult.score,
+      quality_breakdown: qualityResult.breakdown,
+    };
 
     let extractionValues: Map<string, string>;
     try {
@@ -6159,21 +6191,21 @@ export async function settlePostAdmissionCommunityJob(
       promotionV2Enabled: extractionFlag('native_evidence_promotion_v2_enabled'),
       qualityScore: qualityResult.score,
       source,
-      countryStatus: finalChannel.country_status,
-      countryInScope: resolveScopeEligibility(finalChannel.country) === 'IN_SCOPE',
-      tradingStatus: finalChannel.trading_status,
+      countryStatus: durableChannel.country_status,
+      countryInScope: resolveScopeEligibility(durableChannel.country) === 'IN_SCOPE',
+      tradingStatus: durableChannel.trading_status,
     });
 
     if (extraction.termHarvestEnabled) {
       await enqueueTermHarvest({
-        channelId: finalChannel.channel_id,
+        channelId: durableChannel.channel_id,
         text: [description, ...videoTitles].filter(Boolean).join('\n'),
         lineage: 'AUTONOMOUS',
       });
     }
     if (extraction.nativeEligible) {
       await invokeChannelVocabularyExtraction(
-        finalChannel,
+        durableChannel,
         candidate,
         selectExplicitTerminologyLanguageContext(candidate),
         undefined,

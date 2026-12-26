@@ -336,7 +336,7 @@ export function buildDirectAdmissionConfirmedChannel(input: {
   const resolvedCountry = detectedCreatorCountry ?? (existing?.country && existing.country !== 'UNKNOWN' ? existing.country : 'UNKNOWN');
   const scopeEligibility = resolveScopeEligibility(resolvedCountry === 'UNKNOWN' ? null : resolvedCountry);
 
-  if (countryStatus === 'REJECTED') {
+  if (countryStatus === 'REJECTED' && existing?.country_status !== 'CONFIRMED') {
     const rejectedChannel: ChannelRecord = existing
       ? {
         ...existing,
@@ -437,15 +437,15 @@ export function buildDirectAdmissionConfirmedChannel(input: {
     };
   }
 
-  const alreadyConfirmedCompleted = existing?.trading_status === 'TRADING_CONFIRMED' && existing.scan_status === 'COMPLETED';
+  const alreadyCompleted = existing?.scan_status === 'COMPLETED';
+  if (alreadyCompleted) {
+    return {
+      channel: existing!,
+      shouldEnqueueGate3: false,
+      skippedForRejectedCountry: false,
+    };
+  }
   if (tradingVal.status !== 'TRADING_CONFIRMED') {
-    if (alreadyConfirmedCompleted) {
-      return {
-        channel: existing!,
-        shouldEnqueueGate3: false,
-        skippedForRejectedCountry: false,
-      };
-    }
     return {
       channel: existing || {
         channel_id: evidence.channelId,
@@ -478,9 +478,7 @@ export function buildDirectAdmissionConfirmedChannel(input: {
     };
   }
 
-  const nextScanStatus: ChannelRecord['scan_status'] = alreadyConfirmedCompleted
-    ? 'COMPLETED'
-    : 'PENDING';
+  const nextScanStatus: ChannelRecord['scan_status'] = 'PENDING';
   const nextCountryStatus: ChannelRecord['country_status'] =
     existing?.country_status === 'CONFIRMED' && countryStatus !== 'CONFIRMED'
       ? 'CONFIRMED'
@@ -559,7 +557,7 @@ export function buildDirectAdmissionConfirmedChannel(input: {
 
   return {
     channel,
-    shouldEnqueueGate3: !alreadyConfirmedCompleted,
+    shouldEnqueueGate3: true,
     skippedForRejectedCountry: false,
   };
 }
@@ -612,7 +610,7 @@ export async function enqueuePostAdmissionGate3Crawl(input: {
   // The worker reloads durable jobs.payload before settling so concurrent
   // upgrades to a PROCESSING job are not lost.
   const db = await getDb();
-  await db.query(
+  const updateRes = await db.query(
     `UPDATE jobs
         SET priority = GREATEST(priority, $2),
             payload = payload || jsonb_build_object(
@@ -621,9 +619,7 @@ export async function enqueuePostAdmissionGate3Crawl(input: {
               'admissionDecisionId', $4::text,
               'quotaOrigin', CASE WHEN payload->>'quotaOrigin' = 'PROBE' OR $8::text = 'PROBE'
                                   THEN 'PROBE' ELSE COALESCE(payload->>'quotaOrigin', $8::text) END,
-              'cachedMetadata', CASE WHEN jsonb_typeof(payload->'cachedMetadata') = 'object'
-                                     THEN payload->'cachedMetadata'
-                                     ELSE $5::jsonb END
+              'cachedMetadata', $5::jsonb
             ) || CASE WHEN $6::text IS NOT NULL AND NOT (payload ? 'queryRunId')
                       THEN jsonb_build_object('queryRunId', $6::text) ELSE '{}'::jsonb END
               || CASE WHEN $7::int IS NOT NULL AND NOT (payload ? 'queryPageNumber')
@@ -641,10 +637,15 @@ export async function enqueuePostAdmissionGate3Crawl(input: {
       quotaOrigin,
     ],
   );
+  if (!updateRes.rowCount) {
+    // A concurrent worker finished or closed this retry job between enqueueJob
+    // and UPDATE, so the settlement marker and fresh metadata were not attached.
+    return false;
+  }
   return true;
 }
 
-function isUsableAdmissionEvidenceSnapshot(
+export function isUsableAdmissionEvidenceSnapshot(
   evidence: AdmissionEvidence | null | undefined,
   expectedChannelId: string,
 ): evidence is AdmissionEvidence {
@@ -654,7 +655,16 @@ function isUsableAdmissionEvidenceSnapshot(
     && evidence.channelId === expectedChannelId
     && typeof evidence.channelName === 'string'
     && Array.isArray(evidence.videos)
-    && Array.isArray(evidence.links),
+    && evidence.videos.every(
+      video => Boolean(
+        video
+        && typeof video === 'object'
+        && typeof video.title === 'string'
+        && typeof video.description === 'string',
+      ),
+    )
+    && Array.isArray(evidence.links)
+    && evidence.links.every(link => typeof link === 'string'),
   );
 }
 
@@ -697,29 +707,36 @@ async function confirmAdmittedChannelDirectly(input: {
 
   let applied = false;
   if (!currentExisting) {
-    const inserted = await insertChannelIfAbsent(projection.channel);
-    if (inserted) {
-      input.candidate.admissionNewlyCreated = true;
+    if (projection.skippedForRejectedCountry) {
+      // Match the repository contract: do not persist a brand-new row for a
+      // rejected-country outcome; sighting reconciliation records persisted=false.
       applied = true;
     } else {
-      // Another writer inserted this channel concurrently; reload durable state
-      // and recompute instead of overwriting a potentially completed row.
-      currentExisting = await getChannelById(input.evidence.channelId);
-      projection = buildDirectAdmissionConfirmedChannel({
-        evidence: input.evidence,
-        candidate: input.candidate,
-        existing: currentExisting,
-        decisionId: input.decisionId,
-        source: input.source,
-        countryStatus: country.status,
-        countryScore: country.score,
-        detectedCreatorCountry: country.detectedCreatorCountry,
-        now,
-      });
+      const inserted = await insertChannelIfAbsent(projection.channel);
+      if (inserted) {
+        input.candidate.admissionNewlyCreated = true;
+        applied = true;
+      } else {
+        // Another writer inserted this channel concurrently; reload durable state
+        // and recompute instead of overwriting a potentially completed row.
+        currentExisting = await getChannelById(input.evidence.channelId);
+        projection = buildDirectAdmissionConfirmedChannel({
+          evidence: input.evidence,
+          candidate: input.candidate,
+          existing: currentExisting,
+          decisionId: input.decisionId,
+          source: input.source,
+          countryStatus: country.status,
+          countryScore: country.score,
+          detectedCreatorCountry: country.detectedCreatorCountry,
+          now,
+        });
+      }
     }
   }
   if (!applied && currentExisting && !projection.fallbackToClassify && projection.shouldEnqueueGate3) {
     const snapshot = {
+      country: currentExisting.country,
       country_status: currentExisting.country_status,
       scan_status: currentExisting.scan_status,
       trading_status: currentExisting.trading_status,
@@ -728,8 +745,15 @@ async function confirmAdmittedChannelDirectly(input: {
       preserveDiscordOnUpdate: true,
       requireStatusSnapshot: snapshot,
     });
-  } else if (!applied && currentExisting && projection.skippedForRejectedCountry && currentExisting.country_status !== 'REJECTED') {
+  } else if (
+    !applied
+    && currentExisting
+    && projection.skippedForRejectedCountry
+    && currentExisting.country_status !== 'REJECTED'
+    && currentExisting.country_status !== 'CONFIRMED'
+  ) {
     const snapshot = {
+      country: currentExisting.country,
       country_status: currentExisting.country_status,
       scan_status: currentExisting.scan_status,
       trading_status: currentExisting.trading_status,
@@ -789,6 +813,8 @@ async function confirmAdmittedChannelDirectly(input: {
     });
     return { queued, skippedForRejectedCountry: false };
   }
+  // Propagate sighting-reconciliation failures so admission retries durably
+  // (Gate 3 enqueue remains idempotent via communityAcquisitionRetryKey).
   await reconcileClassificationSighting({
     channelId: input.evidence.channelId,
     funnelOutcome: mapClassificationOutcomeToFunnelOutcome({
@@ -800,13 +826,6 @@ async function confirmAdmittedChannelDirectly(input: {
     persisted: !skippedForRejectedCountry,
     jobId: input.jobId,
     metadata: { directAdmissionConfirm: true },
-  }).catch(error => {
-    console.warn(JSON.stringify({
-      event: 'admission_direct_sighting_reconcile_failed',
-      channelId: input.evidence.channelId,
-      reason: String(error instanceof Error ? error.message : error).slice(0, 300),
-      timestamp: new Date().toISOString(),
-    }));
   });
 
   if (!shouldEnqueueGate3) {
