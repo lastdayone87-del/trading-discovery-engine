@@ -76,6 +76,16 @@ test('boundCommunityCachedRawDetails clears About authority when bio or links ar
   const restored = rawDetailsFromCommunityRetryPayload(channel, { cachedMetadata: ok });
   assert.equal(restored?.aboutEvidenceAuthoritative, true);
   assert.equal(restored?.aboutEvidenceObservedAt, observedAt);
+
+  const forgedOversized = rawDetailsFromCommunityRetryPayload(channel, {
+    cachedMetadata: {
+      description: 'x'.repeat(4_001),
+      aboutEvidenceAuthoritative: true,
+      aboutEvidenceObservedAt: observedAt,
+    },
+  });
+  assert.equal(forgedOversized?.aboutEvidenceAuthoritative, undefined);
+  assert.equal(forgedOversized?.aboutEvidenceObservedAt, undefined);
 });
 
 test('runChannelInspection skips live About fetch only for fresh authoritative untruncated evidence and preserves observations', async () => {
@@ -182,6 +192,8 @@ test('runChannelInspection skips live About fetch only for fresh authoritative u
     creatorLikelyTrading: true,
     liveChannelDataLoader,
     recentVideoDescriptionsLoader,
+    externalFetchImpl: async () => new Response('<html><body>no invite</body></html>', { status: 200, headers: { 'content-type': 'text/html' } }),
+    destinationResolver: async () => ['93.184.216.1'],
     urlFailureHistoryLoader: async () => [],
   });
   assert.equal(liveCalls, 2, 'non-authoritative About evidence must trigger live About fetch');

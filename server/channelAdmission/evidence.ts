@@ -283,7 +283,10 @@ async function fetchAdmissionEvidenceUnbounded(input: AdmissionEvidenceInput, de
       const [about, innertubeAbout] = await Promise.all([
         fetchPublicAboutEvidence(`https://www.youtube.com/channel/${input.candidate.channelId}`)
           .then(res => {
-            if (res?.status === 'AVAILABLE' && res.about?.truncated !== true && res.about?.externalLinksIncomplete !== true) {
+            if (
+              res?.status === 'AUTHORITATIVE_EMPTY'
+              || (res?.status === 'AVAILABLE' && res.about?.truncated !== true && res.about?.externalLinksIncomplete !== true)
+            ) {
               publicAboutObservedAt = new Date().toISOString();
             }
             return res;
@@ -349,7 +352,7 @@ async function fetchAdmissionEvidenceUnbounded(input: AdmissionEvidenceInput, de
           !publicAboutIncomplete
           && baseLinksCovered
           && Boolean(aboutObservedAt)
-          && (about?.status === 'AVAILABLE' || innertubeHasAboutContent);
+          && (about?.status === 'AVAILABLE' || about?.status === 'AUTHORITATIVE_EMPTY' || innertubeHasAboutContent);
         return {
           ...base,
           description: fallback.description,

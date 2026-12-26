@@ -461,15 +461,24 @@ export function rawDetailsFromCommunityRetryPayload(
         ...(typeof l.source === 'string' ? { source: l.source } : {}),
       }))
     : undefined;
+  const restoredDescription = typeof cached.description === 'string' ? cached.description : '';
+  const restoredLinks = stringArray(cached.channelLinks);
+  const rawCachedLinksCount = Array.isArray(cached.channelLinks) ? cached.channelLinks.length : 0;
+  const restoredAboutWithinBounds =
+    restoredDescription.trim().length <= MAX_CACHED_DESCRIPTION_CHARS
+    && rawCachedLinksCount <= MAX_CACHED_LINKS
+    && restoredLinks.length <= MAX_CACHED_LINKS
+    && restoredLinks.every(link => link.length <= MAX_CACHED_LINK_CHARS);
   return {
     channelId: channel.channel_id,
     channelName: typeof cached.channelName === 'string' && cached.channelName.trim() ? cached.channelName : channel.channel_name,
     youtubeUrl: typeof cached.youtubeUrl === 'string' && cached.youtubeUrl.trim() ? cached.youtubeUrl : channel.youtube_url,
-    description: typeof cached.description === 'string' ? cached.description : '',
+    description: restoredDescription,
     videoTitles: stringArray(cached.videoTitles),
     videoDescriptions: stringArray(cached.videoDescriptions),
     videoDescriptionsAuthoritative: cached.videoDescriptionsAuthoritative === true,
     ...(cached.aboutEvidenceAuthoritative === true
+      && restoredAboutWithinBounds
       && typeof cached.aboutEvidenceObservedAt === 'string'
       && cached.aboutEvidenceObservedAt.trim().length > 0
       && Number.isFinite(Date.parse(cached.aboutEvidenceObservedAt))
@@ -479,7 +488,7 @@ export function rawDetailsFromCommunityRetryPayload(
         }
       : {}),
     ...(videos && videos.length ? { videos } : {}),
-    channelLinks: stringArray(cached.channelLinks),
+    channelLinks: restoredLinks,
     ...(playlists && playlists.length ? { playlists } : {}),
     ...(typeof cached.locationTag === 'string' ? { locationTag: cached.locationTag } : {}),
     subscriberCount: typeof cached.subscriberCount === 'string' ? cached.subscriberCount : channel.subscriber_count,
