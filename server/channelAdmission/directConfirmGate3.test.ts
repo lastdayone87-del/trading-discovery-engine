@@ -520,7 +520,7 @@ test('fresh confirmation priority, enqueue wiring, insert conflict reload, stick
   const settleStart = qm.indexOf('export async function settlePostAdmissionCommunityJob(');
   const settleEnd = qm.indexOf('\nexport ', settleStart + 10);
   const settleBlock = qm.slice(settleStart, settleEnd === -1 ? qm.length : settleEnd);
-  const preFlagIdx = settleBlock.indexOf(`COALESCE(payload->>'postAdmissionSettled','') <> 'true'`);
+  const preFlagIdx = settleBlock.indexOf(`status = 'PROCESSING' AND COALESCE(reopen_generation, 0) = $2 AND COALESCE(payload->>'postAdmissionSettle','') = 'true' AND COALESCE(payload->>'postAdmissionSettled','') <> 'true'`);
   const selectPayloadIdx = settleBlock.indexOf('SELECT payload FROM jobs WHERE id = $1');
   assert.ok(preFlagIdx !== -1 && selectPayloadIdx !== -1 && preFlagIdx < selectPayloadIdx, 'gate3CrawlCompleted must be persisted before first payload read for postAdmissionSettle jobs');
   assert.match(qm, /await updateChannelQuality\(finalChannel\.channel_id, qualityResult\.score, qualityResult\.breakdown\);/);

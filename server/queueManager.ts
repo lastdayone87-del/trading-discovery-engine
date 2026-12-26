@@ -6145,11 +6145,11 @@ export async function settlePostAdmissionCommunityJob(
     // claimed job already carries postAdmissionSettle=true so even a repeated
     // payload-read outage leaves gate3CrawlCompleted durable for reopen.
     if (job.payload?.postAdmissionSettle === true && job.payload?.gate3CrawlCompleted !== true) {
-      await db.query(
-        `UPDATE jobs SET payload = payload || '{"gate3CrawlCompleted":true}'::jsonb, updated_at = now() WHERE id = $1 AND COALESCE(payload->>'postAdmissionSettled','') <> 'true'`,
-        [job.id],
+      const preMark = await db.query(
+        `UPDATE jobs SET payload = payload || '{"gate3CrawlCompleted":true}'::jsonb, updated_at = now() WHERE id = $1 AND status = 'PROCESSING' AND COALESCE(reopen_generation, 0) = $2 AND COALESCE(payload->>'postAdmissionSettle','') = 'true' AND COALESCE(payload->>'postAdmissionSettled','') <> 'true'`,
+        [job.id, job.reopen_generation ?? 0],
       );
-      if (job.payload && typeof job.payload === 'object') {
+      if (preMark.rowCount && job.payload && typeof job.payload === 'object') {
         (job.payload as Record<string, unknown>).gate3CrawlCompleted = true;
       }
     }
@@ -6167,11 +6167,11 @@ export async function settlePostAdmissionCommunityJob(
     // Also persist gate3CrawlCompleted when a concurrent admission upgrade
     // attached postAdmissionSettle while this retry was PROCESSING.
     if (payload?.gate3CrawlCompleted !== true) {
-      await db.query(
-        `UPDATE jobs SET payload = payload || '{"gate3CrawlCompleted":true}'::jsonb, updated_at = now() WHERE id = $1`,
-        [job.id],
+      const mark = await db.query(
+        `UPDATE jobs SET payload = payload || '{"gate3CrawlCompleted":true}'::jsonb, updated_at = now() WHERE id = $1 AND status = 'PROCESSING' AND COALESCE(reopen_generation, 0) = $2 AND COALESCE(payload->>'postAdmissionSettle','') = 'true' AND COALESCE(payload->>'postAdmissionSettled','') <> 'true'`,
+        [job.id, job.reopen_generation ?? 0],
       );
-      if (job.payload && typeof job.payload === 'object') {
+      if (mark.rowCount && job.payload && typeof job.payload === 'object') {
         (job.payload as Record<string, unknown>).gate3CrawlCompleted = true;
       }
     }
