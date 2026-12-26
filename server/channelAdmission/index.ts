@@ -2,10 +2,21 @@ import { randomUUID } from 'node:crypto';
 import type { ChannelRecord, DiscoverySource } from '../../src/types';
 import { enqueueJob, getDb, getChannelById, hasActiveClassificationJob, insertChannelIfAbsent, upsertChannel, upsertChannelWithResult } from '../db';
 import { CLASSIFICATION_JOB_TYPE, UNIFIED_VERIFIED_ADMISSION_SOURCES, buildClassificationJobPayload, classificationHandoffPriority, classificationQueryScopeKey, enrichmentJobIdempotencyKey, resolveClassificationDecouplingConfig } from '../classificationDecoupling';
-import { enqueueClassificationJobAtomic } from '../dbCore';
+import { enqueueClassificationJobAtomic, reconcileClassificationSighting } from '../dbCore';
+import { mapClassificationOutcomeToFunnelOutcome } from '../classificationDecoupling';
 import { validateChannelCountry } from '../countryValidator';
 import { assertCountryAllowed } from '../countryExclusion';
 import { evaluateLowAudienceGate, sanitizeSubscriberCountText } from '../lowAudienceGate';
+import { resolveScopeEligibility } from '../scopeEligibility';
+import { buildAdmissionConfirmedClassification } from './confirmedTrading';
+import {
+  COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE,
+  COMMUNITY_ACQUISITION_FRESH_PRIORITY,
+  COMMUNITY_RETRY_REASON,
+  boundCommunityCachedRawDetails,
+  buildCommunityRetryJobMetadata,
+  communityAcquisitionRetryKey,
+} from '../communityRetryPolicy';
 import { admissionEvidenceChecksum, fetchAdmissionEvidence, isProviderEvidenceFailure } from './evidence';
 import { ADMISSION_POLICY_VERSION, DEFAULT_AMBIGUOUS_RATE_CAP, independentCitationCount } from './policy';
 import { classifyTradingRelevanceDetailed } from '../tradingRelevanceClassifier';
@@ -15,7 +26,7 @@ import { buildClassifierV13DirectClassification } from '../classifierV13/directC
 import { admissionEvidenceToSnapshot, evaluatePreSemanticGate, withAdmissionEvidenceFields } from './preSemanticGate';
 import { hasMeaningfulCreatorFields } from '../evidenceEngine/creatorText';
 import { recordProductionClassification } from '../classificationDiagnostics';
-import type { VerificationDecision } from '../evidenceEngine/types';
+import type { RawChannelInput, VerificationDecision } from '../evidenceEngine/types';
 import { evaluateDeterministicAdmission, evidenceToInput, tradingCitations, unrelatedCitations, categoryFallbackCitations } from './deterministic';
 import {
   enqueueAdmissionVerification,
@@ -308,6 +319,508 @@ export function hasExplicitSemanticProvenance(input: {
   if (rawSource === 'SEMANTIC') return true;
   const model = String(input.model || '').trim().toLowerCase();
   return Boolean(model) && model !== 'unknown';
+}
+
+export function buildDirectAdmissionConfirmedChannel(input: {
+  evidence: AdmissionEvidence;
+  candidate: DiscoveredChannelRaw;
+  existing: ChannelRecord | null;
+  decisionId: string;
+  source: DiscoverySource;
+  countryStatus: ChannelRecord['country_status'];
+  countryScore: number;
+  detectedCreatorCountry?: string | null;
+  now: string;
+}): { channel: ChannelRecord; shouldEnqueueGate3: boolean; skippedForRejectedCountry: boolean; fallbackToClassify?: boolean } {
+  const { evidence, candidate, existing, decisionId, source, countryStatus, countryScore, detectedCreatorCountry, now } = input;
+  const resolvedCountry = detectedCreatorCountry ?? (existing?.country && existing.country !== 'UNKNOWN' ? existing.country : 'UNKNOWN');
+  const scopeEligibility = resolveScopeEligibility(resolvedCountry === 'UNKNOWN' ? null : resolvedCountry);
+
+  if (countryStatus === 'REJECTED') {
+    const rejectedChannel: ChannelRecord = existing
+      ? {
+        ...existing,
+        country: resolvedCountry,
+        country_status: 'REJECTED',
+        scope_eligibility: scopeEligibility,
+        confidence_score: countryScore,
+        scan_status: 'SKIPPED_EXCLUDED',
+        admitted_at: existing.admitted_at || now,
+        admission_status: 'ADMITTED',
+        admission_decision_id: decisionId,
+        last_checked: now,
+      }
+      : {
+        channel_id: evidence.channelId,
+        channel_name: evidence.channelName,
+        youtube_url: evidence.youtubeUrl,
+        country: resolvedCountry,
+        country_status: 'REJECTED',
+        scope_eligibility: scopeEligibility,
+        confidence_score: countryScore,
+        discord_status: 'UNCERTAIN',
+        discord_invite: null,
+        scan_status: 'SKIPPED_EXCLUDED',
+        scan_attempts: 0,
+        discovery_source: source,
+        first_seen: now,
+        last_checked: now,
+        inspection_trail: [],
+        subscriber_count: evidence.subscriberCount,
+        channel_thumbnail_url: candidate.channelThumbnailUrl || `https://ui-avatars.com/api/?name=${encodeURIComponent(evidence.channelName)}&background=0f172a&color=38bdf8&bold=true`,
+        trading_status: 'UNCERTAIN',
+        trading_confidence_score: 0,
+        trading_category: 'General Trading',
+        admitted_at: now,
+        admission_status: 'ADMITTED',
+        admission_decision_id: decisionId,
+      };
+    return { channel: rejectedChannel, shouldEnqueueGate3: false, skippedForRejectedCountry: true };
+  }
+
+  const classifierInput: RawChannelInput = {
+    channel_id: evidence.channelId,
+    channel_name: evidence.channelName,
+    description: evidence.description || '',
+    country: resolvedCountry === 'UNKNOWN' ? undefined : resolvedCountry,
+    location_tag: evidence.country,
+    external_links: evidence.links || [],
+    videos: (evidence.videos || []).map(video => ({
+      id: video.videoId,
+      title: video.title,
+      description: video.description,
+      published_at: video.publishedAt,
+    })),
+    video_titles: (evidence.videos || []).map(video => video.title),
+    video_descriptions: (evidence.videos || []).map(video => video.description),
+    videoDescriptionsAuthoritative: candidate.videoDescriptionsAuthoritative,
+    playlists: evidence.playlists,
+    enrichment_stage: Math.max(1, candidate.enrichmentStage || 0, Number(evidence.evidenceStage || 0)),
+    channelBioAuthoritative: true,
+    topic_details: evidence.topics,
+  };
+  let tradingVal = buildAdmissionConfirmedClassification(classifierInput, candidate).result;
+  const rediscoveryChecksum = discoveryEvidenceChecksum({
+    channelName: classifierInput.channel_name,
+    description: classifierInput.description,
+  });
+  const rediscoveryFingerprint = discoveryEvidenceFingerprint({
+    channelName: classifierInput.channel_name,
+    description: classifierInput.description,
+  });
+  if (rediscoveryChecksum) {
+    tradingVal = {
+      ...tradingVal,
+      breakdown: {
+        ...tradingVal.breakdown,
+        rediscovery_evidence_checksum: tradingVal.breakdown.rediscovery_evidence_checksum
+          || (rediscoveryFingerprint
+            ? serializeDiscoveryFingerprint(rediscoveryFingerprint)
+            : rediscoveryChecksum),
+      },
+    };
+  }
+
+  const existingTerminalCountryRejected = existing?.country_status === 'REJECTED';
+  const existingTerminalTradingRejected = Boolean(
+    existing && (
+      existing.trading_status === 'NON_TRADING'
+      || existing.trading_status === 'HUMAN_REJECTED'
+      || ['SKIPPED_EXCLUDED', 'SKIPPED_NON_TRADING', 'SKIPPED_LOW_AUDIENCE', 'FAILED_PERMANENT'].includes(existing.scan_status)
+    ),
+  );
+  if (existingTerminalCountryRejected || existingTerminalTradingRejected) {
+    return {
+      channel: existing!,
+      shouldEnqueueGate3: false,
+      skippedForRejectedCountry: existingTerminalCountryRejected,
+    };
+  }
+
+  const alreadyConfirmedCompleted = existing?.trading_status === 'TRADING_CONFIRMED' && existing.scan_status === 'COMPLETED';
+  if (tradingVal.status !== 'TRADING_CONFIRMED') {
+    if (alreadyConfirmedCompleted) {
+      return {
+        channel: existing!,
+        shouldEnqueueGate3: false,
+        skippedForRejectedCountry: false,
+      };
+    }
+    return {
+      channel: existing || {
+        channel_id: evidence.channelId,
+        channel_name: evidence.channelName,
+        youtube_url: evidence.youtubeUrl,
+        country: resolvedCountry,
+        country_status: countryStatus,
+        scope_eligibility: scopeEligibility,
+        confidence_score: countryScore,
+        discord_status: 'UNCERTAIN',
+        discord_invite: null,
+        scan_status: 'CLASSIFICATION_PENDING',
+        scan_attempts: 0,
+        discovery_source: source,
+        first_seen: now,
+        last_checked: now,
+        inspection_trail: [],
+        subscriber_count: evidence.subscriberCount,
+        channel_thumbnail_url: candidate.channelThumbnailUrl || `https://ui-avatars.com/api/?name=${encodeURIComponent(evidence.channelName)}&background=0f172a&color=38bdf8&bold=true`,
+        trading_status: 'UNCERTAIN',
+        trading_confidence_score: tradingVal.confidenceScore,
+        trading_category: tradingVal.category,
+        admitted_at: now,
+        admission_status: 'ADMITTED',
+        admission_decision_id: decisionId,
+      },
+      shouldEnqueueGate3: false,
+      skippedForRejectedCountry: false,
+      fallbackToClassify: true,
+    };
+  }
+
+  const nextScanStatus: ChannelRecord['scan_status'] = alreadyConfirmedCompleted
+    ? 'COMPLETED'
+    : 'PENDING';
+  const nextCountryStatus: ChannelRecord['country_status'] =
+    existing?.country_status === 'CONFIRMED' && countryStatus !== 'CONFIRMED'
+      ? 'CONFIRMED'
+      : countryStatus;
+  const nextCountry = existing?.country_status === 'CONFIRMED' && countryStatus !== 'CONFIRMED'
+    ? existing.country
+    : resolvedCountry;
+  const baseTrail = existing?.inspection_trail || [];
+  const stepTrail = [
+    ...baseTrail,
+    {
+      step: 'BIO' as const,
+      title: 'Semantic admission (direct confirm)',
+      status: 'FOUND' as const,
+      details: `Admitted by ${ADMISSION_POLICY_VERSION} (ADMITTED) and confirmed directly as TRADING_CONFIRMED; Gate 3 Discord/Moli crawl routed to bounded community queue.`,
+      timestamp: now,
+    },
+  ];
+  const activityFields = {
+    ...(candidate.latestUploadAt ? { latest_upload_at: candidate.latestUploadAt } : {}),
+    ...(candidate.uploadsLast30Days !== undefined ? { uploads_last_30_days: candidate.uploadsLast30Days } : {}),
+    ...(candidate.uploadsLast90Days !== undefined ? { uploads_last_90_days: candidate.uploadsLast90Days } : {}),
+    ...(candidate.uploadsLast365Days !== undefined ? { uploads_last_365_days: candidate.uploadsLast365Days } : {}),
+    ...(candidate.activityBand ? { activity_band: candidate.activityBand } : {}),
+    ...(candidate.activityScore !== undefined ? { activity_score: candidate.activityScore } : {}),
+    ...(candidate.activityObservedAt ? { activity_observed_at: candidate.activityObservedAt } : {}),
+    ...(candidate.countryMetadataStatus ? { country_metadata_status: candidate.countryMetadataStatus } : {}),
+  };
+  const channel: ChannelRecord = existing
+    ? {
+      ...existing,
+      country: nextCountry,
+      country_status: nextCountryStatus,
+      scope_eligibility: resolveScopeEligibility(nextCountry === 'UNKNOWN' ? null : nextCountry),
+      confidence_score: Math.max(Number(existing.confidence_score || 0), countryScore),
+      trading_status: 'TRADING_CONFIRMED',
+      trading_confidence_score: tradingVal.confidenceScore,
+      trading_category: tradingVal.category,
+      trading_relevance_breakdown: tradingVal.breakdown,
+      scan_status: nextScanStatus,
+      admitted_at: existing.admitted_at || now,
+      admission_status: 'ADMITTED',
+      admission_decision_id: decisionId,
+      subscriber_count: evidence.subscriberCount ?? existing.subscriber_count,
+      last_checked: now,
+      inspection_trail: stepTrail,
+      ...activityFields,
+    }
+    : {
+      channel_id: evidence.channelId,
+      channel_name: evidence.channelName,
+      youtube_url: evidence.youtubeUrl,
+      country: nextCountry,
+      country_status: nextCountryStatus,
+      scope_eligibility: resolveScopeEligibility(nextCountry === 'UNKNOWN' ? null : nextCountry),
+      confidence_score: countryScore,
+      discord_status: 'PENDING',
+      discord_invite: null,
+      scan_status: 'PENDING',
+      scan_attempts: 0,
+      discovery_source: source,
+      first_seen: now,
+      last_checked: now,
+      inspection_trail: stepTrail,
+      subscriber_count: evidence.subscriberCount,
+      channel_thumbnail_url: candidate.channelThumbnailUrl || `https://ui-avatars.com/api/?name=${encodeURIComponent(evidence.channelName)}&background=0f172a&color=38bdf8&bold=true`,
+      trading_status: 'TRADING_CONFIRMED',
+      trading_confidence_score: tradingVal.confidenceScore,
+      trading_category: tradingVal.category,
+      trading_relevance_breakdown: tradingVal.breakdown,
+      admitted_at: now,
+      admission_status: 'ADMITTED',
+      admission_decision_id: decisionId,
+      ...activityFields,
+    };
+
+  return {
+    channel,
+    shouldEnqueueGate3: !alreadyConfirmedCompleted,
+    skippedForRejectedCountry: false,
+  };
+}
+
+/**
+ * Route Gate 3 Discord/Moli crawling for a freshly confirmed ADMITTED channel
+ * to the bounded RETRY_COMMUNITY_ACQUISITION queue at priority 20 (above older
+ * retries at 15, below manual 25 and VERIFY 30), carrying bounded cached
+ * metadata so inspectAndValidateChannel avoids unnecessary forceLiveFetch scrapes.
+ */
+export async function enqueuePostAdmissionGate3Crawl(input: {
+  channelId: string;
+  candidate: DiscoveredChannelRaw;
+  source: DiscoverySource;
+  queryRunId?: string;
+  pageNumber?: number;
+  admissionDecisionId: string;
+}): Promise<boolean> {
+  const metadata = buildCommunityRetryJobMetadata({
+    code: COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE,
+    retryReason: COMMUNITY_RETRY_REASON.COMMUNITY_REQUIRED_ACQUISITION_FAILURE,
+    retrySource: 'INSPECTION',
+  });
+  const cachedMetadata = boundCommunityCachedRawDetails({
+    ...input.candidate,
+    queryRunId: input.queryRunId ?? input.candidate.queryRunId,
+    queryPageNumber: input.pageNumber ?? input.candidate.queryPageNumber,
+  });
+  const quotaOrigin = input.candidate.quotaOrigin === 'PROBE' ? 'PROBE' : 'NORMAL';
+  const payload = {
+    channelId: input.channelId,
+    ...metadata,
+    postAdmissionSettle: true,
+    source: input.source,
+    quotaOrigin,
+    ...(input.queryRunId ? { queryRunId: input.queryRunId } : {}),
+    ...(typeof input.pageNumber === 'number' ? { queryPageNumber: input.pageNumber } : {}),
+    admissionDecisionId: input.admissionDecisionId,
+    cachedMetadata,
+  };
+  const job = await enqueueJob('RETRY_COMMUNITY_ACQUISITION', payload, {
+    idempotencyKey: communityAcquisitionRetryKey(input.channelId),
+    priority: COMMUNITY_ACQUISITION_FRESH_PRIORITY,
+    maxAttempts: 5,
+  });
+  if (job.reopen_blocked) return false;
+  // Upgrade an existing pending/processing retry job's priority and attach
+  // cachedMetadata + settlement marker without rewinding clickOffsets or retry
+  // progress. Sticky PROBE quotaOrigin is never downgraded to NORMAL.
+  // The worker reloads durable jobs.payload before settling so concurrent
+  // upgrades to a PROCESSING job are not lost.
+  const db = await getDb();
+  await db.query(
+    `UPDATE jobs
+        SET priority = GREATEST(priority, $2),
+            payload = payload || jsonb_build_object(
+              'postAdmissionSettle', true,
+              'source', COALESCE(payload->>'source', $3::text),
+              'admissionDecisionId', $4::text,
+              'quotaOrigin', CASE WHEN payload->>'quotaOrigin' = 'PROBE' OR $8::text = 'PROBE'
+                                  THEN 'PROBE' ELSE COALESCE(payload->>'quotaOrigin', $8::text) END,
+              'cachedMetadata', CASE WHEN jsonb_typeof(payload->'cachedMetadata') = 'object'
+                                     THEN payload->'cachedMetadata'
+                                     ELSE $5::jsonb END
+            ) || CASE WHEN $6::text IS NOT NULL AND NOT (payload ? 'queryRunId')
+                      THEN jsonb_build_object('queryRunId', $6::text) ELSE '{}'::jsonb END
+              || CASE WHEN $7::int IS NOT NULL AND NOT (payload ? 'queryPageNumber')
+                      THEN jsonb_build_object('queryPageNumber', $7::int) ELSE '{}'::jsonb END,
+            updated_at = now()
+      WHERE id = $1 AND status IN ('PENDING', 'PROCESSING')`,
+    [
+      job.id,
+      COMMUNITY_ACQUISITION_FRESH_PRIORITY,
+      input.source,
+      input.admissionDecisionId,
+      JSON.stringify(cachedMetadata),
+      input.queryRunId ?? null,
+      typeof input.pageNumber === 'number' ? Math.trunc(input.pageNumber) : null,
+      quotaOrigin,
+    ],
+  );
+  return true;
+}
+
+function isUsableAdmissionEvidenceSnapshot(
+  evidence: AdmissionEvidence | null | undefined,
+  expectedChannelId: string,
+): evidence is AdmissionEvidence {
+  return Boolean(
+    evidence
+    && typeof evidence === 'object'
+    && evidence.channelId === expectedChannelId
+    && typeof evidence.channelName === 'string'
+    && Array.isArray(evidence.videos)
+    && Array.isArray(evidence.links),
+  );
+}
+
+async function confirmAdmittedChannelDirectly(input: {
+  evidence: AdmissionEvidence;
+  candidate: DiscoveredChannelRaw;
+  existing: ChannelRecord | null;
+  decisionId: string;
+  targetCountry: string;
+  source: DiscoverySource;
+  query?: string;
+  queryId?: number;
+  queryRunId?: string;
+  discoveryJobId?: string;
+  pageNumber?: number;
+  jobId?: string;
+}): Promise<{ queued: boolean; skippedForRejectedCountry: boolean }> {
+  const now = new Date().toISOString();
+  const country = await validateChannelCountry({
+    channelName: input.evidence.channelName,
+    description: input.evidence.description,
+    videoTitles: input.evidence.videos.map(video => video.title),
+    videoDescriptions: input.evidence.videos.map(video => video.description),
+    locationTag: input.evidence.country,
+    externalLinks: input.evidence.links,
+  }, input.targetCountry);
+
+  let currentExisting = input.existing;
+  let projection = buildDirectAdmissionConfirmedChannel({
+    evidence: input.evidence,
+    candidate: input.candidate,
+    existing: currentExisting,
+    decisionId: input.decisionId,
+    source: input.source,
+    countryStatus: country.status,
+    countryScore: country.score,
+    detectedCreatorCountry: country.detectedCreatorCountry,
+    now,
+  });
+
+  let applied = false;
+  if (!currentExisting) {
+    const inserted = await insertChannelIfAbsent(projection.channel);
+    if (inserted) {
+      input.candidate.admissionNewlyCreated = true;
+      applied = true;
+    } else {
+      // Another writer inserted this channel concurrently; reload durable state
+      // and recompute instead of overwriting a potentially completed row.
+      currentExisting = await getChannelById(input.evidence.channelId);
+      projection = buildDirectAdmissionConfirmedChannel({
+        evidence: input.evidence,
+        candidate: input.candidate,
+        existing: currentExisting,
+        decisionId: input.decisionId,
+        source: input.source,
+        countryStatus: country.status,
+        countryScore: country.score,
+        detectedCreatorCountry: country.detectedCreatorCountry,
+        now,
+      });
+    }
+  }
+  if (!applied && currentExisting && !projection.fallbackToClassify && projection.shouldEnqueueGate3) {
+    const snapshot = {
+      country_status: currentExisting.country_status,
+      scan_status: currentExisting.scan_status,
+      trading_status: currentExisting.trading_status,
+    };
+    applied = await upsertChannelWithResult(projection.channel, {
+      preserveDiscordOnUpdate: true,
+      requireStatusSnapshot: snapshot,
+    });
+  } else if (!applied && currentExisting && projection.skippedForRejectedCountry && currentExisting.country_status !== 'REJECTED') {
+    const snapshot = {
+      country_status: currentExisting.country_status,
+      scan_status: currentExisting.scan_status,
+      trading_status: currentExisting.trading_status,
+    };
+    applied = await upsertChannelWithResult(projection.channel, {
+      preserveDiscordOnUpdate: true,
+      requireStatusSnapshot: snapshot,
+    });
+  } else if (!applied && currentExisting && !projection.shouldEnqueueGate3) {
+    applied = true;
+  }
+
+  let authoritative = projection.channel;
+  let shouldEnqueueGate3 = projection.shouldEnqueueGate3;
+  let skippedForRejectedCountry = projection.skippedForRejectedCountry;
+  if (!applied) {
+    // Snapshot write lost a race: reconcile and decide Gate 3 enqueue from
+    // the durable row rather than our stale projection.
+    const latest = await getChannelById(input.evidence.channelId);
+    console.warn(JSON.stringify({
+      event: 'admission_direct_confirm_snapshot_stale',
+      channelId: input.evidence.channelId,
+      latestCountryStatus: latest?.country_status ?? null,
+      latestTradingStatus: latest?.trading_status ?? null,
+      latestScanStatus: latest?.scan_status ?? null,
+      timestamp: new Date().toISOString(),
+    }));
+    if (!latest) {
+      return { queued: false, skippedForRejectedCountry: false };
+    }
+    authoritative = latest;
+    const latestTerminal = latest.country_status === 'REJECTED'
+      || latest.trading_status === 'NON_TRADING'
+      || latest.trading_status === 'HUMAN_REJECTED'
+      || ['COMPLETED', 'SKIPPED_EXCLUDED', 'SKIPPED_NON_TRADING', 'SKIPPED_LOW_AUDIENCE', 'FAILED_PERMANENT'].includes(latest.scan_status);
+    shouldEnqueueGate3 = !latestTerminal && latest.trading_status === 'TRADING_CONFIRMED';
+    skippedForRejectedCountry = latest.country_status === 'REJECTED';
+  }
+
+  await markChannelAdmitted({
+    channelId: input.evidence.channelId,
+    decisionId: input.decisionId,
+    status: 'ADMITTED',
+  });
+  if (projection.fallbackToClassify && applied) {
+    const queued = await enqueueClassificationAfterAdmission({
+      candidate: input.candidate,
+      evidenceStage: input.evidence.evidenceStage,
+      targetCountry: input.targetCountry,
+      source: input.source,
+      query: input.query,
+      queryId: input.queryId,
+      queryRunId: input.queryRunId,
+      discoveryJobId: input.discoveryJobId,
+      pageNumber: input.pageNumber,
+      admissionDecisionId: input.decisionId,
+    });
+    return { queued, skippedForRejectedCountry: false };
+  }
+  await reconcileClassificationSighting({
+    channelId: input.evidence.channelId,
+    funnelOutcome: mapClassificationOutcomeToFunnelOutcome({
+      countryStatus: authoritative.country_status,
+      tradingStatus: authoritative.trading_status || 'TRADING_CONFIRMED',
+    }),
+    countryOutcome: authoritative.country_status,
+    tradingOutcome: authoritative.trading_status || 'TRADING_CONFIRMED',
+    persisted: !skippedForRejectedCountry,
+    jobId: input.jobId,
+    metadata: { directAdmissionConfirm: true },
+  }).catch(error => {
+    console.warn(JSON.stringify({
+      event: 'admission_direct_sighting_reconcile_failed',
+      channelId: input.evidence.channelId,
+      reason: String(error instanceof Error ? error.message : error).slice(0, 300),
+      timestamp: new Date().toISOString(),
+    }));
+  });
+
+  if (!shouldEnqueueGate3) {
+    return { queued: true, skippedForRejectedCountry };
+  }
+  const queued = await enqueuePostAdmissionGate3Crawl({
+    channelId: input.evidence.channelId,
+    candidate: input.candidate,
+    source: input.source,
+    queryRunId: input.queryRunId,
+    pageNumber: input.pageNumber,
+    admissionDecisionId: input.decisionId,
+  });
+  return { queued, skippedForRejectedCountry: false };
 }
 
 async function enqueueClassificationAfterAdmission(input: {
@@ -910,6 +1423,26 @@ export async function resumeAdmittedCandidate(input: AdmissionCandidateInput, ro
     });
     if (!queued) throw new Error('ADMISSION_ENRICHMENT_ENQUEUE_FAILED');
     return true;
+  }
+  if (admissionStatus === 'ADMITTED') {
+    const evidence = (row.evidence_snapshot || null) as AdmissionEvidence | null;
+    if (isUsableAdmissionEvidenceSnapshot(evidence, row.channel_id)) {
+      const directResult = await confirmAdmittedChannelDirectly({
+        evidence,
+        candidate: classificationCandidateForAdmission(input.candidate, row),
+        existing: channel,
+        decisionId,
+        targetCountry: input.targetCountry,
+        source: input.source,
+        query: input.query,
+        queryId: input.queryId,
+        queryRunId: input.queryRunId,
+        discoveryJobId: input.discoveryJobId,
+        pageNumber: input.pageNumber,
+      });
+      if (!directResult.queued) throw new Error('ADMISSION_GATE3_ENQUEUE_FAILED');
+      return true;
+    }
   }
   const queued = await enqueueClassificationAfterAdmission({
     candidate: classificationCandidateForAdmission(input.candidate, row),
@@ -2050,79 +2583,99 @@ export async function verifyAdmissionCandidate(
       const now = new Date().toISOString();
       const existing = options.existingChannel === undefined ? await getChannelById(evidence.channelId) : options.existingChannel;
       const decisionId = recordedDecisionId || randomUUID();
-      if (!existing) {
-        input.candidate.admissionNewlyCreated = true;
-        await insertChannelIfAbsent(admittedChannel({
-          evidence,
-          decisionId,
-          status: policy.status === 'ADMITTED_AMBIGUOUS' ? 'ADMITTED_AMBIGUOUS' : 'ADMITTED',
-          source: input.source,
-          now,
-        }));
-        await markChannelAdmitted({
-          channelId: evidence.channelId,
-          decisionId,
-          status: policy.status === 'ADMITTED_AMBIGUOUS' ? 'ADMITTED_AMBIGUOUS' : 'ADMITTED',
-        });
-      } else {
-        const expectedScanStatus = existing.scan_status;
-        const expectedTradingStatus = existing.trading_status;
-        existing.admitted_at = existing.admitted_at || now;
-        existing.admission_status = policy.status === 'ADMITTED_AMBIGUOUS' ? 'ADMITTED_AMBIGUOUS' : 'ADMITTED';
-        existing.admission_decision_id = decisionId;
-        if (existing.scan_status === 'INTAKE_DEFERRED' || existing.scan_status === 'CLASSIFICATION_PENDING') {
-          existing.scan_status = 'CLASSIFICATION_PENDING';
-          existing.trading_status = 'UNCERTAIN';
-        }
-        const applied = await upsertChannelWithResult(existing, {
-          preserveDiscordOnUpdate: true,
-          requireStatusSnapshot: {
-            scan_status: expectedScanStatus,
-            trading_status: expectedTradingStatus,
-          },
-        });
-        if (!applied) {
-          // A classification completed between our read and this write. Keep
-          // its result; markChannelAdmitted below applies only safe admission
-          // provenance.
-          console.warn(JSON.stringify({
-            event: 'admission_channel_snapshot_stale',
-            channelId: evidence.channelId,
-            timestamp: new Date().toISOString(),
-          }));
-        }
-        await markChannelAdmitted({
-          channelId: evidence.channelId,
-          decisionId,
-          status: policy.status === 'ADMITTED_AMBIGUOUS' ? 'ADMITTED_AMBIGUOUS' : 'ADMITTED',
-        });
-      }
+      const admissionStatus = policy.status === 'ADMITTED_AMBIGUOUS' ? 'ADMITTED_AMBIGUOUS' : 'ADMITTED';
       input.candidate.admissionDecisionId = decisionId;
-      input.candidate.admissionStatus = policy.status === 'ADMITTED_AMBIGUOUS' ? 'ADMITTED_AMBIGUOUS' : 'ADMITTED';
+      input.candidate.admissionStatus = admissionStatus;
       input.candidate.admissionDecisionSource = decisionSource;
       input.candidate.admissionCitations = effectiveJudgment.citations;
       input.candidate.admissionModel = effectiveJudgment.model;
       input.candidate.admissionProvider = effectiveJudgment.provider;
-      input.candidate.admissionConfirmedTrading = policy.status === 'ADMITTED';
+      input.candidate.admissionConfirmedTrading = admissionStatus === 'ADMITTED';
       input.candidate.admissionTradingConfidence = effectiveJudgment.tradingFocus;
       input.candidate.admissionEvidenceHash = hash;
-      input.candidate.admissionCategory = effectiveJudgment.mainSubject === 'TRADING' ? 'General Trading' : 'General Trading';
-      const queued = await enqueueClassificationAfterAdmission({
-        // Use the evidence that was just evaluated, not the pre-verification
-        // row. On a first attempt the stored snapshot may still be null; the
-        // classifier must receive the same bio/video sample as the judge.
-        candidate: classificationCandidateForAdmission(input.candidate, { ...row, evidence_snapshot: evidence }),
-        evidenceStage: evidence.evidenceStage,
-        targetCountry: input.targetCountry,
-        source: input.source,
-        query: input.query,
-        queryId: input.queryId,
-        queryRunId: input.queryRunId,
-        discoveryJobId: input.discoveryJobId,
-        pageNumber: input.pageNumber,
-        admissionDecisionId: decisionId,
-      });
-      if (!queued) throw new Error('ADMISSION_CLASSIFICATION_ENQUEUE_FAILED');
+      input.candidate.admissionCategory = 'General Trading';
+      const handoffCandidate = classificationCandidateForAdmission(input.candidate, { ...row, evidence_snapshot: evidence });
+
+      if (admissionStatus === 'ADMITTED') {
+        const directResult = await confirmAdmittedChannelDirectly({
+          evidence,
+          candidate: handoffCandidate,
+          existing,
+          decisionId,
+          targetCountry: input.targetCountry,
+          source: input.source,
+          query: input.query,
+          queryId: input.queryId,
+          queryRunId: input.queryRunId,
+          discoveryJobId: input.discoveryJobId,
+          pageNumber: input.pageNumber,
+          jobId: options.jobId,
+        });
+        input.candidate.admissionNewlyCreated = handoffCandidate.admissionNewlyCreated;
+        if (!directResult.queued) throw new Error('ADMISSION_GATE3_ENQUEUE_FAILED');
+      } else {
+        if (!existing) {
+          input.candidate.admissionNewlyCreated = true;
+          handoffCandidate.admissionNewlyCreated = true;
+          await insertChannelIfAbsent(admittedChannel({
+            evidence,
+            decisionId,
+            status: 'ADMITTED_AMBIGUOUS',
+            source: input.source,
+            now,
+          }));
+          await markChannelAdmitted({
+            channelId: evidence.channelId,
+            decisionId,
+            status: 'ADMITTED_AMBIGUOUS',
+          });
+        } else {
+          const expectedScanStatus = existing.scan_status;
+          const expectedTradingStatus = existing.trading_status;
+          existing.admitted_at = existing.admitted_at || now;
+          existing.admission_status = 'ADMITTED_AMBIGUOUS';
+          existing.admission_decision_id = decisionId;
+          if (existing.scan_status === 'INTAKE_DEFERRED' || existing.scan_status === 'CLASSIFICATION_PENDING') {
+            existing.scan_status = 'CLASSIFICATION_PENDING';
+            existing.trading_status = 'UNCERTAIN';
+          }
+          const applied = await upsertChannelWithResult(existing, {
+            preserveDiscordOnUpdate: true,
+            requireStatusSnapshot: {
+              scan_status: expectedScanStatus,
+              trading_status: expectedTradingStatus,
+            },
+          });
+          if (!applied) {
+            // A classification completed between our read and this write. Keep
+            // its result; markChannelAdmitted below applies only safe admission
+            // provenance.
+            console.warn(JSON.stringify({
+              event: 'admission_channel_snapshot_stale',
+              channelId: evidence.channelId,
+              timestamp: new Date().toISOString(),
+            }));
+          }
+          await markChannelAdmitted({
+            channelId: evidence.channelId,
+            decisionId,
+            status: 'ADMITTED_AMBIGUOUS',
+          });
+        }
+        const queued = await enqueueClassificationAfterAdmission({
+          candidate: handoffCandidate,
+          evidenceStage: evidence.evidenceStage,
+          targetCountry: input.targetCountry,
+          source: input.source,
+          query: input.query,
+          queryId: input.queryId,
+          queryRunId: input.queryRunId,
+          discoveryJobId: input.discoveryJobId,
+          pageNumber: input.pageNumber,
+          admissionDecisionId: decisionId,
+        });
+        if (!queued) throw new Error('ADMISSION_CLASSIFICATION_ENQUEUE_FAILED');
+      }
     }
   }
 

@@ -199,6 +199,238 @@ export function buildCommunityRetryJobMetadata(args: {
   };
 }
 
+/** Standard priority for older community acquisition retries. */
+export const COMMUNITY_ACQUISITION_RETRY_PRIORITY = 15;
+/** Higher priority for freshly confirmed admissions so new creators crawl ahead of old retries (below manual 25 and VERIFY 30). */
+export const COMMUNITY_ACQUISITION_FRESH_PRIORITY = 20;
+
+export function communityAcquisitionRetryKey(channelId: string): string {
+  return `community-acquisition-retry:${channelId}`;
+}
+
+export interface CommunityCachedMetadata {
+  channelName?: string;
+  youtubeUrl?: string;
+  description?: string;
+  videoTitles?: string[];
+  videoDescriptions?: string[];
+  videoDescriptionsAuthoritative?: boolean;
+  videos?: Array<{ id?: string; title?: string; description?: string }>;
+  channelLinks?: string[];
+  playlists?: Array<{ id?: string; name: string; description?: string }>;
+  locationTag?: string;
+  subscriberCount?: string;
+  channelThumbnailUrl?: string;
+  countryMetadataStatus?: string;
+  detectedLanguages?: Array<{ language: string; confidence?: number; source?: string }>;
+  queryRunId?: string;
+  queryPageNumber?: number;
+}
+
+const MAX_CACHED_DESCRIPTION_CHARS = 4_000;
+const MAX_CACHED_VIDEO_ITEMS = 10;
+const MAX_CACHED_VIDEO_TITLES = 15;
+const MAX_CACHED_VIDEO_TITLE_CHARS = 200;
+const MAX_CACHED_VIDEO_DESC_CHARS = 2_000;
+const MAX_CACHED_LINKS = 30;
+const MAX_CACHED_LINK_CHARS = 500;
+const MAX_CACHED_PLAYLISTS = 10;
+const MAX_CACHED_URL_CHARS = 1_000;
+const MAX_CACHED_LANGUAGES = 5;
+
+const COMMUNITY_URL_PRIORITY_PATTERN = /(discord\.(?:gg|com\/invite)|discordapp\.com\/invite|whop\.com|skool\.com|circle\.so|patreon\.com|t\.me|telegram\.me|linktr\.ee|beacons\.ai|stan\.store|bio\.link|solo\.to)/i;
+
+function trimText(value: unknown, maxChars: number): string {
+  const text = typeof value === 'string' ? value.trim() : '';
+  return text.length > maxChars ? text.slice(0, maxChars) : text;
+}
+
+function prioritizeCommunityLinks(rawLinks: unknown[]): string[] {
+  const cleaned: string[] = [];
+  const seen = new Set<string>();
+  for (const item of rawLinks) {
+    if (typeof item !== 'string') continue;
+    const link = item.trim();
+    if (!link || link.length > MAX_CACHED_LINK_CHARS || seen.has(link)) continue;
+    seen.add(link);
+    cleaned.push(link);
+  }
+  const priority = cleaned.filter(link => COMMUNITY_URL_PRIORITY_PATTERN.test(link));
+  const rest = cleaned.filter(link => !COMMUNITY_URL_PRIORITY_PATTERN.test(link));
+  return [...priority, ...rest].slice(0, MAX_CACHED_LINKS);
+}
+
+/**
+ * Bound creator evidence carried on a RETRY_COMMUNITY_ACQUISITION job payload
+ * so Gate 3 can reuse cached bio/video/link metadata (avoiding forceLiveFetch)
+ * without bloating the jobs table. If any video description had to be
+ * truncated, `videoDescriptionsAuthoritative` is cleared so Gate 3 never
+ * treats truncated text as complete acquisition evidence.
+ */
+export function boundCommunityCachedRawDetails(candidate: {
+  channelName?: string;
+  youtubeUrl?: string;
+  description?: string;
+  videoTitles?: string[];
+  videoDescriptions?: string[];
+  videoDescriptionsAuthoritative?: boolean;
+  videos?: Array<{ id?: string; title?: string; description?: string }>;
+  channelLinks?: string[];
+  playlists?: Array<{ id?: string; name: string; description?: string }>;
+  locationTag?: string;
+  subscriberCount?: string;
+  channelThumbnailUrl?: string;
+  countryMetadataStatus?: string;
+  detectedLanguages?: Array<{ language: string; confidence?: number; source?: string }>;
+  queryRunId?: string;
+  queryPageNumber?: number;
+}): CommunityCachedMetadata {
+  let descriptionsTruncated = false;
+  const description = trimText(candidate.description, MAX_CACHED_DESCRIPTION_CHARS);
+  const videoTitles = Array.isArray(candidate.videoTitles)
+    ? candidate.videoTitles
+      .filter((title): title is string => typeof title === 'string')
+      .map(title => trimText(title, MAX_CACHED_VIDEO_TITLE_CHARS))
+      .filter(Boolean)
+      .slice(0, MAX_CACHED_VIDEO_TITLES)
+    : [];
+  const rawVideoDescs = Array.isArray(candidate.videoDescriptions) ? candidate.videoDescriptions : [];
+  if (rawVideoDescs.length > MAX_CACHED_VIDEO_ITEMS) descriptionsTruncated = true;
+  const videoDescriptions = rawVideoDescs
+    .slice(0, MAX_CACHED_VIDEO_ITEMS)
+    .filter((desc): desc is string => typeof desc === 'string')
+    .map((desc) => {
+      const trimmed = desc.trim();
+      if (trimmed.length > MAX_CACHED_VIDEO_DESC_CHARS) {
+        descriptionsTruncated = true;
+        return trimmed.slice(0, MAX_CACHED_VIDEO_DESC_CHARS);
+      }
+      return trimmed;
+    })
+    .filter(Boolean);
+  const rawVideos = candidate.videoDescriptionsAuthoritative && Array.isArray(candidate.videos)
+    ? candidate.videos
+    : undefined;
+  if (rawVideos && rawVideos.length > MAX_CACHED_VIDEO_ITEMS) descriptionsTruncated = true;
+  const videos = rawVideos
+    ? rawVideos.slice(0, MAX_CACHED_VIDEO_ITEMS).map(video => {
+      const rawDesc = typeof video?.description === 'string' ? video.description.trim() : '';
+      if (rawDesc.length > MAX_CACHED_VIDEO_DESC_CHARS) descriptionsTruncated = true;
+      return {
+        ...(video?.id ? { id: trimText(String(video.id), 64) } : {}),
+        ...(video?.title ? { title: trimText(String(video.title), MAX_CACHED_VIDEO_TITLE_CHARS) } : {}),
+        ...(rawDesc ? { description: rawDesc.slice(0, MAX_CACHED_VIDEO_DESC_CHARS) } : {}),
+      };
+    })
+    : undefined;
+  const channelLinks = Array.isArray(candidate.channelLinks)
+    ? prioritizeCommunityLinks(candidate.channelLinks)
+    : [];
+  const playlists = Array.isArray(candidate.playlists)
+    ? candidate.playlists
+      .filter(p => p && typeof p === 'object' && typeof p.name === 'string' && p.name.trim())
+      .slice(0, MAX_CACHED_PLAYLISTS)
+      .map(p => ({
+        ...(p.id ? { id: trimText(String(p.id), 120) } : {}),
+        name: trimText(p.name, MAX_CACHED_VIDEO_TITLE_CHARS),
+        ...(p.description ? { description: trimText(String(p.description), 300) } : {}),
+      }))
+    : undefined;
+  const detectedLanguages = Array.isArray(candidate.detectedLanguages)
+    ? candidate.detectedLanguages
+      .filter(lang => lang && typeof lang === 'object' && typeof lang.language === 'string' && lang.language.trim())
+      .slice(0, MAX_CACHED_LANGUAGES)
+      .map(lang => ({
+        language: trimText(lang.language, 40),
+        ...(typeof lang.confidence === 'number' && Number.isFinite(lang.confidence) ? { confidence: lang.confidence } : {}),
+        ...(typeof lang.source === 'string' && lang.source.trim() ? { source: trimText(lang.source, 60) } : {}),
+      }))
+    : [];
+  const authoritativePreserved = candidate.videoDescriptionsAuthoritative === true && !descriptionsTruncated;
+  return {
+    ...(candidate.channelName ? { channelName: trimText(candidate.channelName, 200) } : {}),
+    ...(candidate.youtubeUrl ? { youtubeUrl: trimText(String(candidate.youtubeUrl), MAX_CACHED_URL_CHARS) } : {}),
+    ...(description ? { description } : {}),
+    ...(videoTitles.length ? { videoTitles } : {}),
+    ...(videoDescriptions.length ? { videoDescriptions } : {}),
+    ...(authoritativePreserved ? { videoDescriptionsAuthoritative: true } : {}),
+    ...(videos && videos.length ? { videos } : {}),
+    ...(channelLinks.length ? { channelLinks } : {}),
+    ...(playlists && playlists.length ? { playlists } : {}),
+    ...(candidate.locationTag ? { locationTag: trimText(candidate.locationTag, 120) } : {}),
+    ...(candidate.subscriberCount ? { subscriberCount: trimText(candidate.subscriberCount, 60) } : {}),
+    ...(candidate.channelThumbnailUrl ? { channelThumbnailUrl: trimText(String(candidate.channelThumbnailUrl), MAX_CACHED_URL_CHARS) } : {}),
+    ...(candidate.countryMetadataStatus ? { countryMetadataStatus: trimText(String(candidate.countryMetadataStatus), 80) } : {}),
+    ...(detectedLanguages.length ? { detectedLanguages } : {}),
+    ...(candidate.queryRunId ? { queryRunId: trimText(String(candidate.queryRunId), 120) } : {}),
+    ...(typeof candidate.queryPageNumber === 'number' && Number.isFinite(candidate.queryPageNumber)
+      ? { queryPageNumber: Math.trunc(candidate.queryPageNumber) }
+      : {}),
+  };
+}
+
+/**
+ * Reconstruct DiscoveredChannelRaw for inspectAndValidateChannel from a
+ * RETRY_COMMUNITY_ACQUISITION payload carrying bounded cachedMetadata.
+ * Validates field shapes strictly and returns undefined when no valid
+ * cachedMetadata is present so malformed or legacy payloads never crash workers.
+ */
+export function rawDetailsFromCommunityRetryPayload(
+  channel: { channel_id: string; channel_name: string; youtube_url: string; subscriber_count?: string; channel_thumbnail_url?: string },
+  payload: Record<string, any> | null | undefined,
+): Record<string, any> | undefined {
+  const cached = payload?.cachedMetadata as Record<string, any> | undefined;
+  if (!cached || typeof cached !== 'object' || Array.isArray(cached)) return undefined;
+  const stringArray = (value: unknown): string[] =>
+    Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0) : [];
+  const videos = Array.isArray(cached.videos)
+    ? cached.videos
+      .filter((v): v is Record<string, any> => Boolean(v) && typeof v === 'object' && !Array.isArray(v))
+      .map(v => ({
+        ...(typeof v.id === 'string' && v.id.trim() ? { id: v.id } : {}),
+        ...(typeof v.title === 'string' ? { title: v.title } : {}),
+        ...(typeof v.description === 'string' ? { description: v.description } : {}),
+      }))
+    : undefined;
+  const playlists = Array.isArray(cached.playlists)
+    ? cached.playlists
+      .filter((p): p is Record<string, any> => Boolean(p) && typeof p === 'object' && !Array.isArray(p) && typeof p.name === 'string' && p.name.trim().length > 0)
+      .map(p => ({
+        ...(typeof p.id === 'string' && p.id.trim() ? { id: p.id } : {}),
+        name: p.name,
+        ...(typeof p.description === 'string' ? { description: p.description } : {}),
+      }))
+    : undefined;
+  const detectedLanguages = Array.isArray(cached.detectedLanguages)
+    ? cached.detectedLanguages
+      .filter((l): l is Record<string, any> => Boolean(l) && typeof l === 'object' && !Array.isArray(l) && typeof l.language === 'string' && l.language.trim().length > 0)
+      .map(l => ({
+        language: l.language,
+        ...(typeof l.confidence === 'number' && Number.isFinite(l.confidence) ? { confidence: l.confidence } : {}),
+        ...(typeof l.source === 'string' ? { source: l.source } : {}),
+      }))
+    : undefined;
+  return {
+    channelId: channel.channel_id,
+    channelName: typeof cached.channelName === 'string' && cached.channelName.trim() ? cached.channelName : channel.channel_name,
+    youtubeUrl: typeof cached.youtubeUrl === 'string' && cached.youtubeUrl.trim() ? cached.youtubeUrl : channel.youtube_url,
+    description: typeof cached.description === 'string' ? cached.description : '',
+    videoTitles: stringArray(cached.videoTitles),
+    videoDescriptions: stringArray(cached.videoDescriptions),
+    videoDescriptionsAuthoritative: cached.videoDescriptionsAuthoritative === true,
+    ...(videos && videos.length ? { videos } : {}),
+    channelLinks: stringArray(cached.channelLinks),
+    ...(playlists && playlists.length ? { playlists } : {}),
+    ...(typeof cached.locationTag === 'string' ? { locationTag: cached.locationTag } : {}),
+    subscriberCount: typeof cached.subscriberCount === 'string' ? cached.subscriberCount : channel.subscriber_count,
+    channelThumbnailUrl: typeof cached.channelThumbnailUrl === 'string' ? cached.channelThumbnailUrl : channel.channel_thumbnail_url,
+    ...(typeof cached.countryMetadataStatus === 'string' ? { countryMetadataStatus: cached.countryMetadataStatus } : {}),
+    ...(detectedLanguages && detectedLanguages.length ? { detectedLanguages } : {}),
+    ...(typeof cached.queryRunId === 'string' ? { queryRunId: cached.queryRunId } : {}),
+    ...(typeof cached.queryPageNumber === 'number' && Number.isFinite(cached.queryPageNumber) ? { queryPageNumber: Math.trunc(cached.queryPageNumber) } : {}),
+  };
+}
+
 export function isAttemptFreeCommunityFailure(error: any): boolean {
   if (!error) return false;
   const codes = normalizedErrorCodes(error);
