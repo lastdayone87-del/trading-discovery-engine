@@ -261,4 +261,24 @@ describe('Moli runtime fail-closed and bounded cleanup', () => {
     assert.equal(second.connectCalls, 1, 'stalled cleanup must retire the shared browser');
     assert.notEqual((second.outcome as { reason?: string }).reason, 'semaphore-timeout');
   });
+
+  it('absorbs post-timeout page.evaluate navigation rejections without crashing Node', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      let rejectProbe!: (err: Error) => void;
+      const { outcome, closeCalls } = await runMoli({
+        probe: () => new Promise<boolean>((_resolve, reject) => { rejectProbe = reject; }),
+      }, { totalTimeoutMs: 200 });
+      assert.deepEqual(outcome, { kind: 'transient-failure', reason: 'page-timeout' });
+      assert.equal(closeCalls, 1);
+      // Simulate Playwright rejecting the orphaned evaluate call when page.close() runs.
+      rejectProbe(new Error('page.evaluate: Execution context was destroyed, most likely because of a navigation.'));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      assert.equal(unhandled.length, 0, `expected zero unhandled rejections, got: ${String(unhandled[0])}`);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
 });

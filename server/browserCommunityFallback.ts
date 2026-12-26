@@ -4802,6 +4802,11 @@ async function attemptMoliOnce(
       : config.pageTimeoutMs + config.queueWaitMs + config.settleMs;
     const deadlineAt = tierStartedAt + totalBudgetMs + config.connectTimeoutMs;
     const bounded = async <T>(pending: Promise<T>): Promise<T> => {
+      // Timed-out or already-expired Playwright calls (for example page.evaluate
+      // rejecting with "Execution context was destroyed" when finally closes
+      // the page) settle after Promise.race has moved on. Attach a sink handler
+      // unconditionally so late rejections never crash the Node process.
+      void pending.catch(() => undefined);
       const remaining = deadlineAt - Date.now();
       if (remaining <= 0) throw new Error('MOLI_PAGE_TIMEOUT');
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -4818,6 +4823,7 @@ async function attemptMoliOnce(
     };
     if (!moliBrowserPromise) {
       moliBrowserPromise = chromium.connectOverCDP(config.cdpUrl) as Promise<unknown>;
+      void moliBrowserPromise.catch(() => undefined);
     }
     let connectTimer: ReturnType<typeof setTimeout> | undefined;
     const browser = await Promise.race([

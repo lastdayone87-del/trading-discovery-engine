@@ -1,7 +1,9 @@
 export const DEFAULT_DIAGNOSTICS_STATEMENT_TIMEOUT_MS = 5_000;
+export const DEFAULT_DIAGNOSTICS_FAILURE_BACKOFF_MS = 30_000;
 
 export interface SingleFlightCacheOptions {
   ttlMs: number;
+  failureBackoffMs?: number;
   now?: () => number;
   env?: () => NodeJS.ProcessEnv;
 }
@@ -33,22 +35,27 @@ function attachStaleMetadata<T>(value: T, cachedAtMs: number, error: unknown): T
 }
 
 /**
- * Lightweight in-process TTL cache with single-flight promise coalescing and
- * stale-on-error fallback for read-only operator dashboards.
+ * Lightweight in-process TTL cache with single-flight promise coalescing,
+ * stale-on-error fallback, and failure backoff for read-only operator dashboards.
  *
  * - Concurrent callers for the same key share one in-flight loader invocation.
  * - Failed loads never overwrite or poison the cache.
  * - When a refresh fails and a prior successful value exists, the prior value
- *   is returned marked `{ stale: true, staleSince, staleReason }`.
+ *   is returned marked `{ stale: true, staleSince, staleReason }` and subsequent
+ *   callers stay on that stale snapshot for `failureBackoffMs` (default 30s)
+ *   without re-triggering the failing loader or mutating `staleSince`.
  * - A monotonic generation counter ensures `reset()` invalidates any in-flight
- *   load so stale completions cannot repopulate the cache or delete newer flights.
- * - When `DIAGNOSTICS_CACHE_DISABLED=true`, reads/writes bypass the TTL cache.
+ *   load and clears failure backoff so stale completions cannot repopulate the
+ *   cache or delete newer flights.
+ * - When `DIAGNOSTICS_CACHE_DISABLED=true`, reads/writes/backoff bypass the cache.
  */
 export function createSingleFlightCache<T>(options: SingleFlightCacheOptions): SingleFlightCache<T> {
   const ttlMs = Math.max(0, options.ttlMs);
+  const failureBackoffMs = Math.max(0, options.failureBackoffMs ?? DEFAULT_DIAGNOSTICS_FAILURE_BACKOFF_MS);
   const now = options.now || Date.now;
   const getEnv = options.env || (() => process.env);
   const entries = new Map<string, { value: T; cachedAtMs: number }>();
+  const failureBackoffs = new Map<string, { untilMs: number; error: unknown }>();
   const inFlight = new Map<string, { generation: number; promise: Promise<T> }>();
   let generation = 0;
 
@@ -62,6 +69,13 @@ export function createSingleFlightCache<T>(options: SingleFlightCacheOptions): S
         return cached.value;
       }
 
+      if (!disabled && cached && failureBackoffMs > 0) {
+        const backoff = failureBackoffs.get(key);
+        if (backoff && currentMs < backoff.untilMs) {
+          return attachStaleMetadata(cached.value, cached.cachedAtMs, backoff.error);
+        }
+      }
+
       if (!disabled) {
         const pending = inFlight.get(key);
         if (pending && pending.generation === generation) return pending.promise;
@@ -73,10 +87,14 @@ export function createSingleFlightCache<T>(options: SingleFlightCacheOptions): S
           const fresh = await loader();
           if (!disabled && generation === loadGeneration) {
             entries.set(key, { value: fresh, cachedAtMs: now() });
+            failureBackoffs.delete(key);
           }
           return fresh;
         } catch (error) {
           if (!disabled && cached && generation === loadGeneration) {
+            if (failureBackoffMs > 0) {
+              failureBackoffs.set(key, { untilMs: now() + failureBackoffMs, error });
+            }
             return attachStaleMetadata(cached.value, cached.cachedAtMs, error);
           }
           throw error;
@@ -99,6 +117,7 @@ export function createSingleFlightCache<T>(options: SingleFlightCacheOptions): S
     reset(): void {
       generation += 1;
       entries.clear();
+      failureBackoffs.clear();
       inFlight.clear();
     },
   };

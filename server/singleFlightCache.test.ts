@@ -57,6 +57,7 @@ test('singleFlightCache returns stale entry on refresh timeout/error and does no
   let currentMs = 1_000;
   const cache = createSingleFlightCache<{ ok: boolean; v: number }>({
     ttlMs: 30_000,
+    failureBackoffMs: 0,
     now: () => currentMs,
     env: () => ({}),
   });
@@ -78,6 +79,64 @@ test('singleFlightCache returns stale entry on refresh timeout/error and does no
   const recovered = await cache.getOrLoad('k', async () => ({ ok: true, v: 8 }));
   assert.deepEqual(recovered, { ok: true, v: 8 });
   assert.equal((recovered as any).stale, undefined);
+});
+
+test('singleFlightCache applies 30s default failure backoff, preserves staleSince, recovers, and respects reset/bypass', async () => {
+  let currentMs = 1_000;
+  let calls = 0;
+  let disabled = false;
+  const cache = createSingleFlightCache<{ ok: boolean; v: number }>({
+    ttlMs: 30_000,
+    now: () => currentMs,
+    env: () => ({ DIAGNOSTICS_CACHE_DISABLED: disabled ? 'true' : 'false' }),
+  });
+
+  const seeded = await cache.getOrLoad('k', async () => ({ ok: true, v: ++calls }));
+  assert.deepEqual(seeded, { ok: true, v: 1 });
+
+  currentMs += 31_000;
+  const firstStale = await cache.getOrLoad('k', async () => {
+    calls++;
+    throw new Error('statement timeout');
+  });
+  assert.equal(calls, 2);
+  assert.equal((firstStale as any).stale, true);
+  assert.equal((firstStale as any).staleSince, new Date(1_000).toISOString());
+
+  // Within 30s backoff window (e.g., 15s poll): loader must NOT be called again and staleSince stays unchanged.
+  currentMs += 15_000;
+  const backoffStale = await cache.getOrLoad('k', async () => {
+    calls++;
+    return { ok: true, v: 999 };
+  });
+  assert.equal(calls, 2, 'loader must not execute during 30s failure backoff');
+  assert.equal(backoffStale.v, 1);
+  assert.equal((backoffStale as any).stale, true);
+  assert.equal((backoffStale as any).staleSince, new Date(1_000).toISOString());
+  assert.match((backoffStale as any).staleReason, /statement timeout/);
+
+  // DIAGNOSTICS_CACHE_DISABLED=true must bypass failure backoff immediately.
+  disabled = true;
+  const bypassed = await cache.getOrLoad('k', async () => ({ ok: true, v: ++calls }));
+  assert.equal(calls, 3);
+  assert.equal(bypassed.v, 3);
+  disabled = false;
+
+  // Still backed off until 30s elapse, then recovers cleanly.
+  currentMs += 15_000;
+  const recovered = await cache.getOrLoad('k', async () => ({ ok: true, v: ++calls }));
+  assert.equal(calls, 4);
+  assert.equal(recovered.v, 4);
+  assert.equal((recovered as any).stale, undefined);
+
+  // reset() clears failure backoff immediately.
+  currentMs += 31_000;
+  await cache.getOrLoad('k', async () => { calls++; throw new Error('db blip'); });
+  assert.equal(calls, 5);
+  cache.reset();
+  const afterReset = await cache.getOrLoad('k', async () => ({ ok: true, v: ++calls }));
+  assert.equal(calls, 6);
+  assert.equal(afterReset.v, 6);
 });
 
 test('singleFlightCache rethrows when no cached value exists and does not cache the failure', async () => {
@@ -333,6 +392,39 @@ test('normalizeProviderMetricsHours truncates fractional inputs and bounds provi
   const fnStr = getProviderOperationalMetrics.toString();
   assert.ok(fnStr.includes('normalizeProviderMetricsHours(hours)'), 'getProviderOperationalMetrics must normalize hours before building cache key');
   assert.ok(fnStr.includes('hours:${bounded}'), 'cache key must use normalized bounded integer');
+});
+
+test('mergeQueueLatencyRows preserves ENRICH_CHANNEL details and index-only depths for other types', async () => {
+  const { mergeQueueLatencyRows, PROVIDER_METRICS_QUEUE_DEPTHS_SQL, PROVIDER_METRICS_ENRICH_LATENCY_SQL } = await import('./dbCore');
+  assert.match(PROVIDER_METRICS_QUEUE_DEPTHS_SQL, /SELECT type,COUNT\(\*\)::int depth FROM jobs WHERE status='PENDING' GROUP BY type ORDER BY type/);
+  assert.match(PROVIDER_METRICS_ENRICH_LATENCY_SQL, /AND type='ENRICH_CHANNEL'/);
+  const enrichDetail = {
+    type: 'ENRICH_CHANNEL',
+    depth: 26,
+    runnable_depth: 10,
+    deferred_depth: 16,
+    next_run_at: '2026-12-26T11:00:00.000Z',
+    average_age_ms: 120_000,
+    oldest_age_ms: 900_000,
+    age_over_1h: 0,
+    age_over_24h: 0,
+  };
+  const merged = mergeQueueLatencyRows(
+    [
+      { type: 'VERIFY_CHANNEL_ADMISSION', depth: 18_051 },
+      { type: 'ENRICH_CHANNEL', depth: 26 },
+      { type: 'CLASSIFY_DISCOVERED_CHANNEL', depth: 2_649 },
+    ],
+    [enrichDetail],
+  );
+  assert.deepEqual(merged.map((row) => row.type), [
+    'CLASSIFY_DISCOVERED_CHANNEL',
+    'ENRICH_CHANNEL',
+    'VERIFY_CHANNEL_ADMISSION',
+  ]);
+  assert.deepEqual(merged[1], enrichDetail);
+  assert.deepEqual(merged[0], { type: 'CLASSIFY_DISCOVERED_CHANNEL', depth: 2_649, average_age_ms: 0, oldest_age_ms: 0 });
+  assert.deepEqual(merged[2], { type: 'VERIFY_CHANNEL_ADMISSION', depth: 18_051, average_age_ms: 0, oldest_age_ms: 0 });
 });
 
 
