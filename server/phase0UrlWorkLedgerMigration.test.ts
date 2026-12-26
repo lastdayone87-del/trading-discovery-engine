@@ -124,7 +124,7 @@ test('Phase 1 wires the URL ledger into the retry worker', () => {
   const queueSource = readFileSync(new URL('./queueManager.ts', import.meta.url), 'utf8');
   const storeSource = readFileSync(new URL('./communityAcquisitionWorkStore.ts', import.meta.url), 'utf8');
   assert.match(queueSource, /communityAcquisitionWorkStore|community_acquisition_url_state/);
-  assert.match(queueSource, /await runCommunityLedgerRetrySlice\(channel, job\)/);
+  assert.match(queueSource, /await runCommunityLedgerRetrySlice\(channel, job, rawDetails\)/);
   const sliceStart = queueSource.indexOf('async function runCommunityLedgerRetrySlice');
   assert.ok(sliceStart >= 0, 'retry slice function exists');
   const nextFunction = queueSource.indexOf('\nasync function ', sliceStart + 10);
