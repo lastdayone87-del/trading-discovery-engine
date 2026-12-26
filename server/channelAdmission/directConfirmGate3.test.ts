@@ -183,6 +183,7 @@ test('buildDirectAdmissionConfirmedChannel preserves existing country rejection 
     { country_status: 'CONFIRMED' as const, trading_status: 'NON_TRADING' as const, scan_status: 'COMPLETED' as const },
     { country_status: 'CONFIRMED' as const, trading_status: 'HUMAN_REJECTED' as const, scan_status: 'COMPLETED' as const },
     { country_status: 'CONFIRMED' as const, trading_status: 'UNCERTAIN' as const, scan_status: 'SKIPPED_LOW_AUDIENCE' as const },
+    { country_status: 'CONFIRMED' as const, trading_status: 'TRADING_CONFIRMED' as const, scan_status: 'COMPLETED' as const, discord_status: 'ACTIVE' as const, discord_invite: 'https://discord.gg/abc123' },
   ]) {
     const built = buildDirectAdmissionConfirmedChannel({
       evidence: makeEvidence(),

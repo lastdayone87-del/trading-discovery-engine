@@ -437,7 +437,15 @@ export function buildDirectAdmissionConfirmedChannel(input: {
     };
   }
 
+  const alreadyConfirmedCompleted = existing?.trading_status === 'TRADING_CONFIRMED' && existing.scan_status === 'COMPLETED';
   if (tradingVal.status !== 'TRADING_CONFIRMED') {
+    if (alreadyConfirmedCompleted) {
+      return {
+        channel: existing!,
+        shouldEnqueueGate3: false,
+        skippedForRejectedCountry: false,
+      };
+    }
     return {
       channel: existing || {
         channel_id: evidence.channelId,
@@ -470,7 +478,6 @@ export function buildDirectAdmissionConfirmedChannel(input: {
     };
   }
 
-  const alreadyConfirmedCompleted = existing?.trading_status === 'TRADING_CONFIRMED' && existing.scan_status === 'COMPLETED';
   const nextScanStatus: ChannelRecord['scan_status'] = alreadyConfirmedCompleted
     ? 'COMPLETED'
     : 'PENDING';
