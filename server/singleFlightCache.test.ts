@@ -423,8 +423,8 @@ test('mergeQueueLatencyRows preserves ENRICH_CHANNEL details and index-only dept
     'VERIFY_CHANNEL_ADMISSION',
   ]);
   assert.deepEqual(merged[1], enrichDetail);
-  assert.deepEqual(merged[0], { type: 'CLASSIFY_DISCOVERED_CHANNEL', depth: 2_649, average_age_ms: 0, oldest_age_ms: 0 });
-  assert.deepEqual(merged[2], { type: 'VERIFY_CHANNEL_ADMISSION', depth: 18_051, average_age_ms: 0, oldest_age_ms: 0 });
+  assert.deepEqual(merged[0], { type: 'CLASSIFY_DISCOVERED_CHANNEL', depth: 2_649, average_age_ms: null, oldest_age_ms: null });
+  assert.deepEqual(merged[2], { type: 'VERIFY_CHANNEL_ADMISSION', depth: 18_051, average_age_ms: null, oldest_age_ms: null });
 });
 
 

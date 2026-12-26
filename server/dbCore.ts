@@ -560,8 +560,8 @@ export function mergeQueueLatencyRows(
     return {
       type: row.type,
       depth: Number(row.depth || 0),
-      average_age_ms: 0,
-      oldest_age_ms: 0,
+      average_age_ms: null,
+      oldest_age_ms: null,
     };
   });
   for (const [type, detail] of detailByType.entries()) {

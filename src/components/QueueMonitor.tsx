@@ -29,8 +29,8 @@ interface QueueLatencyRow {
   runnable_depth?: number;
   deferred_depth?: number;
   next_run_at?: string | null;
-  average_age_ms: number;
-  oldest_age_ms: number;
+  average_age_ms: number | null;
+  oldest_age_ms: number | null;
 }
 
 interface ProviderMetricsResponse {
