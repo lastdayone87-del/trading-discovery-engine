@@ -1189,11 +1189,11 @@ test('admission statuses keep provider waits, review, and terminal rediscovery d
   for (const status of ['WAITING_EVIDENCE', 'PROVIDER_DEFERRED'] as const) {
     assert.equal(isWaitingAdmissionStatus(status), true, status);
   }
-  for (const status of ['REJECTED_UNRELATED', 'REJECTED_COUNTRY', 'EXPIRED_MISSING_EVIDENCE', 'NEEDS_REVIEW', 'ADMITTED', 'ADMITTED_AMBIGUOUS'] as const) {
+  for (const status of ['REJECTED_UNRELATED', 'REJECTED_COUNTRY', 'EXPIRED_MISSING_EVIDENCE', 'SKIPPED_LOW_AUDIENCE', 'NEEDS_REVIEW', 'ADMITTED', 'ADMITTED_AMBIGUOUS'] as const) {
     assert.equal(isTerminalAdmissionStatus(status), true, status);
     assert.equal(isRetryableAdmissionStatus(status), false, status);
   }
-  for (const status of ['REJECTED_UNRELATED', 'REJECTED_COUNTRY', 'EXPIRED_MISSING_EVIDENCE', 'NEEDS_REVIEW'] as const) {
+  for (const status of ['REJECTED_UNRELATED', 'REJECTED_COUNTRY', 'EXPIRED_MISSING_EVIDENCE', 'SKIPPED_LOW_AUDIENCE', 'NEEDS_REVIEW'] as const) {
     assert.equal(isRejectedAdmissionStatus(status), true, status);
   }
   assert.equal(isRejectedAdmissionStatus('ADMITTED'), false);
