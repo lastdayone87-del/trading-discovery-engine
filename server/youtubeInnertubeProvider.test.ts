@@ -1502,7 +1502,7 @@ test('about and playlists emit stage timing metadata on cooldown and reset conse
   process.env.YOUTUBE_INNERTUBE_SESSION_ROTATE_TIMEOUTS = '5';
   process.env.YOUTUBE_INNERTUBE_COOLDOWN_MS = '60000';
   const events: Array<any> = [];
-  let mode: 'HANG' | 'NOT_FOUND' | 'RATE_LIMIT' = 'HANG';
+  let mode: 'HANG' | 'NOT_FOUND' | 'RATE_LIMIT' | 'DNS_ERROR' = 'HANG';
   resetInnertubeCooldownForTests();
   resetInnertubePacingForTests();
   resetInnertubeSessionStateForTests();
@@ -1512,7 +1512,10 @@ test('about and playlists emit stage timing metadata on cooldown and reset conse
       if (mode === 'RATE_LIMIT') throw Object.assign(new Error('429 Too Many Requests'), { status: 429 });
       return new Promise(() => undefined);
     },
-    getChannel: async () => (mode === 'NOT_FOUND' ? (null as any) : ({})),
+    getChannel: async () => {
+      if (mode === 'DNS_ERROR') throw new Error('getaddrinfo ENOTFOUND www.youtube.com');
+      return mode === 'NOT_FOUND' ? (null as any) : ({});
+    },
   }));
   try {
     // 1. Timeout bumps counter, then about NOT_FOUND resets it and emits zero-cost SUCCESS/NOT_FOUND.
@@ -1535,6 +1538,21 @@ test('about and playlists emit stage timing metadata on cooldown and reset conse
     const playlistsNotFound = await fetchChannelPlaylistsViaInnertube('UC1234567890123456789012');
     assert.equal(playlistsNotFound.status, 'NOT_FOUND');
     assert.equal(innertubeSessionDiagnosticsForTests().consecutiveTimeouts, 0);
+
+    // 2b. ENOTFOUND DNS failures must stay TRANSIENT_ERROR/TEMPORARY_FAILURE, never SUCCESS/NOT_FOUND.
+    mode = 'DNS_ERROR';
+    const beforeDns = events.length;
+    const aboutDns = await fetchChannelAboutViaInnertube('UC1234567890123456789012');
+    const playlistsDns = await fetchChannelPlaylistsViaInnertube('UC1234567890123456789012');
+    assert.equal(aboutDns.status, 'TEMPORARY_FAILURE');
+    assert.equal(playlistsDns.status, 'TEMPORARY_FAILURE');
+    const dnsEvents = events.slice(beforeDns);
+    assert.equal(dnsEvents.length, 2);
+    for (const ev of dnsEvents) {
+      assert.equal(ev.status, 'TRANSIENT_ERROR');
+      assert.equal(ev.errorClass, 'TRANSIENT');
+      assert.equal(ev.requestMetadata?.acquisitionStatus, undefined);
+    }
 
     // 3. Arm cooldown via 429, then verify both about & playlists cooldown events include all 5 timing metadata keys.
     mode = 'RATE_LIMIT';

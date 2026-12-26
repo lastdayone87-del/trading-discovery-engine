@@ -1221,7 +1221,7 @@ export async function fetchChannelAboutViaInnertube(
       }).catch(() => undefined);
       return { status: 'TEMPORARY_FAILURE', reason: typed.message };
     }
-    const notFound = /not.?found|404/i.test(typed.message);
+    const notFound = typed.code !== INNERTUBE_NETWORK_FAILURE_CODE && /not.?found|404/i.test(typed.message);
     if (notFound) {
       recordInnertubeSessionSuccess(sessionAttempt);
       await emit({
@@ -1440,7 +1440,11 @@ export async function fetchChannelPlaylistsViaInnertube(
       innertubeCooldownUntilMs = Date.now() + innertubeCooldownMs();
     }
     const rotated = typed.code === INNERTUBE_TIMEOUT_CODE && timing.rpcAttempted && recordInnertubeSessionTimeout(sessionAttempt);
-    const notFound = typed.code !== INNERTUBE_RATE_LIMITED_CODE && /not.?found|404/i.test(String(typed.message || ''));
+    const notFound =
+      typed.code !== INNERTUBE_RATE_LIMITED_CODE &&
+      typed.code !== INNERTUBE_TIMEOUT_CODE &&
+      typed.code !== INNERTUBE_NETWORK_FAILURE_CODE &&
+      /not.?found|404/i.test(String(typed.message || ''));
     if (notFound) recordInnertubeSessionSuccess(sessionAttempt);
     await emit({
       ...base,
