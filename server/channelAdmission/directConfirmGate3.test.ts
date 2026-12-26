@@ -376,6 +376,25 @@ test('buildDirectAdmissionConfirmedChannel preserves existing CONFIRMED country 
   assert.equal(preservedCountry.channel.country, 'United States');
   assert.notEqual(preservedCountry.channel.scan_status, 'SKIPPED_EXCLUDED');
 
+  // Existing COMPLETED + non-CONFIRMED row must stay COMPLETED unchanged when countryStatus is REJECTED.
+  const completedLikelyRejected = buildDirectAdmissionConfirmedChannel({
+    evidence: makeEvidence({ country: 'Nigeria' }),
+    candidate: makeCandidate({ locationTag: 'Nigeria' }),
+    existing: { ...baseConfirmed, country_status: 'LIKELY', country: 'United Kingdom', scan_status: 'COMPLETED', trading_status: 'UNCERTAIN' },
+    decisionId: '00000000-0000-4000-8000-000000000413',
+    source: 'automated_query',
+    countryStatus: 'REJECTED',
+    countryScore: 90,
+    detectedCreatorCountry: 'Nigeria',
+    now: '2026-12-26T11:00:00.000Z',
+  });
+  assert.equal(completedLikelyRejected.skippedForRejectedCountry, false);
+  assert.equal(completedLikelyRejected.shouldEnqueueGate3, false);
+  assert.equal(completedLikelyRejected.fallbackToClassify, undefined);
+  assert.equal(completedLikelyRejected.channel.scan_status, 'COMPLETED');
+  assert.equal(completedLikelyRejected.channel.country_status, 'LIKELY');
+  assert.equal(completedLikelyRejected.channel.country, 'United Kingdom');
+
   // Existing COMPLETED + UNCERTAIN row must remain COMPLETED without re-enqueueing Gate 3 or falling back to CLASSIFY.
   const completedUncertain = buildDirectAdmissionConfirmedChannel({
     evidence: makeEvidence(),
@@ -398,7 +417,7 @@ test('buildDirectAdmissionConfirmedChannel preserves existing CONFIRMED country 
   assert.equal(completedUncertain.channel.scan_status, 'COMPLETED');
   assert.equal(completedUncertain.channel.trading_status, 'UNCERTAIN');
 
-  // Even when direct evaluation confirms TRADING_CONFIRMED, an existing COMPLETED + UNCERTAIN row stays preserved.
+  // When direct evaluation confirms TRADING_CONFIRMED on a COMPLETED + UNCERTAIN row, upgrade verdict while keeping scan_status COMPLETED and skipping Gate 3.
   const completedUncertainConfirmed = buildDirectAdmissionConfirmedChannel({
     evidence: makeEvidence(),
     candidate: makeCandidate(),
@@ -412,7 +431,8 @@ test('buildDirectAdmissionConfirmedChannel preserves existing CONFIRMED country 
   });
   assert.equal(completedUncertainConfirmed.shouldEnqueueGate3, false);
   assert.equal(completedUncertainConfirmed.channel.scan_status, 'COMPLETED');
-  assert.equal(completedUncertainConfirmed.channel.trading_status, 'UNCERTAIN');
+  assert.equal(completedUncertainConfirmed.channel.trading_status, 'TRADING_CONFIRMED');
+  assert.equal(completedUncertainConfirmed.channel.admission_status, 'ADMITTED');
 });
 
 test('isUsableAdmissionEvidenceSnapshot rejects malformed video and link entries', () => {
@@ -448,8 +468,10 @@ test('fresh confirmation priority, enqueue wiring, insert conflict reload, stick
   assert.match(enqueueBlock, /priority:\s*COMMUNITY_ACQUISITION_FRESH_PRIORITY/);
   assert.match(enqueueBlock, /GREATEST\(priority, \$2\)/);
   assert.match(enqueueBlock, /'quotaOrigin', CASE WHEN payload->>'quotaOrigin' = 'PROBE'/);
-  assert.match(enqueueBlock, /'cachedMetadata', \$5::jsonb/);
-  assert.match(enqueueBlock, /if \(!updateRes\.rowCount\) \{[\s\S]*?return false;/);
+  assert.match(enqueueBlock, /payload->'cachedMetadata'[\s\S]*?\|\| \$5::jsonb/);
+  assert.match(enqueueBlock, /THEN 'aboutEvidenceAuthoritative'/);
+  assert.match(enqueueBlock, /THEN 'videoDescriptionsAuthoritative'/);
+  assert.match(enqueueBlock, /if \(!updateRes\.rowCount\) \{[\s\S]*?postAdmissionSettled === true[\s\S]*?return true;[\s\S]*?return false;/);
 
   const confirmStart = admission.indexOf('async function confirmAdmittedChannelDirectly(');
   const confirmEnd = admission.indexOf('async function enqueueClassificationAfterAdmission(', confirmStart);
@@ -457,8 +479,12 @@ test('fresh confirmation priority, enqueue wiring, insert conflict reload, stick
   const confirmBlock = admission.slice(confirmStart, confirmEnd);
   assert.match(confirmBlock, /if \(projection\.skippedForRejectedCountry\) \{[\s\S]*?applied = true;[\s\S]*?\} else \{[\s\S]*?const inserted = await insertChannelIfAbsent\(projection\.channel\);[\s\S]*?if \(inserted\)[\s\S]*?else \{[\s\S]*?currentExisting = await getChannelById/);
   assert.equal((confirmBlock.match(/country:\s*currentExisting\.country,/g) || []).length, 2, 'both requireStatusSnapshot guards must include country');
-  assert.match(confirmBlock, /currentExisting\.country_status !== 'REJECTED'\s*&& currentExisting\.country_status !== 'CONFIRMED'/);
-  assert.match(confirmBlock, /await reconcileClassificationSighting\(/);
+  assert.match(confirmBlock, /currentExisting\.country_status !== 'REJECTED'\s*&& currentExisting\.country_status !== 'CONFIRMED'\s*&& currentExisting\.scan_status !== 'COMPLETED'/);
+  assert.match(confirmBlock, /upgradesCompletedUncertain/);
+  // Gate 3 must be enqueued BEFORE reconcileClassificationSighting.
+  const gate3Idx = confirmBlock.indexOf('enqueuePostAdmissionGate3Crawl(');
+  const reconcileIdx = confirmBlock.indexOf('await reconcileClassificationSighting(');
+  assert.ok(gate3Idx !== -1 && reconcileIdx !== -1 && gate3Idx < reconcileIdx, 'Gate 3 enqueue must run before sighting reconciliation');
   assert.doesNotMatch(confirmBlock, /admission_direct_sighting_reconcile_failed/);
 
   assert.match(admission, /isUsableAdmissionEvidenceSnapshot\(evidence, row\.channel_id\)/);
@@ -475,14 +501,18 @@ test('fresh confirmation priority, enqueue wiring, insert conflict reload, stick
   assert.match(policyAdmittedBlock, /status: 'ADMITTED_AMBIGUOUS'[\s\S]*?enqueueClassificationAfterAdmission\(/);
 
   const qm = readFileSync(new URL('../queueManager.ts', import.meta.url), 'utf8');
+  const dbCore = readFileSync(new URL('../dbCore.ts', import.meta.url), 'utf8');
   assert.equal((qm.match(/await settlePostAdmissionCommunityJob\(/g) || []).length, 5, 'must settle on settlement-only retry, both ledger completions, and both legacy completions');
   assert.match(qm, /if \(job\.payload\?\.gate3CrawlCompleted === true\)/);
   assert.match(qm, /postAdmissionSettleFailed/);
   assert.match(qm, /admission_post_settlement_exhausted/);
+  assert.match(qm, /admission_post_settlement_marker_write_failed/);
   assert.match(qm, /SELECT payload->>'gate3CrawlCompleted' AS done FROM jobs WHERE id = \$1/);
   assert.match(qm, /gate3CrawlCompleted = true;/);
-  assert.match(qm, /SELECT payload FROM jobs WHERE id = \$1/);
-  assert.match(qm, /UPDATE channels SET quality_score = \$2, quality_breakdown = \$3, updated_at = now\(\) WHERE channel_id = \$1/);
+  assert.match(qm, /try \{[\s\S]{0,400}SELECT payload FROM jobs WHERE id = \$1/);
+  assert.match(qm, /await updateChannelQuality\(finalChannel\.channel_id, qualityResult\.score, qualityResult\.breakdown\);/);
+  assert.match(dbCore, /export async function updateChannelQuality\([\s\S]*?refreshCountryNativeProjectionsForCreator/);
+  assert.match(dbCore, /jobs\.type='RETRY_COMMUNITY_ACQUISITION' AND jobs\.status='FAILED' AND COALESCE\(jobs\.payload->>'gate3CrawlCompleted',''\)='true'/);
   assert.match(qm, /if \(await runCommunityLedgerRetrySlice\(channel, job, rawDetails\)\) return true;/);
   assert.match(qm, /CDL extraction settings read failed; deferring settlement marker[\s\S]{0,80}throw error;/);
   assert.match(qm, /POST_ADMISSION_SETTLE_FAILED/);

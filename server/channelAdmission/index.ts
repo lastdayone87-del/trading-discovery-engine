@@ -336,7 +336,7 @@ export function buildDirectAdmissionConfirmedChannel(input: {
   const resolvedCountry = detectedCreatorCountry ?? (existing?.country && existing.country !== 'UNKNOWN' ? existing.country : 'UNKNOWN');
   const scopeEligibility = resolveScopeEligibility(resolvedCountry === 'UNKNOWN' ? null : resolvedCountry);
 
-  if (countryStatus === 'REJECTED' && existing?.country_status !== 'CONFIRMED') {
+  if (countryStatus === 'REJECTED' && existing?.country_status !== 'CONFIRMED' && existing?.scan_status !== 'COMPLETED') {
     const rejectedChannel: ChannelRecord = existing
       ? {
         ...existing,
@@ -437,8 +437,17 @@ export function buildDirectAdmissionConfirmedChannel(input: {
     };
   }
 
-  const alreadyCompleted = existing?.scan_status === 'COMPLETED';
-  if (alreadyCompleted) {
+  const existingCompleted = existing?.scan_status === 'COMPLETED';
+  const alreadyConfirmedCompleted = existingCompleted && existing?.trading_status === 'TRADING_CONFIRMED';
+  if (alreadyConfirmedCompleted) {
+    return {
+      channel: existing!,
+      shouldEnqueueGate3: false,
+      skippedForRejectedCountry: false,
+    };
+  }
+  if (existingCompleted && countryStatus === 'REJECTED') {
+    // Preserve COMPLETED rows unchanged rather than overwriting with REJECTED/SKIPPED_EXCLUDED.
     return {
       channel: existing!,
       shouldEnqueueGate3: false,
@@ -446,6 +455,14 @@ export function buildDirectAdmissionConfirmedChannel(input: {
     };
   }
   if (tradingVal.status !== 'TRADING_CONFIRMED') {
+    if (existingCompleted) {
+      // Do not reopen a COMPLETED row back to CLASSIFICATION_PENDING / CLASSIFY.
+      return {
+        channel: existing!,
+        shouldEnqueueGate3: false,
+        skippedForRejectedCountry: false,
+      };
+    }
     return {
       channel: existing || {
         channel_id: evidence.channelId,
@@ -478,7 +495,7 @@ export function buildDirectAdmissionConfirmedChannel(input: {
     };
   }
 
-  const nextScanStatus: ChannelRecord['scan_status'] = 'PENDING';
+  const nextScanStatus: ChannelRecord['scan_status'] = existingCompleted ? 'COMPLETED' : 'PENDING';
   const nextCountryStatus: ChannelRecord['country_status'] =
     existing?.country_status === 'CONFIRMED' && countryStatus !== 'CONFIRMED'
       ? 'CONFIRMED'
@@ -557,7 +574,7 @@ export function buildDirectAdmissionConfirmedChannel(input: {
 
   return {
     channel,
-    shouldEnqueueGate3: true,
+    shouldEnqueueGate3: !existingCompleted,
     skippedForRejectedCountry: false,
   };
 }
@@ -619,7 +636,19 @@ export async function enqueuePostAdmissionGate3Crawl(input: {
               'admissionDecisionId', $4::text,
               'quotaOrigin', CASE WHEN payload->>'quotaOrigin' = 'PROBE' OR $8::text = 'PROBE'
                                   THEN 'PROBE' ELSE COALESCE(payload->>'quotaOrigin', $8::text) END,
-              'cachedMetadata', $5::jsonb
+              'cachedMetadata', (
+                (CASE WHEN jsonb_typeof(payload->'cachedMetadata') = 'object'
+                      THEN payload->'cachedMetadata' ELSE '{}'::jsonb END) || $5::jsonb
+              )
+              - CASE WHEN ($5::jsonb ? 'description' OR $5::jsonb ? 'channelLinks')
+                          AND NOT ($5::jsonb ? 'aboutEvidenceAuthoritative')
+                     THEN 'aboutEvidenceAuthoritative' ELSE '__keep__' END
+              - CASE WHEN ($5::jsonb ? 'description' OR $5::jsonb ? 'channelLinks')
+                          AND NOT ($5::jsonb ? 'aboutEvidenceAuthoritative')
+                     THEN 'aboutEvidenceObservedAt' ELSE '__keep__' END
+              - CASE WHEN ($5::jsonb ? 'videoDescriptions' OR $5::jsonb ? 'videos')
+                          AND NOT ($5::jsonb ? 'videoDescriptionsAuthoritative')
+                     THEN 'videoDescriptionsAuthoritative' ELSE '__keep__' END
             ) || CASE WHEN $6::text IS NOT NULL AND NOT (payload ? 'queryRunId')
                       THEN jsonb_build_object('queryRunId', $6::text) ELSE '{}'::jsonb END
               || CASE WHEN $7::int IS NOT NULL AND NOT (payload ? 'queryPageNumber')
@@ -639,7 +668,16 @@ export async function enqueuePostAdmissionGate3Crawl(input: {
   );
   if (!updateRes.rowCount) {
     // A concurrent worker finished or closed this retry job between enqueueJob
-    // and UPDATE, so the settlement marker and fresh metadata were not attached.
+    // and UPDATE. Treat an already-completed and settled owner as success so
+    // admission retries never reopen finished work; retry otherwise.
+    const latestRes = await db.query(
+      `SELECT status, payload FROM jobs WHERE id = $1`,
+      [job.id],
+    );
+    const latestRow = latestRes.rows?.[0];
+    if (latestRow?.status === 'COMPLETED' && latestRow?.payload?.postAdmissionSettled === true) {
+      return true;
+    }
     return false;
   }
   return true;
@@ -734,7 +772,19 @@ async function confirmAdmittedChannelDirectly(input: {
       }
     }
   }
-  if (!applied && currentExisting && !projection.fallbackToClassify && projection.shouldEnqueueGate3) {
+  const upgradesCompletedUncertain = Boolean(
+    currentExisting
+    && currentExisting.scan_status === 'COMPLETED'
+    && currentExisting.trading_status !== projection.channel.trading_status
+    && projection.channel.trading_status === 'TRADING_CONFIRMED',
+  );
+  if (
+    !applied
+    && currentExisting
+    && !projection.fallbackToClassify
+    && !projection.skippedForRejectedCountry
+    && (projection.shouldEnqueueGate3 || upgradesCompletedUncertain)
+  ) {
     const snapshot = {
       country: currentExisting.country,
       country_status: currentExisting.country_status,
@@ -751,6 +801,7 @@ async function confirmAdmittedChannelDirectly(input: {
     && projection.skippedForRejectedCountry
     && currentExisting.country_status !== 'REJECTED'
     && currentExisting.country_status !== 'CONFIRMED'
+    && currentExisting.scan_status !== 'COMPLETED'
   ) {
     const snapshot = {
       country: currentExisting.country,
@@ -813,8 +864,24 @@ async function confirmAdmittedChannelDirectly(input: {
     });
     return { queued, skippedForRejectedCountry: false };
   }
+  // Enqueue Gate 3 BEFORE sighting reconciliation so a persistent
+  // reconciliation failure can never leave an admitted PENDING row without a
+  // crawl job (enqueue is idempotent via communityAcquisitionRetryKey).
+  if (shouldEnqueueGate3) {
+    const queued = await enqueuePostAdmissionGate3Crawl({
+      channelId: input.evidence.channelId,
+      candidate: input.candidate,
+      source: input.source,
+      queryRunId: input.queryRunId,
+      pageNumber: input.pageNumber,
+      admissionDecisionId: input.decisionId,
+    });
+    if (!queued) {
+      return { queued: false, skippedForRejectedCountry: false };
+    }
+  }
   // Propagate sighting-reconciliation failures so admission retries durably
-  // (Gate 3 enqueue remains idempotent via communityAcquisitionRetryKey).
+  // without blocking or losing Gate 3 crawl ownership.
   await reconcileClassificationSighting({
     channelId: input.evidence.channelId,
     funnelOutcome: mapClassificationOutcomeToFunnelOutcome({
@@ -828,18 +895,7 @@ async function confirmAdmittedChannelDirectly(input: {
     metadata: { directAdmissionConfirm: true },
   });
 
-  if (!shouldEnqueueGate3) {
-    return { queued: true, skippedForRejectedCountry };
-  }
-  const queued = await enqueuePostAdmissionGate3Crawl({
-    channelId: input.evidence.channelId,
-    candidate: input.candidate,
-    source: input.source,
-    queryRunId: input.queryRunId,
-    pageNumber: input.pageNumber,
-    admissionDecisionId: input.decisionId,
-  });
-  return { queued, skippedForRejectedCountry: false };
+  return { queued: true, skippedForRejectedCountry: shouldEnqueueGate3 ? false : skippedForRejectedCountry };
 }
 
 async function enqueueClassificationAfterAdmission(input: {

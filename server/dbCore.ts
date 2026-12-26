@@ -540,49 +540,14 @@ export function normalizeProviderMetricsHours(hours = 24): number {
   return Math.min(Math.max(Number.isFinite(hours) ? Math.trunc(hours) : 24, 1), 720);
 }
 
-/**
- * Merge index-only PENDING depth rows across all job types with the full
- * runnable/deferred/age breakdown computed for ENRICH_CHANNEL (the only type
- * whose detailed latency fields QueueMonitor renders).
- */
-export function mergeQueueLatencyRows(
-  depthRows: Array<{ type: string; depth: number }>,
-  enrichRows: Array<Record<string, unknown>>,
-): Array<Record<string, unknown>> {
-  const detailByType = new Map<string, Record<string, unknown>>();
-  for (const row of enrichRows) {
-    const type = String(row.type || '');
-    if (type) detailByType.set(type, row);
-  }
-  const merged = depthRows.map((row) => {
-    const detail = detailByType.get(row.type);
-    if (detail) return detail;
-    return {
-      type: row.type,
-      depth: Number(row.depth || 0),
-      average_age_ms: null,
-      oldest_age_ms: null,
-    };
-  });
-  for (const [type, detail] of detailByType.entries()) {
-    if (!depthRows.some((row) => row.type === type)) merged.push(detail);
-  }
-  return merged.sort((a, b) => String(a.type || '').localeCompare(String(b.type || '')));
-}
-
-export const PROVIDER_METRICS_QUEUE_DEPTHS_SQL = `SELECT type,COUNT(*)::int depth FROM jobs WHERE status='PENDING' GROUP BY type ORDER BY type`;
-export const PROVIDER_METRICS_ENRICH_LATENCY_SQL = `SELECT type,COUNT(*)::int depth,COUNT(*) FILTER(WHERE run_after<=now())::int runnable_depth,COUNT(*) FILTER(WHERE run_after>now())::int deferred_depth,MIN(run_after) FILTER(WHERE run_after>now()) next_run_at,COALESCE(ROUND(AVG(EXTRACT(EPOCH FROM(now()-COALESCE(first_enqueued_at,created_at)))*1000)),0)::bigint average_age_ms,COALESCE(ROUND(MAX(EXTRACT(EPOCH FROM(now()-COALESCE(first_enqueued_at,created_at)))*1000)),0)::bigint oldest_age_ms,COUNT(*) FILTER (WHERE COALESCE(first_enqueued_at,created_at) < now()-interval '1 hour')::int age_over_1h,COUNT(*) FILTER (WHERE COALESCE(first_enqueued_at,created_at) < now()-interval '24 hours')::int age_over_24h FROM jobs WHERE status='PENDING' AND type='ENRICH_CHANNEL' GROUP BY type`;
-
 export async function getProviderOperationalMetrics(hours=24):Promise<any>{
   const bounded=normalizeProviderMetricsHours(hours);
   return providerMetricsCache.getOrLoad(`hours:${bounded}`, async () => {
     const db=await getDb();
-    const [summary,queueDepths,enrichLatency]=await Promise.all([
+    const [summary,queue]=await Promise.all([
       runReadOnlyQueryWithTimeout(db,`SELECT provider,operation,CASE WHEN provider='gemini' THEN COALESCE(NULLIF(request_metadata->>'geminiRoute',''),'legacy') WHEN provider='groq' THEN COALESCE(NULLIF(request_metadata->>'groqRoute',''),'legacy') ELSE NULL END route,COUNT(*)::int calls,COUNT(*) FILTER(WHERE status='SUCCESS')::int successes,COUNT(*) FILTER(WHERE status='TIMEOUT')::int timeouts,COUNT(*) FILTER(WHERE status NOT IN('SUCCESS','TIMEOUT'))::int errors,ROUND(AVG(latency_ms))::int average_latency_ms,COALESCE(SUM(reserved_cost),0)::float reserved_cost,COALESCE(SUM(actual_cost),0)::float actual_cost FROM provider_call_events WHERE occurred_at>=now()-($1||' hours')::interval AND COALESCE(request_metadata->>'${GEMINI_FREE_COOLDOWN_DEFERRAL_METADATA_KEY}','') <> 'true' AND COALESCE(request_metadata->>'groqCooldownDeferral','') <> 'true' GROUP BY provider,operation,route ORDER BY provider,operation,route`,[String(bounded)],DEFAULT_DIAGNOSTICS_STATEMENT_TIMEOUT_MS),
-      runReadOnlyQueryWithTimeout(db,PROVIDER_METRICS_QUEUE_DEPTHS_SQL,undefined,DEFAULT_DIAGNOSTICS_STATEMENT_TIMEOUT_MS),
-      runReadOnlyQueryWithTimeout(db,PROVIDER_METRICS_ENRICH_LATENCY_SQL,undefined,DEFAULT_DIAGNOSTICS_STATEMENT_TIMEOUT_MS),
+      runReadOnlyQueryWithTimeout(db,`SELECT type,COUNT(*)::int depth,COUNT(*) FILTER(WHERE run_after<=now())::int runnable_depth,COUNT(*) FILTER(WHERE run_after>now())::int deferred_depth,MIN(run_after) FILTER(WHERE run_after>now()) next_run_at,COALESCE(ROUND(AVG(EXTRACT(EPOCH FROM(now()-COALESCE(first_enqueued_at,created_at)))*1000)),0)::bigint average_age_ms,COALESCE(ROUND(MAX(EXTRACT(EPOCH FROM(now()-COALESCE(first_enqueued_at,created_at)))*1000)),0)::bigint oldest_age_ms,COUNT(*) FILTER (WHERE COALESCE(first_enqueued_at,created_at) < now()-interval '1 hour')::int age_over_1h,COUNT(*) FILTER (WHERE COALESCE(first_enqueued_at,created_at) < now()-interval '24 hours')::int age_over_24h FROM jobs WHERE status='PENDING' GROUP BY type ORDER BY type`,undefined,DEFAULT_DIAGNOSTICS_STATEMENT_TIMEOUT_MS),
     ]);
-    const queueLatency=mergeQueueLatencyRows(queueDepths.rows as Array<{ type: string; depth: number }>, enrichLatency.rows as Array<Record<string, unknown>>);
     const routeHealth=await import('./semanticRouteHealth')
       .then(module=>module.getSemanticRouteHealth(Date.now(), {
         query: (sql, values) => runReadOnlyQueryWithTimeout(db, sql, values, DEFAULT_DIAGNOSTICS_STATEMENT_TIMEOUT_MS).then(res => res.rows),
@@ -591,7 +556,7 @@ export async function getProviderOperationalMetrics(hours=24):Promise<any>{
     // Let deferral metric errors reject the loader so singleFlightCache serves
     // the previous complete snapshot as stale instead of caching undefined.
     const adjudicatorDeferrals=await getAdjudicatorDeferralMetrics();
-    return {windowHours:bounded,policyVersion:'provider-resilience-v1',providers:summary.rows,queueLatency,routeHealth,adjudicatorDeferrals,alertThresholds:{timeoutRate:Number(process.env.PROVIDER_TIMEOUT_ALERT_RATE||'0.05'),errorRate:Number(process.env.PROVIDER_ERROR_ALERT_RATE||'0.10')},runbook:'docs/phase-2-provider-resilience.md'};
+    return {windowHours:bounded,policyVersion:'provider-resilience-v1',providers:summary.rows,queueLatency:queue.rows,routeHealth,adjudicatorDeferrals,alertThresholds:{timeoutRate:Number(process.env.PROVIDER_TIMEOUT_ALERT_RATE||'0.05'),errorRate:Number(process.env.PROVIDER_ERROR_ALERT_RATE||'0.10')},runbook:'docs/phase-2-provider-resilience.md'};
   });
 }
 
@@ -2710,6 +2675,48 @@ export async function upsertChannel(channel: ChannelRecord, options?: Omit<Upser
 }
 
 /**
+ * Targeted update for quality_score / quality_breakdown that avoids overwriting
+ * unrelated channel columns while preserving upsertChannelWithResult's
+ * isQualityCreator transition hook for COUNTRY_NATIVE projections.
+ */
+export async function updateChannelQuality(
+  channelId: string,
+  qualityScore: number,
+  qualityBreakdown: ChannelRecord['quality_breakdown'],
+): Promise<boolean> {
+  const db = await getDb();
+  const client = await db.connect();
+  try {
+    await client.query('BEGIN');
+    const prior = await client.query(
+      `SELECT quality_score, trading_status FROM channels WHERE channel_id=$1 FOR UPDATE`,
+      [channelId],
+    );
+    if (!prior.rowCount) {
+      await client.query('COMMIT');
+      return false;
+    }
+    await client.query(
+      `UPDATE channels SET quality_score=$2, quality_breakdown=$3, updated_at=now() WHERE channel_id=$1`,
+      [channelId, qualityScore, qualityBreakdown ? stringifyWellFormedJson(qualityBreakdown) : null],
+    );
+    const before = isQualityCreator(prior.rows[0].trading_status, Number(prior.rows[0].quality_score || 0));
+    const after = isQualityCreator(prior.rows[0].trading_status, Number(qualityScore || 0));
+    if (before !== after) {
+      const { refreshCountryNativeProjectionsForCreator } = await import('./countryNativeIntelligence');
+      await refreshCountryNativeProjectionsForCreator(channelId, client);
+    }
+    await client.query('COMMIT');
+    return true;
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+/**
  * Delayed reconciliation sweep for provisional sightings that a classification
  * job could not update itself (for example a completion racing the search
  * worker's page-end sighting insert, or a crashed reconciliation). Only
@@ -4795,7 +4802,7 @@ export async function enqueueJob(type:string,payload:any,opts:{priority?:number;
   try{
   db=opts.clientOverride||await getDb();
   const reopenClockSql=reopenClockUpdateSql(acquisitionJobClockV2Enabled());
-  const reopenSet=`payload=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN excluded.payload ELSE jobs.payload END,status=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN 'PENDING' ELSE jobs.status END,priority=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN excluded.priority ELSE jobs.priority END,max_attempts=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN excluded.max_attempts ELSE jobs.max_attempts END,attempts=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN 0 ELSE jobs.attempts END,run_after=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN excluded.run_after ELSE jobs.run_after END,locked_by=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN NULL ELSE jobs.locked_by END,locked_at=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN NULL ELSE jobs.locked_at END,last_error=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN NULL ELSE jobs.last_error END,completed_at=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN NULL ELSE jobs.completed_at END,terminal_failure_class=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN NULL ELSE jobs.terminal_failure_class END,capacity_deferrals=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN 0 ELSE jobs.capacity_deferrals END,capacity_wait_started_at=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN NULL ELSE jobs.capacity_wait_started_at END,parked_reason=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN NULL ELSE jobs.parked_reason END,parked_at=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN NULL ELSE jobs.parked_at END,last_progress_at=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN now() ELSE jobs.last_progress_at END,updated_at=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN now() ELSE jobs.updated_at END${reopenClockSql}`;
+  const reopenSet=`payload=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN CASE WHEN jobs.type='RETRY_COMMUNITY_ACQUISITION' AND jobs.status='FAILED' AND COALESCE(jobs.payload->>'gate3CrawlCompleted','')='true' THEN excluded.payload || jsonb_build_object('gate3CrawlCompleted', true) || CASE WHEN COALESCE(jobs.payload->>'postAdmissionSettleFailed','')='true' THEN jsonb_build_object('postAdmissionSettleFailed', true) ELSE '{}'::jsonb END ELSE excluded.payload END ELSE jobs.payload END,status=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN 'PENDING' ELSE jobs.status END,priority=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN excluded.priority ELSE jobs.priority END,max_attempts=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN excluded.max_attempts ELSE jobs.max_attempts END,attempts=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN 0 ELSE jobs.attempts END,run_after=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN excluded.run_after ELSE jobs.run_after END,locked_by=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN NULL ELSE jobs.locked_by END,locked_at=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN NULL ELSE jobs.locked_at END,last_error=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN NULL ELSE jobs.last_error END,completed_at=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN NULL ELSE jobs.completed_at END,terminal_failure_class=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN NULL ELSE jobs.terminal_failure_class END,capacity_deferrals=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN 0 ELSE jobs.capacity_deferrals END,capacity_wait_started_at=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN NULL ELSE jobs.capacity_wait_started_at END,parked_reason=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN NULL ELSE jobs.parked_reason END,parked_at=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN NULL ELSE jobs.parked_at END,last_progress_at=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN now() ELSE jobs.last_progress_at END,updated_at=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN now() ELSE jobs.updated_at END${reopenClockSql}`;
   // Three explicit conflict policies:
   //  - preventReopen: never reopen any terminal row (explicit recovery only).
   //  - preventCompletedReopen: keep a completed job terminal, but still let a
