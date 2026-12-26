@@ -2567,8 +2567,13 @@ export async function reconcileClassificationSighting(input: {
   persisted: boolean;
   jobId?: string;
   metadata?: Record<string, unknown>;
+  /** Only for rejected-country direct confirmations that skip channel insert. */
+  includeAdmissionUncertain?: boolean;
 }): Promise<number> {
   const db = await getDb();
+  const includeAdmissionUncertain = input.includeAdmissionUncertain === true
+    && input.persisted === false
+    && input.funnelOutcome === 'COUNTRY_REJECTED';
   const result = await db.query(
     `UPDATE channel_sightings
         SET funnel_outcome=$2,country_outcome=$3,trading_outcome=$4,persisted=$5,
@@ -2586,6 +2591,19 @@ export async function reconcileClassificationSighting(input: {
             AND COALESCE((metadata->>'classificationReconciledAt')::timestamptz, observed_at)
               > now()-interval '1 hour'
           )
+          OR (
+            $7::boolean=true
+            AND funnel_outcome='UNCERTAIN'
+            AND EXISTS (
+              SELECT 1
+                FROM semantic_admission_sightings sas
+                JOIN semantic_admission_candidates sac ON sac.id=sas.candidate_id
+               WHERE sac.channel_id=channel_sightings.channel_id
+                 AND sas.query_run_id=channel_sightings.query_run_id
+                 AND sas.page_number IS NOT DISTINCT FROM channel_sightings.page_number
+                 AND (sas.result_rank IS NULL OR sas.result_rank=channel_sightings.result_rank)
+            )
+          )
         )`,
     [
       input.channelId,
@@ -2599,6 +2617,7 @@ export async function reconcileClassificationSighting(input: {
         ...(input.jobId ? { classificationJobId: input.jobId } : {}),
         ...(input.metadata || {}),
       }),
+      includeAdmissionUncertain,
     ],
   );
   return result.rowCount || 0;
@@ -4837,7 +4856,7 @@ export async function enqueueJob(type:string,payload:any,opts:{priority?:number;
   try{
   db=opts.clientOverride||await getDb();
   const reopenClockSql=reopenClockUpdateSql(acquisitionJobClockV2Enabled());
-  const reopenSet=`payload=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN CASE WHEN jobs.type='RETRY_COMMUNITY_ACQUISITION' AND jobs.status='FAILED' AND COALESCE(jobs.payload->>'gate3CrawlCompleted','')='true' THEN excluded.payload || jsonb_build_object('gate3CrawlCompleted', true) || CASE WHEN COALESCE(jobs.payload->>'postAdmissionSettleFailed','')='true' THEN jsonb_build_object('postAdmissionSettleFailed', true) ELSE '{}'::jsonb END ELSE excluded.payload END ELSE jobs.payload END,status=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN 'PENDING' ELSE jobs.status END,priority=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN excluded.priority ELSE jobs.priority END,max_attempts=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN excluded.max_attempts ELSE jobs.max_attempts END,attempts=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN 0 ELSE jobs.attempts END,run_after=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN excluded.run_after ELSE jobs.run_after END,locked_by=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN NULL ELSE jobs.locked_by END,locked_at=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN NULL ELSE jobs.locked_at END,last_error=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN NULL ELSE jobs.last_error END,completed_at=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN NULL ELSE jobs.completed_at END,terminal_failure_class=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN NULL ELSE jobs.terminal_failure_class END,capacity_deferrals=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN 0 ELSE jobs.capacity_deferrals END,capacity_wait_started_at=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN NULL ELSE jobs.capacity_wait_started_at END,parked_reason=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN NULL ELSE jobs.parked_reason END,parked_at=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN NULL ELSE jobs.parked_at END,last_progress_at=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN now() ELSE jobs.last_progress_at END,updated_at=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN now() ELSE jobs.updated_at END${reopenClockSql}`;
+  const reopenSet=`payload=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN CASE WHEN jobs.type='RETRY_COMMUNITY_ACQUISITION' AND jobs.status='FAILED' AND COALESCE(jobs.payload->>'gate3CrawlCompleted','')='true' AND COALESCE(excluded.payload->>'postAdmissionSettle','')='true' THEN excluded.payload || jsonb_build_object('gate3CrawlCompleted', true) || CASE WHEN COALESCE(jobs.payload->>'postAdmissionSettleFailed','')='true' THEN jsonb_build_object('postAdmissionSettleFailed', true) ELSE '{}'::jsonb END ELSE excluded.payload END ELSE jobs.payload END,status=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN 'PENDING' ELSE jobs.status END,priority=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN excluded.priority ELSE jobs.priority END,max_attempts=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN excluded.max_attempts ELSE jobs.max_attempts END,attempts=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN 0 ELSE jobs.attempts END,run_after=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN excluded.run_after ELSE jobs.run_after END,locked_by=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN NULL ELSE jobs.locked_by END,locked_at=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN NULL ELSE jobs.locked_at END,last_error=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN NULL ELSE jobs.last_error END,completed_at=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN NULL ELSE jobs.completed_at END,terminal_failure_class=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN NULL ELSE jobs.terminal_failure_class END,capacity_deferrals=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN 0 ELSE jobs.capacity_deferrals END,capacity_wait_started_at=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN NULL ELSE jobs.capacity_wait_started_at END,parked_reason=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN NULL ELSE jobs.parked_reason END,parked_at=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN NULL ELSE jobs.parked_at END,last_progress_at=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN now() ELSE jobs.last_progress_at END,updated_at=CASE WHEN jobs.status IN ('COMPLETED','FAILED') THEN now() ELSE jobs.updated_at END${reopenClockSql}`;
   // Three explicit conflict policies:
   //  - preventReopen: never reopen any terminal row (explicit recovery only).
   //  - preventCompletedReopen: keep a completed job terminal, but still let a

@@ -468,6 +468,7 @@ test('fresh confirmation priority, enqueue wiring, insert conflict reload, stick
   assert.match(enqueueBlock, /priority:\s*COMMUNITY_ACQUISITION_FRESH_PRIORITY/);
   assert.match(enqueueBlock, /GREATEST\(priority, \$2\)/);
   assert.match(enqueueBlock, /'quotaOrigin', CASE WHEN payload->>'quotaOrigin' = 'PROBE'/);
+  assert.match(enqueueBlock, /WHEN \$5::jsonb \? 'aboutEvidenceAuthoritative' THEN \$5::jsonb/);
   assert.match(enqueueBlock, /payload->'cachedMetadata'[\s\S]*?\|\| \$5::jsonb/);
   assert.match(enqueueBlock, /THEN 'aboutEvidenceAuthoritative'/);
   assert.match(enqueueBlock, /THEN 'videoDescriptionsAuthoritative'/);
@@ -481,10 +482,17 @@ test('fresh confirmation priority, enqueue wiring, insert conflict reload, stick
   assert.equal((confirmBlock.match(/country:\s*currentExisting\.country,/g) || []).length, 2, 'both requireStatusSnapshot guards must include country');
   assert.match(confirmBlock, /currentExisting\.country_status !== 'REJECTED'\s*&& currentExisting\.country_status !== 'CONFIRMED'\s*&& currentExisting\.scan_status !== 'COMPLETED'/);
   assert.match(confirmBlock, /upgradesCompletedUncertain/);
-  // Gate 3 must be enqueued BEFORE reconcileClassificationSighting.
+  assert.match(confirmBlock, /deferSightingReconciliation:\s*!\(projection\.fallbackToClassify\s*&&\s*applied\)/);
+  assert.match(confirmBlock, /includeAdmissionUncertain:\s*skippedForRejectedCountry\s*&&\s*authoritative\.country_status === 'REJECTED'/);
+  // Gate 3 must be enqueued BEFORE both admission sighting reconciliation and classification sighting reconciliation.
   const gate3Idx = confirmBlock.indexOf('enqueuePostAdmissionGate3Crawl(');
+  const admissionReconcileIdx = confirmBlock.indexOf('await reconcileDeferredAdmissionSightings(');
   const reconcileIdx = confirmBlock.indexOf('await reconcileClassificationSighting(');
-  assert.ok(gate3Idx !== -1 && reconcileIdx !== -1 && gate3Idx < reconcileIdx, 'Gate 3 enqueue must run before sighting reconciliation');
+  assert.ok(
+    gate3Idx !== -1 && admissionReconcileIdx !== -1 && reconcileIdx !== -1
+    && gate3Idx < admissionReconcileIdx && gate3Idx < reconcileIdx,
+    'Gate 3 enqueue must run before both admission and classification sighting reconciliation',
+  );
   assert.doesNotMatch(confirmBlock, /admission_direct_sighting_reconcile_failed/);
 
   assert.match(admission, /isUsableAdmissionEvidenceSnapshot\(evidence, row\.channel_id\)/);
@@ -509,10 +517,16 @@ test('fresh confirmation priority, enqueue wiring, insert conflict reload, stick
   assert.match(qm, /admission_post_settlement_marker_write_failed/);
   assert.match(qm, /SELECT payload->>'gate3CrawlCompleted' AS done FROM jobs WHERE id = \$1/);
   assert.match(qm, /gate3CrawlCompleted = true;/);
-  assert.match(qm, /try \{[\s\S]{0,400}SELECT payload FROM jobs WHERE id = \$1/);
+  const settleStart = qm.indexOf('export async function settlePostAdmissionCommunityJob(');
+  const settleEnd = qm.indexOf('\nexport ', settleStart + 10);
+  const settleBlock = qm.slice(settleStart, settleEnd === -1 ? qm.length : settleEnd);
+  const preFlagIdx = settleBlock.indexOf(`COALESCE(payload->>'postAdmissionSettled','') <> 'true'`);
+  const selectPayloadIdx = settleBlock.indexOf('SELECT payload FROM jobs WHERE id = $1');
+  assert.ok(preFlagIdx !== -1 && selectPayloadIdx !== -1 && preFlagIdx < selectPayloadIdx, 'gate3CrawlCompleted must be persisted before first payload read for postAdmissionSettle jobs');
   assert.match(qm, /await updateChannelQuality\(finalChannel\.channel_id, qualityResult\.score, qualityResult\.breakdown\);/);
   assert.match(dbCore, /export async function updateChannelQuality\([\s\S]*?refreshCountryNativeProjectionsForCreator/);
-  assert.match(dbCore, /jobs\.type='RETRY_COMMUNITY_ACQUISITION' AND jobs\.status='FAILED' AND COALESCE\(jobs\.payload->>'gate3CrawlCompleted',''\)='true'/);
+  assert.match(dbCore, /includeAdmissionUncertain\?: boolean;/);
+  assert.match(dbCore, /jobs\.type='RETRY_COMMUNITY_ACQUISITION' AND jobs\.status='FAILED' AND COALESCE\(jobs\.payload->>'gate3CrawlCompleted',''\)='true' AND COALESCE\(excluded\.payload->>'postAdmissionSettle',''\)='true'/);
   assert.match(qm, /if \(await runCommunityLedgerRetrySlice\(channel, job, rawDetails\)\) return true;/);
   assert.match(qm, /CDL extraction settings read failed; deferring settlement marker[\s\S]{0,80}throw error;/);
   assert.match(qm, /POST_ADMISSION_SETTLE_FAILED/);

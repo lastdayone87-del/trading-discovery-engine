@@ -261,22 +261,12 @@ type AdmissionWriteClient = {
   query: (text: string, params?: unknown[]) => Promise<{ rows: any[]; rowCount?: number | null }>;
 };
 
-export async function markChannelAdmitted(input: {
-  /** Optional: resolved from the channel when omitted. */
+export async function reconcileDeferredAdmissionSightings(input: {
   candidateId?: string;
   channelId: string;
-  decisionId: string;
   status: 'ADMITTED' | 'ADMITTED_AMBIGUOUS';
 }, clientOverride?: AdmissionWriteClient): Promise<void> {
   const db = clientOverride || await getDb();
-  await db.query(
-    `UPDATE channels SET admitted_at=COALESCE(admitted_at,now()), admission_status=$2, admission_decision_id=$3, updated_at=now() WHERE channel_id=$1`,
-    [input.channelId, input.status, input.decisionId],
-  );
-  // The channel row is now durable, so the original discovery sightings can
-  // safely report this as a persisted fresh creator. Page novelty and
-  // continuation read these sightings; without this projection the admission
-  // remains invisible until (and unless) a later classification rewrites it.
   let candidateId = input.candidateId;
   if (!candidateId) {
     const candidate = await db.query(
@@ -292,6 +282,32 @@ export async function markChannelAdmitted(input: {
     status: input.status,
     client: db,
   });
+}
+
+export async function markChannelAdmitted(input: {
+  /** Optional: resolved from the channel when omitted. */
+  candidateId?: string;
+  channelId: string;
+  decisionId: string;
+  status: 'ADMITTED' | 'ADMITTED_AMBIGUOUS';
+  /** When true, caller runs reconcileDeferredAdmissionSightings after Gate 3 enqueue. */
+  deferSightingReconciliation?: boolean;
+}, clientOverride?: AdmissionWriteClient): Promise<void> {
+  const db = clientOverride || await getDb();
+  await db.query(
+    `UPDATE channels SET admitted_at=COALESCE(admitted_at,now()), admission_status=$2, admission_decision_id=$3, updated_at=now() WHERE channel_id=$1`,
+    [input.channelId, input.status, input.decisionId],
+  );
+  if (input.deferSightingReconciliation) return;
+  // The channel row is now durable, so the original discovery sightings can
+  // safely report this as a persisted fresh creator. Page novelty and
+  // continuation read these sightings; without this projection the admission
+  // remains invisible until (and unless) a later classification rewrites it.
+  await reconcileDeferredAdmissionSightings({
+    candidateId: input.candidateId,
+    channelId: input.channelId,
+    status: input.status,
+  }, db);
 }
 
 const SEMANTIC_ADMISSION_PROVIDERS = new Set([
@@ -636,19 +652,22 @@ export async function enqueuePostAdmissionGate3Crawl(input: {
               'admissionDecisionId', $4::text,
               'quotaOrigin', CASE WHEN payload->>'quotaOrigin' = 'PROBE' OR $8::text = 'PROBE'
                                   THEN 'PROBE' ELSE COALESCE(payload->>'quotaOrigin', $8::text) END,
-              'cachedMetadata', (
-                (CASE WHEN jsonb_typeof(payload->'cachedMetadata') = 'object'
-                      THEN payload->'cachedMetadata' ELSE '{}'::jsonb END) || $5::jsonb
-              )
-              - CASE WHEN ($5::jsonb ? 'description' OR $5::jsonb ? 'channelLinks')
-                          AND NOT ($5::jsonb ? 'aboutEvidenceAuthoritative')
-                     THEN 'aboutEvidenceAuthoritative' ELSE '__keep__' END
-              - CASE WHEN ($5::jsonb ? 'description' OR $5::jsonb ? 'channelLinks')
-                          AND NOT ($5::jsonb ? 'aboutEvidenceAuthoritative')
-                     THEN 'aboutEvidenceObservedAt' ELSE '__keep__' END
-              - CASE WHEN ($5::jsonb ? 'videoDescriptions' OR $5::jsonb ? 'videos')
-                          AND NOT ($5::jsonb ? 'videoDescriptionsAuthoritative')
-                     THEN 'videoDescriptionsAuthoritative' ELSE '__keep__' END
+              'cachedMetadata', CASE
+                WHEN $5::jsonb ? 'aboutEvidenceAuthoritative' THEN $5::jsonb
+                ELSE (
+                  (CASE WHEN jsonb_typeof(payload->'cachedMetadata') = 'object'
+                        THEN payload->'cachedMetadata' ELSE '{}'::jsonb END) || $5::jsonb
+                )
+                - CASE WHEN ($5::jsonb ? 'description' OR $5::jsonb ? 'channelLinks')
+                            AND NOT ($5::jsonb ? 'aboutEvidenceAuthoritative')
+                       THEN 'aboutEvidenceAuthoritative' ELSE '__keep__' END
+                - CASE WHEN ($5::jsonb ? 'description' OR $5::jsonb ? 'channelLinks')
+                            AND NOT ($5::jsonb ? 'aboutEvidenceAuthoritative')
+                       THEN 'aboutEvidenceObservedAt' ELSE '__keep__' END
+                - CASE WHEN ($5::jsonb ? 'videoDescriptions' OR $5::jsonb ? 'videos')
+                            AND NOT ($5::jsonb ? 'videoDescriptionsAuthoritative')
+                       THEN 'videoDescriptionsAuthoritative' ELSE '__keep__' END
+              END
             ) || CASE WHEN $6::text IS NOT NULL AND NOT (payload ? 'queryRunId')
                       THEN jsonb_build_object('queryRunId', $6::text) ELSE '{}'::jsonb END
               || CASE WHEN $7::int IS NOT NULL AND NOT (payload ? 'queryPageNumber')
@@ -848,6 +867,7 @@ async function confirmAdmittedChannelDirectly(input: {
     channelId: input.evidence.channelId,
     decisionId: input.decisionId,
     status: 'ADMITTED',
+    deferSightingReconciliation: !(projection.fallbackToClassify && applied),
   });
   if (projection.fallbackToClassify && applied) {
     const queued = await enqueueClassificationAfterAdmission({
@@ -864,9 +884,10 @@ async function confirmAdmittedChannelDirectly(input: {
     });
     return { queued, skippedForRejectedCountry: false };
   }
-  // Enqueue Gate 3 BEFORE sighting reconciliation so a persistent
-  // reconciliation failure can never leave an admitted PENDING row without a
-  // crawl job (enqueue is idempotent via communityAcquisitionRetryKey).
+  // Enqueue Gate 3 BEFORE both admission and classification sighting
+  // reconciliation so a persistent reconciliation failure can never leave an
+  // admitted PENDING row without a crawl job (enqueue is idempotent via
+  // communityAcquisitionRetryKey).
   if (shouldEnqueueGate3) {
     const queued = await enqueuePostAdmissionGate3Crawl({
       channelId: input.evidence.channelId,
@@ -880,6 +901,10 @@ async function confirmAdmittedChannelDirectly(input: {
       return { queued: false, skippedForRejectedCountry: false };
     }
   }
+  await reconcileDeferredAdmissionSightings({
+    channelId: input.evidence.channelId,
+    status: 'ADMITTED',
+  });
   // Propagate sighting-reconciliation failures so admission retries durably
   // without blocking or losing Gate 3 crawl ownership.
   await reconcileClassificationSighting({
@@ -893,6 +918,7 @@ async function confirmAdmittedChannelDirectly(input: {
     persisted: !skippedForRejectedCountry,
     jobId: input.jobId,
     metadata: { directAdmissionConfirm: true },
+    includeAdmissionUncertain: skippedForRejectedCountry && authoritative.country_status === 'REJECTED',
   });
 
   return { queued: true, skippedForRejectedCountry: shouldEnqueueGate3 ? false : skippedForRejectedCountry };

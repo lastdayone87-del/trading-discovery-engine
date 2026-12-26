@@ -6141,6 +6141,18 @@ export async function settlePostAdmissionCommunityJob(
   const db = await getDb();
   let isPostAdmissionSettlement = job.payload?.postAdmissionSettle === true || job.payload?.gate3CrawlCompleted === true;
   try {
+    // Persist gate3CrawlCompleted BEFORE reading the durable payload when this
+    // claimed job already carries postAdmissionSettle=true so even a repeated
+    // payload-read outage leaves gate3CrawlCompleted durable for reopen.
+    if (job.payload?.postAdmissionSettle === true && job.payload?.gate3CrawlCompleted !== true) {
+      await db.query(
+        `UPDATE jobs SET payload = payload || '{"gate3CrawlCompleted":true}'::jsonb, updated_at = now() WHERE id = $1 AND COALESCE(payload->>'postAdmissionSettled','') <> 'true'`,
+        [job.id],
+      );
+      if (job.payload && typeof job.payload === 'object') {
+        (job.payload as Record<string, unknown>).gate3CrawlCompleted = true;
+      }
+    }
     // Reload durable payload inside the tagged settlement try so a transient
     // reload failure never loses POST_ADMISSION_SETTLE_FAILED and lets the
     // terminal handler project a confirmed channel to FAILED.
@@ -6152,10 +6164,8 @@ export async function settlePostAdmissionCommunityJob(
       return false;
     }
     isPostAdmissionSettlement = true;
-    // Persist gate3CrawlCompleted BEFORE running settlement side effects so any
-    // transient settlement failure (e.g. app_settings read outage) retries ONLY
-    // settlement and never re-runs YouTube/Discord/Moli crawling or lets
-    // projectTerminalCommunityRetryFailure mark a confirmed channel FAILED.
+    // Also persist gate3CrawlCompleted when a concurrent admission upgrade
+    // attached postAdmissionSettle while this retry was PROCESSING.
     if (payload?.gate3CrawlCompleted !== true) {
       await db.query(
         `UPDATE jobs SET payload = payload || '{"gate3CrawlCompleted":true}'::jsonb, updated_at = now() WHERE id = $1`,
