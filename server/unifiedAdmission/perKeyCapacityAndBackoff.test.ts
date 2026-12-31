@@ -553,7 +553,7 @@ test('recordProviderCapacitySuccess requires matching lease ownership to clear a
     scopeKey: 'proj-1',
     operation: '*',
     observedAt: Date.parse('2026-12-31T17:00:00Z'),
-    probeLeaseUntil: '2026-12-31T17:02:00.000Z',
+    probeLeaseUntil: '2026-12-31 17:02:00.123456+00',
     probeOperation: '*',
   }, fakeDb);
   assert.equal(captured.length, 1);
@@ -561,7 +561,7 @@ test('recordProviderCapacitySuccess requires matching lease ownership to clear a
   assert.match(captured[0].sql, /probe_lease_until > now\(\)/);
   assert.match(captured[0].sql, /probe_lease_until = \$5::timestamptz/);
   assert.match(captured[0].sql, /\$6::text IS NULL OR operation = \$6/);
-  assert.equal(captured[0].values[4], '2026-12-31T17:02:00.000Z');
+  assert.equal(captured[0].values[4], '2026-12-31 17:02:00.123456+00');
   assert.equal(captured[0].values[5], '*');
 });
 

@@ -128,7 +128,7 @@ export async function recordProviderCapacitySuccess(input: {
   const observedAtMs = new Date(input.observedAt).getTime();
   const observedAt = Number.isFinite(observedAtMs) ? new Date(observedAtMs).toISOString() : null;
   const leaseMs = input.probeLeaseUntil ? new Date(input.probeLeaseUntil).getTime() : NaN;
-  const probeLeaseUntil = Number.isFinite(leaseMs) ? new Date(leaseMs).toISOString() : null;
+  const probeLeaseUntil = input.probeLeaseUntil && Number.isFinite(leaseMs) ? String(input.probeLeaseUntil) : null;
   const probeOperation = input.probeOperation ? String(input.probeOperation) : null;
   const client = await db(dbOverride);
   // Active PROBING leases may only be closed by the holder of that exact lease
