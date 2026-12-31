@@ -3,7 +3,7 @@ import { getChannelById } from '../db';
 import type { DiscoverySource } from '../../src/types';
 import type { DiscoveredChannelRaw } from '../youtube';
 import { enqueueAdmissionRediscoveryVerification, enqueueAdmissionVerification, findAdmissionCandidate, getAdmissionMode } from './store';
-import { resumeAdmittedCandidate, verifyAdmissionCandidate } from './index';
+import { formatPgErrorDiagnostics, resumeAdmittedCandidate, verifyAdmissionCandidate } from './index';
 import { isRejectedAdmissionStatus, isWaitingAdmissionStatus } from './types';
 import type { AdmissionCandidateInput, AdmissionEvidence } from './types';
 
@@ -74,14 +74,26 @@ export async function processAdmissionVerificationJob(job: DurableJob, overrides
     throw new Error('ADMISSION_RESUME_FAILED');
   }
   const legacyRevalidation = existingChannel?.scan_status === 'INTAKE_DEFERRED' || existingChannel?.scan_status === 'CLASSIFICATION_PENDING';
-  const result = await verifyAdmissionCandidate(input, {
-    row,
-    existingChannel,
-    jobId: job.id,
-    runId: input.queryRunId,
-    archiveRejectedExistingChannel: legacyRevalidation,
-    evidenceOverride: overrides.evidenceOverride,
-  });
+  let result;
+  try {
+    result = await verifyAdmissionCandidate(input, {
+      row,
+      existingChannel,
+      jobId: job.id,
+      runId: input.queryRunId,
+      archiveRejectedExistingChannel: legacyRevalidation,
+      evidenceOverride: overrides.evidenceOverride,
+    });
+  } catch (error) {
+    console.error(JSON.stringify({
+      event: 'verify_channel_admission_failed',
+      jobId: job.id,
+      channelId,
+      ...formatPgErrorDiagnostics(error),
+      timestamp: new Date().toISOString(),
+    }));
+    throw error;
+  }
 
   if (isWaitingAdmissionStatus(result.status)) {
     const refreshed = await findAdmissionCandidate(channelId);

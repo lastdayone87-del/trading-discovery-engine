@@ -101,23 +101,27 @@ async function writeEvaluationRow(evaluation: UnifiedEvaluation): Promise<void> 
   );
 }
 
-function dailyCap(env: NodeJS.ProcessEnv): number {
-  const configured = Number(env.UNIFIED_ADMISSION_DAILY_CALL_CAP || env.ADMISSION_SEMANTIC_DAILY_CALL_CAP || 5000);
-  return Number.isFinite(configured) && configured > 0 ? Math.floor(configured) : 5000;
+export function dailyCap(env: NodeJS.ProcessEnv): number | null {
+  const raw = String(env.UNIFIED_ADMISSION_DAILY_CALL_CAP ?? env.ADMISSION_SEMANTIC_DAILY_CALL_CAP ?? '').trim();
+  if (!raw) return null;
+  const configured = Number(raw);
+  return Number.isFinite(configured) && configured > 0 ? Math.floor(configured) : null;
 }
 
 /**
- * True when today's budget-charged unified model calls have reached the
- * daily cap. Admission's Guardrail-1 precheck ORs this with the durable
- * circuit and in-process key cooldowns: without it, a cap-exhausted lane
- * (healthy circuit, keys not cooling) authorized a Decision 2 call that
- * could only park as DECISION2_UNAVAILABLE, skipping the GLM tier.
- * Read errors propagate so the caller can fail closed.
+ * True ONLY when an explicit UNIFIED_ADMISSION_DAILY_CALL_CAP (or legacy
+ * ADMISSION_SEMANTIC_DAILY_CALL_CAP) override is set AND today's charged calls
+ * have reached it. With no override set, capacity scales purely by actual
+ * per-key exhaustion across all configured provider routes.
+ * Failed Glyph calls (403/errors) never count against the budget.
+ * Read errors propagate so the caller can fail closed when a cap IS set.
  */
 export async function unifiedDailyBudgetExhausted(
   env: NodeJS.ProcessEnv = process.env,
   countUsed?: () => Promise<number>,
 ): Promise<boolean> {
+  const cap = dailyCap(env);
+  if (cap === null) return false;
   let used: number;
   if (countUsed) {
     used = await countUsed();
@@ -126,11 +130,12 @@ export async function unifiedDailyBudgetExhausted(
     const result = await db.query(
       `SELECT COUNT(*)::int AS used FROM semantic_admission_model_calls
         WHERE created_at >= date_trunc('day', now())
-          AND (request_metadata->>'budgetCharged') IS DISTINCT FROM 'false'`,
+          AND (request_metadata->>'budgetCharged') IS DISTINCT FROM 'false'
+          AND (provider <> 'freeai' OR outcome = 'SUCCESS')`,
     );
     used = Number(result.rows[0]?.used || 0);
   }
-  return used >= dailyCap(env);
+  return used >= cap;
 }
 
 async function reserveModelCall(input: {
@@ -145,18 +150,20 @@ async function reserveModelCall(input: {
   const client = await db.connect();
   try {
     await client.query('BEGIN');
-    // A multi-key retry for one evaluation is logged as its own actual model
-    // call but must not consume another daily budget slot: only the first
-    // attempt of a channel evaluation is charged against the cap.
+    // Only enforce a global daily call cap when an operator explicitly sets
+    // UNIFIED_ADMISSION_DAILY_CALL_CAP / ADMISSION_SEMANTIC_DAILY_CALL_CAP.
+    // By default, capacity scales purely by actual per-key exhaustion.
+    const cap = dailyCap(process.env);
     const budgetCharged = input.requestMetadata?.budgetCharged !== false;
-    if (budgetCharged) {
+    if (cap !== null && budgetCharged) {
       await client.query(`SELECT pg_advisory_xact_lock(hashtext('semantic_admission_model_budget'))`);
       const count = await client.query(
         `SELECT COUNT(*)::int AS used FROM semantic_admission_model_calls
           WHERE created_at >= date_trunc('day', now())
-            AND (request_metadata->>'budgetCharged') IS DISTINCT FROM 'false'`,
+            AND (request_metadata->>'budgetCharged') IS DISTINCT FROM 'false'
+            AND (provider <> 'freeai' OR outcome = 'SUCCESS')`,
       );
-      if (Number(count.rows[0]?.used || 0) >= dailyCap(process.env)) {
+      if (Number(count.rows[0]?.used || 0) >= cap) {
         await client.query('ROLLBACK');
         return null;
       }
@@ -194,9 +201,21 @@ async function completeModelCall(input: {
   errorCode?: string | null;
 }): Promise<void> {
   const db = await getDb();
+  // Glyph reserves with budgetCharged=false so 403s, rate limits, timeouts,
+  // and malformed replies never charge any budget; only a succeeded Glyph
+  // call promotes budgetCharged=true when an explicit override cap is used.
   await db.query(
     `UPDATE semantic_admission_model_calls
-        SET outcome=$2, latency_ms=$3, input_tokens=$4, output_tokens=$5, error_code=$6
+        SET outcome=$2,
+            latency_ms=$3,
+            input_tokens=$4,
+            output_tokens=$5,
+            error_code=$6,
+            request_metadata=CASE
+              WHEN provider='freeai' AND $2='SUCCESS'
+                THEN COALESCE(request_metadata,'{}'::jsonb) || '{"budgetCharged":true}'::jsonb
+              ELSE request_metadata
+            END
       WHERE id=$1`,
     [
       input.id,

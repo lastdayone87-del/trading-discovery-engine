@@ -19,9 +19,11 @@ export interface AdmissionJudge {
 const UNTRUSTED_START = '<UNTRUSTED_CREATOR_EVIDENCE>';
 const UNTRUSTED_END = '</UNTRUSTED_CREATOR_EVIDENCE>';
 
+import { safeSliceText } from './store';
+
 function bounded(value: string, max: number): string {
-  const text = String(value || '');
-  return text.length <= max ? text : `${text.slice(0, max)}…`;
+  const clean = safeSliceText(value, max + 1);
+  return clean.length <= max ? clean : `${safeSliceText(value, max)}…`;
 }
 
 export function buildAdmissionPrompt(evidence: AdmissionEvidence, role: 'PRIMARY' | 'SECOND'): string {
@@ -131,12 +133,24 @@ async function writeAdmissionCache(cacheKey: string, checksum: string, model: st
   }
 }
 
+function explicitAdmissionDailyCallCap(env: NodeJS.ProcessEnv = process.env): number | null {
+  const raw = String(env.UNIFIED_ADMISSION_DAILY_CALL_CAP ?? env.ADMISSION_SEMANTIC_DAILY_CALL_CAP ?? '').trim();
+  if (!raw) return null;
+  const configuredCap = Number(raw);
+  return Number.isFinite(configuredCap) && configuredCap > 0 ? Math.floor(configuredCap) : null;
+}
+
 async function assertAdmissionBudgetAvailable(): Promise<void> {
-  const configuredCap = Number(process.env.ADMISSION_SEMANTIC_DAILY_CALL_CAP || 5000);
-  const cap = Number.isFinite(configuredCap) && configuredCap > 0 ? Math.floor(configuredCap) : 5000;
+  const cap = explicitAdmissionDailyCallCap();
+  if (cap === null) return;
   try {
     const db = await getDb();
-    const count = await db.query(`SELECT COUNT(*)::int AS used FROM semantic_admission_model_calls WHERE created_at >= date_trunc('day', now()) AND (request_metadata->>'budgetCharged') IS DISTINCT FROM 'false'`);
+    const count = await db.query(
+      `SELECT COUNT(*)::int AS used FROM semantic_admission_model_calls
+        WHERE created_at >= date_trunc('day', now())
+          AND (request_metadata->>'budgetCharged') IS DISTINCT FROM 'false'
+          AND (provider <> 'freeai' OR outcome = 'SUCCESS')`,
+    );
     if (Number(count.rows[0]?.used || 0) >= cap) throw new Error('ADMISSION_SEMANTIC_BUDGET_EXHAUSTED');
   } catch (error) {
     if (error instanceof Error && error.message === 'ADMISSION_SEMANTIC_BUDGET_EXHAUSTED') throw error;
@@ -152,20 +166,24 @@ async function assertAdmissionBudgetAvailable(): Promise<void> {
 }
 
 async function reserveAdmissionModelCall(role: 'PRIMARY' | 'SECOND', provider: string, model: string): Promise<void> {
-  const configuredCap = Number(process.env.ADMISSION_SEMANTIC_DAILY_CALL_CAP || 5000);
-  const cap = Number.isFinite(configuredCap) && configuredCap > 0 ? Math.floor(configuredCap) : 5000;
+  const cap = explicitAdmissionDailyCallCap();
   let client: any;
   try {
     const db = await getDb();
     client = await db.connect();
     await client.query('BEGIN');
-    await client.query(`SELECT pg_advisory_xact_lock(hashtext('semantic_admission_model_budget'))`);
-    const count = await client.query(
-      `SELECT COUNT(*)::int AS used FROM semantic_admission_model_calls WHERE created_at >= date_trunc('day', now()) AND (request_metadata->>'budgetCharged') IS DISTINCT FROM 'false'`,
-    );
-    if (Number(count.rows[0]?.used || 0) >= cap) {
-      await client.query('ROLLBACK');
-      throw new Error('ADMISSION_SEMANTIC_BUDGET_EXHAUSTED');
+    if (cap !== null) {
+      await client.query(`SELECT pg_advisory_xact_lock(hashtext('semantic_admission_model_budget'))`);
+      const count = await client.query(
+        `SELECT COUNT(*)::int AS used FROM semantic_admission_model_calls
+          WHERE created_at >= date_trunc('day', now())
+            AND (request_metadata->>'budgetCharged') IS DISTINCT FROM 'false'
+            AND (provider <> 'freeai' OR outcome = 'SUCCESS')`,
+      );
+      if (Number(count.rows[0]?.used || 0) >= cap) {
+        await client.query('ROLLBACK');
+        throw new Error('ADMISSION_SEMANTIC_BUDGET_EXHAUSTED');
+      }
     }
     await client.query(
       `INSERT INTO semantic_admission_model_calls(role,provider,model) VALUES($1,$2,$3)`,
@@ -175,8 +193,8 @@ async function reserveAdmissionModelCall(role: 'PRIMARY' | 'SECOND', provider: s
   } catch (error) {
     if (client) await client.query('ROLLBACK').catch(() => undefined);
     if (error instanceof Error && error.message === 'ADMISSION_SEMANTIC_BUDGET_EXHAUSTED') throw error;
-    // Budget enforcement must fail closed: an unavailable ledger cannot
-    // authorize unbounded paid calls. The candidate retries later.
+    // Budget enforcement must fail closed when an explicit cap is configured:
+    // an unavailable ledger cannot authorize unbounded paid calls.
     throw new Error('ADMISSION_SEMANTIC_BUDGET_UNAVAILABLE');
   } finally {
     client?.release?.();

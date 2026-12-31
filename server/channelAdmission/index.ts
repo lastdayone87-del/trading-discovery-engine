@@ -220,6 +220,39 @@ function retryDelayMs(attempt: number): number {
   return 24 * 60 * 60 * 1000;
 }
 
+export function isTransientGlmFailureReason(reason: string | null | undefined): boolean {
+  const value = String(reason || '').trim();
+  if (!value) return true;
+  if (value === 'GLM_N_ROUTED_TO_NEXT_STAGE' || value === 'GLM_U_ROUTED_TO_NEXT_STAGE') return false;
+  return /^GLM_HTTP_429|^GLM_HTTP_5|^GLM_INCOMPLETE_BATCH|^GLM_RESPONSE_BODY_READ_FAILED|^GLM_VERDICT_MISSING|^GLM_API_KEY_MISSING|^NO_EVIDENCE$|abort|timeout|fetch failed|econnreset|socket hang up/i.test(value);
+}
+
+export function glmDeferAttemptCount(reasonCodes: unknown): number {
+  if (!Array.isArray(reasonCodes)) return 0;
+  let max = 0;
+  for (const code of reasonCodes) {
+    const match = /^GLM_DEFER_ATTEMPT_(\d+)$/.exec(String(code || ''));
+    if (match) max = Math.max(max, Number(match[1]) || 0);
+  }
+  return max;
+}
+
+export function formatPgErrorDiagnostics(error: unknown): Record<string, unknown> {
+  const err = error as Record<string, unknown> | null;
+  if (!err || typeof err !== 'object') return { message: String(error) };
+  return {
+    message: typeof err.message === 'string' ? err.message : String(error),
+    ...(err.code ? { code: String(err.code) } : {}),
+    ...(err.detail ? { detail: String(err.detail) } : {}),
+    ...(err.where ? { where: String(err.where) } : {}),
+    ...(err.schema ? { schema: String(err.schema) } : {}),
+    ...(err.table ? { table: String(err.table) } : {}),
+    ...(err.column ? { column: String(err.column) } : {}),
+    ...(err.position ? { position: String(err.position) } : {}),
+    ...(typeof err.stack === 'string' ? { stack: err.stack.split('\n').slice(0, 8).join('\n') } : {}),
+  };
+}
+
 function admittedChannel(input: {
   evidence: AdmissionEvidence;
   decisionId: string;
@@ -2194,11 +2227,28 @@ export async function verifyAdmissionCandidate(
             priority: 20,
           };
         }
-        // FALLTHROUGH row (GLM N/U/missing verdict recorded): never rejects.
-        // Decision 2 is still exhausted this pass, so hold attempt-free for
-        // the recovery successor instead of falling into the legacy judge.
+        // Separate transient GLM provider failures (429 1302/1305, 5xx,
+        // aborts/timeouts, missing/incomplete batch verdicts) from genuine
+        // N/U verdicts, and replace the infinite 1h attempts=0 loop with
+        // bounded exponential backoff (1h -> 6h -> 24h for transient errors;
+        // 6h -> 24h for genuine N/U fallthrough).
         if (glmRow && glmRow.route_action === 'FALLTHROUGH') {
-          const reasonCodes = ['UNIFIED_SEMANTIC_HOLD', 'GLM_FALLTHROUGH', 'SEMANTIC_HOLD', 'NO_AUTO_ADMIT_ON_PROVIDER_EXHAUSTION'];
+          const failureReason = String(glmRow.failure_reason || '').trim();
+          const isTransientGlmError = isTransientGlmFailureReason(failureReason);
+          const priorDeferCount = glmDeferAttemptCount(row.reason_codes);
+          const nextDeferCount = priorDeferCount + 1;
+          const delayMs = isTransientGlmError
+            ? retryDelayMs(nextDeferCount)
+            : retryDelayMs(Math.max(2, nextDeferCount + 1));
+          const reasonCodes = [
+            'UNIFIED_SEMANTIC_HOLD',
+            isTransientGlmError ? 'GLM_TRANSIENT_FAILURE' : 'GLM_VERDICT_FALLTHROUGH',
+            'GLM_FALLTHROUGH',
+            ...(failureReason ? [`GLM_REASON:${failureReason.slice(0, 80)}`] : []),
+            `GLM_DEFER_ATTEMPT_${nextDeferCount}`,
+            'SEMANTIC_HOLD',
+            'NO_AUTO_ADMIT_ON_PROVIDER_EXHAUSTION',
+          ];
           if (!options.dryRun) {
             const updated = await updateAdmissionCandidate({
               id: row.id,
@@ -2207,7 +2257,7 @@ export async function verifyAdmissionCandidate(
               reasonCodes,
               evidence,
               evidenceHash: hash,
-              nextCheckAt: new Date(Date.now() + retryDelayMs(1)).toISOString(),
+              nextCheckAt: new Date(Date.now() + delayMs).toISOString(),
               expectedStatus: row.status,
               expectedAttempts: row.attempts,
             });

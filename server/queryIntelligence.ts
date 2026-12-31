@@ -81,8 +81,14 @@ import { selectExplicitTerminologyLanguageContext } from './terminologyLanguageC
 import { isExtractedStandaloneQuery, isNuisanceVocabularySurface, isSearchableTradingTerm, reviewedNativePhraseLanguages } from './terminologySearchability';
 import { assessLlmQueryCandidates, deriveDeterministicQueryCandidates, type ExtractedQueryCandidate, type ExtractedQuerySource } from './extractedQueryDiscovery';
 import { countrySearchLanguageCandidates, normalizeLanguageCode } from './countrySearchHints';
-import { executeProviderCall, resolveGeminiRouteId } from './providerResilience';
-import { geminiOrgIdForSlot } from './evidenceEngine/providers/GeminiSemanticProvider';
+import { executeProviderCall, getGeminiOrgSemanticCooldownExpiry } from './providerResilience';
+import {
+  configuredGeminiRoutes,
+  geminiRouteOrg,
+  resolveCoolingGeminiOrgs,
+  runGeminiRouteFailover,
+  type GeminiRoute,
+} from './evidenceEngine/providers/GeminiSemanticProvider';
 import { appendProviderCallEvent } from './db';
 import { getPublishedOrganicQueryCandidates } from './organicQueryExpansion';
 import { type DiscoveryNeighborhoodDimensions, createNeighborhoodKey } from './discoveryNeighborhood';
@@ -128,16 +134,17 @@ export function filterPausedExtractedQueryRows<T extends { generation_metadata?:
   return enabled ? rows : rows.filter(row => !isExtractedStandaloneQueryRow(row));
 }
 
-// AI Client lazy initialization
-let aiClient: GoogleGenAI | null = null;
-function getAIClient(): GoogleGenAI | null {
-  if (!aiClient && process.env.GEMINI_API_KEY) {
-    aiClient = new GoogleGenAI({
-      apiKey: process.env.GEMINI_API_KEY,
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
-    });
-  }
-  return aiClient;
+// AI Client lazy initialization (per-route cache so failover rotates across all GEMINI_API_KEY slots)
+const queryIntelligenceGeminiClients = new Map<string, GoogleGenAI>();
+function getGeminiClientForRoute(route: GeminiRoute): GoogleGenAI {
+  const existing = queryIntelligenceGeminiClients.get(route.id);
+  if (existing) return existing;
+  const created = new GoogleGenAI({
+    apiKey: route.key,
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+  queryIntelligenceGeminiClients.set(route.id, created);
+  return created;
 }
 
 async function callGeminiSafe<T>(promptFn: () => Promise<T>, retries = 2, delayMs = 1500): Promise<T> {
@@ -976,7 +983,7 @@ export async function extractVocabularyFromCreator(
     return [];
   }
 
-  const ai = getAIClient();
+  const geminiRoutes = configuredGeminiRoutes();
 
   if (!channel.country || channel.country === 'Unknown' || channel.trading_status !== 'TRADING_CONFIRMED') return [];
 
@@ -1263,19 +1270,38 @@ Return ONLY a valid JSON object with format:
       } catch (e: any) {
         console.warn(`[Vocabulary Extraction] Groq attempt skipped for channel ${channel.channel_id}; trying Gemini fallback.`);
       }
-      if (!parsed && ai) {
+      if (!parsed && geminiRoutes.length > 0) {
         try {
+          const orgIds = [...new Set(geminiRoutes.map(route => geminiRouteOrg(route)))];
+          const coolingOrgs = orgIds.length > 1
+            ? await resolveCoolingGeminiOrgs(orgIds, orgId => getGeminiOrgSemanticCooldownExpiry(orgId))
+            : new Set<string>();
           // callGeminiSafe retries transient failures; count each real request
           // at the call site so the ledger reflects provider attempts.
-          const response = await callGeminiSafe(() => {
-            attemptedProvider = 'GEMINI';
-            if (aiRun) aiRun.attempts += 1;
-            return executeProviderCall({context:{provider:'gemini',operation:'vocabulary-extraction',requestMetadata:{geminiRoute:resolveGeminiRouteId('gemini-1'),geminiOrg:geminiOrgIdForSlot(process.env,1)}},timeoutMs:Number(process.env.GEMINI_PROVIDER_TIMEOUT_MS||'45000'),enabled:process.env.PROVIDER_DEADLINES_ENABLED==='true',emit:appendProviderCallEvent,call:(signal) => ai.models.generateContent({
-              model: 'gemini-3.6-flash',
-              contents: prompt,
-              config: { abortSignal: signal }
-            })});
-          });
+          const response = await callGeminiSafe(() =>
+            runGeminiRouteFailover(geminiRoutes, async route => {
+              attemptedProvider = 'GEMINI';
+              if (aiRun) aiRun.attempts += 1;
+              return executeProviderCall({
+                context: {
+                  provider: 'gemini',
+                  operation: 'vocabulary-extraction',
+                  requestMetadata: { geminiRoute: route.id, geminiOrg: geminiRouteOrg(route) },
+                },
+                timeoutMs: Number(process.env.GEMINI_PROVIDER_TIMEOUT_MS || '45000'),
+                enabled: process.env.PROVIDER_DEADLINES_ENABLED === 'true',
+                emit: appendProviderCallEvent,
+                call: (signal) => getGeminiClientForRoute(route).models.generateContent({
+                  model: 'gemini-3.6-flash',
+                  contents: prompt,
+                  config: { abortSignal: signal },
+                }),
+              });
+            }, {
+              isOrgCooling: orgId => coolingOrgs.has(orgId),
+              rotationKey: channel.channel_id,
+            })
+          );
 
           const resText = response.text || '';
           if (aiRun) {

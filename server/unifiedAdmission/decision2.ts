@@ -183,6 +183,13 @@ export function parseDecision2Response(body: any): Omit<UnifiedProviderResult, '
   };
 }
 
+function decision2RotationStart(key: string | undefined, length: number): number {
+  if (!key || length <= 1) return 0;
+  let hash = 0;
+  for (let i = 0; i < key.length; i += 1) hash = (hash * 31 + key.charCodeAt(i)) >>> 0;
+  return hash % length;
+}
+
 export async function callDecision2(input: {
   text: string;
   channelId: string;
@@ -201,11 +208,13 @@ export async function callDecision2(input: {
   if (!slots.length) {
     return failure({ errorCode: 'DECISION2_NO_KEY_CONFIGURED', retryable: false, latencyMs: 0 });
   }
-  const ready = slots.filter(slot => cooldownRemaining(slot.routeId, now()) === 0);
-  if (!ready.length) {
+  const readyUnrotated = slots.filter(slot => cooldownRemaining(slot.routeId, now()) === 0);
+  if (!readyUnrotated.length) {
     const nextReady = Math.min(...slots.map(slot => Number(cooldowns.get(slot.routeId) || 0)));
     return failure({ errorCode: `DECISION2_ALL_KEYS_COOLING:${Math.max(0, nextReady - now())}`, retryable: true, latencyMs: 0 });
   }
+  const start = decision2RotationStart(input.channelId || input.checksum, readyUnrotated.length);
+  const ready = [...readyUnrotated.slice(start), ...readyUnrotated.slice(0, start)];
   let last: UnifiedProviderFailure | null = null;
   // Aggregate failure semantics across keys, tracked by attempted status:
   // - any retryable failure (503/429/transport) outranks permanent errors:

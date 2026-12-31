@@ -95,7 +95,10 @@ export async function callGlyph(input: {
       model,
       channelId: input.channelId,
       evidenceChecksum: input.checksum,
-      requestMetadata: { promptVersion: 'unified-admission-v1' },
+      // Failed Glyph calls (403, 429, 5xx, timeout, malformed reply) must
+      // never count against any budget; completeModelCall promotes this to
+      // true only when outcome === 'SUCCESS'.
+      requestMetadata: { promptVersion: 'unified-admission-v1', budgetCharged: false },
     });
   } catch (error) {
     return failure(`GLYPH_BUDGET_UNAVAILABLE:${error instanceof Error ? error.name : 'UNKNOWN'}`, true, 0);
