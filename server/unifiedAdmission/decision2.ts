@@ -5,6 +5,7 @@ import {
   geminiOrgIdForSlot,
   geminiRouteRotationStart,
   getGeminiRouteUnauthorizedExpiry,
+  getGeminiRouteUnauthorizedGeneration,
   isGeminiRouteUnauthorizedBlocked,
   markGeminiRouteUnauthorized,
   resetGeminiUnauthorizedRouteCacheForTests,
@@ -373,6 +374,7 @@ export async function callDecision2(input: {
       if (heldProbe) await capacity.releaseProbe(heldProbe).catch(() => undefined);
       return failure({ errorCode: 'ADMISSION_SEMANTIC_BUDGET_EXHAUSTED', retryable: true, latencyMs: 0 });
     }
+    const authBlockGenBeforeCall = getGeminiRouteUnauthorizedGeneration({ id: slot.routeId, key: slot.key, orgId: slot.orgId });
     try {
       attemptedOrgs.add(slot.orgId);
       attemptedRouteIds.add(slot.routeId);
@@ -492,7 +494,7 @@ export async function callDecision2(input: {
         continue;
       }
       cooldowns.delete(slot.routeId);
-      clearGeminiRouteUnauthorized({ id: slot.routeId, key: slot.key, orgId: slot.orgId });
+      clearGeminiRouteUnauthorized({ id: slot.routeId, key: slot.key, orgId: slot.orgId }, authBlockGenBeforeCall);
       try {
         await capacity.recordSuccess({
           provider: 'gemini',

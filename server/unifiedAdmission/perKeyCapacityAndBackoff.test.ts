@@ -1009,4 +1009,57 @@ test('GeminiSemanticProvider per-route 401 blocking excludes dead keys across ca
   assert.match(releaseSql[0], /CASE WHEN reason_code='PROVIDER_ROUTE_UNAUTHORIZED' THEN 'BLOCKED' ELSE 'EXHAUSTED' END/);
 });
 
+test('stale in-flight 200 cannot clear a newer 401 block and failover rechecks isRouteBlocked before each attempt', async () => {
+  resetDecision2Cooldowns();
+  const nowMs = Date.parse('2026-12-31T22:30:00Z');
+  const route = { id: 'gemini-1', key: 'race-key', orgId: 'slot-1' };
+
+  // 1. callDecision2: another request marks gemini-1 unauthorized while this request is in flight -> 200 must preserve block.
+  const d2Res = await callDecision2({
+    text: 'x',
+    channelId: 'UCrace',
+    checksum: 'chk-race',
+    env: { GEMINI_API_KEY: 'race-key' },
+    now: () => nowMs,
+    capacity: {
+      getScopeBlocks: async () => new Map(),
+      tryAcquireProbe: async () => null,
+      releaseProbe: async () => undefined,
+      recordExhausted: async (inp) => inp.resumeAt,
+      recordSuccess: async () => undefined,
+    },
+    logger: { reserve: async () => 'id-race', complete: async () => undefined },
+    fetchImpl: async () => {
+      markGeminiRouteUnauthorized(route, nowMs + 10);
+      return new Response(JSON.stringify({ answers: { is_trading_activity: { noul: 0.9 }, has_substantive_trading_evidence: { noul: 0.9 } } }), { status: 200 });
+    },
+  });
+  assert.equal(d2Res.ok, true);
+  assert.equal(isGeminiRouteUnauthorizedBlocked(route, nowMs + 20), true, 'stale decision2 200 must preserve newer 401 block');
+
+  // 2. runGeminiRouteFailover: same generation guard on success + loop-level isRouteBlocked recheck.
+  resetGeminiUnauthorizedRouteCacheForTests();
+  const r1 = { id: 'gemini-1', key: 'r1-key', orgId: 'org-1' };
+  const r2 = { id: 'gemini-2', key: 'r2-key', orgId: 'org-2' };
+  const ok = await runGeminiRouteFailover([r1, r2], async r => {
+    markGeminiRouteUnauthorized(r, nowMs + 10);
+    return r.id;
+  }, {
+    isRouteBlocked: r => isGeminiRouteUnauthorizedBlocked(r, nowMs + 20),
+  });
+  assert.equal(ok, 'gemini-1');
+  assert.equal(isGeminiRouteUnauthorizedBlocked(r1, nowMs + 20), true, 'stale failover 200 must preserve newer 401 block');
+
+  resetGeminiUnauthorizedRouteCacheForTests();
+  const called: string[] = [];
+  await assert.rejects(() => runGeminiRouteFailover([r1, r2], async r => {
+    called.push(r.id);
+    markGeminiRouteUnauthorized(r2, nowMs);
+    throw new ProviderCallError('transient', 'TRANSIENT', true);
+  }, {
+    isRouteBlocked: r => isGeminiRouteUnauthorizedBlocked(r, nowMs),
+  }));
+  assert.deepEqual(called, ['gemini-1'], 'r2 marked blocked while r1 ran must be skipped on loop recheck');
+});
+
 

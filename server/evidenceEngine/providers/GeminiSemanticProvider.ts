@@ -363,7 +363,8 @@ export function attachGeminiRouteErrorSidecar(error: unknown, route: GeminiRoute
 }
 
 export const GEMINI_UNAUTHORIZED_ROUTE_BLOCK_MS = 24 * 60 * 60_000;
-const unauthorizedRouteUntilMs = new Map<string, number>();
+const unauthorizedRouteState = new Map<string, { until: number; generation: number }>();
+let unauthorizedRouteGenerationSeq = 0;
 
 function unauthorizedRouteCacheKey(route: GeminiRoute): string {
   const fingerprint = createHash('sha256').update(route.key).digest('hex').slice(0, 16);
@@ -372,13 +373,17 @@ function unauthorizedRouteCacheKey(route: GeminiRoute): string {
 
 export function getGeminiRouteUnauthorizedExpiry(route: GeminiRoute, nowMs: number = Date.now()): number | undefined {
   const key = unauthorizedRouteCacheKey(route);
-  const until = unauthorizedRouteUntilMs.get(key);
-  if (until === undefined) return undefined;
-  if (until <= nowMs) {
-    unauthorizedRouteUntilMs.delete(key);
+  const entry = unauthorizedRouteState.get(key);
+  if (entry === undefined) return undefined;
+  if (entry.until <= nowMs) {
+    unauthorizedRouteState.delete(key);
     return undefined;
   }
-  return until;
+  return entry.until;
+}
+
+export function getGeminiRouteUnauthorizedGeneration(route: GeminiRoute): number {
+  return unauthorizedRouteState.get(unauthorizedRouteCacheKey(route))?.generation ?? 0;
 }
 
 export function isGeminiRouteUnauthorizedBlocked(route: GeminiRoute, nowMs: number = Date.now()): boolean {
@@ -387,16 +392,26 @@ export function isGeminiRouteUnauthorizedBlocked(route: GeminiRoute, nowMs: numb
 
 export function markGeminiRouteUnauthorized(route: GeminiRoute, nowMs: number = Date.now()): number {
   const until = nowMs + GEMINI_UNAUTHORIZED_ROUTE_BLOCK_MS;
-  unauthorizedRouteUntilMs.set(unauthorizedRouteCacheKey(route), until);
+  unauthorizedRouteGenerationSeq += 1;
+  unauthorizedRouteState.set(unauthorizedRouteCacheKey(route), {
+    until,
+    generation: unauthorizedRouteGenerationSeq,
+  });
   return until;
 }
 
-export function clearGeminiRouteUnauthorized(route: GeminiRoute): void {
-  unauthorizedRouteUntilMs.delete(unauthorizedRouteCacheKey(route));
+export function clearGeminiRouteUnauthorized(route: GeminiRoute, expectedGeneration?: number): void {
+  const key = unauthorizedRouteCacheKey(route);
+  if (expectedGeneration !== undefined) {
+    const current = unauthorizedRouteState.get(key);
+    if (!current || current.generation !== expectedGeneration) return;
+  }
+  unauthorizedRouteState.delete(key);
 }
 
 export function resetGeminiUnauthorizedRouteCacheForTests(): void {
-  unauthorizedRouteUntilMs.clear();
+  unauthorizedRouteState.clear();
+  unauthorizedRouteGenerationSeq = 0;
 }
 
 /**
@@ -687,13 +702,15 @@ export async function runGeminiRouteFailover<T>(
     // head-pick always lands on the next eligible independent account — a
     // same-account sibling of an exhausted account is never retried.
     if (tried.has(route)) continue;
+    if (isRouteBlocked(route)) continue;
     tried.add(route);
     attemptsMade += 1;
     recordProviderAttempt(opts?.budget, 'gemini');
     if (opts?.budget) opts.budget.remaining -= 1;
+    const authBlockGenBeforeCall = getGeminiRouteUnauthorizedGeneration(route);
     try {
       const value = await call(route);
-      clearGeminiRouteUnauthorized(route);
+      clearGeminiRouteUnauthorized(route, authBlockGenBeforeCall);
       return value;
     } catch (error) {
       lastError = error;
