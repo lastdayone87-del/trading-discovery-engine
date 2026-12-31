@@ -225,7 +225,7 @@ export async function fetchUrlFailureHistory(
       `REGEXP_REPLACE(REGEXP_REPLACE(${expr}, '^(https://[^/?#:]+):443([/?#]|$)', '\\1\\2', 'i'), '^(http://[^/?#:]+):80([/?#]|$)', '\\1\\2', 'i')`;
     const canonicalSql = (col: string) => {
       const noPort = stripDefaultPort(col);
-      return `CASE WHEN ${noPort} ~* '^https?://[^/?#]+' THEN LOWER(SUBSTRING(${noPort} FROM '^https?://[^/?#]+')) || REGEXP_REPLACE(SUBSTRING(${noPort} FROM '^https?://[^/?#]+(.*)$'), '^/+$', '') ELSE ${col} END`;
+      return `CASE WHEN ${noPort} ~* '^https?://[^/?#]+' THEN LOWER(COALESCE(SUBSTRING(${noPort} FROM '(?i)^https?://[^/?#]+'), '')) || REGEXP_REPLACE(COALESCE(SUBSTRING(${noPort} FROM '(?i)^https?://[^/?#]+(.*)$'), ''), '^/+$', '') ELSE ${col} END`;
     };
     const normalizedTargets = [...new Set(cleanUrls.map(u => {
       const norm = normalizeSkipUrl(u) || u;

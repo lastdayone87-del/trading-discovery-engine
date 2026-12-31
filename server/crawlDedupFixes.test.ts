@@ -85,7 +85,7 @@ test('upsertSiteInspection protects stronger facts, preserves path case and obse
   assert.match(fn, /jsonb_typeof\(/);
   assert.match(fn, /ORDER BY ord DESC\s+LIMIT 50/);
   assert.match(fn, /NULLIF\(obs->>'observedAt',''\) DESC NULLS LAST, ord DESC/);
-  assert.match(fn, /LOWER\(SUBSTRING\(\(\$\{rawExpr\}\) FROM '\^https\?:\/\/\[\^\/\?#\]\+'\)\) \|\| REGEXP_REPLACE\(SUBSTRING/);
+  assert.match(fn, /LOWER\(COALESCE\(SUBSTRING\(\(\$\{rawExpr\}\) FROM '\(\?i\)\^https\?:\/\/\[\^\/\?#\]\+'\), ''\)\) \|\| REGEXP_REPLACE\(COALESCE\(SUBSTRING\(\(\$\{rawExpr\}\) FROM '\(\?i\)\^https\?:\/\/\[\^\/\?#\]\+\(\.\*\)\$'\), ''\), '\/\+\$', ''\)/);
   assert.doesNotMatch(fn, /obsKeyExpr = `LOWER\(REGEXP_REPLACE/);
   assert.match(fn, /coverageBorrowable/);
   assert.match(fn, /claim_status <> 'DISCARDED'/);

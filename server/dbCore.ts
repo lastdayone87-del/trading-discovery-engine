@@ -4349,7 +4349,7 @@ export async function upsertSiteInspection(row: {
       OR (site_inspections.outcome = 'INSPECTED_NO_MATCH' AND site_inspections.rendered_covered AND NOT site_inspections.retryable)
     )
   )`;
-  const normalizeObsKey = (rawExpr: string) => `(CASE WHEN (${rawExpr}) ~* '^https?://[^/?#]+' THEN LOWER(SUBSTRING((${rawExpr}) FROM '^https?://[^/?#]+')) || REGEXP_REPLACE(SUBSTRING((${rawExpr}) FROM '^https?://[^/?#]+(.*)$'), '^/+$', '') ELSE (${rawExpr}) END)`;
+  const normalizeObsKey = (rawExpr: string) => `(CASE WHEN (${rawExpr}) ~* '^https?://[^/?#]+' THEN LOWER(COALESCE(SUBSTRING((${rawExpr}) FROM '(?i)^https?://[^/?#]+'), '')) || REGEXP_REPLACE(COALESCE(SUBSTRING((${rawExpr}) FROM '(?i)^https?://[^/?#]+(.*)$'), ''), '/+$', '') ELSE (${rawExpr}) END)`;
   const obsKeyExpr = normalizeObsKey(`COALESCE(NULLIF(obs->>'requestedUrl',''), NULLIF(obs->>'finalUrl',''), 'ord:'||ord)`);
   const redirectKeyExpr = normalizeObsKey(`COALESCE(NULLIF(obs->>'requestedUrl',''), 'ord:'||ord)`);
   await db.query(`INSERT INTO site_inspections(site_identity,identity_tier,identity_basis,canonical_url,final_url,outcome,retryable,http_status,failure_class,detail,payload_checksum,candidates,observations,rendered_covered,source_channel_id,claim_status,community_intents,provenance,pending_claims,first_observed_at,last_observed_at,observed_count)
