@@ -36,6 +36,7 @@ import {
   resolveBlockedGeminiOrgs,
   resolveCoolingGeminiOrgs,
   runGeminiRouteFailover,
+  withGeminiProbeLease,
   type GeminiRoute,
 } from './evidenceEngine/providers/GeminiSemanticProvider';
 
@@ -380,25 +381,30 @@ async function callGemini(prompt: string): Promise<{ text: string; provider: str
   const rotationKey = createHash('sha256').update(prompt).digest('hex').slice(0, 16);
   try {
     const response = await runGeminiRouteFailover(routes, async route => {
+      const orgId = geminiRouteOrg(route);
+      const isProbeEligible = blockedOrgs.get(orgId)?.probeEligible === true;
       try {
-        return await executeProviderCall({
-          context: {
-            provider: 'gemini',
-            operation: 'native-query-generation',
-            requestMetadata: {
-              geminiRoute: route.id,
-              geminiOrg: geminiRouteOrg(route),
+        return await withGeminiProbeLease(orgId, 'native-query-generation', isProbeEligible, probe =>
+          executeProviderCall({
+            context: {
+              provider: 'gemini',
+              operation: 'native-query-generation',
+              requestMetadata: {
+                geminiRoute: route.id,
+                geminiOrg: orgId,
+                ...(probe ? { capacityProbeOperation: probe.operation, capacityProbeLease: probe.leaseUntil } : {}),
+              },
             },
-          },
-          timeoutMs: Number(process.env.GEMINI_PROVIDER_TIMEOUT_MS || '45000'),
-          enabled: process.env.PROVIDER_DEADLINES_ENABLED !== 'false',
-          emit: appendProviderCallEvent,
-          call: signal => nativeQueryGeminiClientFor(route).models.generateContent({
-            model,
-            contents: prompt,
-            config: { responseMimeType: 'application/json', abortSignal: signal },
+            timeoutMs: Number(process.env.GEMINI_PROVIDER_TIMEOUT_MS || '45000'),
+            enabled: process.env.PROVIDER_DEADLINES_ENABLED !== 'false',
+            emit: appendProviderCallEvent,
+            call: signal => nativeQueryGeminiClientFor(route).models.generateContent({
+              model,
+              contents: prompt,
+              config: { responseMimeType: 'application/json', abortSignal: signal },
+            }),
           }),
-        });
+        );
       } catch (error) {
         attachGeminiRouteErrorSidecar(error, route);
         throw error;

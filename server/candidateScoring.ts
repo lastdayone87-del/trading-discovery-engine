@@ -10,6 +10,7 @@ import {
   resolveBlockedGeminiOrgs,
   resolveCoolingGeminiOrgs,
   runGeminiRouteFailover,
+  withGeminiProbeLease,
   type GeminiRoute,
 } from './evidenceEngine/providers/GeminiSemanticProvider';
 
@@ -289,22 +290,27 @@ export async function processAiAdjudicationJob(job:{id:string;payload:any;attemp
     ]);
     const response = await runGeminiRouteFailover(routes, async route => {
       const ai = candidateScoringGeminiClientFor(route);
+      const orgId = geminiRouteOrg(route);
+      const isProbeEligible = blockedOrgs.get(orgId)?.probeEligible === true;
       try {
-        return await executeProviderCall({
-          context: {
-            provider: 'gemini',
-            operation: 'candidate-adjudication',
-            jobId: job.id,
-            requestMetadata: {
-              geminiRoute: route.id,
-              geminiOrg: geminiRouteOrg(route),
+        return await withGeminiProbeLease(orgId, 'candidate-adjudication', isProbeEligible, probe =>
+          executeProviderCall({
+            context: {
+              provider: 'gemini',
+              operation: 'candidate-adjudication',
+              jobId: job.id,
+              requestMetadata: {
+                geminiRoute: route.id,
+                geminiOrg: orgId,
+                ...(probe ? { capacityProbeOperation: probe.operation, capacityProbeLease: probe.leaseUntil } : {}),
+              },
             },
-          },
-          timeoutMs: Number(process.env.GEMINI_PROVIDER_TIMEOUT_MS || '45000'),
-          enabled: true,
-          emit: appendProviderCallEvent,
-          call: (signal) => ai.models.generateContent({ model, contents: prompt, config: { responseMimeType: 'application/json', abortSignal: signal } }),
-        });
+            timeoutMs: Number(process.env.GEMINI_PROVIDER_TIMEOUT_MS || '45000'),
+            enabled: true,
+            emit: appendProviderCallEvent,
+            call: (signal) => ai.models.generateContent({ model, contents: prompt, config: { responseMimeType: 'application/json', abortSignal: signal } }),
+          }),
+        );
       } catch (error) {
         attachGeminiRouteErrorSidecar(error, route);
         throw error;

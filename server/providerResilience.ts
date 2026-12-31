@@ -770,14 +770,12 @@ export async function acquireGeminiCapacity(context:ProviderCallContext,signal?:
         const leaseMs = effectiveRow.probe_lease_until ? new Date(String(effectiveRow.probe_lease_until)).getTime() : NaN;
         const validResume = Number.isFinite(resumeAtMs) ? resumeAtMs : null;
         const validLease = Number.isFinite(leaseMs) ? leaseMs : null;
-        const callerProbe = (context.requestMetadata as { capacityProbe?: { scopeKey?: string; operation?: string; leaseUntil?: string } } | undefined)?.capacityProbe;
+        const meta = context.requestMetadata;
         const ownsActiveLease = Boolean(
-          callerProbe
-          && callerProbe.scopeKey === orgId
-          && callerProbe.operation === effectiveRow.operation
-          && callerProbe.leaseUntil
+          meta?.capacityProbeOperation === effectiveRow.operation
+          && meta?.capacityProbeLease
           && validLease !== null
-          && Date.parse(callerProbe.leaseUntil) === validLease
+          && Date.parse(meta.capacityProbeLease) === validLease
           && validLease > nowMs,
         );
         const resumeExpired = effectiveRow.state === 'BLOCKED'

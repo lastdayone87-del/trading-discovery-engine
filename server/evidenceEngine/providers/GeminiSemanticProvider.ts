@@ -169,13 +169,14 @@ const LOCAL_DEFERRAL_REASONS = new Set([
   'GEMINI_CAPACITY_DEFERRED',
   'GEMINI_ORG_TOKEN_BUCKET_EMPTY',
   'GEMINI_OPERATION_DEFERRED_RATE_PRESSURE',
+  'GEMINI_PROBE_LEASE_HELD',
   'GROQ_PROMPT_BUDGET_EXCEEDED',
 ]);
 
 /** Errors raised before any upstream HTTP call (local cooldown/capacity deferral). */
 export function isLocalProviderDeferral(error: unknown): boolean {
   const record = error as Record<string, unknown> | null;
-  if (record && (record.groqCooldownDeferred === true || record.geminiFreeCooldownDeferred === true || record.groqRouteCachedUnauthorized === true)) return true;
+  if (record && (record.groqCooldownDeferred === true || record.geminiFreeCooldownDeferred === true || record.groqRouteCachedUnauthorized === true || record.providerCapacityExhausted === true)) return true;
   const reasons = (error as { providerReasons?: unknown })?.providerReasons;
   return Array.isArray(reasons) && reasons.map(String).some(reason => LOCAL_DEFERRAL_REASONS.has(reason));
 }
@@ -399,6 +400,45 @@ export async function resolveBlockedGeminiOrgs(
     return await getGeminiCapacityScopeBlocks(orgIds, operation);
   } catch {
     return new Map();
+  }
+}
+
+/**
+ * Acquire and carry an atomic probe lease when invoking a reset-eligible
+ * EXHAUSTED/PROBING/BLOCKED Gemini organization, settling it on success and
+ * releasing it in finally if unsettled. Non-probe calls run directly.
+ */
+export async function withGeminiProbeLease<T>(
+  orgId: string,
+  operation: string,
+  isProbeEligible: boolean,
+  fn: (probe: { provider: 'gemini'; scopeKey: string; operation: string; leaseUntil: string } | null) => Promise<T>,
+): Promise<T> {
+  if (!isProbeEligible) return fn(null);
+  const { tryAcquireGeminiScopeProbe, releaseProviderCapacityProbe, recordProviderCapacitySuccess } = await import('../../providerCapacityState');
+  const probe = await tryAcquireGeminiScopeProbe(orgId, operation).catch(() => null);
+  if (!probe) {
+    throw Object.assign(
+      new ProviderCallError(`Gemini account ${orgId} probe lease is already held.`, 'RATE_LIMIT', true, {
+        providerReasons: ['GEMINI_PROBE_LEASE_HELD'],
+        retryAfterMs: 90_000,
+      }),
+      { geminiOrg: orgId, retryAt: Date.now() + 90_000, providerCapacityExhausted: true },
+    );
+  }
+  const startedAt = Date.now();
+  let settled = false;
+  try {
+    const result = await fn(probe);
+    try {
+      await recordProviderCapacitySuccess({ provider: 'gemini', scopeKey: orgId, operation: probe.operation, observedAt: startedAt });
+      settled = true;
+    } catch {
+      // Leave settled=false so finally releases the probe lease.
+    }
+    return result;
+  } finally {
+    if (!settled) await releaseProviderCapacityProbe(probe).catch(() => undefined);
   }
 }
 
@@ -631,13 +671,21 @@ export function defaultClient(): SemanticModelClient | undefined {
       resolveBlockedGeminiOrgs(routes, 'multilingual-semantic-classification'),
     ]);
     const response = await runGeminiRouteFailover(routes, async route => {
+      const orgId = geminiRouteOrg(route);
+      const isProbeEligible = blockedOrgs.get(orgId)?.probeEligible === true;
       try {
-        return await executeProviderCall({
-          context: geminiSemanticProviderContext(observability, { geminiRoute: route.id, geminiOrg: geminiRouteOrg(route) }),
-          timeoutMs: Number(process.env.GEMINI_PROVIDER_TIMEOUT_MS || '135000'),
-          enabled: process.env.PROVIDER_DEADLINES_ENABLED !== 'false', emit: appendProviderCallEvent, signal,
-          call: (signal) => sdkFor(route).models.generateContent({ model, contents: prompt, config: { responseMimeType: 'application/json', temperature: 0, abortSignal: signal, ...geminiBatchOutputConfig(options?.batchSize) } })
-        });
+        return await withGeminiProbeLease(orgId, 'multilingual-semantic-classification', isProbeEligible, probe =>
+          executeProviderCall({
+            context: geminiSemanticProviderContext(observability, {
+              geminiRoute: route.id,
+              geminiOrg: orgId,
+              ...(probe ? { capacityProbeOperation: probe.operation, capacityProbeLease: probe.leaseUntil } : {}),
+            }),
+            timeoutMs: Number(process.env.GEMINI_PROVIDER_TIMEOUT_MS || '135000'),
+            enabled: process.env.PROVIDER_DEADLINES_ENABLED !== 'false', emit: appendProviderCallEvent, signal,
+            call: (signal) => sdkFor(route).models.generateContent({ model, contents: prompt, config: { responseMimeType: 'application/json', temperature: 0, abortSignal: signal, ...geminiBatchOutputConfig(options?.batchSize) } })
+          }),
+        );
       } catch (error) {
         attachGeminiRouteErrorSidecar(error, route);
         throw error;

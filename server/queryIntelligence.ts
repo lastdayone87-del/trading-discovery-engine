@@ -90,6 +90,7 @@ import {
   resolveBlockedGeminiOrgs,
   resolveCoolingGeminiOrgs,
   runGeminiRouteFailover,
+  withGeminiProbeLease,
   type GeminiRoute,
 } from './evidenceEngine/providers/GeminiSemanticProvider';
 import { appendProviderCallEvent } from './db';
@@ -1292,22 +1293,30 @@ Return ONLY a valid JSON object with format:
             return runGeminiRouteFailover(geminiRoutes, async route => {
               attemptedProvider = 'GEMINI';
               if (aiRun) aiRun.attempts += 1;
+              const orgId = geminiRouteOrg(route);
+              const isProbeEligible = blockedOrgs.get(orgId)?.probeEligible === true;
               try {
-                return await executeProviderCall({
-                  context: {
-                    provider: 'gemini',
-                    operation: 'vocabulary-extraction',
-                    requestMetadata: { geminiRoute: route.id, geminiOrg: geminiRouteOrg(route) },
-                  },
-                  timeoutMs: Number(process.env.GEMINI_PROVIDER_TIMEOUT_MS || '45000'),
-                  enabled: process.env.PROVIDER_DEADLINES_ENABLED === 'true',
-                  emit: appendProviderCallEvent,
-                  call: (signal) => getGeminiClientForRoute(route).models.generateContent({
-                    model: 'gemini-3.6-flash',
-                    contents: prompt,
-                    config: { abortSignal: signal },
+                return await withGeminiProbeLease(orgId, 'vocabulary-extraction', isProbeEligible, probe =>
+                  executeProviderCall({
+                    context: {
+                      provider: 'gemini',
+                      operation: 'vocabulary-extraction',
+                      requestMetadata: {
+                        geminiRoute: route.id,
+                        geminiOrg: orgId,
+                        ...(probe ? { capacityProbeOperation: probe.operation, capacityProbeLease: probe.leaseUntil } : {}),
+                      },
+                    },
+                    timeoutMs: Number(process.env.GEMINI_PROVIDER_TIMEOUT_MS || '45000'),
+                    enabled: process.env.PROVIDER_DEADLINES_ENABLED === 'true',
+                    emit: appendProviderCallEvent,
+                    call: (signal) => getGeminiClientForRoute(route).models.generateContent({
+                      model: 'gemini-3.6-flash',
+                      contents: prompt,
+                      config: { abortSignal: signal },
+                    }),
                   }),
-                });
+                );
               } catch (error) {
                 attachGeminiRouteErrorSidecar(error, route);
                 if (aiRun && (error as { providerCapacityExhausted?: unknown })?.providerCapacityExhausted === true) {
