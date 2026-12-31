@@ -204,6 +204,65 @@ function hasInteractiveCommunityControl(html: string): boolean {
   return false;
 }
 
+/**
+ * Recognizes legitimate static TradingView chart-image share pages (`/x/<id>`),
+ * which intentionally render only 1 anchor (`/`), Copy link, and Launch chart.
+ * Requires HTTP 200, a TradingView host and `/x/<id>` path, `TradingView` in the
+ * title, and a matching `<meta property="og:image">` snapshot URL on
+ * `s3.tradingview.com/snapshots/<c>/<id>.<ext>`.
+ */
+function isStaticTradingViewChartSnapshot(
+  finalUrl: string,
+  targetStatus: number | undefined,
+  title: string,
+  html: string,
+): boolean {
+  if (targetStatus !== 200 || !/TradingView/i.test(title)) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(finalUrl);
+  } catch {
+    return false;
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host !== 'tradingview.com' && !host.endsWith('.tradingview.com')) return false;
+  const pathMatch = /^\/x\/([A-Za-z0-9_-]{4,32})\/?$/.exec(parsed.pathname);
+  if (!pathMatch) return false;
+  const snapshotId = pathMatch[1];
+
+  const lower = html.toLowerCase();
+  const headCloseIdx = lower.indexOf('</head>');
+  const scanLimit = headCloseIdx >= 0 ? headCloseIdx : lower.length;
+  let pos = 0;
+  let scanned = 0;
+  while (pos < scanLimit && scanned < 200) {
+    const start = lower.indexOf('<meta', pos);
+    if (start < 0 || start >= scanLimit) break;
+    const nextChar = lower[start + 5];
+    if (!nextChar || !/[\s>]/.test(nextChar)) { pos = start + 5; continue; }
+    const end = html.indexOf('>', start + 5);
+    if (end < 0) break;
+    pos = end + 1;
+    if (end - start > MAX_TAG_SCAN_LEN) continue;
+    scanned++;
+    const tag = html.slice(start, end + 1);
+    const prop = (readHtmlAttr(tag, 'property') || '').trim().toLowerCase();
+    if (prop !== 'og:image') continue;
+    const content = (readHtmlAttr(tag, 'content') || '').trim();
+    try {
+      const imgUrl = new URL(content);
+      if (imgUrl.protocol !== 'https:' || imgUrl.hostname.toLowerCase() !== 's3.tradingview.com') continue;
+      const imgMatch = /^\/snapshots\/([a-z0-9])\/([A-Za-z0-9_-]+)\.(?:png|jpe?g|webp)$/i.exec(imgUrl.pathname);
+      if (imgMatch && imgMatch[1].toLowerCase() === snapshotId[0].toLowerCase() && imgMatch[2] === snapshotId) {
+        return true;
+      }
+    } catch {
+      continue;
+    }
+  }
+  return false;
+}
+
 function safeOrigin(rawUrl: string): string {
   try {
     return new URL(rawUrl).origin;
@@ -518,7 +577,11 @@ export async function attemptBloodTier(
     }
 
     // Missing expected links, community buttons/aria-labels, or thin SPA shell (< 3 anchors) escalates.
-    const interactiveEvidence = hasCommunityLinkEvidence(hrefs) || hasInteractiveCommunityControl(html) || hrefs.length < 3;
+    // Verified static TradingView /x/<id> chart-image share pages legitimately render only 1 anchor.
+    const isStaticTvSnapshot = isStaticTradingViewChartSnapshot(finalUrl, targetStatus, title, html);
+    const interactiveEvidence = hasCommunityLinkEvidence(hrefs)
+      || hasInteractiveCommunityControl(html)
+      || (hrefs.length < 3 && !isStaticTvSnapshot);
     logAttempt({
       requestId,
       durationMs: Date.now() - startedAt,

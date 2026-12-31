@@ -452,3 +452,95 @@ test('bloodTier withEnv isolates BLOOD_SETTLE_MS', async () => {
     else process.env.BLOOD_SETTLE_MS = prev;
   }
 });
+
+test('bloodTier treats static TradingView /x/<id> chart snapshots as clean misses without weakening global threshold', async () => {
+  const tvSnapshotHtml = (extra = '', ogImg = 'https://s3.tradingview.com/snapshots/y/yKAQBisD.png', title = 'COINBASE:LTCUSD Chart Image by Critique-al-Thinker — TradingView') =>
+    `<!doctype html><html><head><title>${title}</title><meta property="og:image" content="${ogImg}"></head><body><a href="/"></a><button>Copy link</button><button>Launch chart</button>${extra}${'<!-- pad -->'.repeat(80)}</body></html>`;
+
+  await withEnv({ BLOOD_ENABLED: 'true', BLOOD_BASE_URL: 'http://blood-browser:9222' }, async () => {
+    // 1. Legitimate static /x/<id> snapshot with 1 anchor does not escalate.
+    const validSnap = await attemptBloodTier('https://www.tradingview.com/x/yKAQBisD', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://www.tradingview.com/x/yKAQBisD',
+        status: 200,
+        title: 'COINBASE:LTCUSD Chart Image by Critique-al-Thinker — TradingView',
+        content_type: 'text/html; charset=utf-8',
+        content: tvSnapshotHtml(),
+      })) as typeof fetch,
+    });
+    assert.equal(validSnap.kind, 'complete-no-match');
+    if (validSnap.kind === 'complete-no-match') assert.equal(validSnap.interactiveEvidence, false);
+
+    // 2. Same /x/<id> path with a community button or link still escalates.
+    const withCommunityBtn = await attemptBloodTier('https://www.tradingview.com/x/yKAQBisD', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://www.tradingview.com/x/yKAQBisD',
+        status: 200,
+        title: 'COINBASE:LTCUSD Chart Image — TradingView',
+        content_type: 'text/html',
+        content: tvSnapshotHtml('<button>Join Discord</button>'),
+      })) as typeof fetch,
+    });
+    assert.equal(withCommunityBtn.kind, 'complete-no-match');
+    if (withCommunityBtn.kind === 'complete-no-match') assert.equal(withCommunityBtn.interactiveEvidence, true);
+
+    // 3. /x/<id> missing matching og:image snapshot metadata (thin SPA shell) still escalates.
+    const missingOg = await attemptBloodTier('https://www.tradingview.com/x/yKAQBisD', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://www.tradingview.com/x/yKAQBisD',
+        status: 200,
+        title: 'TradingView',
+        content_type: 'text/html',
+        content: tvSnapshotHtml('', 'https://s3.tradingview.com/snapshots/z/otherId99.png'),
+      })) as typeof fetch,
+    });
+    assert.equal(missingOg.kind, 'complete-no-match');
+    if (missingOg.kind === 'complete-no-match') assert.equal(missingOg.interactiveEvidence, true);
+
+    // 4. Non-/x/ TradingView path with < 3 anchors still escalates (global threshold unchanged).
+    const profileShell = await attemptBloodTier('https://www.tradingview.com/u/SomeTrader/', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://www.tradingview.com/u/SomeTrader/',
+        status: 200,
+        title: 'SomeTrader — TradingView',
+        content_type: 'text/html',
+        content: tvSnapshotHtml(),
+      })) as typeof fetch,
+    });
+    assert.equal(profileShell.kind, 'complete-no-match');
+    if (profileShell.kind === 'complete-no-match') assert.equal(profileShell.interactiveEvidence, true);
+
+    // 5. Lookalike third-party host with /x/<id> still escalates.
+    const fakeHost = await attemptBloodTier('https://evil-tradingview.com/x/yKAQBisD', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://evil-tradingview.com/x/yKAQBisD',
+        status: 200,
+        title: 'Chart Image — TradingView',
+        content_type: 'text/html',
+        content: tvSnapshotHtml(),
+      })) as typeof fetch,
+    });
+    assert.equal(fakeHost.kind, 'complete-no-match');
+    if (fakeHost.kind === 'complete-no-match') assert.equal(fakeHost.interactiveEvidence, true);
+
+    // 6. Meta tag placed in <body> instead of <head> does not suppress escalation.
+    const bodySpoof = await attemptBloodTier('https://www.tradingview.com/x/yKAQBisD', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://www.tradingview.com/x/yKAQBisD',
+        status: 200,
+        title: 'Chart Image — TradingView',
+        content_type: 'text/html',
+        content: `<!doctype html><html><head><title>Chart Image — TradingView</title></head><body><meta property="og:image" content="https://s3.tradingview.com/snapshots/y/yKAQBisD.png"><a href="/"></a>${'<!-- pad -->'.repeat(80)}</body></html>`,
+      })) as typeof fetch,
+    });
+    assert.equal(bodySpoof.kind, 'complete-no-match');
+    if (bodySpoof.kind === 'complete-no-match') assert.equal(bodySpoof.interactiveEvidence, true);
+  });
+});
+
