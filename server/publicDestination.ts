@@ -13,7 +13,7 @@
  * is the async pre-flight check; the crawler also pins the resolved address at
  * connection time in `pinnedExternalFetch.ts` to close the DNS-rebinding gap.
  */
-import { lookup, resolve4, resolve6 } from 'node:dns/promises';
+import { lookup, resolve4, resolve6, resolveCname } from 'node:dns/promises';
 
 export type DnsResolver = (hostname: string) => Promise<string[]>;
 export interface DnsResolveWithTtlResult {
@@ -37,25 +37,33 @@ const NO_RECORD_DNS_CODES = new Set(['ENODATA', 'ENOTFOUND']);
  *
  * Security invariants:
  * - On partial resolver errors outside ENODATA/ENOTFOUND, any already-observed
- *   non-public address is preserved immediately (`ttlMs: 0`), and otherwise
- *   collected answers are unioned with `fallbackResolve` (`ttlMs: 0`).
+ *   non-public address is preserved immediately (`ttlMs: 0`); otherwise
+ *   `fallbackResolve` must return a non-empty list to union with collected
+ *   answers (`ttlMs: 0`), failing closed if fallback returns empty or throws.
+ * - Clean ENODATA/ENOTFOUND on both A and AAAA returns `[]` without an extra
+ *   fallback lookup.
  * - Node's `resolve4`/`resolve6({ ttl: true })` returns final A/AAAA TTLs only
- *   (not intermediate CNAME TTLs) and queries DNS directly rather than
- *   `/etc/hosts`/NSS, so callers must also enforce a short positive TTL cap
- *   and keep navigation/frame checks uncached.
+ *   (not intermediate CNAME TTLs), so CNAME-backed hosts return `ttlMs: 0`
+ *   (never positively cached beyond an unknown CNAME TTL).
  */
 export async function resolveDnsWithTtl(
   hostname: string,
   deps: {
     resolveV4?: (host: string) => Promise<Array<{ address: string; ttl: number }>>;
     resolveV6?: (host: string) => Promise<Array<{ address: string; ttl: number }>>;
+    resolveCnameRecords?: (host: string) => Promise<string[]>;
     fallbackResolve?: DnsResolver;
   } = {},
 ): Promise<DnsResolveWithTtlResult> {
   const resolveV4 = deps.resolveV4 ?? (host => resolve4(host, { ttl: true }));
   const resolveV6 = deps.resolveV6 ?? (host => resolve6(host, { ttl: true }));
+  const resolveCnameRecords = deps.resolveCnameRecords ?? resolveCname;
   const fallbackResolve = deps.fallbackResolve ?? defaultDnsResolve;
-  const [v4, v6] = await Promise.allSettled([resolveV4(hostname), resolveV6(hostname)]);
+  const [v4, v6, cname] = await Promise.allSettled([
+    resolveV4(hostname),
+    resolveV6(hostname),
+    resolveCnameRecords(hostname),
+  ]);
   const addresses: string[] = [];
   let minTtlSeconds = Number.POSITIVE_INFINITY;
   let unexpectedError = false;
@@ -75,13 +83,26 @@ export async function resolveDnsWithTtl(
       if (!NO_RECORD_DNS_CODES.has(code)) unexpectedError = true;
     }
   }
-  if (unexpectedError || addresses.length === 0) {
+  const hasCname = cname.status === 'fulfilled' && cname.value.length > 0;
+  const cnameUnexpectedError = cname.status === 'rejected'
+    && !NO_RECORD_DNS_CODES.has(String((cname.reason as NodeJS.ErrnoException | undefined)?.code || ''));
+  if (!unexpectedError && addresses.length === 0) {
+    return { addresses: [], ttlMs: 0 };
+  }
+  if (unexpectedError) {
     // Never discard an already-observed non-public address on partial failure.
     if (addresses.some(address => !isPublicIpAddress(address))) {
       return { addresses: [...new Set(addresses)], ttlMs: 0 };
     }
     const fallbackAddresses = await fallbackResolve(hostname);
+    // Fail closed if fallback cannot confirm the full answer set after a family error.
+    if (fallbackAddresses.length === 0) {
+      return { addresses: [], ttlMs: 0 };
+    }
     return { addresses: [...new Set([...addresses, ...fallbackAddresses])], ttlMs: 0 };
+  }
+  if (hasCname || cnameUnexpectedError) {
+    return { addresses: [...new Set(addresses)], ttlMs: 0 };
   }
   const ttlMs = Number.isFinite(minTtlSeconds) ? Math.max(0, minTtlSeconds * 1000) : 0;
   return { addresses: [...new Set(addresses)], ttlMs };

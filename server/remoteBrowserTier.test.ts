@@ -482,10 +482,13 @@ test('route guard aborts heavy non-essential subresources without DNS lookups an
   assert.equal((outcome as { candidates: Array<{ nativeInviteCode: string }> }).candidates[0].nativeInviteCode, 'PaRiTy1');
   assert.ok(handler);
 
+  const expectedBlockedTypes = ['image', 'media', 'font', 'texttrack', 'eventsource', 'manifest'];
+  assert.deepEqual([...BLOCKED_SUBRESOURCE_TYPES].sort(), [...expectedBlockedTypes].sort());
+
   const dnsBeforeBlocked = dnsCalls;
   let aborted = 0;
   let continued = 0;
-  for (const resourceType of BLOCKED_SUBRESOURCE_TYPES) {
+  for (const resourceType of expectedBlockedTypes) {
     await handler!({
       request: () => ({ url: () => `https://cdn.example/asset.${resourceType}`, resourceType: () => resourceType }),
       abort: async () => { aborted++; },
@@ -497,7 +500,7 @@ test('route guard aborts heavy non-essential subresources without DNS lookups an
     abort: async () => { aborted++; },
     continue: async () => { continued++; },
   });
-  assert.equal(aborted, BLOCKED_SUBRESOURCE_TYPES.size + 1);
+  assert.equal(aborted, expectedBlockedTypes.length + 1);
   assert.equal(continued, 0);
   assert.equal(dnsCalls, dnsBeforeBlocked, 'blocked subresources and non-HTTP schemes must not trigger DNS lookups');
 
@@ -511,6 +514,16 @@ test('route guard aborts heavy non-essential subresources without DNS lookups an
   }
   assert.equal(continued, 4, 'essential scripts, stylesheets, XHR, and fetch must be preserved');
   assert.equal(dnsCalls, dnsBeforeEssential + 1, 'repeated subresources on the same host share one TTL-cached DNS lookup');
+
+  // SVG image requests pass through to normal (uncached) destination assessment so icon-only controls do not collapse.
+  const dnsBeforeSvg = dnsCalls;
+  await handler!({
+    request: () => ({ url: () => 'https://cdn.example/icon.svg?v=2', resourceType: () => 'image' }),
+    abort: async () => { aborted++; },
+    continue: async () => { continued++; },
+  });
+  assert.equal(continued, 5, 'SVG image requests must be allowed after destination assessment');
+  assert.equal(dnsCalls, dnsBeforeSvg + 1, 'SVG images must use uncached destination assessment');
 });
 
 test('subresource DNS cache enforces TTL expiry, caps max TTL, singleflights concurrent lookups, and blocks DNS rebinding', async () => {
@@ -571,6 +584,28 @@ test('subresource DNS cache enforces TTL expiry, caps max TTL, singleflights con
   const zeroRebound = await assessZero('https://short.example/2.js');
   assert.equal(zeroRebound.allowed, false);
   assert.equal(zeroCalls, 2);
+
+  // Authoritative TTL below the 15s cap expires at that exact TTL (not the cap).
+  let shortTtlIps = ['93.184.216.1'];
+  let shortTtlCalls = 0;
+  const assessShortTtl = createSessionSubresourceAssessor({
+    now: () => clock,
+    resolveHostWithTtl: async () => {
+      shortTtlCalls++;
+      return { addresses: shortTtlIps, ttlMs: 4_000 };
+    },
+  });
+  assert.equal((await assessShortTtl('https://ttl4s.example/1.js')).allowed, true);
+  assert.equal(shortTtlCalls, 1);
+  shortTtlIps = ['127.0.0.1'];
+  clock += 3_999;
+  assert.equal((await assessShortTtl('https://ttl4s.example/2.js')).allowed, true);
+  assert.equal(shortTtlCalls, 1);
+  clock += 1;
+  const shortRebound = await assessShortTtl('https://ttl4s.example/3.js');
+  assert.equal(shortRebound.allowed, false);
+  assert.equal(shortRebound.reason, 'NON_PUBLIC_RESOLVED_ADDRESS');
+  assert.equal(shortTtlCalls, 2);
 
   // Transient resolution failure is not cached.
   let failNext = true;
@@ -665,15 +700,18 @@ test('client-side document navigations, sub_frame, and unknown resource types al
   assert.equal(docLookups, docLookupsBefore + 3, 'all three must perform fresh DNS lookups');
 });
 
-test('resolveDnsWithTtl preserves private IPs on partial failure, fails closed on fallback error, and normalizes TTLs', async () => {
+test('resolveDnsWithTtl preserves private IPs on partial failure, fails closed on fallback error/empty, disables caching on CNAME, skips fallback on clean ENODATA/ENOTFOUND, and normalizes TTLs', async () => {
   const errTimeout = Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' });
   const errNoData = Object.assign(new Error('nodata'), { code: 'ENODATA' });
+  const errNotFound = Object.assign(new Error('notfound'), { code: 'ENOTFOUND' });
+  const noCname = async () => { throw errNoData; };
 
   // Private IPv4 already observed + IPv6 unexpected error -> preserve private IP immediately with ttlMs=0.
   let fallbackCalled = false;
   const privatePartial = await resolveDnsWithTtl('evil.example', {
     resolveV4: async () => [{ address: '127.0.0.1', ttl: 300 }],
     resolveV6: async () => { throw errTimeout; },
+    resolveCnameRecords: noCname,
     fallbackResolve: async () => { fallbackCalled = true; return ['93.184.216.1']; },
   });
   assert.deepEqual(privatePartial, { addresses: ['127.0.0.1'], ttlMs: 0 });
@@ -683,21 +721,60 @@ test('resolveDnsWithTtl preserves private IPs on partial failure, fails closed o
   await assert.rejects(() => resolveDnsWithTtl('flaky.example', {
     resolveV4: async () => [{ address: '93.184.216.1', ttl: 60 }],
     resolveV6: async () => { throw errTimeout; },
+    resolveCnameRecords: noCname,
     fallbackResolve: async () => { throw errTimeout; },
   }));
 
-  // Public IPv4 + IPv6 ENODATA -> uses minimum positive TTL.
+  // Public IPv4 + IPv6 unexpected error + fallback returns [] -> fail closed with empty addresses.
+  const emptyFallback = await resolveDnsWithTtl('empty-fallback.example', {
+    resolveV4: async () => [{ address: '93.184.216.1', ttl: 60 }],
+    resolveV6: async () => { throw errTimeout; },
+    resolveCnameRecords: noCname,
+    fallbackResolve: async () => [],
+  });
+  assert.deepEqual(emptyFallback, { addresses: [], ttlMs: 0 });
+
+  // Clean ENODATA/ENOTFOUND on both A and AAAA -> returns [] without calling fallbackResolve.
+  let nxFallbackCalled = false;
+  const nx = await resolveDnsWithTtl('nonexistent.example', {
+    resolveV4: async () => { throw errNotFound; },
+    resolveV6: async () => { throw errNoData; },
+    resolveCnameRecords: noCname,
+    fallbackResolve: async () => { nxFallbackCalled = true; return ['93.184.216.1']; },
+  });
+  assert.deepEqual(nx, { addresses: [], ttlMs: 0 });
+  assert.equal(nxFallbackCalled, false);
+
+  // Public IPv4 + IPv6 ENODATA (no CNAME) -> uses minimum positive TTL.
   const ok = await resolveDnsWithTtl('cdn.example', {
     resolveV4: async () => [{ address: '93.184.216.1', ttl: 12 }, { address: '93.184.216.2', ttl: 5 }],
     resolveV6: async () => { throw errNoData; },
+    resolveCnameRecords: noCname,
     fallbackResolve: async () => { throw new Error('must not call fallback'); },
   });
   assert.deepEqual(ok, { addresses: ['93.184.216.1', '93.184.216.2'], ttlMs: 5000 });
+
+  // CNAME-backed host -> disables positive caching (ttlMs=0) since final A/AAAA TTL ignores CNAME TTL.
+  const cnameHost = await resolveDnsWithTtl('alias.example', {
+    resolveV4: async () => [{ address: '93.184.216.1', ttl: 300 }],
+    resolveV6: async () => { throw errNoData; },
+    resolveCnameRecords: async () => ['target.example.com'],
+  });
+  assert.deepEqual(cnameHost, { addresses: ['93.184.216.1'], ttlMs: 0 });
+
+  // Unexpected CNAME lookup error -> disables positive caching (ttlMs=0).
+  const cnameErr = await resolveDnsWithTtl('cname-err.example', {
+    resolveV4: async () => [{ address: '93.184.216.1', ttl: 300 }],
+    resolveV6: async () => { throw errNoData; },
+    resolveCnameRecords: async () => { throw errTimeout; },
+  });
+  assert.deepEqual(cnameErr, { addresses: ['93.184.216.1'], ttlMs: 0 });
 
   // Negative/non-finite TTL normalizes to 0.
   const badTtl = await resolveDnsWithTtl('weird.example', {
     resolveV4: async () => [{ address: '93.184.216.1', ttl: -5 }],
     resolveV6: async () => { throw errNoData; },
+    resolveCnameRecords: noCname,
   });
   assert.equal(badTtl.ttlMs, 0);
 });
@@ -781,10 +858,15 @@ test('routeWebSocket is registered before page creation and closes sockets witho
 
 test('CDP Network.setBlockedURLs runs before goto, excludes svg/js/css, detaches cleanly, and fails open to route guard', async () => {
   setRemoteEnv();
-  assert.ok(BLOCKED_ASSET_URL_PATTERNS.includes('*.png'));
-  assert.ok(BLOCKED_ASSET_URL_PATTERNS.includes('*.png?*'));
-  assert.ok(BLOCKED_ASSET_URL_PATTERNS.includes('*.woff2'));
-  assert.ok(BLOCKED_ASSET_URL_PATTERNS.includes('*.mp4'));
+  const expectedBlockedPatterns = [
+    '*://*:*/*.png', '*://*:*/*.jpg', '*://*:*/*.jpeg', '*://*:*/*.gif',
+    '*://*:*/*.webp', '*://*:*/*.avif', '*://*:*/*.bmp', '*://*:*/*.ico',
+    '*://*:*/*.mp4', '*://*:*/*.webm', '*://*:*/*.mov', '*://*:*/*.avi',
+    '*://*:*/*.mp3', '*://*:*/*.wav', '*://*:*/*.ogg', '*://*:*/*.m4a',
+    '*://*:*/*.woff', '*://*:*/*.woff2', '*://*:*/*.ttf', '*://*:*/*.otf',
+    '*://*:*/*.eot',
+  ];
+  assert.deepEqual(BLOCKED_ASSET_URL_PATTERNS, expectedBlockedPatterns);
   assert.ok(BLOCKED_ASSET_URL_PATTERNS.every(p => !/\.(svg|js|css|html|json)\b/i.test(p)), 'must not block svg/js/css/html/json');
 
   const events: string[] = [];
@@ -798,7 +880,10 @@ test('CDP Network.setBlockedURLs runs before goto, excludes svg/js/css, detaches
         send: async (method: string, params?: Record<string, unknown>) => {
           events.push(`send:${method}`);
           if (method === 'Network.setBlockedURLs') {
-            assert.deepEqual(params?.urls, BLOCKED_ASSET_URL_PATTERNS);
+            assert.deepEqual(
+              params?.urlPatterns,
+              expectedBlockedPatterns.map(urlPattern => ({ urlPattern, block: true })),
+            );
           }
         },
         detach: async () => { events.push('detach'); },
@@ -817,9 +902,14 @@ test('CDP Network.setBlockedURLs runs before goto, excludes svg/js/css, detaches
   assert.equal(ok.kind, 'complete-no-match');
   assert.deepEqual(events, ['route', 'newPage', 'newCDPSession', 'send:Network.enable', 'send:Network.setBlockedURLs', 'goto', 'detach']);
 
-  // Graceful fallback when CDP session creation fails.
+  // Graceful fallback when CDP session creation fails: route guard must remain active.
+  let fallbackHandler: ((route: {
+    request: () => { url: () => string; resourceType: () => string };
+    abort: () => Promise<void>;
+    continue: () => Promise<void>;
+  }) => Promise<void>) | undefined;
   const fallbackContext = {
-    route: async () => {},
+    route: async (_pattern: string, installed: typeof fallbackHandler) => { fallbackHandler = installed; },
     newPage: async () => page,
     newCDPSession: async () => { throw new Error('cdp unsupported'); },
   };
@@ -828,5 +918,42 @@ test('CDP Network.setBlockedURLs runs before goto, excludes svg/js/css, detaches
     resolveHost: PUBLIC_RESOLVER,
   });
   assert.equal(fallbackOutcome.kind, 'complete-no-match');
+  assert.ok(fallbackHandler);
+  let privateAborted = 0;
+  let privateContinued = 0;
+  await fallbackHandler!({
+    request: () => ({ url: () => 'http://127.0.0.1/secret', resourceType: () => 'fetch' }),
+    abort: async () => { privateAborted++; },
+    continue: async () => { privateContinued++; },
+  });
+  assert.equal(privateAborted, 1, 'route guard must still abort private requests after CDP setup fails');
+  assert.equal(privateContinued, 0);
+
+  // Stalled detach() after CDP setup failure must be bounded (not hang cleanup).
+  let detachCalls = 0;
+  let detachTimer: ReturnType<typeof setTimeout> | undefined;
+  const stalledContext = {
+    route: async () => {},
+    newPage: async () => page,
+    newCDPSession: async () => ({
+      send: async () => { throw new Error('Network.enable failed'); },
+      detach: () => {
+        detachCalls++;
+        return new Promise<void>((resolve) => {
+          detachTimer = setTimeout(resolve, 10_000);
+          detachTimer.unref?.();
+        });
+      },
+    }),
+  };
+  const startedAt = Date.now();
+  const stalledOutcome = await attemptRemoteBrowserTier('https://creator.example/community', {
+    connectOverCDP: async () => ({ contexts: () => [stalledContext], newContext: async () => stalledContext, close: async () => {} }),
+    resolveHost: PUBLIC_RESOLVER,
+  });
+  if (detachTimer) clearTimeout(detachTimer);
+  assert.equal(stalledOutcome.kind, 'complete-no-match');
+  assert.equal(detachCalls, 1, 'detach must run only once (not retried in finally after setup catch)');
+  assert.ok(Date.now() - startedAt < 5_000, 'setup-failure detach must be bounded');
 });
 

@@ -52,15 +52,21 @@ export const BLOCKED_SUBRESOURCE_TYPES = new Set([
 
 /**
  * Heavy binary asset URL patterns blocked directly inside Chromium via CDP
- * `Network.setBlockedURLs` BEFORE `Fetch.requestPaused` crosses the remote
- * tunnel to the VPS. Uses `*.ext` + `*.ext?*` so JS/CSS/API paths are never
- * matched; `*.svg` is omitted to avoid collapsing icon-only buttons.
+ * `Network.setBlockedURLs` `urlPatterns` (WHATWG URLPattern) BEFORE
+ * `Fetch.requestPaused` crosses the remote tunnel to the VPS. URLPattern
+ * matches pathname only (ignoring query strings), so URLs like
+ * `/api/community?avatar=cover.png` or `/app.js?img=hero.png` are preserved.
+ * `*.svg` is omitted to avoid collapsing icon-only buttons.
+ * Note: CDP `setBlockedURLs` still matches by URL pattern rather than resource
+ * type, so an API/document path literally ending in e.g. `.png` or `.mp4`
+ * could match; older Chromium builds that ignore or reject `urlPatterns`
+ * fall back cleanly to the `context.route` guard.
  */
 export const BLOCKED_ASSET_URL_PATTERNS = [
   'png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'bmp', 'ico',
   'mp4', 'webm', 'mov', 'avi', 'mp3', 'wav', 'ogg', 'm4a',
   'woff', 'woff2', 'ttf', 'otf', 'eot',
-].flatMap(ext => [`*.${ext}`, `*.${ext}?*`]);
+].map(ext => `*://*:*/*.${ext}`);
 
 /**
  * Only these non-navigation subresource types may use the short-lived
@@ -436,17 +442,18 @@ export async function attemptRemoteBrowserTier(
         try {
           const request = route.request();
           const requestUrl = request.url();
-          let protocol = '';
-          try { protocol = new URL(requestUrl).protocol; } catch {
+          let parsedUrl: URL;
+          try { parsedUrl = new URL(requestUrl); } catch {
             await route.abort().catch(() => { /* settled */ });
             return;
           }
-          if (protocol !== 'http:' && protocol !== 'https:') {
+          if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
             await route.abort().catch(() => { /* settled */ });
             return;
           }
           const resourceType = typeof request.resourceType === 'function' ? request.resourceType() : '';
-          if (BLOCKED_SUBRESOURCE_TYPES.has(resourceType)) {
+          const isSvgImage = resourceType === 'image' && parsedUrl.pathname.toLowerCase().endsWith('.svg');
+          if (BLOCKED_SUBRESOURCE_TYPES.has(resourceType) && !isSvgImage) {
             await route.abort().catch(() => { /* settled */ });
             return;
           }
@@ -489,20 +496,36 @@ export async function attemptRemoteBrowserTier(
       if (capacity) return capacity;
       return { kind: 'incomplete', reason: 'setup-failed' };
     }
-    // Block heavy binary asset extensions directly inside remote Chromium
-    // before Fetch.requestPaused crosses the VPS tunnel. Best-effort only:
-    // context.route still aborts extensionless image/media/font requests.
+    // Block heavy binary asset URLs inside remote Chromium via CDP
+    // `urlPatterns` (path-only WHATWG URLPattern matching) before
+    // Fetch.requestPaused crosses the VPS tunnel. Best-effort only:
+    // context.route still aborts extensionless image/media/font requests and
+    // older Chromium builds that ignore or reject `urlPatterns` fall back
+    // cleanly to context.route.
     let cdpSession: RemoteCdpSession | null = null;
+    const detachCdpSession = async (): Promise<void> => {
+      const session = cdpSession;
+      cdpSession = null;
+      if (!session?.detach) return;
+      let detachTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          Promise.resolve().then(() => session.detach!()).catch(() => { /* best-effort detach */ }),
+          new Promise<void>((resolve) => { detachTimer = setTimeout(resolve, 2000); }),
+        ]);
+      } finally {
+        if (detachTimer) clearTimeout(detachTimer);
+      }
+    };
     if (typeof context.newCDPSession === 'function') {
       try {
         cdpSession = await bounded(context.newCDPSession(page));
         await bounded(cdpSession.send('Network.enable'));
-        await bounded(cdpSession.send('Network.setBlockedURLs', { urls: BLOCKED_ASSET_URL_PATTERNS }));
+        await bounded(cdpSession.send('Network.setBlockedURLs', {
+          urlPatterns: BLOCKED_ASSET_URL_PATTERNS.map(urlPattern => ({ urlPattern, block: true })),
+        }));
       } catch {
-        if (cdpSession?.detach) {
-          await cdpSession.detach().catch(() => { /* best-effort detach */ });
-        }
-        cdpSession = null;
+        await detachCdpSession();
       }
     }
     let interactionFailure: string | null = null;
@@ -780,17 +803,7 @@ export async function attemptRemoteBrowserTier(
         interactiveEvidence: interactiveEvidence || snapshotCommunityLinks,
       };
     } finally {
-      if (cdpSession?.detach) {
-        let detachTimer: ReturnType<typeof setTimeout> | undefined;
-        try {
-          await Promise.race([
-            Promise.resolve().then(() => cdpSession!.detach!()).catch(() => { /* best-effort detach */ }),
-            new Promise<void>((resolve) => { detachTimer = setTimeout(resolve, 2000); }),
-          ]);
-        } finally {
-          if (detachTimer) clearTimeout(detachTimer);
-        }
-      }
+      await detachCdpSession();
       let pageCloseTimer: ReturnType<typeof setTimeout> | undefined;
       try {
         await Promise.race([
