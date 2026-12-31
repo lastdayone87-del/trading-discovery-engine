@@ -184,13 +184,37 @@ export function buildBorrowedSiteInspection(
   row: CachedSiteInspection,
   borrower: { requestedUrl: string; surface: string; required: boolean; wrapperUrl?: string; observedAt: string; channelId?: string },
 ): BorrowedSiteInspection {
-  const observations = (Array.isArray(row.observations) ? row.observations : []).map(item => {
+  const rawObservations = Array.isArray(row.observations) ? row.observations : [];
+  const targetKey = normalizeCoverageKey(borrower.requestedUrl);
+  // Multi-path clean rows merge observations from distinct seeds (e.g. /a and
+  // /b). Replay only the observations matching the requested URL so a borrow
+  // for /a never reports visiting /b or borrows /b's finalUrl/timestamp. Fall
+  // back to the full array when no observation matches directly (e.g. legacy
+  // rows or cross-path FOUND borrows).
+  const matchedObservations = targetKey
+    ? rawObservations.filter(item => {
+        if (!item || typeof item !== 'object') return false;
+        const source = item as Record<string, unknown>;
+        return [source.requestedUrl, source.rootUrl, source.finalUrl].some(
+          candidate => typeof candidate === 'string' && normalizeCoverageKey(candidate) === targetKey,
+        );
+      })
+    : [];
+  const selectedObservations = matchedObservations.length > 0 ? matchedObservations : rawObservations;
+  const hasMatchedPath = matchedObservations.length > 0;
+  const observations = selectedObservations.map(item => {
     const source = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+    const sourceFinalUrl = typeof source.finalUrl === 'string' && source.finalUrl.length > 0
+      ? source.finalUrl
+      : undefined;
+    const sourceObservedAt = typeof source.observedAt === 'string' && source.observedAt.length > 0
+      ? source.observedAt
+      : undefined;
     return {
       ...source,
       requestedUrl: borrower.requestedUrl,
       rootUrl: borrower.requestedUrl,
-      finalUrl: typeof row.finalUrl === 'string' ? row.finalUrl : source.finalUrl,
+      finalUrl: sourceFinalUrl ?? (typeof row.finalUrl === 'string' ? row.finalUrl : source.finalUrl),
       wrapperUrl: borrower.wrapperUrl ?? source.wrapperUrl,
       surface: borrower.surface,
       // Each observation keeps its own required flag (static seeds are
@@ -201,7 +225,7 @@ export function buildBorrowedSiteInspection(
       observedAt: borrower.observedAt,
       siteCacheHit: true,
       siteIdentity: row.siteIdentity,
-      siteObservedAt: row.lastObservedAt,
+      siteObservedAt: hasMatchedPath ? (sourceObservedAt ?? row.lastObservedAt) : row.lastObservedAt,
     };
   });
   // Same-owner candidate recovery (E3): candidates flow back ONLY to the

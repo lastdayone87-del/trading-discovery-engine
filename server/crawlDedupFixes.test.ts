@@ -3,7 +3,7 @@ import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import { timeoutSuppressionKey } from './communityRetryPolicy';
 import { normalizeSkipUrl, skippedUrlsFromHistory } from './crawlUrlSkipPolicy';
-import { isExactBarrierPageCover, isIncompleteSiteInspection } from './siteInspectionCache';
+import { buildBorrowedSiteInspection, isExactBarrierPageCover, isIncompleteSiteInspection } from './siteInspectionCache';
 
 test('isIncompleteSiteInspection includes REDIRECT_LIMIT ACQUISITION_FAILED alongside retryable and PARTIALLY_INSPECTED', () => {
   assert.equal(isIncompleteSiteInspection({ outcome: 'INSPECTED_NO_MATCH', retryable: false, failureClass: '' }), false);
@@ -133,3 +133,46 @@ test('inspector preserves Tier C strict FOUND across redirects, guards PENDING a
   assert.match(src, /payloadChecksum:redirectChecksum,/);
   assert.match(src, /siteRowsByIdentity\.set\(requestedIdentity\.siteIdentity,/);
 });
+
+test('buildBorrowedSiteInspection selects only the matched path observations and preserves their finalUrl and observedAt on multi-path rows', () => {
+  const t1 = '2026-12-30T10:00:00.000Z';
+  const t2 = '2026-12-31T10:00:00.000Z';
+  const now = '2026-12-31T12:00:00.000Z';
+  const borrowed = buildBorrowedSiteInspection({
+    siteIdentity: 'example.com',
+    identityTier: 'A',
+    canonicalUrl: 'https://example.com/b',
+    finalUrl: 'https://example.com/b-final',
+    outcome: 'INSPECTED_NO_MATCH',
+    retryable: false,
+    httpStatus: 200,
+    failureClass: '',
+    detail: 'clean',
+    payloadChecksum: 'chk',
+    candidates: [],
+    observations: [
+      { requestedUrl: 'https://example.com/a', rootUrl: 'https://example.com/a', finalUrl: 'https://example.com/a-final', surface: 'CREATOR_WEBSITES', required: true, outcome: 'INSPECTED_NO_MATCH', retryable: false, observedAt: t1 },
+      { requestedUrl: 'https://example.com/b', rootUrl: 'https://example.com/b', finalUrl: 'https://example.com/b-final', surface: 'CREATOR_WEBSITES', required: true, outcome: 'INSPECTED_NO_MATCH', retryable: false, observedAt: t2 },
+    ],
+    renderedCovered: true,
+    sourceChannelId: 'UCorig',
+    claimStatus: 'CLAIMED',
+    communityIntents: [],
+    provenance: {},
+    pendingClaims: {},
+    lastObservedAt: t2,
+  }, {
+    requestedUrl: 'https://example.com/a/',
+    surface: 'CREATOR_WEBSITES',
+    required: false,
+    observedAt: now,
+  });
+  assert.equal(borrowed.observations.length, 1);
+  const obs = borrowed.observations[0] as Record<string, unknown>;
+  assert.equal(obs.requestedUrl, 'https://example.com/a/');
+  assert.equal(obs.finalUrl, 'https://example.com/a-final');
+  assert.equal(obs.siteObservedAt, t1);
+  assert.equal(obs.observedAt, now);
+  assert.equal(obs.siteCacheHit, true);
+});
+
