@@ -346,6 +346,10 @@ export async function callDecision2(input: {
     if (isProbeOrg) {
       heldProbe = await capacity.tryAcquireProbe(slot.orgId, DECISION_2_OPERATION).catch(() => null);
       if (!heldProbe) continue;
+      if (isGeminiRouteUnauthorizedBlocked(slotRoute, now())) {
+        await capacity.releaseProbe(heldProbe).catch(() => undefined);
+        continue;
+      }
     }
     attemptIndex += 1;
     let callId: string | null = null;

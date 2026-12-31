@@ -1064,6 +1064,39 @@ test('stale in-flight 200 cannot clear a newer 401 block and failover rechecks i
   assert.equal(d2ReserveRace.ok, true);
   assert.equal(isGeminiRouteUnauthorizedBlocked(route, nowMs + 20), true, '401 marked during reserve() must survive 200');
 
+  // 1c. 401 marked while tryAcquireProbe() is pending releases the probe and skips reserve/fetch.
+  resetGeminiUnauthorizedRouteCacheForTests();
+  resetDecision2Cooldowns();
+  let probeReleased = 0;
+  let reserveCalled = 0;
+  let fetchCalled = 0;
+  const d2ProbeRace = await callDecision2({
+    text: 'x',
+    channelId: 'UCrace-probe',
+    checksum: 'chk-race-probe',
+    env: { GEMINI_API_KEY: 'race-key' },
+    now: () => nowMs,
+    capacity: {
+      getScopeBlocks: async () => new Map([['slot-1', { state: 'BLOCKED', operation: '*', reasonCode: 'PROVIDER_ROUTE_UNAUTHORIZED', resumeAt: nowMs - 1000, probeEligible: true }]]),
+      tryAcquireProbe: async (scopeKey, operation) => {
+        markGeminiRouteUnauthorized(route, nowMs + 5);
+        return { provider: 'gemini', scopeKey, operation, leaseOwner: 'lease-1', leaseUntil: new Date(nowMs + 60_000).toISOString() };
+      },
+      releaseProbe: async () => { probeReleased += 1; },
+      recordExhausted: async (inp) => inp.resumeAt,
+      recordSuccess: async () => undefined,
+    },
+    logger: {
+      reserve: async () => { reserveCalled += 1; return 'id-race-probe'; },
+      complete: async () => undefined,
+    },
+    fetchImpl: async () => { fetchCalled += 1; return new Response('{}', { status: 200 }); },
+  });
+  assert.equal(d2ProbeRace.ok, false);
+  assert.equal(probeReleased, 1, 'probe must be released when route becomes 401-blocked during tryAcquireProbe');
+  assert.equal(reserveCalled, 0, 'reserve must not run after post-probe 401 block');
+  assert.equal(fetchCalled, 0, 'fetch must not run after post-probe 401 block');
+
   // 2. runGeminiRouteFailover: same generation guard on success + loop-level isRouteBlocked recheck.
   resetGeminiUnauthorizedRouteCacheForTests();
   const r1 = { id: 'gemini-1', key: 'r1-key', orgId: 'org-1' };
