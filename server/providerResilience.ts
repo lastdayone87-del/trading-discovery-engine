@@ -748,6 +748,59 @@ export async function acquireGeminiCapacity(context:ProviderCallContext,signal?:
     client=await acquireGeminiAccountLock(db,orgId,signal,deadlineAtMs);
     lockHeld=true;
     if(signal?.aborted)throw abortError();
+    try {
+      const capRes = await queryWithDeadline(
+        client,
+        `SELECT operation, state, resume_at, probe_lease_until, reason_code
+           FROM provider_capacity_state
+          WHERE provider = 'gemini'
+            AND scope_key = $1
+            AND operation IN ('*', $2)`,
+        [orgId, context.operation],
+        signal,
+        deadlineAtMs,
+      );
+      const capRows = (capRes?.rows || []) as Array<{ operation: string; state: string; resume_at: unknown; probe_lease_until: unknown; reason_code: string | null }>;
+      const dailyRow = capRows.find(r => r.operation === '*');
+      const exactRow = capRows.find(r => r.operation === context.operation);
+      const effectiveRow = dailyRow && dailyRow.state !== 'HEALTHY' ? dailyRow : exactRow || dailyRow;
+      if (effectiveRow && effectiveRow.state !== 'HEALTHY') {
+        const nowMs = Date.now();
+        const resumeAtMs = effectiveRow.resume_at ? new Date(String(effectiveRow.resume_at)).getTime() : NaN;
+        const leaseMs = effectiveRow.probe_lease_until ? new Date(String(effectiveRow.probe_lease_until)).getTime() : NaN;
+        const validResume = Number.isFinite(resumeAtMs) ? resumeAtMs : null;
+        const validLease = Number.isFinite(leaseMs) ? leaseMs : null;
+        const probeEligible = effectiveRow.state !== 'BLOCKED'
+          && (validLease === null || validLease <= nowMs)
+          && (validResume === null || validResume <= nowMs);
+        if (!probeEligible) {
+          const retryAt = validResume && validResume > nowMs ? validResume : nowMs + 90_000;
+          const reasonCode = effectiveRow.reason_code || (effectiveRow.state === 'BLOCKED' ? 'PROVIDER_CREDENTIALS_EXHAUSTED' : 'GEMINI_CAPACITY_EXHAUSTED');
+          await unlockAndRelease();
+          throw Object.assign(
+            new ProviderCallError(
+              `Gemini account ${orgId} is ${effectiveRow.state.toLowerCase()} in provider_capacity_state (${reasonCode}).`,
+              effectiveRow.state === 'BLOCKED' ? 'CREDENTIALS_EXHAUSTED' : 'RATE_LIMIT',
+              true,
+              {
+                providerReasons: [reasonCode],
+                retryAfterMs: Math.max(1, retryAt - nowMs),
+                cooldownUntilMs: validResume ?? undefined,
+              },
+            ),
+            {
+              geminiRoute: routeId,
+              geminiOrg: orgId,
+              retryAt,
+              providerCapacityExhausted: true,
+            },
+          );
+        }
+      }
+    } catch (error) {
+      if (error instanceof ProviderCallError) throw error;
+      // Fail open if provider_capacity_state is absent in an unmigrated/mock DB.
+    }
     const capacityConfig = geminiCapacityConfig();
     const [lastAny,lastRate,lastSemantic,lastVocabulary,orgWindowCalls]=await Promise.all([
       // Pacing is per account. Strict org match: an untagged legacy row is

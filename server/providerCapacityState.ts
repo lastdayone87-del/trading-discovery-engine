@@ -374,6 +374,119 @@ export async function peekSemanticCapacityAvailable(
   });
 }
 
+export interface GeminiCapacityScopeBlock {
+  state: ProviderCapacityName;
+  operation: string;
+  resumeAt: number | null;
+  reasonCode: string | null;
+  probeEligible: boolean;
+}
+
+/**
+ * Per-account lockout lookup against provider_capacity_state. Returns only
+ * non-healthy accounts for the requested scope keys:
+ *  - `BLOCKED`: hard-blocked (`probeEligible: false`).
+ *  - `EXHAUSTED`/`PROBING` with an active `probe_lease_until > nowMs`: hard-blocked
+ *    so concurrent workers do not race the probe holder.
+ *  - `EXHAUSTED`/`PROBING` with a future `resume_at > nowMs`: hard-blocked until reset.
+ *  - `EXHAUSTED`/`PROBING` with past/null `resume_at` and no active lease:
+ *    `probeEligible: true` (caller must acquire an atomic probe lease before calling).
+ * A daily (`operation='*'`) non-healthy row always overrides an operation-specific row.
+ */
+export async function getGeminiCapacityScopeBlocks(
+  scopeKeys: string[],
+  operation: string,
+  nowMs: number = Date.now(),
+  dbOverride?: CapacityDb,
+): Promise<Map<string, GeminiCapacityScopeBlock>> {
+  const uniqueScopes = [...new Set(scopeKeys.map(s => String(s || '').trim()).filter(Boolean))];
+  const blocks = new Map<string, GeminiCapacityScopeBlock>();
+  if (!uniqueScopes.length) return blocks;
+  const client = await db(dbOverride);
+  const rows = (await client.query(
+    `SELECT provider, scope_key, operation, state, resume_at, probe_lease_until, reason_code
+       FROM provider_capacity_state
+      WHERE provider = 'gemini'
+        AND scope_key = ANY($1::text[])
+        AND operation IN ('*', $2)`,
+    [uniqueScopes, operation],
+  )).rows as CapacityRow[];
+  const byScope = new Map<string, CapacityRow[]>();
+  for (const row of rows) {
+    const existing = byScope.get(row.scope_key) || [];
+    existing.push(row);
+    byScope.set(row.scope_key, existing);
+  }
+  for (const scope of uniqueScopes) {
+    const scopeRows = byScope.get(scope);
+    if (!scopeRows?.length) continue;
+    const daily = scopeRows.find(row => row.operation === '*');
+    const exact = scopeRows.find(row => row.operation === operation);
+    const effective = daily && daily.state !== 'HEALTHY' ? daily : exact || daily;
+    if (!effective || effective.state === 'HEALTHY') continue;
+    const resumeAt = expiryMs(effective.resume_at);
+    const leaseMs = expiryMs(effective.probe_lease_until);
+    const probeEligible = effective.state !== 'BLOCKED'
+      && (leaseMs === null || leaseMs <= nowMs)
+      && (resumeAt === null || resumeAt <= nowMs);
+    blocks.set(scope, {
+      state: effective.state,
+      operation: effective.operation,
+      resumeAt,
+      reasonCode: effective.reason_code || null,
+      probeEligible,
+    });
+  }
+  return blocks;
+}
+
+/**
+ * Atomically claim a single probe lease for one reset-eligible scope key.
+ * Returns null if the row is BLOCKED, still before resume_at, or leased by
+ * another worker.
+ */
+export async function tryAcquireGeminiScopeProbe(
+  scopeKey: string,
+  operation: string,
+  dbOverride?: CapacityDb,
+): Promise<ProviderCapacityProbe | null> {
+  const cleanScope = String(scopeKey || '').trim();
+  if (!cleanScope) return null;
+  const client = await db(dbOverride);
+  const probe = await client.query(
+    `WITH candidate AS (
+       SELECT s.provider, s.scope_key, s.operation
+         FROM provider_capacity_state s
+        WHERE s.provider = 'gemini'
+          AND s.scope_key = $1
+          AND s.operation IN ('*', $2)
+          AND s.state IN ('EXHAUSTED','PROBING')
+          AND (s.resume_at IS NULL OR s.resume_at <= now())
+          AND (s.probe_lease_until IS NULL OR s.probe_lease_until <= now())
+        ORDER BY CASE WHEN s.operation = '*' THEN 0 ELSE 1 END
+        LIMIT 1
+        FOR UPDATE OF s
+     )
+     UPDATE provider_capacity_state s
+        SET state='PROBING',
+            probe_lease_until=now()+($3::int * interval '1 millisecond'),
+            updated_at=now()
+       FROM candidate c
+      WHERE s.provider=c.provider AND s.scope_key=c.scope_key AND s.operation=c.operation
+      RETURNING s.provider, s.scope_key, s.operation, s.probe_lease_until::text AS probe_lease_until_text`,
+    [cleanScope, operation, PROBE_LEASE_MS],
+  );
+  if (!probe.rowCount) return null;
+  const leased = probe.rows[0];
+  invalidate();
+  return {
+    provider: 'gemini',
+    scopeKey: String(leased.scope_key),
+    operation: String(leased.operation),
+    leaseUntil: String(leased.probe_lease_until_text),
+  };
+}
+
 export async function getProviderCapacitySnapshot(dbOverride?: CapacityDb): Promise<Array<Record<string, unknown>>> {
   const client = await db(dbOverride);
   return (await client.query(

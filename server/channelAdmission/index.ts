@@ -35,6 +35,7 @@ import {
   getAdmissionMode,
   reconcileAdmissionSightings,
   recordAdmissionOutcome,
+  safeSliceText,
   updateAdmissionCandidate,
   type AdmissionCandidateRow,
 } from './store';
@@ -223,8 +224,16 @@ function retryDelayMs(attempt: number): number {
 export function isTransientGlmFailureReason(reason: string | null | undefined): boolean {
   const value = String(reason || '').trim();
   if (!value) return true;
-  if (value === 'GLM_N_ROUTED_TO_NEXT_STAGE' || value === 'GLM_U_ROUTED_TO_NEXT_STAGE') return false;
-  return /^GLM_HTTP_429|^GLM_HTTP_5|^GLM_INCOMPLETE_BATCH|^GLM_RESPONSE_BODY_READ_FAILED|^GLM_VERDICT_MISSING|^GLM_API_KEY_MISSING|^NO_EVIDENCE$|abort|timeout|fetch failed|econnreset|socket hang up/i.test(value);
+  if (
+    value === 'GLM_N_ROUTED_TO_NEXT_STAGE'
+    || value === 'GLM_U_ROUTED_TO_NEXT_STAGE'
+    || value === 'GLM_CASCADE_DISABLED'
+    || value === 'GLM_API_KEY_MISSING'
+    || value === 'NO_EVIDENCE'
+  ) {
+    return false;
+  }
+  return /^GLM_HTTP_429|^GLM_HTTP_5|^GLM_CALL_FAILED|^GLM_INCOMPLETE_BATCH|^GLM_RESPONSE_BODY_READ_FAILED|^GLM_VERDICT_MISSING|abort|timeout|fetch failed|econnreset|socket hang up/i.test(value);
 }
 
 export function glmDeferAttemptCount(reasonCodes: unknown): number {
@@ -2234,17 +2243,42 @@ export async function verifyAdmissionCandidate(
         // 6h -> 24h for genuine N/U fallthrough).
         if (glmRow && glmRow.route_action === 'FALLTHROUGH') {
           const failureReason = String(glmRow.failure_reason || '').trim();
+          const isGenuineVerdictFallthrough = failureReason === 'GLM_N_ROUTED_TO_NEXT_STAGE'
+            || failureReason === 'GLM_U_ROUTED_TO_NEXT_STAGE';
           const isTransientGlmError = isTransientGlmFailureReason(failureReason);
           const priorDeferCount = glmDeferAttemptCount(row.reason_codes);
           const nextDeferCount = priorDeferCount + 1;
           const delayMs = isTransientGlmError
             ? retryDelayMs(nextDeferCount)
             : retryDelayMs(Math.max(2, nextDeferCount + 1));
+          const createdAtMs = glmRow.created_at ? new Date(String(glmRow.created_at)).getTime() : NaN;
+          const transientStale = isTransientGlmError
+            && Number.isFinite(createdAtMs)
+            && (Date.now() - createdAtMs) >= retryDelayMs(Math.max(1, priorDeferCount));
+          if (transientStale && glmCascadeOperational() && !options.dryRun) {
+            const alreadyPending = await glmPendingExists(evidence.channelId).catch(() => false);
+            if (!alreadyPending) {
+              await glmEnqueue(evidence.channelId, 'admission_glm_transient_retry', {
+                targetCountry: input.targetCountry,
+                source: input.source,
+                enrichmentStage: evidence.evidenceStage || 1,
+                quotaOrigin: input.candidate.quotaOrigin,
+                snapshot: gateSnapshot,
+                candidate: boundGlmCandidate(classificationCandidateForAdmission(input.candidate, { ...row, evidence_snapshot: evidence }) as unknown as Record<string, unknown>),
+                admissionHandoff: true,
+              }).catch(() => null);
+            }
+          }
+          const categoryReason = isTransientGlmError
+            ? 'GLM_TRANSIENT_FAILURE'
+            : isGenuineVerdictFallthrough
+              ? 'GLM_VERDICT_FALLTHROUGH'
+              : 'GLM_NON_VERDICT_FALLTHROUGH';
           const reasonCodes = [
             'UNIFIED_SEMANTIC_HOLD',
-            isTransientGlmError ? 'GLM_TRANSIENT_FAILURE' : 'GLM_VERDICT_FALLTHROUGH',
+            categoryReason,
             'GLM_FALLTHROUGH',
-            ...(failureReason ? [`GLM_REASON:${failureReason.slice(0, 80)}`] : []),
+            ...(failureReason ? [`GLM_REASON:${safeSliceText(failureReason, 80)}`] : []),
             `GLM_DEFER_ATTEMPT_${nextDeferCount}`,
             'SEMANTIC_HOLD',
             'NO_AUTO_ADMIT_ON_PROVIDER_EXHAUSTION',

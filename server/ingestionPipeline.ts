@@ -1659,13 +1659,21 @@ async function processChannelThroughPipelineInContext(
         return null;
       });
     if (!unifiedReevaluation) {
-      unifiedReevaluation = await evaluateUnifiedAdmission({
-        channelId: candidate.channelId,
-        evidence: classifierInput,
-      }).catch(error => {
-        console.warn(`[UnifiedAdmission] classification re-evaluation failed for ${candidate.channelId}:`, error instanceof Error ? error.message : String(error));
-        return null;
-      });
+      const { configuredGeminiRoutes, geminiRouteOrg } = await import('./evidenceEngine/providers/GeminiSemanticProvider');
+      const { peekSemanticCapacityAvailable } = await import('./providerCapacityState');
+      const accounts = configuredGeminiRoutes().map(route => ({ provider: 'gemini' as const, scopeKey: geminiRouteOrg(route) }));
+      const capacityOk = accounts.length === 0
+        ? true
+        : await peekSemanticCapacityAvailable(accounts).catch(() => false);
+      if (capacityOk) {
+        unifiedReevaluation = await evaluateUnifiedAdmission({
+          channelId: candidate.channelId,
+          evidence: classifierInput,
+        }).catch(error => {
+          console.warn(`[UnifiedAdmission] classification re-evaluation failed for ${candidate.channelId}:`, error instanceof Error ? error.message : String(error));
+          return null;
+        });
+      }
     }
     // Mirror Admission's unprovisioned-lane degradation: when the lane has no
     // usable key (missing configuration or all keys rejected with 401/403),

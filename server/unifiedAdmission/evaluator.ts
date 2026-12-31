@@ -1,4 +1,5 @@
 import { getDb } from '../db';
+import { safeJsonStringify } from '../channelAdmission/store';
 import type { SemanticCitation } from '../channelAdmission/types';
 import type {
   CanonicalEvidenceSnapshot,
@@ -89,10 +90,10 @@ async function writeEvaluationRow(evaluation: UnifiedEvaluation): Promise<void> 
       evaluation.provider,
       evaluation.probability,
       evaluation.activityProbability,
-      JSON.stringify(evaluation.citations),
-      JSON.stringify(evaluation.reasonCodes),
-      evaluation.secondOpinion ? JSON.stringify(evaluation.secondOpinion) : null,
-      JSON.stringify(evaluation.evidenceSnapshot),
+      safeJsonStringify(evaluation.citations),
+      safeJsonStringify(evaluation.reasonCodes),
+      evaluation.secondOpinion ? safeJsonStringify(evaluation.secondOpinion) : null,
+      safeJsonStringify(evaluation.evidenceSnapshot),
       evaluation.promptVersion,
       Math.round(evaluation.latencyMs),
       evaluation.inputTokens == null ? null : Math.round(evaluation.inputTokens),
@@ -102,7 +103,8 @@ async function writeEvaluationRow(evaluation: UnifiedEvaluation): Promise<void> 
 }
 
 export function dailyCap(env: NodeJS.ProcessEnv): number | null {
-  const raw = String(env.UNIFIED_ADMISSION_DAILY_CALL_CAP ?? env.ADMISSION_SEMANTIC_DAILY_CALL_CAP ?? '').trim();
+  const raw = String(env.UNIFIED_ADMISSION_DAILY_CALL_CAP || '').trim()
+    || String(env.ADMISSION_SEMANTIC_DAILY_CALL_CAP || '').trim();
   if (!raw) return null;
   const configured = Number(raw);
   return Number.isFinite(configured) && configured > 0 ? Math.floor(configured) : null;
@@ -179,7 +181,7 @@ async function reserveModelCall(input: {
         input.model,
         input.channelId,
         input.evidenceChecksum,
-        JSON.stringify(input.requestMetadata || {}),
+        safeJsonStringify(input.requestMetadata || {}),
       ],
     );
     await client.query('COMMIT');

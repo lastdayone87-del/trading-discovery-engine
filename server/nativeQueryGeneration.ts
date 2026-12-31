@@ -29,8 +29,11 @@ import { hasGeneratedCtaOrPlatform, isForbiddenProseQuery } from './queryPlanner
 import { isSearchableTradingTerm } from './terminologySearchability';
 import { executeProviderCall, getGeminiOrgSemanticCooldownExpiry } from './providerResilience';
 import {
+  attachGeminiRouteErrorSidecar,
   configuredGeminiRoutes,
   geminiRouteOrg,
+  persistAllRoutesUnauthorized,
+  resolveBlockedGeminiOrgs,
   resolveCoolingGeminiOrgs,
   runGeminiRouteFailover,
   type GeminiRoute,
@@ -368,37 +371,63 @@ async function callGemini(prompt: string): Promise<{ text: string; provider: str
   if (!routes.length) return null;
   const model = process.env.NATIVE_QUERY_GEMINI_MODEL || 'gemini-3.6-flash';
   const orgIds = [...new Set(routes.map(route => geminiRouteOrg(route)))];
-  const coolingOrgs = orgIds.length > 1
-    ? await resolveCoolingGeminiOrgs(orgIds, orgId => getGeminiOrgSemanticCooldownExpiry(orgId))
-    : new Set<string>();
+  const [coolingOrgs, blockedOrgs] = await Promise.all([
+    orgIds.length > 1
+      ? resolveCoolingGeminiOrgs(orgIds, orgId => getGeminiOrgSemanticCooldownExpiry(orgId))
+      : Promise.resolve(new Set<string>()),
+    resolveBlockedGeminiOrgs(routes, 'native-query-generation'),
+  ]);
   const rotationKey = createHash('sha256').update(prompt.slice(0, 512)).digest('hex').slice(0, 16);
   try {
     const response = await runGeminiRouteFailover(routes, async route => {
-      return executeProviderCall({
-        context: {
-          provider: 'gemini',
-          operation: 'native-query-generation',
-          requestMetadata: {
-            geminiRoute: route.id,
-            geminiOrg: geminiRouteOrg(route),
+      try {
+        return await executeProviderCall({
+          context: {
+            provider: 'gemini',
+            operation: 'native-query-generation',
+            requestMetadata: {
+              geminiRoute: route.id,
+              geminiOrg: geminiRouteOrg(route),
+            },
           },
-        },
-        timeoutMs: Number(process.env.GEMINI_PROVIDER_TIMEOUT_MS || '45000'),
-        enabled: process.env.PROVIDER_DEADLINES_ENABLED !== 'false',
-        emit: appendProviderCallEvent,
-        call: signal => nativeQueryGeminiClientFor(route).models.generateContent({
-          model,
-          contents: prompt,
-          config: { responseMimeType: 'application/json', abortSignal: signal },
-        }),
-      });
+          timeoutMs: Number(process.env.GEMINI_PROVIDER_TIMEOUT_MS || '45000'),
+          enabled: process.env.PROVIDER_DEADLINES_ENABLED !== 'false',
+          emit: appendProviderCallEvent,
+          call: signal => nativeQueryGeminiClientFor(route).models.generateContent({
+            model,
+            contents: prompt,
+            config: { responseMimeType: 'application/json', abortSignal: signal },
+          }),
+        });
+      } catch (error) {
+        attachGeminiRouteErrorSidecar(error, route);
+        throw error;
+      }
     }, {
       isOrgCooling: orgId => coolingOrgs.has(orgId),
+      isOrgBlocked: orgId => {
+        const block = blockedOrgs.get(orgId);
+        return Boolean(block && !block.probeEligible);
+      },
+      blockedOrgInfo: orgId => {
+        const block = blockedOrgs.get(orgId);
+        return block ? { retryAt: block.resumeAt, reasonCode: block.reasonCode } : undefined;
+      },
       rotationKey,
+    }).catch(async error => {
+      await persistAllRoutesUnauthorized(error, routes);
+      throw error;
     });
     const text = String((response as { text?: string }).text || '').trim();
     return text && parseResponse(text).length ? { text, provider: 'gemini', model } : null;
-  } catch {
+  } catch (error) {
+    const typed = error as { errorClass?: unknown; status?: unknown; providerReasons?: unknown; message?: unknown };
+    console.warn('[NativeQueryGeneration] Gemini failover failed:', JSON.stringify({
+      errorClass: typed?.errorClass || null,
+      status: typed?.status || null,
+      providerReasons: Array.isArray(typed?.providerReasons) ? typed.providerReasons.slice(0, 4) : [],
+      message: String(typed?.message || error).slice(0, 200),
+    }));
     return null;
   }
 }

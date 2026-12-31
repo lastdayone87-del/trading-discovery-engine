@@ -3,8 +3,11 @@ import { GoogleGenAI } from '@google/genai';
 import { appendProviderCallEvent, completeJob, enqueueJob, getDb, rescheduleJob } from './db';
 import { executeProviderCall, getGeminiOrgSemanticCooldownExpiry } from './providerResilience';
 import {
+  attachGeminiRouteErrorSidecar,
   configuredGeminiRoutes,
   geminiRouteOrg,
+  persistAllRoutesUnauthorized,
+  resolveBlockedGeminiOrgs,
   resolveCoolingGeminiOrgs,
   runGeminiRouteFailover,
   type GeminiRoute,
@@ -278,29 +281,48 @@ export async function processAiAdjudicationJob(job:{id:string;payload:any;attemp
   let responseText = '';
   try {
     const orgIds = [...new Set(routes.map(route => geminiRouteOrg(route)))];
-    const coolingOrgs = orgIds.length > 1
-      ? await resolveCoolingGeminiOrgs(orgIds, orgId => getGeminiOrgSemanticCooldownExpiry(orgId))
-      : new Set<string>();
+    const [coolingOrgs, blockedOrgs] = await Promise.all([
+      orgIds.length > 1
+        ? resolveCoolingGeminiOrgs(orgIds, orgId => getGeminiOrgSemanticCooldownExpiry(orgId))
+        : Promise.resolve(new Set<string>()),
+      resolveBlockedGeminiOrgs(routes, 'candidate-adjudication'),
+    ]);
     const response = await runGeminiRouteFailover(routes, async route => {
       const ai = candidateScoringGeminiClientFor(route);
-      return executeProviderCall({
-        context: {
-          provider: 'gemini',
-          operation: 'candidate-adjudication',
-          jobId: job.id,
-          requestMetadata: {
-            geminiRoute: route.id,
-            geminiOrg: geminiRouteOrg(route),
+      try {
+        return await executeProviderCall({
+          context: {
+            provider: 'gemini',
+            operation: 'candidate-adjudication',
+            jobId: job.id,
+            requestMetadata: {
+              geminiRoute: route.id,
+              geminiOrg: geminiRouteOrg(route),
+            },
           },
-        },
-        timeoutMs: Number(process.env.GEMINI_PROVIDER_TIMEOUT_MS || '45000'),
-        enabled: true,
-        emit: appendProviderCallEvent,
-        call: (signal) => ai.models.generateContent({ model, contents: prompt, config: { responseMimeType: 'application/json', abortSignal: signal } }),
-      });
+          timeoutMs: Number(process.env.GEMINI_PROVIDER_TIMEOUT_MS || '45000'),
+          enabled: true,
+          emit: appendProviderCallEvent,
+          call: (signal) => ai.models.generateContent({ model, contents: prompt, config: { responseMimeType: 'application/json', abortSignal: signal } }),
+        });
+      } catch (error) {
+        attachGeminiRouteErrorSidecar(error, route);
+        throw error;
+      }
     }, {
       isOrgCooling: orgId => coolingOrgs.has(orgId),
+      isOrgBlocked: orgId => {
+        const block = blockedOrgs.get(orgId);
+        return Boolean(block && !block.probeEligible);
+      },
+      blockedOrgInfo: orgId => {
+        const block = blockedOrgs.get(orgId);
+        return block ? { retryAt: block.resumeAt, reasonCode: block.reasonCode } : undefined;
+      },
       rotationKey: String(job.id || p.featureSnapshotId || ''),
+    }).catch(async error => {
+      await persistAllRoutesUnauthorized(error, routes);
+      throw error;
     });
     responseText = response.text || '';
     const parsed = validateBoundedAssertion(JSON.parse(responseText), p.literalSpan);

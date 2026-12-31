@@ -83,8 +83,11 @@ import { assessLlmQueryCandidates, deriveDeterministicQueryCandidates, type Extr
 import { countrySearchLanguageCandidates, normalizeLanguageCode } from './countrySearchHints';
 import { executeProviderCall, getGeminiOrgSemanticCooldownExpiry } from './providerResilience';
 import {
+  attachGeminiRouteErrorSidecar,
   configuredGeminiRoutes,
   geminiRouteOrg,
+  persistAllRoutesUnauthorized,
+  resolveBlockedGeminiOrgs,
   resolveCoolingGeminiOrgs,
   runGeminiRouteFailover,
   type GeminiRoute,
@@ -152,9 +155,13 @@ async function callGeminiSafe<T>(promptFn: () => Promise<T>, retries = 2, delayM
     try {
       return await promptFn();
     } catch (e: any) {
+      if (e?.providerCapacityExhausted === true || e?.errorClass === 'RATE_LIMIT' || e?.errorClass === 'CREDENTIALS_EXHAUSTED') {
+        throw e;
+      }
       const errStr = String(e?.message || e || '');
-      const isTransient = e?.status === 503 || e?.code === 503 || errStr.includes('503') || errStr.includes('high demand') ||
-                          e?.status === 429 || e?.code === 429 || errStr.includes('429') || errStr.includes('RESOURCE_EXHAUSTED') || errStr.includes('quota');
+      const isQuotaError = e?.status === 429 || e?.code === 429 || errStr.includes('429') || errStr.includes('RESOURCE_EXHAUSTED') || /\bquota\b/i.test(errStr);
+      if (isQuotaError) throw e;
+      const isTransient = e?.status === 503 || e?.code === 503 || errStr.includes('503') || errStr.includes('high demand');
       if (isTransient && attempt < retries) {
         const backoff = delayMs * Math.pow(2, attempt);
         await new Promise(r => setTimeout(r, backoff));
@@ -1273,35 +1280,54 @@ Return ONLY a valid JSON object with format:
       if (!parsed && geminiRoutes.length > 0) {
         try {
           const orgIds = [...new Set(geminiRoutes.map(route => geminiRouteOrg(route)))];
-          const coolingOrgs = orgIds.length > 1
-            ? await resolveCoolingGeminiOrgs(orgIds, orgId => getGeminiOrgSemanticCooldownExpiry(orgId))
-            : new Set<string>();
-          // callGeminiSafe retries transient failures; count each real request
-          // at the call site so the ledger reflects provider attempts.
-          const response = await callGeminiSafe(() =>
-            runGeminiRouteFailover(geminiRoutes, async route => {
+          // callGeminiSafe only retries transient non-quota 503s; re-resolve
+          // blocked/cooling orgs on each attempt so a fresh lockout is honored.
+          const response = await callGeminiSafe(async () => {
+            const [coolingOrgs, blockedOrgs] = await Promise.all([
+              orgIds.length > 1
+                ? resolveCoolingGeminiOrgs(orgIds, orgId => getGeminiOrgSemanticCooldownExpiry(orgId))
+                : Promise.resolve(new Set<string>()),
+              resolveBlockedGeminiOrgs(geminiRoutes, 'vocabulary-extraction'),
+            ]);
+            return runGeminiRouteFailover(geminiRoutes, async route => {
               attemptedProvider = 'GEMINI';
               if (aiRun) aiRun.attempts += 1;
-              return executeProviderCall({
-                context: {
-                  provider: 'gemini',
-                  operation: 'vocabulary-extraction',
-                  requestMetadata: { geminiRoute: route.id, geminiOrg: geminiRouteOrg(route) },
-                },
-                timeoutMs: Number(process.env.GEMINI_PROVIDER_TIMEOUT_MS || '45000'),
-                enabled: process.env.PROVIDER_DEADLINES_ENABLED === 'true',
-                emit: appendProviderCallEvent,
-                call: (signal) => getGeminiClientForRoute(route).models.generateContent({
-                  model: 'gemini-3.6-flash',
-                  contents: prompt,
-                  config: { abortSignal: signal },
-                }),
-              });
+              try {
+                return await executeProviderCall({
+                  context: {
+                    provider: 'gemini',
+                    operation: 'vocabulary-extraction',
+                    requestMetadata: { geminiRoute: route.id, geminiOrg: geminiRouteOrg(route) },
+                  },
+                  timeoutMs: Number(process.env.GEMINI_PROVIDER_TIMEOUT_MS || '45000'),
+                  enabled: process.env.PROVIDER_DEADLINES_ENABLED === 'true',
+                  emit: appendProviderCallEvent,
+                  call: (signal) => getGeminiClientForRoute(route).models.generateContent({
+                    model: 'gemini-3.6-flash',
+                    contents: prompt,
+                    config: { abortSignal: signal },
+                  }),
+                });
+              } catch (error) {
+                attachGeminiRouteErrorSidecar(error, route);
+                throw error;
+              }
             }, {
               isOrgCooling: orgId => coolingOrgs.has(orgId),
+              isOrgBlocked: orgId => {
+                const block = blockedOrgs.get(orgId);
+                return Boolean(block && !block.probeEligible);
+              },
+              blockedOrgInfo: orgId => {
+                const block = blockedOrgs.get(orgId);
+                return block ? { retryAt: block.resumeAt, reasonCode: block.reasonCode } : undefined;
+              },
               rotationKey: channel.channel_id,
-            })
-          );
+            }).catch(async error => {
+              await persistAllRoutesUnauthorized(error, geminiRoutes);
+              throw error;
+            });
+          });
 
           const resText = response.text || '';
           if (aiRun) {

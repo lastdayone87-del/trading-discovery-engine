@@ -7,6 +7,7 @@ import { defaultClient as groqDefaultClient } from '../evidenceEngine/providers/
 import { resolveAdmissionPrimaryModel, resolveAdmissionSecondaryModel } from './admissionModels';
 import { independentCitationCount, normalizeSemanticJudgment } from './policy';
 import type { AdmissionEvidence, SemanticJudgment } from './types';
+import { dailyCap } from '../unifiedAdmission/evaluator';
 
 export const ADMISSION_PROMPT_VERSION = 'semantic-admission-prompt-v5';
 const ADMISSION_FEATURE_VERSION = 'semantic-admission-v1';
@@ -133,15 +134,8 @@ async function writeAdmissionCache(cacheKey: string, checksum: string, model: st
   }
 }
 
-function explicitAdmissionDailyCallCap(env: NodeJS.ProcessEnv = process.env): number | null {
-  const raw = String(env.UNIFIED_ADMISSION_DAILY_CALL_CAP ?? env.ADMISSION_SEMANTIC_DAILY_CALL_CAP ?? '').trim();
-  if (!raw) return null;
-  const configuredCap = Number(raw);
-  return Number.isFinite(configuredCap) && configuredCap > 0 ? Math.floor(configuredCap) : null;
-}
-
 async function assertAdmissionBudgetAvailable(): Promise<void> {
-  const cap = explicitAdmissionDailyCallCap();
+  const cap = dailyCap(process.env);
   if (cap === null) return;
   try {
     const db = await getDb();
@@ -166,7 +160,7 @@ async function assertAdmissionBudgetAvailable(): Promise<void> {
 }
 
 async function reserveAdmissionModelCall(role: 'PRIMARY' | 'SECOND', provider: string, model: string): Promise<void> {
-  const cap = explicitAdmissionDailyCallCap();
+  const cap = dailyCap(process.env);
   let client: any;
   try {
     const db = await getDb();
@@ -193,8 +187,8 @@ async function reserveAdmissionModelCall(role: 'PRIMARY' | 'SECOND', provider: s
   } catch (error) {
     if (client) await client.query('ROLLBACK').catch(() => undefined);
     if (error instanceof Error && error.message === 'ADMISSION_SEMANTIC_BUDGET_EXHAUSTED') throw error;
-    // Budget enforcement must fail closed when an explicit cap is configured:
-    // an unavailable ledger cannot authorize unbounded paid calls.
+    // Fail closed if the model-call ledger is unavailable (whether tracking
+    // calls or enforcing an explicit override cap).
     throw new Error('ADMISSION_SEMANTIC_BUDGET_UNAVAILABLE');
   } finally {
     client?.release?.();

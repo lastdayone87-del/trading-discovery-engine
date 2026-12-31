@@ -189,7 +189,7 @@ export async function upsertAdmissionCandidate(input: AdmissionCandidateInput): 
       admissionCandidateKey(input.candidate.channelId), input.candidate.channelId, input.candidate.channelName,
       input.candidate.youtubeUrl, input.source, input.queryId || null, input.queryRunId || null,
       input.discoveryJobId || null, input.pageNumber || null, input.resultRank || null,
-      input.targetCountry, JSON.stringify(matchedDocument), JSON.stringify(rawObservation),
+      input.targetCountry, safeJsonStringify(matchedDocument), safeJsonStringify(rawObservation),
       input.candidate.detectedLanguages?.[0]?.language || null,
     ],
   );
@@ -201,7 +201,7 @@ export async function upsertAdmissionCandidate(input: AdmissionCandidateInput): 
     await db.query(
       `INSERT INTO semantic_admission_sightings(candidate_id,query_run_id,page_number,result_rank,matched_document)
        VALUES($1,$2,$3,$4,$5::jsonb)`,
-      [mapped.id, input.queryRunId, input.pageNumber || null, input.resultRank || null, JSON.stringify(matchedDocument)],
+      [mapped.id, input.queryRunId, input.pageNumber || null, input.resultRank || null, safeJsonStringify(matchedDocument)],
     );
   }
   return mapped;
@@ -282,7 +282,7 @@ export async function enqueueAdmissionRediscoveryVerification(input: {
   if (!queued?.reopen_blocked) return queued;
   const observed = candidate.candidate;
   const evidenceDigest = createHash('sha256')
-    .update(JSON.stringify({
+    .update(safeJsonStringify({
       channelName: sanitizeLoneSurrogates(observed.channelName || ''),
       description: safeSliceText(observed.description || '', 2000),
       videoTitles: (observed.videoTitles || []).slice(0, 20).map(value => sanitizeLoneSurrogates(String(value || ''))),
@@ -432,7 +432,7 @@ export async function reconcileAdmissionSightings(input: {
     [
       input.candidateId, input.channelId, disposition.persisted,
       disposition.funnelOutcome, disposition.countryOutcome, disposition.tradingOutcome,
-      JSON.stringify(metadata),
+      safeJsonStringify(metadata),
     ],
   );
   return result.rowCount || 0;
@@ -776,6 +776,6 @@ export async function quarantineQuery(queryId: number, reasonCodes: string[]): P
             status='REJECTED',
             generation_metadata=COALESCE(generation_metadata,'{}'::jsonb) || jsonb_build_object('queryHold',$2::jsonb)
       WHERE id=$1`,
-    [queryId, JSON.stringify({ reasonCodes, source: 'semantic-admission', at: new Date().toISOString() })],
+    [queryId, safeJsonStringify({ reasonCodes, source: 'semantic-admission', at: new Date().toISOString() })],
   );
 }
