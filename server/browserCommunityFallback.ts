@@ -11,6 +11,7 @@ import { candidateFromNativeInvite, extractDiscordCandidates, mergeDiscordCandid
 import { browserLaunchOptions, browserRuntimeConcurrency, classifyBrowserFailure, isBrowserRuntimeFailure, markBrowserCapabilityReady, markBrowserCapabilityUnavailable, withBrowserRuntimeLease, type BrowserFailureClass } from './browserCapability';
 import { startBrowserEgressProxy, type BrowserEgressProxy } from './browserEgressProxy';
 import { chromium } from 'playwright';
+import { attemptBloodTier, bloodTierConfigFromEnv } from './bloodTier';
 import { attemptLightpandaTier, lightpandaTierConfigFromEnv } from './lightpandaTier';
 import type { TierTrailEntry } from './crawlerTelemetry';
 import { attemptRemoteBrowserTier, localChromiumFallbackEnabled, remoteBrowserEndpointConfigured, remoteBrowserTierConfigFromEnv } from './remoteBrowserTier';
@@ -5289,6 +5290,7 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
 
   const tierTrail: TierTrailEntry[] = [];
   const tierEngines = ['moli', 'lightpanda', 'browserless', 'chromium-local'] as const;
+  const bloodTierEnabled = bloodTierConfigFromEnv().enabled;
   const moliTierEnabled = moliTierConfigFromEnv().enabled;
   const lightpandaTierEnabled = lightpandaTierConfigFromEnv().enabled;
   const remoteTierEnabled = remoteBrowserTierConfigFromEnv().enabled;
@@ -5511,6 +5513,20 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
     const noteTierOutcome = (oc: LightweightTierOutcome | null) => {
       if (oc && oc.kind !== 'bot-wall') lastBotWall = null;
     };
+    if (bloodTierEnabled) {
+      const startedAt = Date.now();
+      const oc = await attemptBloodTier(seedUrl, makeTierOpts()).catch(() => null);
+      noteTierOutcome(oc);
+      recordTier('blood', oc, startedAt);
+      deductTierTime(startedAt);
+      if (oc?.kind === 'hit') { finishTierTrail('skipped-after-resolution'); return hitReturn('Blood', oc, startedAt); }
+      if (oc?.kind === 'bot-wall') lastBotWall = { tier: 'Blood', finalUrl: oc.finalUrl, startedAt };
+      if (oc?.kind === 'complete-no-match' && !shouldEscalateCompleteMiss(oc)) {
+        finishTierTrail('skipped-after-resolution');
+        return completeNoMatchReturn('Blood', oc.finalUrl, startedAt);
+      }
+      if (limits.totalTimeoutMs <= 0) { finishTierTrail('budget-exhausted'); return budgetExhaustedReturn(); }
+    }
     if (moliTierEnabled) {
       const startedAt = Date.now();
       const oc = await attemptMoliTier(seedUrl, makeTierOpts()).catch(() => null);
@@ -5584,6 +5600,7 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
     // fallback is enabled. Record any lightweight tier that never produced an
     // outcome as not-started/tier-error, but leave chromium-local open so the
     // hard gate or the actual local execution path records it truthfully.
+    if (bloodTierEnabled && !hasTierTrail('blood')) appendNotStartedTier('blood', 'tier-error', 'incomplete');
     for (const engine of ['moli', 'lightpanda', 'browserless'] as const) {
       if (hasTierTrail(engine)) continue;
       const disabled = engine === 'moli' ? !moliTierEnabled

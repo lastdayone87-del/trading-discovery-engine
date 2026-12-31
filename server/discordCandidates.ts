@@ -41,7 +41,7 @@ export interface DiscordCandidate {
  */
 export const RESERVED_DISCORD_ROUTE_CODES=new Set(['guilds','nitro','login','register','branding','jobs','prev','faq','invite','oauth2']);
 const id=(value:object)=>createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0,32);
-export const canonicalDiscordInviteId=(code:string)=>`discord:${String(code||'').trim().toLowerCase()}`;
+export const canonicalDiscordInviteId=(code:string)=>`discord:${String(code||'').trim()}`;
 /** Canonical invite code shared by every layer that must agree on Discord
  * invite identity (registry claims, choke-point filtering, tests). Accepts a
  * bare code or any Discord URL form (discord.gg, discord.com/invite, dsc.gg,
@@ -168,6 +168,10 @@ export function extractDiscordInviteCodeRaw(value:string|null|undefined):string|
  * lowercase form of the extracted code, or null when unparseable (callers
  * fail open and preserve legacy behavior for such inputs). */
 export function discordInviteCodeOf(value:string|null|undefined):string|null{
+  // Kept lowercase solely for compatibility with the legacy lowercase
+  // `discord_invite_registry.canonical_code` primary key (Migration 138).
+  // Exact-case identity is preserved in nativeInviteCode, canonicalInviteId,
+  // candidateId, normalizedLocator, and live Discord API validation.
   const raw=extractDiscordInviteCodeRaw(value);
   return raw?raw.toLowerCase():null;
 }
@@ -203,7 +207,7 @@ const candidate=(value:Omit<DiscordCandidate,'candidateId'>):DiscordCandidate=>{
   const observation:DiscordCandidateObservation={sourceSurface:value.sourceSurface,sourceUrl:value.sourceUrl,rawLocator:value.rawLocator,sourcePageUrl:value.sourceUrl,extractionConfidence:value.extractionConfidence};
   // A native invite is one logical candidate regardless of which creator
   // surface emitted it. Provenance belongs in observations, not in identity.
-  const candidateId=id(canonicalInviteId?{canonicalInviteId}:{locatorType:value.locatorType,rawLocator:value.rawLocator.toLowerCase()});
+  const candidateId=id(canonicalInviteId?{canonicalInviteId}:{locatorType:value.locatorType,rawLocator:value.rawLocator});
   return {...value,canonicalInviteId,observations:value.observations?.length?value.observations:[observation],candidateId};
 };
 export const makeDiscordCandidate=candidate;

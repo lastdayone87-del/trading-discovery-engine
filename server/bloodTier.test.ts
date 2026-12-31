@@ -1,0 +1,201 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { attemptBloodTier, bloodTierConfigFromEnv, resetBloodTierCooldownForTest } from './bloodTier';
+
+const publicResolver = async () => ['93.184.216.1'];
+const privateResolver = async () => ['10.0.0.5'];
+
+const ENV_KEYS = [
+  'BLOOD_ENABLED',
+  'BLOOD_BASE_URL',
+  'BLOOD_BROWSER_TOKEN',
+  'BLOOD_CONCURRENCY',
+  'BLOOD_PAGE_TIMEOUT_MS',
+  'BLOOD_CONNECT_TIMEOUT_MS',
+  'BLOOD_MIN_HTML_BYTES',
+  'BLOOD_EGRESS_PROXY_URL',
+];
+
+async function withEnv(overrides: Record<string, string | undefined>, fn: () => Promise<void>): Promise<void> {
+  const saved = new Map(ENV_KEYS.map(k => [k, process.env[k]]));
+  for (const k of ENV_KEYS) {
+    if (overrides[k] === undefined) delete process.env[k];
+    else process.env[k] = overrides[k];
+  }
+  resetBloodTierCooldownForTest();
+  try {
+    await fn();
+  } finally {
+    resetBloodTierCooldownForTest();
+    for (const [k, v] of saved.entries()) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+}
+
+const jsonResponse = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json', ...headers },
+  });
+
+const paddedHtml = (inner: string) =>
+  `<!doctype html><html><head><title>Trader Site</title></head><body>${inner}${'<!-- pad -->'.repeat(80)}</body></html>`;
+
+test('bloodTier defaults disabled when BLOOD_ENABLED is unset or false', async () => {
+  await withEnv({ BLOOD_ENABLED: undefined, BLOOD_BASE_URL: 'http://blood-browser:9222' }, async () => {
+    assert.equal(bloodTierConfigFromEnv().enabled, false);
+    const out = await attemptBloodTier('https://creator.example/', { resolveHost: publicResolver });
+    assert.deepEqual(out, { kind: 'incomplete', reason: 'disabled' });
+  });
+  await withEnv({ BLOOD_ENABLED: 'true', BLOOD_BASE_URL: '' }, async () => {
+    assert.equal(bloodTierConfigFromEnv().enabled, false);
+  });
+});
+
+test('bloodTier returns hit with exact-case Discord invite preserved and sends Bearer token', async () => {
+  let seenAuth = '';
+  let seenProxy = '';
+  const fetchImpl = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+    const hdrs = init?.headers as Record<string, string>;
+    seenAuth = hdrs?.Authorization || '';
+    const reqBody = JSON.parse(String(init?.body || '{}'));
+    seenProxy = reqBody.proxy || '';
+    return jsonResponse({
+      url: 'https://creator.example/community',
+      status: 200,
+      title: 'Trader Community',
+      content_type: 'text/html; charset=utf-8',
+      content: paddedHtml('<a href="https://discord.gg/s4hmH4BWWD">Join Discord</a><a href="/a">A</a><a href="/b">B</a>'),
+      notes: [],
+      request_id: 'req-42',
+    });
+  }) as typeof fetch;
+
+  await withEnv({
+    BLOOD_ENABLED: 'true',
+    BLOOD_BASE_URL: 'http://blood-browser:9222',
+    BLOOD_BROWSER_TOKEN: 'test-token',
+    BLOOD_EGRESS_PROXY_URL: 'http://127.0.0.1:18080',
+  }, async () => {
+    const out = await attemptBloodTier('https://creator.example/', { resolveHost: publicResolver, fetchImpl });
+    assert.equal(out.kind, 'hit');
+    if (out.kind === 'hit') {
+      assert.equal(out.candidates[0]?.nativeInviteCode, 's4hmH4BWWD');
+      assert.equal(out.finalUrl, 'https://creator.example/community');
+    }
+    assert.equal(seenAuth, 'Bearer test-token');
+    assert.equal(seenProxy, 'http://127.0.0.1:18080');
+  });
+});
+
+test('bloodTier falls back on short HTML, challenge/bot-wall, and target HTTP 403/429/500', async () => {
+  await withEnv({ BLOOD_ENABLED: 'true', BLOOD_BASE_URL: 'http://blood-browser:9222' }, async () => {
+    const shortRes = await attemptBloodTier('https://creator.example/', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://creator.example/',
+        status: 200,
+        title: 'OK',
+        content_type: 'text/html',
+        content: '<html><body>hi</body></html>',
+      })) as typeof fetch,
+    });
+    assert.deepEqual(shortRes, { kind: 'incomplete', reason: 'short-html', finalUrl: 'https://creator.example/' });
+
+    const wallRes = await attemptBloodTier('https://creator.example/', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://creator.example/',
+        status: 200,
+        title: 'Just a moment...',
+        content_type: 'text/html',
+        content: paddedHtml('<p>Checking your browser</p>'),
+      })) as typeof fetch,
+    });
+    assert.deepEqual(wallRes, { kind: 'bot-wall', finalUrl: 'https://creator.example/' });
+
+    const http403 = await attemptBloodTier('https://creator.example/', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://creator.example/',
+        status: 403,
+        title: 'Forbidden',
+        content_type: 'text/html',
+        content: paddedHtml('forbidden'),
+      })) as typeof fetch,
+    });
+    assert.deepEqual(http403, { kind: 'bot-wall', finalUrl: 'https://creator.example/' });
+
+    const http500 = await attemptBloodTier('https://creator.example/', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://creator.example/',
+        status: 500,
+        title: 'Error',
+        content_type: 'text/html',
+        content: paddedHtml('server error'),
+      })) as typeof fetch,
+    });
+    assert.deepEqual(http500, { kind: 'incomplete', reason: 'http-500', finalUrl: 'https://creator.example/' });
+  });
+});
+
+test('bloodTier handles worker crash cooldown, timeout error.code, and SSRF private block', async () => {
+  await withEnv({ BLOOD_ENABLED: 'true', BLOOD_BASE_URL: 'http://blood-browser:9222' }, async () => {
+    const privateOut = await attemptBloodTier('https://internal.example/', {
+      resolveHost: privateResolver,
+      fetchImpl: (async () => { throw new Error('must not be called'); }) as typeof fetch,
+    });
+    assert.deepEqual(privateOut, { kind: 'incomplete', reason: 'private-seed-url' });
+
+    const timeoutOut = await attemptBloodTier('https://creator.example/', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({ error: { code: 'timeout', message: 'deadline' } }, 504)) as typeof fetch,
+    });
+    assert.deepEqual(timeoutOut, { kind: 'incomplete', reason: 'service-504' });
+
+    const crashOut = await attemptBloodTier('https://creator.example/', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({ error: { code: 'worker_crashed', message: 'boom' } }, 502)) as typeof fetch,
+    });
+    assert.deepEqual(crashOut, { kind: 'transient-failure', reason: 'worker_crashed' });
+
+    const cooldownOut = await attemptBloodTier('https://creator.example/', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => { throw new Error('must skip during cooldown'); }) as typeof fetch,
+    });
+    assert.deepEqual(cooldownOut, { kind: 'transient-failure', reason: 'cooldown' });
+  });
+});
+
+test('bloodTier escalates complete-no-match when interactive/community links or thin SPA shell exist', async () => {
+  await withEnv({ BLOOD_ENABLED: 'true', BLOOD_BASE_URL: 'http://blood-browser:9222' }, async () => {
+    const spaShell = await attemptBloodTier('https://creator.example/', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://creator.example/',
+        status: 200,
+        title: 'SPA',
+        content_type: 'text/html',
+        content: paddedHtml('<div id="root"></div>'),
+      })) as typeof fetch,
+    });
+    assert.equal(spaShell.kind, 'complete-no-match');
+    if (spaShell.kind === 'complete-no-match') assert.equal(spaShell.interactiveEvidence, true);
+
+    const cleanMiss = await attemptBloodTier('https://creator.example/', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://creator.example/',
+        status: 200,
+        title: 'Static Blog',
+        content_type: 'text/html',
+        content: paddedHtml('<a href="/p1">Post 1</a><a href="/p2">Post 2</a><a href="/p3">Post 3</a><a href="/p4">Post 4</a>'),
+      })) as typeof fetch,
+    });
+    assert.equal(cleanMiss.kind, 'complete-no-match');
+    if (cleanMiss.kind === 'complete-no-match') assert.equal(cleanMiss.interactiveEvidence, false);
+  });
+});
