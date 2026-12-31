@@ -35,11 +35,13 @@ This directory contains the draft isolation config for running `blood-browser se
    - **Coolify persistence note:** In Coolify v4.7.13 `build_pack=dockerfile` (`StandaloneDocker`), generated `docker-compose.yaml` hardcodes only `$this->destination->network` (`coolify`), and `custom_docker_run_options` explicitly rejects `--network` (`unsupportedDockerRunOptions`). Keep the app attached across container recreates with a systemd `docker events` watcher filtered strictly to the app's Coolify UUID label, attaching with `--gw-priority -10` so `coolify` (default priority `0`) always keeps the default route:
      ```bash
      attach_if_needed() {
-       local cid="$1" name
-       name="$(docker inspect -f '{{.Name}}' "$cid" 2>/dev/null | sed 's#^/##')" || return 0
-       docker network inspect blood-net --format '{{range .Containers}}{{.Name}} {{end}}' \
-         | grep -qw "$name" \
-         || docker network connect --gw-priority -10 blood-net "$cid"
+       local cid="$1" full_id
+       full_id="$(docker inspect -f '{{.Id}}' "$cid" 2>/dev/null)" || return 0
+       [ -n "$full_id" ] || return 0
+       if docker inspect -f '{{if index .NetworkSettings.Networks "blood-net"}}attached{{end}}' "$full_id" 2>/dev/null | grep -qx "attached"; then
+         return 0
+       fi
+       docker network connect --gw-priority -10 blood-net "$full_id"
      }
      for cid in $(docker ps -q --filter label=coolify.applicationUuid=<APP_UUID>); do
        attach_if_needed "$cid"
