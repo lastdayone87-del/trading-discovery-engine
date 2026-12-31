@@ -82,10 +82,11 @@ export async function getSemanticRouteHealth(nowMs: number = Date.now(), deps?: 
       ),
       safeQuery(
         `SELECT provider,
-                COALESCE(NULLIF(request_metadata->>'geminiRoute',''), 'legacy') AS route,
-                COALESCE(NULLIF(request_metadata->>'geminiOrg',''), '') AS org,
+                COALESCE(NULLIF(request_metadata->>'geminiRoute',''), NULLIF(request_metadata->>'groqRoute',''), 'legacy') AS route,
+                COALESCE(NULLIF(request_metadata->>'geminiOrg',''), NULLIF(request_metadata->>'groqOrg',''), '') AS org,
                 status, error_class,
-                (COALESCE(request_metadata->>'geminiFreeCooldownDeferral','')='true') AS cooldown_deferral,
+                (COALESCE(request_metadata->>'groqCooldownDeferral','')='true'
+                  OR COALESCE(request_metadata->>'geminiFreeCooldownDeferral','')='true') AS cooldown_deferral,
                 COUNT(*)::int AS events,
                 MAX(occurred_at) AS last_at
            FROM provider_call_events
@@ -126,11 +127,15 @@ export async function getSemanticRouteHealth(nowMs: number = Date.now(), deps?: 
     };
   });
 
+  const configuredProvider = process.env.SEMANTIC_PROVIDER;
+  const semanticProvider = process.env.SEMANTIC_PROVIDER_FORCE_GEMINI === 'true'
+    ? 'gemini'
+    : configuredProvider === 'gemini-free' && Boolean(process.env.GEMINI_FREE_API_KEY)
+      ? 'gemini-free'
+      : 'gemini';
   return {
     generatedAt: new Date(nowMs).toISOString(),
-    semanticProvider: process.env.SEMANTIC_PROVIDER_FORCE_GEMINI === 'true'
-      ? 'gemini'
-      : process.env.SEMANTIC_PROVIDER || 'gemini',
+    semanticProvider,
     windowHours: RECENT_FAILURE_WINDOW_HOURS,
     gemini: {
       routeCount: geminiRoutes.length,

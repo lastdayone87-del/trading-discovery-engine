@@ -152,6 +152,8 @@ test('secret checks use canonical provider slots and deduplicate values', () => 
     GEMINI_API_KEY: 'gemini-a',
     GEMINI_API_KEY_2: ' gemini-a ',
     GEMINI_API_KEY_EXTRA: 'ignored-malformed',
+    GEMINI_API_KEY_0: 'ignored-malformed',
+    GEMINI_API_KEY_9007199254740992: 'ignored-unsafe-slot',
     DATABASE_URL: 'postgres://example',
   } as NodeJS.ProcessEnv;
   const groups = checkSecretGroups(manifest, env);
