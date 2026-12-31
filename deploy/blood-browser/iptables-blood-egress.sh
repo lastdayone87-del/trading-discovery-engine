@@ -282,6 +282,7 @@ EOF
     ip6 daddr ${BLOOD_IP_V6} tcp dport ${BLOOD_PORT} accept
     ip6 saddr ${BLOOD_IP_V6} counter drop
     ip6 daddr ${BLOOD_IP_V6} counter drop
+    ether type ip6 counter drop
 EOF
   else
     printf '    ether type ip6 counter drop\n'
