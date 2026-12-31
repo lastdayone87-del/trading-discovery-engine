@@ -541,6 +541,34 @@ test('bloodTier treats static TradingView /x/<id> chart snapshots as clean misse
     });
     assert.equal(bodySpoof.kind, 'complete-no-match');
     if (bodySpoof.kind === 'complete-no-match') assert.equal(bodySpoof.interactiveEvidence, true);
+
+    // 7. Omitted </head> with meta placed after <body> must not suppress escalation.
+    const omittedHeadClose = await attemptBloodTier('https://www.tradingview.com/x/yKAQBisD', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://www.tradingview.com/x/yKAQBisD',
+        status: 200,
+        title: 'Chart Image — TradingView',
+        content_type: 'text/html',
+        content: `<!doctype html><html><head><title>Chart Image — TradingView</title><body><meta property="og:image" content="https://s3.tradingview.com/snapshots/y/yKAQBisD.png"><a href="/"></a>${'<!-- pad -->'.repeat(80)}</body></html>`,
+      })) as typeof fetch,
+    });
+    assert.equal(omittedHeadClose.kind, 'complete-no-match');
+    if (omittedHeadClose.kind === 'complete-no-match') assert.equal(omittedHeadClose.interactiveEvidence, true);
+
+    // 8. Variant </head > closing tag still respects head boundary.
+    const variantHeadClose = await attemptBloodTier('https://www.tradingview.com/x/yKAQBisD', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://www.tradingview.com/x/yKAQBisD',
+        status: 200,
+        title: 'Chart Image — TradingView',
+        content_type: 'text/html',
+        content: `<!doctype html><html><head><title>Chart Image — TradingView</title></head ><body><meta property="og:image" content="https://s3.tradingview.com/snapshots/y/yKAQBisD.png"><a href="/"></a>${'<!-- pad -->'.repeat(80)}</body></html>`,
+      })) as typeof fetch,
+    });
+    assert.equal(variantHeadClose.kind, 'complete-no-match');
+    if (variantHeadClose.kind === 'complete-no-match') assert.equal(variantHeadClose.interactiveEvidence, true);
   });
 });
 

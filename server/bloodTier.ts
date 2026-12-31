@@ -231,9 +231,18 @@ function isStaticTradingViewChartSnapshot(
   const snapshotId = pathMatch[1];
 
   const lower = html.toLowerCase();
-  const headCloseIdx = lower.indexOf('</head>');
-  const scanLimit = headCloseIdx >= 0 ? headCloseIdx : lower.length;
-  let pos = 0;
+  const headOpenMatch = /<head(?:\s|>)/.exec(lower);
+  if (!headOpenMatch) return false;
+  const headStart = headOpenMatch.index;
+  const headSlice = lower.slice(headStart);
+  const headCloseMatch = /<\/head\s*>/.exec(headSlice);
+  const bodyOpenMatch = /<body(?:\s|>)/.exec(headSlice);
+  if (!headCloseMatch && !bodyOpenMatch) return false;
+  const scanLimit = headStart + Math.min(
+    headCloseMatch ? headCloseMatch.index : Number.POSITIVE_INFINITY,
+    bodyOpenMatch ? bodyOpenMatch.index : Number.POSITIVE_INFINITY,
+  );
+  let pos = headStart;
   let scanned = 0;
   while (pos < scanLimit && scanned < 200) {
     const start = lower.indexOf('<meta', pos);
