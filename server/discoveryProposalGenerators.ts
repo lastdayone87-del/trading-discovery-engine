@@ -796,7 +796,7 @@ export async function generateLlmNativeProposals(country: string, limit = 10): P
     await assertCountryAllowed(country, 'native_query_generation');
     const enabled = await getAppSetting(
       'native_query_generation_enabled',
-      process.env.NODE_ENV === 'production' && (process.env.GROQ_API_KEY || process.env.GEMINI_API_KEY) ? 'true' : 'false',
+      process.env.NODE_ENV === 'production' && process.env.GEMINI_API_KEY ? 'true' : 'false',
     );
     if (String(enabled).trim().toLowerCase() !== 'true') return { proposals: [], nextSelectionCursors: null };
     const canonicalC = canonicalCountry(country);

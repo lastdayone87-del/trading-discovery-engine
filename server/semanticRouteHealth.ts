@@ -57,10 +57,7 @@ async function safeQuery(sql: string, values?: unknown[], deps?: SemanticRouteHe
 }
 
 export async function getSemanticRouteHealth(nowMs: number = Date.now(), deps?: SemanticRouteHealthDeps): Promise<any> {
-  const [groqModule, geminiModule] = await Promise.all([
-    import('./evidenceEngine/providers/GroqSemanticProvider'),
-    import('./evidenceEngine/providers/GeminiSemanticProvider'),
-  ]);
+  const geminiModule = await import('./evidenceEngine/providers/GeminiSemanticProvider');
 
   const [cooldowns, recentFailures] = await (async () => {
     const now = Date.now();
@@ -70,15 +67,14 @@ export async function getSemanticRouteHealth(nowMs: number = Date.now(), deps?: 
     const [nextCooldowns, nextRecentFailures] = await Promise.all([
       safeQuery(
         `SELECT provider,
-                COALESCE(NULLIF(request_metadata->>'geminiOrg',''), NULLIF(request_metadata->>'groqOrg',''), '') AS org,
+                COALESCE(NULLIF(request_metadata->>'geminiOrg',''), '') AS org,
                 MAX(occurred_at) AS last_at,
                 MAX((request_metadata->>'cooldownUntilMs')::bigint)
                   FILTER (WHERE request_metadata->>'cooldownUntilMs' ~ '^[0-9]+$') AS declared_until
            FROM provider_call_events
           WHERE status='RATE_LIMITED'
-            AND provider IN ('gemini','groq','gemini-free')
+            AND provider IN ('gemini','gemini-free')
             AND occurred_at >= now() - ($1 || ' days')::interval
-            AND COALESCE(request_metadata->>'groqCooldownDeferral','') <> 'true'
             AND COALESCE(request_metadata->>'geminiFreeCooldownDeferral','') <> 'true'
           GROUP BY provider, org`,
         [String(COOLDOWN_LOOKBACK_DAYS)],
@@ -86,14 +82,12 @@ export async function getSemanticRouteHealth(nowMs: number = Date.now(), deps?: 
       ),
       safeQuery(
         `SELECT provider,
-                COALESCE(NULLIF(request_metadata->>'groqRoute',''), NULLIF(request_metadata->>'geminiRoute',''), 'legacy') AS route,
-                COALESCE(NULLIF(request_metadata->>'groqOrg',''), NULLIF(request_metadata->>'geminiOrg',''), '') AS org,
+                COALESCE(NULLIF(request_metadata->>'geminiRoute',''), 'legacy') AS route,
+                COALESCE(NULLIF(request_metadata->>'geminiOrg',''), '') AS org,
                 status, error_class,
-                (COALESCE(request_metadata->>'groqCooldownDeferral','')='true'
-                  OR COALESCE(request_metadata->>'geminiFreeCooldownDeferral','')='true') AS cooldown_deferral,
+                (COALESCE(request_metadata->>'geminiFreeCooldownDeferral','')='true') AS cooldown_deferral,
                 COUNT(*)::int AS events,
-                MAX(occurred_at) AS last_at,
-                COUNT(*) FILTER (WHERE request_metadata->>'groqRouteDisabled'='true')::int AS route_disabled_events
+                MAX(occurred_at) AS last_at
            FROM provider_call_events
           WHERE occurred_at >= now() - ($1 || ' hours')::interval
             AND status <> 'SUCCESS'
@@ -112,26 +106,6 @@ export async function getSemanticRouteHealth(nowMs: number = Date.now(), deps?: 
     return [nextCooldowns ?? [], nextRecentFailures ?? []] as const;
   })();
   const ledger = cooldownRows(cooldowns);
-
-  const groqRoutes = groqModule.getGroqRouteHealth(nowMs).map(route => {
-    const persisted = ledger.get(`groq\u0000${route.org}`);
-    const persistedCooldownUntilMs = providerCooldownExpiryMs(
-      persisted?.lastAt,
-      persisted?.declaredUntil,
-      groqModule.groqRateLimitCooldownMs(),
-      nowMs,
-    );
-    return {
-      route: route.route,
-      org: route.org,
-      status: route.status !== 'healthy'
-        ? route.status
-        : persistedCooldownUntilMs !== undefined ? 'cooling' : 'healthy',
-      cooldownRemainingMs: Math.max(route.cooldownRemainingMs, persistedCooldownUntilMs ? persistedCooldownUntilMs - nowMs : 0),
-      disabledRemainingMs: route.disabledRemainingMs,
-      persistedCooldownUntilMs: persistedCooldownUntilMs ?? null,
-    };
-  });
 
   const geminiCooldownMs = geminiSemanticCooldownMs();
   const geminiRoutes = geminiModule.configuredGeminiRoutes().map(route => {
@@ -158,11 +132,6 @@ export async function getSemanticRouteHealth(nowMs: number = Date.now(), deps?: 
       ? 'gemini'
       : process.env.SEMANTIC_PROVIDER || 'gemini',
     windowHours: RECENT_FAILURE_WINDOW_HOURS,
-    groq: {
-      routeCount: groqRoutes.length,
-      missingOrgLabels: groqModule.missingGroqOrgLabels(),
-      routes: groqRoutes,
-    },
     gemini: {
       routeCount: geminiRoutes.length,
       missingOrgLabels: geminiModule.missingGeminiOrgLabels(),

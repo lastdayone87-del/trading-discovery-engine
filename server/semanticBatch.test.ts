@@ -336,15 +336,12 @@ test('resetting the process-wide scheduler rejects queued work and clears the fl
   }
 });
 
-test('all production semantic providers route candidate and repair calls through the batch entry point', () => {
+test('all production semantic providers route candidate calls through the batch entry point', () => {
   for (const file of [
     'server/evidenceEngine/providers/GeminiSemanticProvider.ts',
-    'server/evidenceEngine/providers/GroqSemanticProvider.ts',
     'server/evidenceEngine/providers/GeminiFreeSemanticProvider.ts',
   ]) {
     const source = readFileSync(file, 'utf8');
     assert.match(source, /classifySemanticPrompt\(\{ client, prompt: candidatePrompt/, `${file} must batch candidate calls`);
   }
-  const groq = readFileSync('server/evidenceEngine/providers/GroqSemanticProvider.ts', 'utf8');
-  assert.match(groq, /classifySemanticPrompt\(\{ client, prompt: buildCitationRepairPrompt/, 'Groq citation repair must use the batch-aware entry point');
 });

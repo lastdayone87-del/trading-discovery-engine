@@ -397,7 +397,7 @@ async function reconcileClassificationResolutionGapsInner(
                  AND pd.created_at > now()-interval '30 days'
                  AND EXISTS (
                    SELECT 1 FROM jsonb_array_elements(COALESCE(pd.evidence_items,'[]'::jsonb)) e
-                    WHERE e->>'source' IN ('gemini_semantic','groq_semantic','gemini_free_semantic')
+                    WHERE e->>'source' IN ('gemini_semantic','gemini_free_semantic')
                       AND e->>'polarity'='POSITIVE'
                  )
             ) AS positive_semantic,

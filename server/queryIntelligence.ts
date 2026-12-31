@@ -1216,53 +1216,7 @@ Return ONLY a valid JSON object with format:
         }),
       });
     };
-    // Groq primary: same prompt, same parser, same admission below. Any
-    // Groq failure (no keys, deferral, 429, error) falls through to the
-    // unchanged Gemini path; total failure keeps warn-and-skip.
     if (!replayRun && aiRun) {
-      try {
-        const { runGroqTextCompletion } = await import('./evidenceEngine/providers/GroqSemanticProvider');
-        const groqText = await runGroqTextCompletion(
-          { prompt },
-          {
-            // Actual requests, not logical calls: failover can hit several
-            // routes and each attempt must be costed.
-            onRequestAttempt: () => {
-              attemptedProvider = 'GROQ';
-              if (aiRun) aiRun.attempts += 1;
-            },
-            // Cost the raw output of every attempt, including content that
-            // fails validation or is retried on another route.
-            onResponseText: text => {
-              if (aiRun) aiRun.responseChars += text.length;
-            },
-            validateContent: text => {
-              let candidate: ReturnType<typeof parseNativeVocabularyResponse>;
-              try {
-                candidate = parseNativeVocabularyResponse(text);
-              } catch {
-                return false;
-              }
-              return isAdmissible(candidate);
-            },
-          }
-        );
-        // responseChars is accumulated by onResponseText so rejected and
-        // retried provider responses are charged too. The returned text must
-        // not be added again or successful calls would be double-counted.
-        // Admissibility gate: provider output with no admissible candidate is
-        // not a result — the Gemini fallback stays available instead of being
-        // suppressed. Rule exclusion runs INSIDE the gate (not after it), so
-        // instruments the rule pass already admitted cannot suppress fallback
-        // on their own.
-        const groqParsed = groqText ? parseNativeVocabularyResponse(groqText) : undefined;
-        if (isAdmissible(groqParsed)) {
-          parsed = groqParsed;
-          parsedSource = 'GROQ';
-        }
-      } catch (e: any) {
-        console.warn(`[Vocabulary Extraction] Groq attempt skipped for channel ${channel.channel_id}; trying Gemini fallback.`);
-      }
       if (!parsed && ai) {
         try {
           // callGeminiSafe retries transient failures; count each real request

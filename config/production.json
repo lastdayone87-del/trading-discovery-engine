@@ -6,7 +6,6 @@
     "ADMISSION_SECONDARY_MODEL": null,
     "MULTILINGUAL_CANDIDATE_MODEL": "gemini-3.5-flash-lite",
     "MULTILINGUAL_ADJUDICATOR_MODEL": "gemini-3.5-flash-lite",
-    "GROQ_CANDIDATE_MODEL": "openai/gpt-oss-20b",
     "SEMANTIC_PROVIDER": "gemini",
     "ENRICHMENT_WORKER_CONCURRENCY": "6",
     "ENRICHMENT_SCALE_GATE_ENABLED": "true",
@@ -29,10 +28,6 @@
     {
       "kind": "gemini",
       "minimum": 5
-    },
-    {
-      "kind": "groq",
-      "minimum": 7
     }
   ],
   "requiredSecrets": [

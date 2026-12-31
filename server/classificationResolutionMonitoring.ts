@@ -210,7 +210,7 @@ export async function getClassificationResolutionOverview(
                   THEN COALESCE(latest.decision->'deterministicRouting'->>'semanticUsed','false')
                   ELSE CASE WHEN EXISTS(
                     SELECT 1 FROM jsonb_array_elements(COALESCE(latest.decision->'evidenceCollection'->'providers','[]'::jsonb)) p
-                     WHERE p->>'provider' IN('gemini_semantic','groq_semantic','gemini_free_semantic','qwen_semantic')
+                     WHERE p->>'provider' IN('gemini_semantic','gemini_free_semantic','qwen_semantic')
                        AND p->>'outcome'='EXECUTED_WITH_EVIDENCE'
                   ) THEN 'true' ELSE 'false' END
                 END AS semantic_used,
@@ -218,7 +218,7 @@ export async function getClassificationResolutionOverview(
                   THEN COALESCE(latest.decision->'deterministicRouting'->>'semanticAttempted','false')
                   ELSE CASE WHEN EXISTS(
                     SELECT 1 FROM jsonb_array_elements(COALESCE(latest.decision->'evidenceCollection'->'providers','[]'::jsonb)) p
-                     WHERE p->>'provider' IN('gemini_semantic','groq_semantic','gemini_free_semantic','qwen_semantic')
+                     WHERE p->>'provider' IN('gemini_semantic','gemini_free_semantic','qwen_semantic')
                        AND p->>'availability' IN('AVAILABLE','FAILED')
                        AND p->>'outcome' NOT IN('SUPPRESSED_BY_POLICY','NOT_APPLICABLE','UNAVAILABLE_CONFIGURATION')
                   ) THEN 'true' ELSE 'false' END
@@ -295,7 +295,7 @@ export async function getClassificationResolutionOverview(
       q(`SELECT setting_value FROM app_settings WHERE setting_key='youtube_key_daily_cap_enforced'`),
       q(
         `SELECT count(*)::int AS count FROM provider_call_events
-          WHERE occurred_at>=now()-interval '15 minutes' AND provider IN('gemini','groq','gemini-free') AND operation='multilingual-semantic-classification' AND status IN('RATE_LIMITED','TRANSIENT_ERROR')`,
+          WHERE occurred_at>=now()-interval '15 minutes' AND provider IN('gemini','gemini-free') AND operation='multilingual-semantic-classification' AND status IN('RATE_LIMITED','TRANSIENT_ERROR')`,
       ),
       q(
         `SELECT count(*)::int AS count

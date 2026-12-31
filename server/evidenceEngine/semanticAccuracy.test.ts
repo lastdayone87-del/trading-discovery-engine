@@ -101,7 +101,7 @@ test('semantic UNRELATED verdict still terminally rejects single-token cases', a
   const { ChannelMetadataProvider } = await import('./providers/ChannelMetadataProvider');
   const { VideoMetadataProvider } = await import('./providers/VideoMetadataProvider');
   const { CountryKnowledgeProvider } = await import('./providers/CountryKnowledgeProvider');
-  const { GroqSemanticProvider } = await import('./providers/GroqSemanticProvider');
+  const { GeminiFreeSemanticProvider } = await import('./providers/GeminiFreeSemanticProvider');
   const stub = {
     classify: async () => ({
       label: 'UNRELATED',
@@ -118,12 +118,12 @@ test('semantic UNRELATED verdict still terminally rejects single-token cases', a
     new ChannelMetadataProvider(),
     new VideoMetadataProvider(),
     new CountryKnowledgeProvider(),
-    new GroqSemanticProvider(stub as never),
+    new GeminiFreeSemanticProvider(stub as never),
   ]);
-  const savedGroq = process.env.GROQ_API_KEY;
+  const savedFree = process.env.GEMINI_FREE_API_KEY;
   const savedProvider = process.env.SEMANTIC_PROVIDER;
-  process.env.GROQ_API_KEY = 'test-routing-key';
-  process.env.SEMANTIC_PROVIDER = 'groq';
+  process.env.GEMINI_FREE_API_KEY = 'test-routing-key';
+  process.env.SEMANTIC_PROVIDER = 'gemini-free';
   try {
     const decision = await scoped.evaluateChannel({
       channel_name: 'Flamenco Notes',
@@ -136,7 +136,7 @@ test('semantic UNRELATED verdict still terminally rejects single-token cases', a
     } as RawChannelInput);
     assert.equal(decision.status, 'NON_TRADING');
   } finally {
-    if (savedGroq === undefined) delete process.env.GROQ_API_KEY; else process.env.GROQ_API_KEY = savedGroq;
+    if (savedFree === undefined) delete process.env.GEMINI_FREE_API_KEY; else process.env.GEMINI_FREE_API_KEY = savedFree;
     if (savedProvider === undefined) delete process.env.SEMANTIC_PROVIDER; else process.env.SEMANTIC_PROVIDER = savedProvider;
   }
 });
@@ -145,16 +145,12 @@ test('semantic chain order respects configuration and force flags', () => {
   assert.deepEqual(resolveSemanticProviderChain('gemini_semantic', {}), ['gemini_semantic']);
   assert.deepEqual(resolveSemanticProviderChain('gemini_semantic', { SEMANTIC_PROVIDER_FORCE_GEMINI: 'true' }), ['gemini_semantic']);
   assert.deepEqual(
-    resolveSemanticProviderChain('gemini_semantic', { GROQ_API_KEY: 'k' }),
-    ['gemini_semantic', 'groq_semantic']
-  );
-  assert.deepEqual(
-    resolveSemanticProviderChain('groq_semantic', { SEMANTIC_PROVIDER: 'groq', GROQ_API_KEY: 'k' }),
-    ['groq_semantic']
-  );
-  assert.deepEqual(
     resolveSemanticProviderChain('gemini_semantic', { GEMINI_FREE_API_KEY: 'k' }),
     ['gemini_semantic', 'gemini_free_semantic']
+  );
+  assert.deepEqual(
+    resolveSemanticProviderChain('gemini_free_semantic', { SEMANTIC_PROVIDER: 'gemini-free', GEMINI_FREE_API_KEY: 'k' }),
+    ['gemini_free_semantic']
   );
 });
 
@@ -195,12 +191,12 @@ const chainKnowledge = {} as never;
 test('chain falls back on primary failure and records both attempts', async () => {
   const calls: string[] = [];
   const primary = stubProvider('gemini_semantic', { fail: 'boom' });
-  const groqStub = stubProvider('groq_semantic', {});
+  const fallbackStub = stubProvider('gemini_free_semantic', {});
   const fallback = {
-    ...groqStub,
+    ...fallbackStub,
     collectEvidence: async (input: never, knowledge: never) => {
       calls.push('fallback');
-      return groqStub.collectEvidence(input as never, knowledge as never);
+      return fallbackStub.collectEvidence(input as never, knowledge as never);
     },
   } as EvidenceProvider;
   const result = await executeSemanticChain([primary, fallback], chainInput, chainKnowledge);
@@ -216,12 +212,12 @@ test('chain falls back on primary failure and records both attempts', async () =
 test('chain stops at abstention and never shops for a second opinion', async () => {
   let fallbackCalls = 0;
   const primary = stubProvider('gemini_semantic', { abstain: true });
-  const groqStub = stubProvider('groq_semantic', {});
+  const fallbackStub = stubProvider('gemini_free_semantic', {});
   const fallback = {
-    ...groqStub,
+    ...fallbackStub,
     collectEvidence: async (input: never, knowledge: never) => {
       fallbackCalls += 1;
-      return groqStub.collectEvidence(input as never, knowledge as never);
+      return fallbackStub.collectEvidence(input as never, knowledge as never);
     },
   } as EvidenceProvider;
   const result = await executeSemanticChain([primary, fallback], chainInput, chainKnowledge);
@@ -233,7 +229,7 @@ test('chain stops at abstention and never shops for a second opinion', async () 
 
 test('chain degrades to empty evidence when every provider fails', async () => {
   const result = await executeSemanticChain(
-    [stubProvider('gemini_semantic', { fail: 'down' }), stubProvider('groq_semantic', { fail: 'down' })],
+    [stubProvider('gemini_semantic', { fail: 'down' }), stubProvider('gemini_free_semantic', { fail: 'down' })],
     chainInput,
     chainKnowledge
   );
@@ -244,7 +240,7 @@ test('chain degrades to empty evidence when every provider fails', async () => {
 
 test('chain skips unconfigured providers and stops at not-applicable input', async () => {
   const result = await executeSemanticChain(
-    [stubProvider('gemini_semantic', { availability: 'UNAVAILABLE' }), stubProvider('groq_semantic', { availability: 'UNAVAILABLE' })],
+    [stubProvider('gemini_semantic', { availability: 'UNAVAILABLE' }), stubProvider('gemini_free_semantic', { availability: 'UNAVAILABLE' })],
     chainInput,
     chainKnowledge
   );
@@ -255,7 +251,7 @@ test('chain skips unconfigured providers and stops at not-applicable input', asy
     ...stubProvider('na_semantic', { availability: 'NOT_APPLICABLE' }),
   } as EvidenceProvider;
   const naResult = await executeSemanticChain(
-    [naProvider, stubProvider('groq_semantic', {})],
+    [naProvider, stubProvider('gemini_free_semantic', {})],
     chainInput,
     chainKnowledge
   );
@@ -351,18 +347,18 @@ test('staged contradiction agrees with the final policy on duplicate evidence', 
   assert.notEqual(contradiction?.disposition, 'FAIL');
 });
 
-test('FORCE_GEMINI custom Groq primary never executes', async () => {
-  let groqCalls = 0;
-  const groqStub = {
-    name: 'groq_semantic',
+test('FORCE_GEMINI custom non-Gemini primary never executes', async () => {
+  let fallbackCalls = 0;
+  const customStub = {
+    name: 'gemini_free_semantic',
     availability: () => ({ availability: 'AVAILABLE' as const }),
     collectEvidence: async () => {
-      groqCalls += 1;
+      fallbackCalls += 1;
       return [];
     },
   } as never;
   const { EvidenceBasedTradingEngine: Engine } = await import('./index');
-  const scoped = new Engine([groqStub] as never);
+  const scoped = new Engine([customStub] as never);
   const saved = process.env.SEMANTIC_PROVIDER_FORCE_GEMINI;
   process.env.SEMANTIC_PROVIDER_FORCE_GEMINI = 'true';
   try {
@@ -375,8 +371,8 @@ test('FORCE_GEMINI custom Groq primary never executes', async () => {
       country: 'UNKNOWN',
       enrichment_stage: 0,
     } as never);
-    assert.equal(groqCalls, 0);
-    assert.ok(!decision.evidenceCollection.providers.some(p => (p as { provider: string }).provider === 'groq_semantic'));
+    assert.equal(fallbackCalls, 0);
+    assert.ok(!decision.evidenceCollection.providers.some(p => (p as { provider: string }).provider === 'gemini_free_semantic'));
     assert.ok(decision.evidenceCollection.providers.some(p => (p as { provider: string }).provider === 'gemini_semantic'));
   } finally {
     if (saved === undefined) delete process.env.SEMANTIC_PROVIDER_FORCE_GEMINI;
@@ -457,24 +453,19 @@ test('multi-video positives survive a bio negative in contradiction math', async
 
 test('semantic chain worst case fits the worker lease with heartbeats', async () => {
   const { readFileSync } = await import('node:fs');
-  const { groqTimeoutMs } = await import('./providers/GroqSemanticProvider');
   const { geminiFreeTimeoutMs } = await import('./providers/GeminiFreeSemanticProvider');
-  const savedGroq = process.env.GROQ_PROVIDER_TIMEOUT_MS;
   const savedFree = process.env.GEMINI_FREE_PROVIDER_TIMEOUT_MS;
-  delete process.env.GROQ_PROVIDER_TIMEOUT_MS;
   delete process.env.GEMINI_FREE_PROVIDER_TIMEOUT_MS;
   try {
-    // Three sequential provider deadlines (paid Gemini default is a matching
+    // Sequential provider deadlines (paid Gemini default is a matching
     // 135s budget) must fit inside the 15-minute stale-job window while the
     // 60s worker heartbeat keeps refreshing the claim.
-    const chainWorstMs = groqTimeoutMs() + geminiFreeTimeoutMs() + 135000;
+    const chainWorstMs = geminiFreeTimeoutMs() + 135000;
     assert.ok(chainWorstMs < 15 * 60 * 1000, `chain ${chainWorstMs}ms must fit the stale window`);
     const queue = readFileSync(new URL('../queueManager.ts', import.meta.url), 'utf8');
     assert.match(queue, /setInterval\(\(\) => \{\s*heartbeatJob/s);
     assert.match(queue, /, 60_000\)/);
   } finally {
-    if (savedGroq === undefined) delete process.env.GROQ_PROVIDER_TIMEOUT_MS;
-    else process.env.GROQ_PROVIDER_TIMEOUT_MS = savedGroq;
     if (savedFree === undefined) delete process.env.GEMINI_FREE_PROVIDER_TIMEOUT_MS;
     else process.env.GEMINI_FREE_PROVIDER_TIMEOUT_MS = savedFree;
   }

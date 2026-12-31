@@ -1,59 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { enrichChannelClaimableDuringCooldown, groqFallbackCoolingDown, allRoutesCoolingDown } from './queueManager';
+import { enrichChannelClaimableDuringCooldown, allRoutesCoolingDown } from './queueManager';
 
-test('gemini healthy allows ENRICH claim (fallback absent or present)', () => {
-  assert.equal(enrichChannelClaimableDuringCooldown({ groqSelected: false, geminiCooldownActive: false, groqCooldownActive: false }), true);
-  assert.equal(enrichChannelClaimableDuringCooldown({ groqSelected: false, geminiCooldownActive: false, groqCooldownActive: false, groqFallbackConfigured: true, groqFallbackCooldownActive: false }), true);
-  assert.equal(enrichChannelClaimableDuringCooldown({ groqSelected: false, geminiCooldownActive: false, groqCooldownActive: false, groqFallbackConfigured: true, groqFallbackCooldownActive: true }), true);
+test('gemini healthy allows ENRICH claim', () => {
+  assert.equal(enrichChannelClaimableDuringCooldown({ geminiCooldownActive: false }), true);
+  assert.equal(enrichChannelClaimableDuringCooldown({ geminiCooldownActive: false, geminiFreeCooldownActive: true }), true);
 });
 
-test('gemini cooldown without fallback stays blocked (legacy behavior unchanged)', () => {
-  assert.equal(enrichChannelClaimableDuringCooldown({ groqSelected: false, geminiCooldownActive: true, groqCooldownActive: false }), false);
-  assert.equal(enrichChannelClaimableDuringCooldown({ groqSelected: false, geminiCooldownActive: true, groqCooldownActive: false, groqFallbackConfigured: false, groqFallbackCooldownActive: false }), false);
-});
-
-test('gemini cooldown with healthy groq fallback allows ENRICH claim', () => {
-  assert.equal(enrichChannelClaimableDuringCooldown({ groqSelected: false, geminiCooldownActive: true, groqCooldownActive: false, groqFallbackConfigured: true, groqFallbackCooldownActive: false }), true);
-});
-
-test('gemini cooldown with cooling-down groq fallback stays blocked (anti-DEFER-storm)', () => {
-  assert.equal(enrichChannelClaimableDuringCooldown({ groqSelected: false, geminiCooldownActive: true, groqCooldownActive: false, groqFallbackConfigured: true, groqFallbackCooldownActive: true }), false);
-  assert.equal(enrichChannelClaimableDuringCooldown({ groqSelected: false, geminiCooldownActive: true, groqCooldownActive: false, groqFallbackConfigured: false, groqFallbackCooldownActive: true }), false);
-});
-
-test('groq fallback cooling-down composes persisted AND local cooldowns', () => {
-  assert.equal(groqFallbackCoolingDown(false, 0), false);
-  assert.equal(groqFallbackCoolingDown(true, 0), true);
-  assert.equal(groqFallbackCoolingDown(false, 1), true);
-  assert.equal(groqFallbackCoolingDown(false, 90_000), true);
-  assert.equal(groqFallbackCoolingDown(true, 5_000), true);
-});
-
-test('gemini cooldown + persisted groq cooldown blocks ENRICH (ledger 429)', () => {
-  const fallbackCooling = groqFallbackCoolingDown(true, 0);
-  assert.equal(fallbackCooling, true);
-  assert.equal(enrichChannelClaimableDuringCooldown({ groqSelected: false, geminiCooldownActive: true, groqCooldownActive: false, groqFallbackConfigured: true, groqFallbackCooldownActive: fallbackCooling }), false);
-});
-
-test('gemini cooldown + local groq cooldown blocks ENRICH (unpersisted 429)', () => {
-  const fallbackCooling = groqFallbackCoolingDown(false, 45_000);
-  assert.equal(fallbackCooling, true);
-  assert.equal(enrichChannelClaimableDuringCooldown({ groqSelected: false, geminiCooldownActive: true, groqCooldownActive: false, groqFallbackConfigured: true, groqFallbackCooldownActive: fallbackCooling }), false);
-});
-
-test('gemini cooldown + both groq cooldowns clear allows ENRICH', () => {
-  const fallbackCooling = groqFallbackCoolingDown(false, 0);
-  assert.equal(fallbackCooling, false);
-  assert.equal(enrichChannelClaimableDuringCooldown({ groqSelected: false, geminiCooldownActive: true, groqCooldownActive: false, groqFallbackConfigured: true, groqFallbackCooldownActive: fallbackCooling }), true);
-});
-
-test('fallback claim gate consults both persisted and local groq cooldowns per org', () => {
-  const source = readFileSync(new URL('./queueManager.ts', import.meta.url), 'utf8');
-  assert.ok(source.includes('isGroqOrgCooldownActive('), 'fallback must read the per-org persisted Groq cooldown');
-  assert.ok(source.includes('groqOrgCooldownRemainingMs('), 'fallback must read the per-org process-local Groq cooldown');
-  assert.ok(source.includes('allRoutesCoolingDown('), 'fallback must stay blocked only while every org is cooling');
+test('gemini cooldown blocks ENRICH claim', () => {
+  assert.equal(enrichChannelClaimableDuringCooldown({ geminiCooldownActive: true }), false);
 });
 
 test('gemini claim gate consults per-account cooldowns, never a global window', () => {
@@ -62,27 +18,11 @@ test('gemini claim gate consults per-account cooldowns, never a global window', 
   assert.ok(source.includes('geminiRouteOrg('), 'gemini gate must resolve the account identity per route');
 });
 
-test('process-local groq cooldown starts clear in test runtime', async () => {
-  const { groqCooldownRemainingMs, resetGroqCooldownForTests } = await import('./evidenceEngine/providers/GroqSemanticProvider');
-  resetGroqCooldownForTests();
-  assert.equal(groqCooldownRemainingMs(), 0);
-});
-
-test('groq route claims only outside its own cooldown', () => {
-  assert.equal(enrichChannelClaimableDuringCooldown({ groqSelected: true, geminiCooldownActive: false, groqCooldownActive: false }), true);
-  assert.equal(enrichChannelClaimableDuringCooldown({ groqSelected: true, geminiCooldownActive: false, groqCooldownActive: true }), false);
-});
-
-test('a stale cooldown on the idle route never stalls the serving route', () => {
-  assert.equal(enrichChannelClaimableDuringCooldown({ groqSelected: true, geminiCooldownActive: true, groqCooldownActive: false }), true);
-  assert.equal(enrichChannelClaimableDuringCooldown({ groqSelected: false, geminiCooldownActive: false, groqCooldownActive: true }), true);
-});
-
 test('free-gemini route claims only outside its own cooldown, never paid gemini state', () => {
-  assert.equal(enrichChannelClaimableDuringCooldown({ groqSelected: false, geminiFreeSelected: true, geminiCooldownActive: true, groqCooldownActive: false, geminiFreeCooldownActive: false }), true);
-  assert.equal(enrichChannelClaimableDuringCooldown({ groqSelected: false, geminiFreeSelected: true, geminiCooldownActive: false, groqCooldownActive: false, geminiFreeCooldownActive: true }), false);
+  assert.equal(enrichChannelClaimableDuringCooldown({ geminiFreeSelected: true, geminiCooldownActive: true, geminiFreeCooldownActive: false }), true);
+  assert.equal(enrichChannelClaimableDuringCooldown({ geminiFreeSelected: true, geminiCooldownActive: false, geminiFreeCooldownActive: true }), false);
   // Paid-gemini selection ignores the free cooldown entirely.
-  assert.equal(enrichChannelClaimableDuringCooldown({ groqSelected: false, geminiCooldownActive: false, groqCooldownActive: false, geminiFreeCooldownActive: true }), true);
+  assert.equal(enrichChannelClaimableDuringCooldown({ geminiCooldownActive: false, geminiFreeCooldownActive: true }), true);
 });
 
 test('free-gemini cooldown helper reads only the gemini-free ledger', async () => {
@@ -98,15 +38,6 @@ test('pool cooling composes per-route states: open while any account is healthy'
   assert.equal(allRoutesCoolingDown([true, false]), false);
   assert.equal(allRoutesCoolingDown([true, true, false, true]), false);
   assert.equal(allRoutesCoolingDown([true, true]), true);
-});
-
-test('multi-org groq pool keeps the ENRICH claim open while one org is healthy', () => {
-  const poolCooling = allRoutesCoolingDown([true, false]);
-  assert.equal(poolCooling, false);
-  assert.equal(enrichChannelClaimableDuringCooldown({ groqSelected: false, geminiCooldownActive: true, groqCooldownActive: false, groqFallbackConfigured: true, groqFallbackCooldownActive: poolCooling }), true);
-  const allCooling = allRoutesCoolingDown([true, true]);
-  assert.equal(allCooling, true);
-  assert.equal(enrichChannelClaimableDuringCooldown({ groqSelected: false, geminiCooldownActive: true, groqCooldownActive: false, groqFallbackConfigured: true, groqFallbackCooldownActive: allCooling }), false);
 });
 
 test('multi-account gemini pool keeps the ENRICH claim open while one account is healthy', () => {

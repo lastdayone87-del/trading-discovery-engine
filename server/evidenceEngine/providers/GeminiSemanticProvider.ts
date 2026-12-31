@@ -127,7 +127,7 @@ export function semanticAttemptBudgetError(scope: 'global' | 'provider' = 'globa
   // Preserve actionable capacity metadata from the failure that consumed the
   // budget (org, retry time, capacity-park marking) so job retry scheduling
   // still waits for provider recovery instead of taking a generic retry path.
-  for (const field of ['geminiOrg', 'groqOrg', 'geminiRoute', 'groqRoute'] as const) {
+  for (const field of ['geminiOrg', 'geminiRoute'] as const) {
     if (causeRecord[field] !== undefined) (error as unknown as Record<string, unknown>)[field] = causeRecord[field];
   }
   if (causeRecord.providerCapacityExhausted === true) (error as unknown as Record<string, unknown>).providerCapacityExhausted = true;
@@ -169,13 +169,12 @@ const LOCAL_DEFERRAL_REASONS = new Set([
   'GEMINI_CAPACITY_DEFERRED',
   'GEMINI_ORG_TOKEN_BUCKET_EMPTY',
   'GEMINI_OPERATION_DEFERRED_RATE_PRESSURE',
-  'GROQ_PROMPT_BUDGET_EXCEEDED',
 ]);
 
 /** Errors raised before any upstream HTTP call (local cooldown/capacity deferral). */
 export function isLocalProviderDeferral(error: unknown): boolean {
   const record = error as Record<string, unknown> | null;
-  if (record && (record.groqCooldownDeferred === true || record.geminiFreeCooldownDeferred === true || record.groqRouteCachedUnauthorized === true)) return true;
+  if (record && record.geminiFreeCooldownDeferred === true) return true;
   const reasons = (error as { providerReasons?: unknown })?.providerReasons;
   return Array.isArray(reasons) && reasons.map(String).some(reason => LOCAL_DEFERRAL_REASONS.has(reason));
 }

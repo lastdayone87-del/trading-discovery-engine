@@ -1827,7 +1827,7 @@ async function processChannelThroughPipelineInContext(
     // The engine's normalizer rebuilds video_titles FROM videos, so titles
     // must ride in `videos` to reach it — appended WITHOUT ids (never
     // fabricate native YouTube IDs for feed entries; rolling feeds collide).
-    console.log(`[CascadeRSS] enriched sparse channel '${candidate.channelName}' with ${freshTitles.length} RSS titles before Gemini/Groq`);
+    console.log(`[CascadeRSS] enriched sparse channel '${candidate.channelName}' with ${freshTitles.length} RSS titles before Gemini`);
     const enrichedInput: RawChannelInput = {
       ...classifierInput,
       video_titles: [...titles, ...freshTitles],

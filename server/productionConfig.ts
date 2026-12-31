@@ -13,7 +13,7 @@ import { readFileSync } from 'node:fs';
  * are represented only by key names/minimum counts so the verifier can fail
  * closed without printing a secret.
  */
-export type SecretGroupKind = 'youtube' | 'gemini' | 'groq';
+export type SecretGroupKind = 'youtube' | 'gemini';
 
 export interface ProductionConfigManifest {
   version: 1;
@@ -29,7 +29,7 @@ export interface ProductionConfigManifest {
  * into comparison output.
  */
 const SENSITIVE_ENV_KEY = /(?:^|_)(?:API_KEY|TOKEN|SECRET|PASSWORD|DATABASE_URL|PRIVATE_KEY|CREDENTIALS?)(?:_|$)/i;
-const SECRET_GROUP_KINDS = new Set<SecretGroupKind>(['youtube', 'gemini', 'groq']);
+const SECRET_GROUP_KINDS = new Set<SecretGroupKind>(['youtube', 'gemini']);
 
 /** The manifest is a closed contract: only these non-secret settings may be compared. */
 export const ALLOWED_MANIFEST_ENV_KEYS = new Set([
@@ -37,7 +37,6 @@ export const ALLOWED_MANIFEST_ENV_KEYS = new Set([
   'ADMISSION_SECONDARY_MODEL',
   'MULTILINGUAL_CANDIDATE_MODEL',
   'MULTILINGUAL_ADJUDICATOR_MODEL',
-  'GROQ_CANDIDATE_MODEL',
   'SEMANTIC_PROVIDER',
   'ENRICHMENT_WORKER_CONCURRENCY',
   'ENRICHMENT_ONLY_WORKER_CONCURRENCY',
@@ -106,7 +105,7 @@ export function parseProductionConfig(raw: unknown): ProductionConfigManifest {
   const secretGroups = raw.secretGroups.map((group, index) => {
     if (!isRecord(group)) invalid(`secretGroups[${index}] must be an object`);
     if (typeof group.kind !== 'string' || !SECRET_GROUP_KINDS.has(group.kind as SecretGroupKind)) {
-      invalid(`secretGroups[${index}].kind must be one of youtube, gemini, groq`);
+      invalid(`secretGroups[${index}].kind must be one of youtube, gemini`);
     }
     if (!Number.isInteger(group.minimum) || Number(group.minimum) < 1) invalid(`secretGroups[${index}].minimum must be an integer >= 1`);
     return { kind: group.kind as SecretGroupKind, minimum: Number(group.minimum) };
@@ -180,15 +179,8 @@ function canonicalSecretSlot(kind: SecretGroupKind, name: string): number | null
     const slot = Number(match[1]);
     return Number.isSafeInteger(slot) && slot >= 1 ? slot : null;
   }
-  if (kind === 'gemini') {
-    if (name === 'GEMINI_API_KEY') return 1;
-    const match = /^GEMINI_API_KEY_([2-9]|[1-9][0-9]+)$/.exec(name);
-    if (!match) return null;
-    const slot = Number(match[1]);
-    return Number.isSafeInteger(slot) && slot >= 2 ? slot : null;
-  }
-  if (name === 'GROQ_API_KEY') return 1;
-  const match = /^GROQ_API_KEY_([2-9]|[1-9][0-9]+)$/.exec(name);
+  if (name === 'GEMINI_API_KEY') return 1;
+  const match = /^GEMINI_API_KEY_([2-9]|[1-9][0-9]+)$/.exec(name);
   if (!match) return null;
   const slot = Number(match[1]);
   return Number.isSafeInteger(slot) && slot >= 2 ? slot : null;

@@ -85,7 +85,7 @@ function deterministicEngine(): EvidenceBasedTradingEngine {
   // call or write the semantic cache.
   for (const key of [
     'SEMANTIC_PROVIDER', 'SEMANTIC_PROVIDER_FORCE_GEMINI', 'SEMANTIC_RESULT_CACHE_ENABLED',
-    'GEMINI_API_KEY', 'GOOGLE_AI_STUDIO.GEMINI_API_KEY', 'GEMINI_FREE_API_KEY', 'GROQ_API_KEY',
+    'GEMINI_API_KEY', 'GOOGLE_AI_STUDIO.GEMINI_API_KEY', 'GEMINI_FREE_API_KEY',
   ]) {
     delete process.env[key];
   }
@@ -99,7 +99,7 @@ function deterministicEngine(): EvidenceBasedTradingEngine {
   ]);
 }
 
-const SEMANTIC_PROVIDERS = new Set(['gemini_semantic', 'groq_semantic', 'gemini_free_semantic']);
+const SEMANTIC_PROVIDERS = new Set(['gemini_semantic', 'gemini_free_semantic']);
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);

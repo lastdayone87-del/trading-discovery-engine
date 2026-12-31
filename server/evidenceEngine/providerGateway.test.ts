@@ -10,7 +10,6 @@ import {
   semanticObservabilityFields,
   semanticRouteAttemptBudget,
 } from './providers/GeminiSemanticProvider';
-import { runGroqRouteFailover } from './providers/GroqSemanticProvider';
 import { executeSemanticChain } from './index';
 import { ProviderCallError } from '../providerResilience';
 import { evidenceToInput } from '../channelAdmission/deterministic';
@@ -42,24 +41,6 @@ test('gemini failover stops at the attempt budget', async () => {
   assert.equal(calls, 2);
 });
 
-test('groq failover stops at the attempt budget', async () => {
-  const routes = [
-    { id: 'groq-1', key: 'a', orgId: 'slot-1' },
-    { id: 'groq-2', key: 'b', orgId: 'slot-2' },
-    { id: 'groq-3', key: 'c', orgId: 'slot-3' },
-    { id: 'groq-4', key: 'd', orgId: 'slot-4' },
-  ];
-  let calls = 0;
-  await assert.rejects(
-    runGroqRouteFailover(routes, async () => {
-      calls += 1;
-      throw new ProviderCallError('503 unavailable', 'TRANSIENT', true);
-    }, { maxAttempts: 2 }),
-    (err: unknown) => isSemanticAttemptBudgetError(err),
-  );
-  assert.equal(calls, 2);
-});
-
 test('semantic chain stops after an attempt-budget failure instead of spending the next provider', async () => {
   const budgetError = new ProviderCallError('attempt budget exhausted', 'TRANSIENT', true, {
     providerReasons: [SEMANTIC_ATTEMPT_BUDGET_REASON],
@@ -71,7 +52,7 @@ test('semantic chain stops after an attempt-budget failure instead of spending t
     async collectEvidence() { throw budgetError; },
   } as any;
   const second = {
-    name: 'groq_semantic',
+    name: 'gemini_free_semantic',
     availability: () => ({ availability: 'AVAILABLE' as const }),
     async collectEvidence() { secondProviderCalls += 1; return []; },
   } as any;
@@ -144,7 +125,7 @@ test('per-provider budget exhaustion advances the chain to the next provider', a
     async collectEvidence() { throw providerBudgetError; },
   } as any;
   const second = {
-    name: 'groq_semantic',
+    name: 'gemini_free_semantic',
     availability: () => ({ availability: 'AVAILABLE' as const }),
     async collectEvidence() { secondProviderCalls += 1; return []; },
   } as any;
@@ -333,16 +314,6 @@ test('budget exhaustion preserves quota org and retry metadata from the underlyi
   assert.ok(caught.retryAt > Date.now());
   assert.equal(caught.providerCapacityExhausted, true);
   assert.ok((caught.providerReasons || []).includes('PROVIDER_RATE_LIMIT'));
-});
-
-test('groq failover without a budget keeps the legacy uncapped route policy (vocabulary)', async () => {
-  const routes = Array.from({ length: 5 }, (_, i) => ({ id: `groq-${i + 1}`, key: `k${i}`, orgId: `slot-${i + 1}` }));
-  let calls = 0;
-  await assert.rejects(runGroqRouteFailover(routes, async () => {
-    calls += 1;
-    throw new ProviderCallError('503', 'TRANSIENT', true);
-  }));
-  assert.equal(calls, 5);
 });
 
 test('gemini-free capped all-unauthorized pool parks briefly without arming the 24h pool block', async () => {

@@ -117,8 +117,7 @@ export class ConfigurableWeightedStrategy {
     const providerCoverage = evidenceCollection.providers.filter(provider => provider.availability === 'AVAILABLE').length;
     const evidenceCount = evidenceItems.filter(item => item.rawMatches.length > 0 && item.category !== 'SEMANTIC_ABSTENTION').length;
     const classificationMethod: VerificationDecision['classificationMethod'] = semanticItem && semanticItem.category !== 'SEMANTIC_ABSTENTION'
-      ? semanticItem.source === 'groq_semantic' ? 'SEMANTIC_GROQ'
-        : semanticItem.source === 'gemini_free_semantic' ? 'SEMANTIC_GEMINI_FREE' : 'SEMANTIC_GEMINI'
+      ? semanticItem.source === 'gemini_free_semantic' ? 'SEMANTIC_GEMINI_FREE' : 'SEMANTIC_GEMINI'
       : recognition
         ? ((recognition.state === 'DECISIVE_TRADING' || recognition.state === 'DECISIVE_NON_TRADING') && status !== 'UNCERTAIN')
           ? 'DETERMINISTIC_EVIDENCE'

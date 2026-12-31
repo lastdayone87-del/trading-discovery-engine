@@ -1,7 +1,7 @@
 export type ProviderCapacityName = 'HEALTHY' | 'EXHAUSTED' | 'PROBING' | 'BLOCKED';
 
 export interface ProviderCapacityProbe {
-  provider: 'gemini' | 'groq';
+  provider: 'gemini';
   scopeKey: string;
   operation: string;
   /** Exact lease timestamp; prevents an expired worker releasing a newer probe. */
@@ -18,7 +18,7 @@ export interface ProviderCapacityStatus {
 }
 
 export interface ProviderCapacityAccount {
-  provider: 'gemini' | 'groq';
+  provider: 'gemini';
   scopeKey: string;
 }
 
@@ -74,7 +74,7 @@ function accountsSignature(accounts: ProviderCapacityAccount[]): string {
  * must not open or extend a provider circuit.
  */
 export async function recordProviderCapacityExhausted(input: {
-  provider: 'gemini' | 'groq';
+  provider: 'gemini';
   scopeKey: string;
   operation: string;
   state: 'EXHAUSTED' | 'BLOCKED';
@@ -115,7 +115,7 @@ export async function recordProviderCapacityExhausted(input: {
 
 /** A successful upstream call closes the circuit for that account/operation. */
 export async function recordProviderCapacitySuccess(input: {
-  provider: 'gemini' | 'groq';
+  provider: 'gemini';
   scopeKey: string;
   operation: string;
   /** When the successful call started. A later failure must not be cleared. */
@@ -180,7 +180,7 @@ interface CapacityRow {
 
 const CAPACITY_ROWS_SQL = `SELECT provider, scope_key, operation, state, resume_at, probe_lease_until, reason_code
        FROM provider_capacity_state
-      WHERE provider IN ('gemini','groq') AND operation IN ('*','multilingual-semantic-classification')`;
+      WHERE provider = 'gemini' AND operation IN ('*','multilingual-semantic-classification')`;
 
 async function readCapacityRows(client: CapacityDb): Promise<CapacityRow[]> {
   return (await client.query(CAPACITY_ROWS_SQL)).rows as CapacityRow[];
@@ -202,7 +202,7 @@ function effectiveCapacity(rows: CapacityRow[], accounts: ProviderCapacityAccoun
   for (const account of accounts) configured.set(accountKey(account.provider, account.scopeKey), account);
   // With no explicit account list, derive the universe from persisted rows.
   if (!configured.size) {
-    for (const row of rows) configured.set(accountKey(row.provider, row.scope_key), { provider: row.provider as 'gemini' | 'groq', scopeKey: row.scope_key });
+    for (const row of rows) configured.set(accountKey(row.provider, row.scope_key), { provider: row.provider as 'gemini', scopeKey: row.scope_key });
   }
   const rowsByAccount = new Map<string, CapacityRow[]>();
   for (const row of rows) {
@@ -303,7 +303,7 @@ export async function getSemanticCapacityStatus(
             resumeAt: null,
             reason: 'PROBE',
             probeAccount: {
-              provider: leased.provider as 'gemini' | 'groq',
+              provider: leased.provider as 'gemini',
               scopeKey: String(leased.scope_key),
               operation: String(leased.operation),
               leaseUntil: String(leased.probe_lease_until_text),

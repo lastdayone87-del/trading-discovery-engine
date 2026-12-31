@@ -127,13 +127,13 @@ function fallbackReport(): EvidenceCollectionReport {
     fieldsPresent: ['video_titles'], reasonCodes: ['PROVIDER_COVERAGE_DEGRADED'],
     providers: [
       { provider: 'gemini_semantic', availability: 'FAILED', evidenceCount: 0, outcome: 'FAILED_PROVIDER', reasonCodes: ['PROVIDER_RATE_LIMIT'], durationMs: 5 },
-      { provider: 'groq_semantic', availability: 'AVAILABLE', evidenceCount: 0, outcome: 'ABSTAINED_LOW_CONFIDENCE', reasonCodes: ['SEMANTIC_MODEL_ABSTAINED', 'SEMANTIC_FALLBACK_SUCCEEDED'], durationMs: 9 },
+      { provider: 'gemini_free_semantic', availability: 'AVAILABLE', evidenceCount: 0, outcome: 'ABSTAINED_LOW_CONFIDENCE', reasonCodes: ['SEMANTIC_MODEL_ABSTAINED', 'SEMANTIC_FALLBACK_SUCCEEDED'], durationMs: 9 },
     ],
     terminalNegativeSufficiency: { status: 'INSUFFICIENT', creatorLevelCoverage: false, independentSourceFamilies: 0, independentObservations: 0, reasonCodes: ['TERMINAL_NEGATIVE_EVIDENCE_INSUFFICIENT'] }
   };
 }
 
-test('served Groq fallback is operationally successful even for non-terminal decisions', () => {
+test('served semantic fallback is operationally successful even for non-terminal decisions', () => {
   const collection = fallbackReport();
   // The Gemini outage stays visible in telemetry...
   assert.ok(collection.providers.some(p => p.provider === 'gemini_semantic' && p.availability === 'FAILED'));
@@ -197,13 +197,13 @@ test('uncoveredFailedProviders exempts only covered semantic failures', async ()
 
 test('failed semantic report preserves its quota org into the operational wrapper', () => {
   const r = report(true, ['PROVIDER_RATE_LIMIT'], 'SUFFICIENT');
-  r.providers[0].provider = 'groq_semantic';
+  r.providers[0].provider = 'gemini_free_semantic';
   (r.providers[0] as { orgId?: string }).orgId = 'slot-2';
   const error = enrichmentOperationalFailure(r, true, false);
   assert.ok(error, 'degraded enrichment without decision-grade support must throw');
   const failures = (error as unknown as { providerFailures: Array<{ provider: string; reasonCodes: string[]; orgId?: string }> }).providerFailures;
   assert.equal(failures[0].orgId, 'slot-2');
-  assert.match(error!.message, /groq_semantic\[PROVIDER_RATE_LIMIT\]/, 'message shape unchanged by org tracking');
+  assert.match(error!.message, /gemini_free_semantic\[PROVIDER_RATE_LIMIT\]/, 'message shape unchanged by org tracking');
 });
 
 test('reports without an org produce wrapper entries without an org', () => {
@@ -217,34 +217,30 @@ test('reports without an org produce wrapper entries without an org', () => {
 test('failedProviderOrg prefers wrapper entries, then sidecars, then undefined', async () => {
   const { failedProviderOrg } = await import('./dbCore');
   assert.equal(
-    failedProviderOrg({ providerFailures: [{ provider: 'groq_semantic', reasonCodes: ['PROVIDER_RATE_LIMIT', 'GROQ_RATE_LIMITED'], orgId: 'slot-2' }] }, ['GROQ_RATE_LIMITED']),
-    'slot-2'
+    failedProviderOrg({ providerFailures: [{ provider: 'gemini_semantic', reasonCodes: ['PROVIDER_RATE_LIMIT', 'SEMANTIC_DEFERRED_RATE_PRESSURE'], orgId: 'slot-1' }] }, ['SEMANTIC_DEFERRED_RATE_PRESSURE']),
+    'slot-1'
   );
   assert.equal(
-    failedProviderOrg({ providerFailures: [{ provider: 'groq_semantic', reasonCodes: ['PROVIDER_RATE_LIMIT', 'GROQ_RATE_LIMITED'], orgId: 'slot-2' }], groqOrg: 'slot-9' }, ['GROQ_RATE_LIMITED']),
+    failedProviderOrg({ providerFailures: [{ provider: 'gemini_semantic', reasonCodes: ['PROVIDER_RATE_LIMIT', 'SEMANTIC_DEFERRED_RATE_PRESSURE'], orgId: 'slot-2' }], geminiOrg: 'slot-9' }, ['SEMANTIC_DEFERRED_RATE_PRESSURE']),
     'slot-2',
     'wrapper entry wins over a stale sidecar'
   );
   assert.equal(
-    failedProviderOrg({ providerReasons: ['GROQ_RATE_LIMITED'], groqOrg: 'slot-3' }, ['GROQ_RATE_LIMITED']),
+    failedProviderOrg({ providerReasons: ['SEMANTIC_DEFERRED_RATE_PRESSURE'], geminiOrg: 'slot-3' }, ['SEMANTIC_DEFERRED_RATE_PRESSURE']),
     'slot-3'
   );
-  assert.equal(
-    failedProviderOrg({ providerFailures: [{ provider: 'gemini_semantic', reasonCodes: ['PROVIDER_RATE_LIMIT', 'SEMANTIC_DEFERRED_RATE_PRESSURE'], orgId: 'slot-1' }] }, ['SEMANTIC_DEFERRED_RATE_PRESSURE']),
-    'slot-1'
-  );
-  assert.equal(failedProviderOrg({ providerReasons: ['GROQ_RATE_LIMITED'] }, ['GROQ_RATE_LIMITED']), undefined);
-  assert.equal(failedProviderOrg({ providerFailures: [{ provider: 'groq_semantic', reasonCodes: ['PROVIDER_RATE_LIMIT'] }] }, ['GROQ_RATE_LIMITED']), undefined);
+  assert.equal(failedProviderOrg({ providerReasons: ['SEMANTIC_DEFERRED_RATE_PRESSURE'] }, ['SEMANTIC_DEFERRED_RATE_PRESSURE']), undefined);
+  assert.equal(failedProviderOrg({ providerFailures: [{ provider: 'gemini_semantic', reasonCodes: ['PROVIDER_RATE_LIMIT'] }] }, ['SEMANTIC_DEFERRED_RATE_PRESSURE']), undefined);
 });
 
 test('semantic chain FAILED reports carry the failed quota org', async () => {
   const { executeSemanticChain } = await import('./evidenceEngine');
   const { ProviderCallError } = await import('./providerResilience');
   const failing = {
-    name: 'groq_semantic',
+    name: 'gemini_semantic',
     availability: () => ({ availability: 'AVAILABLE' as const }),
     collectEvidence: async () => {
-      throw Object.assign(new ProviderCallError('Rate limit reached.', 'RATE_LIMIT', true), { groqOrg: 'slot-2', providerReasons: ['GROQ_RATE_LIMITED'] });
+      throw Object.assign(new ProviderCallError('Rate limit reached.', 'RATE_LIMIT', true), { geminiOrg: 'slot-2', providerReasons: ['PROVIDER_RATE_LIMIT'] });
     },
   };
   const { reports } = await executeSemanticChain([failing] as any, {} as any, {} as any);
@@ -274,34 +270,14 @@ test('semantic chain FAILED reports preserve the capacity marker and reset time'
 });
 
 test('per-org cooldown resolvers scope by org label, not route', async () => {
-  const groq = await import('./evidenceEngine/providers/GroqSemanticProvider') as unknown as Record<string, unknown>;
-  assert.equal(groq.resolveGroqOrgCooldownExpiryMs, undefined, 'resolvers live in dbCore, not the provider module');
   const dbCore = await import('./dbCore');
-  assert.equal(typeof dbCore.resolveGroqOrgCooldownExpiryMs, 'function');
   assert.equal(typeof dbCore.resolveGeminiOrgSemanticCooldownExpiryMs, 'function');
-  const groqFn = dbCore.resolveGroqOrgCooldownExpiryMs.toString();
-  assert.ok(groqFn.includes("request_metadata->>'groqOrg'"), 'groq resolver must scope by org tag');
   const geminiFn = dbCore.resolveGeminiOrgSemanticCooldownExpiryMs.toString();
   assert.ok(geminiFn.includes('getGeminiOrgSemanticCooldownExpiry'), 'gemini resolver must delegate to the provider boundary');
   const { getGeminiOrgSemanticCooldownExpiry } = await import('./providerResilience');
   assert.ok(
     getGeminiOrgSemanticCooldownExpiry.toString().includes("request_metadata->>'geminiOrg'"),
     'gemini resolver must scope by org tag',
-  );
-});
-
-test('exhausted groq org survives wrapping with its rate-limit reason for org-scoped retry', async () => {
-  const { failedProviderOrg } = await import('./dbCore');
-  const r = report(true, ['PROVIDER_RATE_LIMIT', 'GROQ_RATE_LIMITED'], 'SUFFICIENT');
-  r.providers[0].provider = 'groq_semantic';
-  (r.providers[0] as { orgId?: string }).orgId = 'slot-2';
-  const error = enrichmentOperationalFailure(r, true, false);
-  assert.ok(error, 'groq outage without decision-grade support must throw');
-  assert.ok(error!.providerReasons.includes('GROQ_RATE_LIMITED'), 'rate-limit reason must survive wrapping for retry alignment');
-  assert.equal(
-    failedProviderOrg(error, ['GROQ_RATE_LIMITED']),
-    'slot-2',
-    'retry scheduling must resolve the failed org, not a pool-wide window'
   );
 });
 
@@ -315,9 +291,6 @@ test('org resolvers scope strictly by org tag: untagged rows cool no account', a
     dbCore.resolveGeminiOrgSemanticCooldownExpiryMs.toString().includes('getGeminiOrgSemanticCooldownExpiry'),
     'dbCore must delegate to the provider-boundary resolver',
   );
-  const groq = dbCore.resolveGroqOrgCooldownExpiryMs.toString();
-  assert.ok(groq.includes("request_metadata->>'groqOrg'=$1"), 'groq resolver must match the queried org only');
-  assert.ok(!groq.includes("groqOrg' IS NULL"), 'untagged groq rows must not poison explicitly labelled orgs');
 });
 
 test('direct gemini PROVIDER_RATE_LIMIT with known org resolves scoped, others do not', async () => {

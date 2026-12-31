@@ -3,7 +3,6 @@ import {
   defaultClient as defaultGeminiClient,
   type SemanticModelClient,
 } from './providers/GeminiSemanticProvider';
-import { defaultClient as defaultGroqClient, DEFAULT_GROQ_ADJUDICATOR_MODEL } from './providers/GroqSemanticProvider';
 import { defaultClient as defaultGeminiFreeClient, DEFAULT_GEMINI_FREE_ADJUDICATOR_MODEL } from './providers/GeminiFreeSemanticProvider';
 
 export type PrecisionCategory = 'TRADING_PLATFORM_OR_FIRM' | 'BANK_OR_NON_TRADING_INSTITUTION' | 'MARKET_INSTITUTION' | 'HYPE' | 'FINANCIAL_NEWS' | 'UNRELATED';
@@ -81,14 +80,13 @@ function configuredAdjudicatorClients(preferred?: string): SemanticModelClient[]
     preferred || process.env.CONTENT_CATEGORY_ADJUDICATOR_PROVIDER || process.env.SEMANTIC_PROVIDER || '',
   ).toLowerCase();
   const factories: Array<() => SemanticModelClient | undefined> = [];
-  if (preference.includes('groq')) factories.push(defaultGroqClient);
-  else if (preference.includes('free')) factories.push(defaultGeminiFreeClient);
+  if (preference.includes('free')) factories.push(defaultGeminiFreeClient);
   else if (preference.includes('gemini')) factories.push(defaultGeminiClient);
   // A configured first-pass provider may be the only route available. Prefer
   // the serving provider, then every configured route before declaring the
   // adjudicator unavailable. Keeping the ordered list lets a transient
   // preferred-route failure fail over instead of deferring every channel.
-  factories.push(defaultGeminiClient, defaultGroqClient, defaultGeminiFreeClient);
+  factories.push(defaultGeminiClient, defaultGeminiFreeClient);
   const clients: SemanticModelClient[] = [];
   const seen = new Set<string>();
   for (const factory of factories) {
@@ -107,11 +105,6 @@ function configuredAdjudicatorClients(preferred?: string): SemanticModelClient[]
 }
 
 function adjudicatorModelFor(client: SemanticModelClient): string {
-  if (client.batchGroup === 'groq-semantic') {
-    return process.env.GROQ_ADJUDICATOR_MODEL
-      || process.env.CONTENT_CATEGORY_ADJUDICATOR_MODEL
-      || DEFAULT_GROQ_ADJUDICATOR_MODEL;
-  }
   if (client.batchGroup === 'gemini-free-semantic') {
     return process.env.GEMINI_FREE_ADJUDICATOR_MODEL
       || process.env.CONTENT_CATEGORY_ADJUDICATOR_MODEL

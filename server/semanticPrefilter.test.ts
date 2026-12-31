@@ -14,7 +14,6 @@ import {
   type SemanticPrefilterInput,
 } from './semanticPrefilter';
 import { GeminiSemanticProvider } from './evidenceEngine/providers/GeminiSemanticProvider';
-import { GroqSemanticProvider } from './evidenceEngine/providers/GroqSemanticProvider';
 import { GeminiFreeSemanticProvider } from './evidenceEngine/providers/GeminiFreeSemanticProvider';
 import type { RawChannelInput } from './evidenceEngine/types';
 
@@ -225,13 +224,13 @@ test('enforce mode skips only a confident unrelated-domain withholding', () => {
   resetSemanticPrefilterMetricsForTests();
   const unrelated = applySemanticPrefilter(
     { channel_name: 'Block World', description: 'Minecraft gameplay walkthrough.' },
-    'groq_semantic',
+    'gemini_free_semantic',
     { SEMANTIC_PREFILTER_MODE: 'enforce' } as any
   );
   assert.equal(unrelated.skip, true);
   const trading = applySemanticPrefilter(
     { channel_name: 'Order Flow Lab', description: 'Day trading futures.' },
-    'groq_semantic',
+    'gemini_free_semantic',
     { SEMANTIC_PREFILTER_MODE: 'enforce' } as any
   );
   assert.equal(trading.skip, false);
@@ -268,7 +267,6 @@ test('each production provider actually withholds an unrelated channel at availa
     const refusingClient = { classify: async () => { throw new Error('model must not be called by availability'); } };
     const providers = [
       new GeminiSemanticProvider(refusingClient as any),
-      new GroqSemanticProvider(refusingClient as any),
       new GeminiFreeSemanticProvider(refusingClient as any),
     ];
     for (const provider of providers) {
@@ -324,12 +322,12 @@ test('an unrecognized mode warns once per distinct token and names supported val
 test('shadow validation records real-traffic false negatives without changing behavior', () => {
   resetSemanticPrefilterMetricsForTests();
   const gaming = { channel_name: 'Block World', description: 'Minecraft gameplay walkthrough.' };
-  recordSemanticPrefilterOutcome(gaming, 'groq_semantic', 'UNRELATED', { SEMANTIC_PREFILTER_MODE: 'shadow' } as any);
+  recordSemanticPrefilterOutcome(gaming, 'gemini_free_semantic', 'UNRELATED', { SEMANTIC_PREFILTER_MODE: 'shadow' } as any);
   let snapshot = semanticPrefilterSnapshot();
   assert.equal(snapshot.shadowComparisons, 1);
   assert.equal(snapshot.shadowFalseNegatives, 0);
 
-  recordSemanticPrefilterOutcome(gaming, 'groq_semantic', 'ACTIVE_TRADING', { SEMANTIC_PREFILTER_MODE: 'shadow' } as any);
+  recordSemanticPrefilterOutcome(gaming, 'gemini_free_semantic', 'ACTIVE_TRADING', { SEMANTIC_PREFILTER_MODE: 'shadow' } as any);
   snapshot = semanticPrefilterSnapshot();
   assert.equal(snapshot.shadowComparisons, 2);
   assert.equal(snapshot.shadowFalseNegatives, 1);
@@ -340,15 +338,15 @@ test('shadow validation records real-traffic false negatives without changing be
   // A retained channel is not a comparison: only withheld decisions are.
   recordSemanticPrefilterOutcome(
     { channel_name: 'Order Flow Lab', description: 'Day trading futures.' },
-    'groq_semantic',
+    'gemini_free_semantic',
     'ACTIVE_TRADING',
     { SEMANTIC_PREFILTER_MODE: 'shadow' } as any
   );
   assert.equal(semanticPrefilterSnapshot().shadowComparisons, 2);
 
   // Enforce and off produce no shadow evidence.
-  recordSemanticPrefilterOutcome(gaming, 'groq_semantic', 'ACTIVE_TRADING', { SEMANTIC_PREFILTER_MODE: 'enforce' } as any);
-  recordSemanticPrefilterOutcome(gaming, 'groq_semantic', 'ACTIVE_TRADING', { SEMANTIC_PREFILTER_MODE: 'off' } as any);
+  recordSemanticPrefilterOutcome(gaming, 'gemini_free_semantic', 'ACTIVE_TRADING', { SEMANTIC_PREFILTER_MODE: 'enforce' } as any);
+  recordSemanticPrefilterOutcome(gaming, 'gemini_free_semantic', 'ACTIVE_TRADING', { SEMANTIC_PREFILTER_MODE: 'off' } as any);
   assert.equal(semanticPrefilterSnapshot().shadowComparisons, 2);
 });
 
@@ -371,7 +369,6 @@ test('shadow false-negative samples stay bounded', () => {
 test('all production semantic providers apply the prefilter at availability', () => {
   for (const file of [
     'server/evidenceEngine/providers/GeminiSemanticProvider.ts',
-    'server/evidenceEngine/providers/GroqSemanticProvider.ts',
     'server/evidenceEngine/providers/GeminiFreeSemanticProvider.ts',
   ]) {
     const source = readFileSync(file, 'utf8');

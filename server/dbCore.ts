@@ -290,8 +290,8 @@ export async function appendOperatorAuditEvent(event: AuditEvent): Promise<void>
 export async function getOperatorAuditEvents(limit=100):Promise<any[]>{const db=await getDb();const res=await db.query(`SELECT id,actor_identifier,actor_hash,role,action,target,request_id,outcome,safe_metadata,created_at FROM operator_audit_events ORDER BY created_at DESC LIMIT $1`,[Math.min(Math.max(limit,1),500)]);return res.rows;}
 export async function appendProviderCallEvent(event:ProviderCallEvent):Promise<void>{
   const meta=event.requestMetadata||{};
-  const localDeferral=meta.geminiFreeCooldownDeferral==='true'||meta.groqCooldownDeferral==='true'||meta.geminiCapacityDeferral==='true';
-  const invalidate=()=>{if(event.status==='RATE_LIMITED'&&!localDeferral)invalidateProviderCooldownCache(event.provider,event.provider==='groq'?meta.groqOrg:meta.geminiOrg);};
+  const localDeferral=meta.geminiFreeCooldownDeferral==='true'||meta.geminiCapacityDeferral==='true';
+  const invalidate=()=>{if(event.status==='RATE_LIMITED'&&!localDeferral)invalidateProviderCooldownCache(event.provider,meta.geminiOrg);};
   // The provider outcome may already be durable before this event insert.
   // Clear the cache first so a failed insert cannot leave a cached healthy
   // result hiding the saved cooldown.
@@ -578,7 +578,7 @@ export async function getProviderOperationalMetrics(hours=24):Promise<any>{
   return providerMetricsCache.getOrLoad(`hours:${bounded}`, async () => {
     const db=await getDb();
     const [summary,queueDepths,enrichLatency]=await Promise.all([
-      runReadOnlyQueryWithTimeout(db,`SELECT provider,operation,CASE WHEN provider='gemini' THEN COALESCE(NULLIF(request_metadata->>'geminiRoute',''),'legacy') WHEN provider='groq' THEN COALESCE(NULLIF(request_metadata->>'groqRoute',''),'legacy') ELSE NULL END route,COUNT(*)::int calls,COUNT(*) FILTER(WHERE status='SUCCESS')::int successes,COUNT(*) FILTER(WHERE status='TIMEOUT')::int timeouts,COUNT(*) FILTER(WHERE status NOT IN('SUCCESS','TIMEOUT'))::int errors,ROUND(AVG(latency_ms))::int average_latency_ms,COALESCE(SUM(reserved_cost),0)::float reserved_cost,COALESCE(SUM(actual_cost),0)::float actual_cost FROM provider_call_events WHERE occurred_at>=now()-($1||' hours')::interval AND COALESCE(request_metadata->>'${GEMINI_FREE_COOLDOWN_DEFERRAL_METADATA_KEY}','') <> 'true' AND COALESCE(request_metadata->>'groqCooldownDeferral','') <> 'true' GROUP BY provider,operation,route ORDER BY provider,operation,route`,[String(bounded)],DEFAULT_DIAGNOSTICS_STATEMENT_TIMEOUT_MS),
+      runReadOnlyQueryWithTimeout(db,`SELECT provider,operation,CASE WHEN provider='gemini' THEN COALESCE(NULLIF(request_metadata->>'geminiRoute',''),'legacy') ELSE NULL END route,COUNT(*)::int calls,COUNT(*) FILTER(WHERE status='SUCCESS')::int successes,COUNT(*) FILTER(WHERE status='TIMEOUT')::int timeouts,COUNT(*) FILTER(WHERE status NOT IN('SUCCESS','TIMEOUT'))::int errors,ROUND(AVG(latency_ms))::int average_latency_ms,COALESCE(SUM(reserved_cost),0)::float reserved_cost,COALESCE(SUM(actual_cost),0)::float actual_cost FROM provider_call_events WHERE occurred_at>=now()-($1||' hours')::interval AND COALESCE(request_metadata->>'${GEMINI_FREE_COOLDOWN_DEFERRAL_METADATA_KEY}','') <> 'true' GROUP BY provider,operation,route ORDER BY provider,operation,route`,[String(bounded)],DEFAULT_DIAGNOSTICS_STATEMENT_TIMEOUT_MS),
       runReadOnlyQueryWithTimeout(db,PROVIDER_METRICS_QUEUE_DEPTHS_SQL,undefined,DEFAULT_DIAGNOSTICS_STATEMENT_TIMEOUT_MS),
       runReadOnlyQueryWithTimeout(db,PROVIDER_METRICS_ENRICH_LATENCY_SQL,undefined,DEFAULT_DIAGNOSTICS_STATEMENT_TIMEOUT_MS),
     ]);
@@ -5100,7 +5100,6 @@ const TRANSIENT_PROVIDER_CODES=new Set(['QUOTA_ALLOCATION_EXHAUSTED','YOUTUBE_PR
 const TRANSIENT_HTTP_STATUS=new Set([408,425,429,500,502,503,504]);
 const MAX_TRANSIENT_RETRY_AGE_MS=(()=>{const raw=process.env.MAX_TRANSIENT_RETRY_AGE_MS;if(raw===undefined||raw===null||raw==='')return 6*60*60_000;const parsed=Number(raw);return Number.isFinite(parsed)&&parsed>=60_000?parsed:6*60*60_000;})();
 export function geminiSemanticCooldownMs():number{const raw=process.env.GEMINI_SEMANTIC_RATE_LIMIT_COOLDOWN_MS;if(raw===undefined||raw===null||raw==='')return 90_000;const parsed=Number(raw);return Number.isFinite(parsed)&&parsed>=0?parsed:90_000;}
-export function groqSemanticCooldownMs():number{const raw=process.env.GROQ_RATE_LIMIT_COOLDOWN_MS;if(raw===undefined||raw===null||raw==='')return 90_000;const parsed=Number(raw);return Number.isFinite(parsed)&&parsed>=0?parsed:90_000;}
 export function geminiFreeSemanticCooldownMs():number{const raw=process.env.GEMINI_FREE_RATE_LIMIT_COOLDOWN_MS;if(raw===undefined||raw===null||raw==='')return 90_000;const parsed=Number(raw);return Number.isFinite(parsed)&&parsed>=0?parsed:90_000;}
 /**
  * request_metadata key marking Gemini Free local cooldown-deferral echoes.
@@ -5193,67 +5192,15 @@ export async function isGeminiOrgBucketFull(orgId:string,nowMs:number=Date.now()
     return Number(res.rows[0]?.n||0)>=maxCalls;
   }catch{return false;}
 }
-/**
- * Pool-wide Groq semantic cooldown expiry from persisted provider_call_events:
- * one RATE_LIMITED event on any route cools the whole pool. Retained for
- * legacy callers and failures without a known scoped org; per-org callers
- * use resolveGroqOrgCooldownExpiryMs below. Consumed by the ENRICH claim gate
- * and retry timing so deferred jobs wake after the window instead of ticking.
- * Local cooldown deferrals are tagged (groqCooldownDeferral) and excluded:
- * they are backpressure echoes, not new provider responses, and must never
- * restart the shared window.
- */
-export async function resolveGroqSemanticCooldownExpiryMs(nowMs:number=Date.now()):Promise<number|undefined>{
-  const load=async():Promise<number|undefined>=>{
-    const cooldownMs=groqSemanticCooldownMs();
-    const db=await getDb();
-    const res=await db.query(`SELECT occurred_at FROM provider_call_events WHERE provider='groq' AND status='RATE_LIMITED' AND COALESCE(request_metadata->>'groqCooldownDeferral','') <> 'true' ORDER BY occurred_at DESC LIMIT 1`);
-    if(!res.rows[0]?.occurred_at)return undefined;
-    const lastRateLimitMs=new Date(res.rows[0].occurred_at).getTime();
-    if(nowMs-lastRateLimitMs>=cooldownMs)return undefined;
-    return lastRateLimitMs+cooldownMs;
-  };
-  try{return await providerCooldownReadCache.get('groq:pool',nowMs,load);}catch{return undefined;}
-}
-/**
- * Quota-organization that produced a provider failure, for per-account retry
- * alignment. Prefers the enrichment wrapper's per-provider entry (survives
- * the evidence-engine boundary), then the raw error sidecar (direct provider
- * paths, attached only on semantic paths). When `providers` is given, wrapper
- * entries must also name one of those providers — so a generic
- * PROVIDER_RATE_LIMIT from an unrelated provider can never resolve to a
- * semantic account. Returns undefined when the failure came from no known
- * scoped account — callers then fall back to the pool-wide window (deferrals)
- * or plain backoff (unattributed rate limits).
- */
 export function failedProviderOrg(error:any,reasonCodes:string[],providers?:string[]):string|undefined{
   const entries=Array.isArray(error?.providerFailures)?error.providerFailures:[];
   for(const entry of entries){
     const codes=Array.isArray(entry?.reasonCodes)?entry.reasonCodes.map(String):[];
     if(reasonCodes.some(code=>codes.includes(code))&&(!providers||providers.includes(String(entry?.provider||'')))&&typeof entry?.orgId==='string'&&entry.orgId)return entry.orgId;
   }
-  const groqSide=reasonCodes.includes('GROQ_RATE_LIMITED')?(error as any)?.groqOrg:undefined;
-  if(typeof groqSide==='string'&&groqSide)return groqSide;
   const geminiSide=(error as any)?.geminiOrg;
   if(typeof geminiSide==='string'&&geminiSide)return geminiSide;
   return undefined;
-}
-/**
- * Per-organization Groq cooldown expiry. Reads only RATE_LIMITED rows tagged
- * with this org; untagged rows cool no org. Deferral echoes stay excluded. A
- * 429 in one organization never affects another's window.
- */
-export async function resolveGroqOrgCooldownExpiryMs(orgId:string,nowMs:number=Date.now()):Promise<number|undefined>{
-  const load=async():Promise<number|undefined>=>{
-    const cooldownMs=groqSemanticCooldownMs();
-    const db=await getDb();
-    const res=await db.query(`SELECT occurred_at FROM provider_call_events WHERE provider='groq' AND status='RATE_LIMITED' AND COALESCE(request_metadata->>'groqCooldownDeferral','') <> 'true' AND request_metadata->>'groqOrg'=$1 ORDER BY occurred_at DESC LIMIT 1`,[orgId]);
-    if(!res.rows[0]?.occurred_at)return undefined;
-    const lastRateLimitMs=new Date(res.rows[0].occurred_at).getTime();
-    if(nowMs-lastRateLimitMs>=cooldownMs)return undefined;
-    return lastRateLimitMs+cooldownMs;
-  };
-  try{return await providerCooldownReadCache.get(`groq:org:${orgId}`,nowMs,load);}catch{return undefined;}
 }
 export function isRetryableInfrastructureFailure(error:any):boolean{
   const code=String(error?.code||error?.cause?.code||'').toUpperCase();
@@ -5329,10 +5276,6 @@ export function decideJobFailure(error:any,attempts:number,maxAttempts:number,no
     if(isGeminiSemanticDefer&&typeof geminiSemanticCooldownExpiryMs==='number'&&Number.isFinite(geminiSemanticCooldownExpiryMs)&&geminiSemanticCooldownExpiryMs>now){
       scheduled=Math.max(scheduled,geminiSemanticCooldownExpiryMs);
     }
-    const isGroqRateLimited=providerReasons.includes('GROQ_RATE_LIMITED');
-    if(isGroqRateLimited&&typeof groqSemanticCooldownExpiryMs==='number'&&Number.isFinite(groqSemanticCooldownExpiryMs)&&groqSemanticCooldownExpiryMs>now){
-      scheduled=Math.max(scheduled,groqSemanticCooldownExpiryMs);
-    }
     const isGeminiFreeRateLimited=providerReasons.includes('GEMINI_FREE_RATE_LIMITED');
     if(isGeminiFreeRateLimited&&typeof geminiFreeSemanticCooldownExpiryMs==='number'&&Number.isFinite(geminiFreeSemanticCooldownExpiryMs)&&geminiFreeSemanticCooldownExpiryMs>now){
       scheduled=Math.max(scheduled,geminiFreeSemanticCooldownExpiryMs);
@@ -5341,7 +5284,7 @@ export function decideJobFailure(error:any,attempts:number,maxAttempts:number,no
   }
   return {disposition:attempts>=maxAttempts?'FAILED':'RETRYING'};
 }
-export async function failJob(jobId:string,error:any):Promise<JobFailureDisposition|null>{const db=await getDb(); const res=await db.query('SELECT attempts,max_attempts,created_at FROM jobs WHERE id=$1',[jobId]); if(!res.rowCount)return null; const {attempts,max_attempts,created_at}=res.rows[0]; const msg=String(error?.message||error).slice(0,2000); let geminiSemanticCooldownExpiryMs: number|undefined=undefined; let groqSemanticCooldownExpiryMs: number|undefined=undefined; let geminiFreeSemanticCooldownExpiryMs: number|undefined=undefined; const providerReasons=Array.isArray(error?.providerReasons)?error.providerReasons.map(String):[]; if(providerReasons.includes('SEMANTIC_DEFERRED_RATE_PRESSURE')||providerReasons.includes('GEMINI_CAPACITY_DEFERRED')||(providerReasons.includes('PROVIDER_RATE_LIMIT')&&failedProviderOrg(error,['PROVIDER_RATE_LIMIT'],['gemini_semantic'])!==undefined)){const failedGeminiOrg=failedProviderOrg(error,['SEMANTIC_DEFERRED_RATE_PRESSURE','GEMINI_CAPACITY_DEFERRED','PROVIDER_RATE_LIMIT'],['gemini_semantic']);geminiSemanticCooldownExpiryMs=failedGeminiOrg?await resolveGeminiOrgSemanticCooldownExpiryMs(failedGeminiOrg,Date.now()):await resolveGeminiSemanticCooldownExpiryMs(Date.now());} if(providerReasons.includes('GEMINI_ORG_TOKEN_BUCKET_EMPTY')){const failedGeminiOrg=failedProviderOrg(error,['GEMINI_ORG_TOKEN_BUCKET_EMPTY'],['gemini_semantic']);const bucketExpiry=failedGeminiOrg?await resolveGeminiOrgBucketExpiryMs(failedGeminiOrg,Date.now()):undefined;if(bucketExpiry!==undefined)geminiSemanticCooldownExpiryMs=bucketExpiry;} if(providerReasons.includes('GROQ_RATE_LIMITED')){const failedGroqOrg=failedProviderOrg(error,['GROQ_RATE_LIMITED']);groqSemanticCooldownExpiryMs=failedGroqOrg?await resolveGroqOrgCooldownExpiryMs(failedGroqOrg,Date.now()):await resolveGroqSemanticCooldownExpiryMs(Date.now());} if(providerReasons.includes('GEMINI_FREE_RATE_LIMITED')){geminiFreeSemanticCooldownExpiryMs=await resolveGeminiFreeSemanticCooldownExpiryMs(Date.now());}const decision=decideJobFailure(error,attempts,max_attempts,Date.now(),new Date(created_at).getTime(),geminiSemanticCooldownExpiryMs,groqSemanticCooldownExpiryMs,geminiFreeSemanticCooldownExpiryMs);const persistedMessage=decision.operationallyBlocked?`OPERATIONALLY_BLOCKED_RETRY_REQUIRED: ${msg}`:msg;const capacityLease=isCapacityLeaseFailure(error);
+export async function failJob(jobId:string,error:any):Promise<JobFailureDisposition|null>{const db=await getDb(); const res=await db.query('SELECT attempts,max_attempts,created_at FROM jobs WHERE id=$1',[jobId]); if(!res.rowCount)return null; const {attempts,max_attempts,created_at}=res.rows[0]; const msg=String(error?.message||error).slice(0,2000); let geminiSemanticCooldownExpiryMs: number|undefined=undefined; let geminiFreeSemanticCooldownExpiryMs: number|undefined=undefined; const providerReasons=Array.isArray(error?.providerReasons)?error.providerReasons.map(String):[]; if(providerReasons.includes('SEMANTIC_DEFERRED_RATE_PRESSURE')||providerReasons.includes('GEMINI_CAPACITY_DEFERRED')||(providerReasons.includes('PROVIDER_RATE_LIMIT')&&failedProviderOrg(error,['PROVIDER_RATE_LIMIT'],['gemini_semantic'])!==undefined)){const failedGeminiOrg=failedProviderOrg(error,['SEMANTIC_DEFERRED_RATE_PRESSURE','GEMINI_CAPACITY_DEFERRED','PROVIDER_RATE_LIMIT'],['gemini_semantic']);geminiSemanticCooldownExpiryMs=failedGeminiOrg?await resolveGeminiOrgSemanticCooldownExpiryMs(failedGeminiOrg,Date.now()):await resolveGeminiSemanticCooldownExpiryMs(Date.now());} if(providerReasons.includes('GEMINI_ORG_TOKEN_BUCKET_EMPTY')){const failedGeminiOrg=failedProviderOrg(error,['GEMINI_ORG_TOKEN_BUCKET_EMPTY'],['gemini_semantic']);const bucketExpiry=failedGeminiOrg?await resolveGeminiOrgBucketExpiryMs(failedGeminiOrg,Date.now()):undefined;if(bucketExpiry!==undefined)geminiSemanticCooldownExpiryMs=bucketExpiry;} if(providerReasons.includes('GEMINI_FREE_RATE_LIMITED')){geminiFreeSemanticCooldownExpiryMs=await resolveGeminiFreeSemanticCooldownExpiryMs(Date.now());}const decision=decideJobFailure(error,attempts,max_attempts,Date.now(),new Date(created_at).getTime(),geminiSemanticCooldownExpiryMs,undefined,geminiFreeSemanticCooldownExpiryMs);const persistedMessage=decision.operationallyBlocked?`OPERATIONALLY_BLOCKED_RETRY_REQUIRED: ${msg}`:msg;const capacityLease=isCapacityLeaseFailure(error);
     if(decision.disposition==='RETRYING_WITHOUT_ATTEMPT'){
       const fallbackRunAfter=Date.now()+Math.min(15*60_000,30_000*Math.pow(2,Math.max(0,attempts-1)));
       const retryRunAfter=new Date(Number.isFinite(decision.runAfter)?decision.runAfter!:fallbackRunAfter).toISOString();

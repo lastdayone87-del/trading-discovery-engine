@@ -23,7 +23,6 @@ import { canonicalJsonStringify } from './classificationInputChecksum';
 import type { RawChannelInput } from './evidenceEngine/types';
 import { GeminiSemanticProvider, type SemanticModelClient } from './evidenceEngine/providers/GeminiSemanticProvider';
 import { GeminiFreeSemanticProvider } from './evidenceEngine/providers/GeminiFreeSemanticProvider';
-import { GroqSemanticProvider, SEMANTIC_CITATION_REPAIR_PROMPT_VERSION } from './evidenceEngine/providers/GroqSemanticProvider';
 
 const baseInput: RawChannelInput = {
   channel_name: '  Order Flow Lab  ',
@@ -214,7 +213,6 @@ function cacheHarness(hit?: SemanticCacheHit) {
 const providerCases = [
   ['gemini_semantic', GeminiSemanticProvider],
   ['gemini_free_semantic', GeminiFreeSemanticProvider],
-  ['groq_semantic', GroqSemanticProvider],
 ] as const;
 
 test('every semantic provider reads and writes the cache through observable behavior', async () => {
@@ -303,30 +301,6 @@ test('every semantic provider refuses to cache a cited reply with invalid raw co
   }
 });
 
-test('Groq caches a valid candidate after citation repair', async () => {
-  const harness = cacheHarness();
-  const uncited = {
-    ...providerVerdict,
-    citations: [],
-  };
-  const repaired = {
-    ...uncited,
-    citations: [{ field: 'channel_bio' }],
-  };
-  let calls = 0;
-  const client: SemanticModelClient = {
-    async classify(prompt) {
-      calls += 1;
-      return prompt.includes(' Original request: ') ? repaired : uncited;
-    },
-  };
-  const provider = new GroqSemanticProvider(client, harness.port);
-  await provider.collectEvidence(providerInput, {} as any);
-  assert.equal(calls, 2, 'candidate plus one citation-repair call');
-  assert.equal(harness.writes.length, 1, 'a repaired cited verdict must be cacheable');
-  assert.equal(harness.writes[0].value.repairPromptVersion, SEMANTIC_CITATION_REPAIR_PROMPT_VERSION);
-});
-
 test('every semantic provider skips the cache write for an uncited or malformed verdict', async () => {
   for (const [name, Provider] of providerCases) {
     const harness = cacheHarness();
@@ -368,13 +342,6 @@ test('an injected client without a cache port never touches the production cache
   }
 });
 
-test('provider-specific cache identities include repair, request and batch versions', () => {
-  const groq = readFileSync('server/evidenceEngine/providers/GroqSemanticProvider.ts', 'utf8');
-  assert.match(groq, /repairPromptVersion: SEMANTIC_CITATION_REPAIR_PROMPT_VERSION/, 'Groq cache identity must include the repair prompt version');
-  assert.match(groq, /requestSettings: groqRequestSettingsKey\(\)/, 'Groq cache identity must include prompt/completion settings');
-  assert.match(groq, /batchPromptVersion: semanticBatchConfig\(\)\.enabled \? SEMANTIC_BATCH_PROMPT_VERSION : undefined/, 'Groq cache identity must include the batch prompt version');
-});
-
 test('cache operations are fail-open and deadline-bounded', () => {
   const source = readFileSync('server/evidenceEngine/semanticResultCache.ts', 'utf8');
   assert.match(source, /function boundedCacheOperation/, 'cache reads and writes must share a deadline-bound helper');
@@ -394,7 +361,6 @@ test('cache operations are fail-open and deadline-bounded', () => {
   assert.match(source, /identity\.batchPromptVersion \|\| null/, 'the persisted batch version must come from the cache identity');
   for (const file of [
     'server/evidenceEngine/providers/GeminiSemanticProvider.ts',
-    'server/evidenceEngine/providers/GroqSemanticProvider.ts',
     'server/evidenceEngine/providers/GeminiFreeSemanticProvider.ts',
   ]) {
     const provider = readFileSync(file, 'utf8');

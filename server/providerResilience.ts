@@ -201,7 +201,7 @@ export function classifyProviderError(error: unknown, nowMs: number = Date.now()
   // boundaries, where another key/project can still serve. Other callers
   // (for example YouTube) keep their previous transient classification for a
   // non-quota 403 so key rotation remains free to try another key.
-  const routeCredentialFailure = provider === undefined || provider === 'gemini' || provider === 'gemini-free' || provider === 'groq';
+  const routeCredentialFailure = provider === undefined || provider === 'gemini' || provider === 'gemini-free';
   if (value?.name==='AbortError') return new ProviderCallError('Provider call was cancelled.','CANCELLED',true,{cause:error});
   if (status===429 || /429|RESOURCE_EXHAUSTED|rate.?limit|quota/i.test(message)) {
     const quota=extractGoogleQuotaFailure(error);
@@ -212,16 +212,6 @@ export function classifyProviderError(error: unknown, nowMs: number = Date.now()
       retryAfterMs:quota.retryAfterMs,
       cooldownUntilMs:quota.retryAfterMs!=null?nowMs+quota.retryAfterMs:quota.quotaScope==='DAILY'?nextPacificMidnightMs(nowMs):undefined,
       quotaScope:quota.quotaScope,quotaId:quota.quotaId,
-    });
-  }
-  if (status===400 && /organization_restricted/i.test(body)) {
-    return new ProviderCallError('Provider route is restricted to a different organization.','CREDENTIALS_EXHAUSTED',false,{
-      cause:error,status,providerReasons:[...reasons,'GROQ_ORGANIZATION_RESTRICTED'],routeScoped:true,
-    });
-  }
-  if (status===400 && /json_validate_failed|json validation failed/i.test(body)) {
-    return new ProviderCallError('Provider rejected the model completion as invalid JSON.','TRANSIENT',true,{
-      cause:error,status,providerReasons:[...reasons,'GROQ_JSON_VALIDATION_FAILED'],routeScoped:true,
     });
   }
   if (status===401 || status===403) {
@@ -538,30 +528,6 @@ export async function isGeminiOrgCooldownActive(orgId: string, nowMs: number = D
  */
 export function geminiSemanticCooldownMs(): number {
   return geminiCapacityConfig().semanticRateLimitCooldownMs;
-}
-
-/**
- * Returns true when the Groq semantic pool is inside its shared rate-limit
- * cooldown (any route's RATE_LIMITED event still within the window).
- * Delegates to the persisted-ledger resolver so queue admission and retry
- * timing read one authoritative state. Dynamic import preserves the
- * module's existing lazy database boundary.
- */
-export async function isGroqSemanticCooldownActive(nowMs: number = Date.now()): Promise<boolean> {
-  const { resolveGroqSemanticCooldownExpiryMs } = await import('./dbCore');
-  const expiry = await resolveGroqSemanticCooldownExpiryMs(nowMs);
-  return expiry !== undefined && expiry > nowMs;
-}
-
-/**
- * Per-organization Groq cooldown: true only while THIS org's window is
- * active. Independent orgs never block each other; routes sharing one org
- * label share one window.
- */
-export async function isGroqOrgCooldownActive(orgId: string, nowMs: number = Date.now()): Promise<boolean> {
-  const { resolveGroqOrgCooldownExpiryMs } = await import('./dbCore');
-  const expiry = await resolveGroqOrgCooldownExpiryMs(orgId, nowMs);
-  return expiry !== undefined && expiry > nowMs;
 }
 
 /**
@@ -1017,12 +983,8 @@ export async function executeProviderCall<T>(args:{context:ProviderCallContext; 
     try { await persistCapacityOutcome(event); } catch (pacingStateError) { console.warn('[Gemini Capacity Diagnostic] Failed to persist successful pacing outcome before unlock.',String((pacingStateError as any)?.message||pacingStateError)); }
     await releaseCapacity();
     await args.emit(event).catch(()=>undefined);
-    if (providerCallStarted && (args.context.provider==='gemini'||args.context.provider==='groq')) {
-      const org = String(
-        (args.context.requestMetadata as any)?.geminiOrg
-        || (args.context.requestMetadata as any)?.groqOrg
-        || 'pool'
-      );
+    if (providerCallStarted && args.context.provider==='gemini') {
+      const org = String((args.context.requestMetadata as any)?.geminiOrg || 'pool');
       try {
         const { recordProviderCapacitySuccess } = await import('./providerCapacityState');
         await recordProviderCapacitySuccess({
@@ -1064,13 +1026,11 @@ export async function executeProviderCall<T>(args:{context:ProviderCallContext; 
     // organization-wide credential rejection does.
     const upstreamReasons = Array.isArray(typed.providerReasons) ? typed.providerReasons.map(String) : [];
     const credentialFailure = typed.errorClass==='CREDENTIALS_EXHAUSTED';
-    if (providerCallStarted && (args.context.provider==='gemini'||args.context.provider==='groq')
+    if (providerCallStarted && args.context.provider==='gemini'
       && (typed.errorClass==='RATE_LIMIT'||credentialFailure)) {
       const org = String(
         (args.context.requestMetadata as any)?.geminiOrg
-        || (args.context.requestMetadata as any)?.groqOrg
         || (typed as any)?.geminiOrg
-        || (typed as any)?.groqOrg
         || 'pool'
       );
       const daily = typed.quotaScope==='DAILY';

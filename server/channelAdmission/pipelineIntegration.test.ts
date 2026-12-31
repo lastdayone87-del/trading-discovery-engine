@@ -761,8 +761,8 @@ test('confirmed admission carries citations and flags missing confidence for rev
       admissionConfirmedTrading: true,
       admissionTradingConfidence: 88,
       admissionCategory: 'General Trading',
-      admissionModel: 'openai/gpt-oss-120b',
-      admissionProvider: 'groq_semantic',
+      admissionModel: 'gemini-3.5-flash-lite',
+      admissionProvider: 'gemini_free_semantic',
       admissionCitations: [
         { field: 'bio', quote: 'technical analysis', supports: 'TRADING' },
         { field: 'video_title', index: 0, quote: 'Gold analysis', supports: 'TRADING' },
@@ -772,7 +772,7 @@ test('confirmed admission carries citations and flags missing confidence for rev
   assert.equal(withProvenance.decision.confidenceScore, 88);
   assert.equal(withProvenance.decision.positiveEvidence.length, 2);
   assert.equal(withProvenance.decision.evidenceCollection.sufficiency, 'SUFFICIENT');
-  assert.equal(withProvenance.decision.evidenceCollection.providers[0].provider, 'groq_semantic');
+  assert.equal(withProvenance.decision.evidenceCollection.providers[0].provider, 'gemini_free_semantic');
   assert.equal(withProvenance.decision.deterministicRouting?.humanReview, false);
 
   const missingConfidence = buildAdmissionConfirmedClassification(

@@ -2,9 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_ADMISSION_PRIMARY_MODEL, DEFAULT_ADMISSION_SECONDARY_MODEL } from './channelAdmission/admissionModels';
+import { DEFAULT_ADMISSION_PRIMARY_MODEL } from './channelAdmission/admissionModels';
 import {
-  DEFAULT_GROQ_CANDIDATE_MODEL,
   DEFAULT_MULTILINGUAL_ADJUDICATOR_MODEL,
   DEFAULT_MULTILINGUAL_CANDIDATE_MODEL,
 } from './evidenceEngine/modelDefaults';
@@ -28,13 +27,10 @@ test('production manifest owns the measured model defaults and revert baseline',
   assert.equal(manifest.environment.ADMISSION_PRIMARY_MODEL, DEFAULT_ADMISSION_PRIMARY_MODEL);
   assert.equal(manifest.environment.MULTILINGUAL_CANDIDATE_MODEL, DEFAULT_MULTILINGUAL_CANDIDATE_MODEL);
   assert.equal(manifest.environment.MULTILINGUAL_ADJUDICATOR_MODEL, DEFAULT_MULTILINGUAL_ADJUDICATOR_MODEL);
-  assert.equal(manifest.environment.GROQ_CANDIDATE_MODEL, DEFAULT_GROQ_CANDIDATE_MODEL);
   // Literal pins guard the measured production values independently of the
   // constants they are compared against.
   assert.equal(DEFAULT_MULTILINGUAL_CANDIDATE_MODEL, 'gemini-3.5-flash-lite');
   assert.equal(DEFAULT_MULTILINGUAL_ADJUDICATOR_MODEL, 'gemini-3.5-flash-lite');
-  assert.equal(DEFAULT_GROQ_CANDIDATE_MODEL, 'openai/gpt-oss-20b');
-  assert.equal(DEFAULT_ADMISSION_SECONDARY_MODEL, 'openai/gpt-oss-120b');
   assert.equal(manifest.environment.SEMANTIC_PROVIDER, 'gemini');
   assert.equal(manifest.environment.ENRICHMENT_WORKER_CONCURRENCY, '6');
   assert.equal(manifest.environment.ENRICHMENT_SCALE_GATE_ENABLED, 'true');
@@ -140,7 +136,6 @@ test('secret checks use canonical provider slots and deduplicate values', () => 
     secretGroups: [
       { kind: 'youtube', minimum: 2 },
       { kind: 'gemini', minimum: 1 },
-      { kind: 'groq', minimum: 2 },
     ],
     requiredSecrets: ['DATABASE_URL'],
   } as ProductionConfigManifest;
@@ -157,15 +152,10 @@ test('secret checks use canonical provider slots and deduplicate values', () => 
     GEMINI_API_KEY: 'gemini-a',
     GEMINI_API_KEY_2: ' gemini-a ',
     GEMINI_API_KEY_EXTRA: 'ignored-malformed',
-    GROQ_API_KEY: 'groq-a',
-    GROQ_API_KEY_2: ' groq-b ',
-    GROQ_API_KEY_EXTRA: 'ignored-malformed',
-    GROQ_API_KEY_0: 'ignored-malformed',
-    GROQ_API_KEY_9007199254740992: 'ignored-unsafe-slot',
     DATABASE_URL: 'postgres://example',
   } as NodeJS.ProcessEnv;
   const groups = checkSecretGroups(manifest, env);
-  assert.deepEqual(groups.map(check => check.actual), ['2', '1', '2']);
+  assert.deepEqual(groups.map(check => check.actual), ['2', '1']);
   assert.equal(groups.every(check => check.ok), true);
   assert.equal(checkRequiredSecrets(manifest, env).every(check => check.ok), true);
 
@@ -176,7 +166,6 @@ test('secret checks use canonical provider slots and deduplicate values', () => 
   assert.equal(missing[0]?.actual, '0');
   assert.equal(missing[0]?.ok, false);
   assert.equal(missing[1]?.ok, false);
-  assert.equal(missing[2]?.ok, false);
   assert.equal(checkRequiredSecrets(manifest, {} as NodeJS.ProcessEnv)[0]?.ok, false);
 });
 

@@ -3,8 +3,7 @@ import type { SemanticModelClient } from '../evidenceEngine/providers/GeminiSema
 import {
   defaultClient as geminiDefaultClient,
 } from '../evidenceEngine/providers/GeminiSemanticProvider';
-import { defaultClient as groqDefaultClient } from '../evidenceEngine/providers/GroqSemanticProvider';
-import { resolveAdmissionPrimaryModel, resolveAdmissionSecondaryModel } from './admissionModels';
+import { resolveAdmissionPrimaryModel } from './admissionModels';
 import { independentCitationCount, normalizeSemanticJudgment } from './policy';
 import type { AdmissionEvidence, SemanticJudgment } from './types';
 
@@ -184,7 +183,6 @@ async function reserveAdmissionModelCall(role: 'PRIMARY' | 'SECOND', provider: s
 }
 
 function providerForClient(client: SemanticModelClient): SemanticJudgment['provider'] | undefined {
-  if (client.batchGroup === 'groq-semantic') return 'groq_semantic';
   if (client.batchGroup === 'gemini-semantic') return 'gemini_semantic';
   return undefined;
 }
@@ -211,22 +209,12 @@ export async function readCachedAdmissionJudgment(
   role: 'PRIMARY' | 'SECOND' = 'PRIMARY',
 ): Promise<SemanticJudgment | null> {
   const checksum = admissionEvidenceChecksum(evidence);
-  const models: Array<[SemanticModelClient | undefined, string]> = role === 'PRIMARY'
-    ? [
-        [geminiDefaultClient(), resolveAdmissionPrimaryModel()],
-        [groqDefaultClient(), resolveAdmissionSecondaryModel()],
-      ]
-    : [
-        [groqDefaultClient(), resolveAdmissionSecondaryModel()],
-        [geminiDefaultClient(), resolveAdmissionPrimaryModel()],
-      ];
-  for (const [client, model] of models) {
-    if (!client) continue;
-    const cached = await readAdmissionCache(admissionCacheKey(role, String(model), checksum), false);
-    if (cached) {
-      if (!cached.provider) cached.provider = providerForClient(client);
-      return cached;
-    }
+  const client = geminiDefaultClient();
+  if (!client) return null;
+  const cached = await readAdmissionCache(admissionCacheKey(role, String(resolveAdmissionPrimaryModel()), checksum), false);
+  if (cached) {
+    if (!cached.provider) cached.provider = providerForClient(client);
+    return cached;
   }
   return null;
 }
@@ -245,15 +233,11 @@ export class ProviderAdmissionJudge implements AdmissionJudge {
   ) {}
 
   async judge(evidence: AdmissionEvidence, role: 'PRIMARY' | 'SECOND'): Promise<SemanticJudgment> {
-    const attempts = role === 'PRIMARY'
-      ? [
-          { client: this.options.primaryClient ?? geminiDefaultClient(), model: this.options.primaryModel || resolveAdmissionPrimaryModel() },
-          { client: this.options.secondaryClient ?? groqDefaultClient(), model: this.options.secondaryModel || resolveAdmissionSecondaryModel() },
-        ]
-      : [
-          { client: this.options.secondaryClient ?? groqDefaultClient(), model: this.options.secondaryModel || resolveAdmissionSecondaryModel() },
-          { client: this.options.primaryClient ?? geminiDefaultClient(), model: this.options.primaryModel || resolveAdmissionPrimaryModel() },
-        ];
+    const primaryModel = this.options.primaryModel || resolveAdmissionPrimaryModel();
+    const attempts = [
+      { client: this.options.primaryClient ?? geminiDefaultClient(), model: primaryModel },
+      ...(this.options.secondaryClient ? [{ client: this.options.secondaryClient, model: this.options.secondaryModel || primaryModel }] : []),
+    ];
     const checksum = admissionEvidenceChecksum(evidence);
     let lastError: unknown;
     let decisionFailure: unknown;

@@ -337,17 +337,6 @@ function assessCandidate(input: {
   };
 }
 
-async function callGroq(prompt: string): Promise<{ text: string; provider: string; model: string } | null> {
-  try {
-    const { runGroqTextCompletion } = await import('./evidenceEngine/providers/GroqSemanticProvider');
-    const text = await runGroqTextCompletion({ prompt, operation: 'native-query-generation' });
-    if (!text?.trim() || !parseResponse(text).length) return null;
-    return { text, provider: 'groq', model: process.env.GROQ_CANDIDATE_MODEL || 'groq' };
-  } catch {
-    return null;
-  }
-}
-
 async function callGemini(prompt: string): Promise<{ text: string; provider: string; model: string } | null> {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) return null;
@@ -380,7 +369,7 @@ async function callGemini(prompt: string): Promise<{ text: string; provider: str
 }
 
 async function defaultGenerateText(prompt: string): Promise<{ text: string; provider: string; model: string } | null> {
-  return await callGroq(prompt) || await callGemini(prompt);
+  return callGemini(prompt);
 }
 
 /**

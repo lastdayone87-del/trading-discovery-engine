@@ -8,10 +8,3 @@
  */
 export const DEFAULT_MULTILINGUAL_CANDIDATE_MODEL = 'gemini-3.5-flash-lite';
 export const DEFAULT_MULTILINGUAL_ADJUDICATOR_MODEL = 'gemini-3.5-flash-lite';
-export const DEFAULT_GROQ_CANDIDATE_MODEL = 'openai/gpt-oss-20b';
-
-/**
- * The Groq adjudicator remains on the existing fallback model. It is not
- * overridden in production, so changing it here would be a behavior change.
- */
-export const DEFAULT_GROQ_ADJUDICATOR_MODEL = 'openai/gpt-oss-120b';

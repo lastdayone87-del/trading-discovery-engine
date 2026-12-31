@@ -22,7 +22,6 @@ export type EvidenceSourceType =
   | 'adaptive_catalog'
   | 'evidence_graph'
   | 'gemini_semantic'
-  | 'groq_semantic'
   | 'gemini_free_semantic'
   | 'qwen_semantic'
   | 'gemini_decision2'
@@ -49,14 +48,13 @@ export type EvidencePolarity = 'POSITIVE' | 'NEGATIVE';
  */
 export const SEMANTIC_CLASSIFICATION_SOURCES: readonly EvidenceSourceType[] = [
   'gemini_semantic',
-  'groq_semantic',
   'gemini_free_semantic',
   'qwen_semantic',
 ];
 
 export function isSemanticClassificationSource(
   source: unknown,
-): source is 'gemini_semantic' | 'groq_semantic' | 'gemini_free_semantic' | 'qwen_semantic' {
+): source is 'gemini_semantic' | 'gemini_free_semantic' | 'qwen_semantic' {
   return (SEMANTIC_CLASSIFICATION_SOURCES as readonly string[]).includes(String(source));
 }
 

@@ -5,7 +5,6 @@ import { VideoMetadataProvider } from './providers/VideoMetadataProvider';
 import { ExternalLinkProvider } from './providers/ExternalLinkProvider';
 import { CountryKnowledgeProvider } from './providers/CountryKnowledgeProvider';
 import { GeminiSemanticProvider, attachSemanticEvaluationBudget, isSemanticAttemptBudgetError, isSemanticGlobalAttemptBudgetError, semanticGlobalAttemptBudget, SEMANTIC_ATTEMPT_BUDGET_REASON, SEMANTIC_PROVIDER_BUDGET_REASON } from './providers/GeminiSemanticProvider';
-import { GroqSemanticProvider, shouldUseGroqSemantic } from './providers/GroqSemanticProvider';
 import { GeminiFreeSemanticProvider, shouldUseGeminiFreeSemantic } from './providers/GeminiFreeSemanticProvider';
 import { DiscordProvider } from './providers/DiscordProvider';
 import { MultilingualContextProvider } from './providers/MultilingualContextProvider';
@@ -80,7 +79,7 @@ function deadlineRace<T>(promise: Promise<T>, deadlineAtMs: number | undefined, 
   });
 }
 
-const SEMANTIC_PROVIDER_NAMES = ['gemini_semantic', 'groq_semantic', 'gemini_free_semantic'] as const;
+const SEMANTIC_PROVIDER_NAMES = ['gemini_semantic', 'gemini_free_semantic'] as const;
 type SemanticProviderName = typeof SEMANTIC_PROVIDER_NAMES[number];
 
 function isSemanticProviderName(name: string): name is SemanticProviderName {
@@ -89,12 +88,8 @@ function isSemanticProviderName(name: string): name is SemanticProviderName {
 
 /**
  * Ordered semantic provider chain for one evaluation. The configured primary
- * (current selection semantics, unchanged) runs first; when it is
- * unconfigured or fails, the remaining keyed providers are tried in a fixed
- * resilience order (Groq, then free-tier Gemini) so a single provider outage
- * cannot stall classification. An explicit SEMANTIC_PROVIDER_FORCE_GEMINI
- * pins Gemini-only behavior and disables fallback. Pure function of env for
- * testability; key presence is checked per provider at execution.
+ * runs first; when it is unconfigured or fails, free-tier Gemini is tried as
+ * fallback unless SEMANTIC_PROVIDER_FORCE_GEMINI pins Gemini-only behavior.
  */
 export function resolveSemanticProviderChain(
   primaryName: string,
@@ -104,11 +99,9 @@ export function resolveSemanticProviderChain(
   if (env.SEMANTIC_PROVIDER_FORCE_GEMINI === 'true') return chain;
   const probe = (name: SemanticProviderName, selectorEnv: NodeJS.ProcessEnv): boolean => {
     if (chain.includes(name)) return false;
-    if (name === 'groq_semantic') return shouldUseGroqSemantic(selectorEnv);
     if (name === 'gemini_free_semantic') return shouldUseGeminiFreeSemantic(selectorEnv);
     return false;
   };
-  if (probe('groq_semantic', { ...env, SEMANTIC_PROVIDER: 'groq' })) chain.push('groq_semantic');
   if (probe('gemini_free_semantic', { ...env, SEMANTIC_PROVIDER: 'gemini-free' })) chain.push('gemini_free_semantic');
   return chain;
 }
@@ -271,8 +264,7 @@ async function executeSemanticChainInternal(
       // Preserve the failed quota-organization (when the provider error
       // carries one) so retry scheduling can align with that account's
       // cooldown. Omitted when absent to keep report shapes stable.
-      const failedOrg = [ (err as { groqOrg?: unknown })?.groqOrg, (err as { geminiOrg?: unknown })?.geminiOrg ]
-        .map(value => String(value || '').trim()).find(Boolean);
+      const failedOrg = String((err as { geminiOrg?: unknown })?.geminiOrg || '').trim() || undefined;
       // The provider boundary marks a real upstream quota/credential failure
       // with the circuit reset time. Preserve it so the operational wrapper and
       // decideJobFailure can park without consuming the generic retry budget.
@@ -353,16 +345,10 @@ export class EvidenceBasedTradingEngine {
     // for the other.
     const providers = shouldUseGeminiFreeSemantic()
       ? this.providers.map(provider => provider.name === 'gemini_semantic' ? new GeminiFreeSemanticProvider() : provider)
-      : shouldUseGroqSemantic()
-      ? this.providers.map(provider => provider.name === 'gemini_semantic' ? new GroqSemanticProvider() : provider)
       : this.providers;
     // Semantic providers run as an ordered resilience chain (configured
-    // primary, then keyed fallbacks) rather than a single slot: one provider
-    // outage must not stall classification. Deterministic providers keep the
-    // existing parallel fan-out, untouched. SEMANTIC_PROVIDER_FORCE_GEMINI is
-    // an operational safety switch: it pins Gemini-only execution, so a
-    // custom Groq/free-tier primary is replaced (never executed) and no
-    // fallback chain is built.
+    // primary, then free-tier Gemini fallback) rather than a single slot.
+    // SEMANTIC_PROVIDER_FORCE_GEMINI pins Gemini-only execution.
     const forceGeminiOnly = process.env.SEMANTIC_PROVIDER_FORCE_GEMINI === 'true';
     const semanticPrimary = forceGeminiOnly
       ? (providers.find(provider => provider.name === 'gemini_semantic') || new GeminiSemanticProvider())
@@ -371,7 +357,7 @@ export class EvidenceBasedTradingEngine {
     const semanticChain: EvidenceProvider[] = semanticPrimary
       ? [semanticPrimary, ...resolveSemanticProviderChain(semanticPrimary.name)
           .filter(name => name !== semanticPrimary.name)
-          .map(name => name === 'groq_semantic' ? new GroqSemanticProvider() : new GeminiFreeSemanticProvider())]
+          .map(() => new GeminiFreeSemanticProvider())]
       : [];
 
     // A provider object in the chain is not proof of configuration: the
