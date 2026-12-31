@@ -1,22 +1,24 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { dailyCap, unifiedDailyBudgetExhausted } from './evaluator';
-import { callDecision2, resetDecision2Cooldowns } from './decision2';
+import { completeModelCall, dailyCap, unifiedDailyBudgetExhausted } from './evaluator';
+import { callDecision2, DECISION_2_OPERATION, resetDecision2Cooldowns } from './decision2';
 import { callGlyph, resetGlyphCooldown } from './glyph';
 import { formatPgErrorDiagnostics, glmDeferAttemptCount, isTransientGlmFailureReason } from '../channelAdmission/index';
 import { safeJsonStringify, safeSliceText, sanitizeLoneSurrogates } from '../channelAdmission/store';
 
-import { readFileSync } from 'node:fs';
 import {
   clearGeminiRouteUnauthorized,
   GEMINI_UNAUTHORIZED_ROUTE_BLOCK_MS,
+  getGeminiRouteUnauthorizedExpiry,
   isGeminiRouteUnauthorizedBlocked,
+  markGeminiRouteUnauthorized,
   persistUnauthorizedGeminiRoute,
   resetGeminiUnauthorizedRouteCacheForTests,
   runGeminiRouteFailover,
+  withGeminiProbeLease,
 } from '../evidenceEngine/providers/GeminiSemanticProvider';
 import { ProviderCallError } from '../providerResilience';
-import { recordProviderCapacitySuccess, type GeminiCapacityScopeBlock } from '../providerCapacityState';
+import { recordProviderCapacitySuccess, releaseProviderCapacityProbe, type GeminiCapacityScopeBlock } from '../providerCapacityState';
 
 test('dailyCap returns null when no override env var is set and blank primary does not shadow legacy var', async () => {
   assert.equal(dailyCap({}), null);
@@ -645,9 +647,22 @@ test('callDecision2 immediately blocks a single 401 key without blocking healthy
   assert.equal(completions[0].errorCode, 'DECISION2_HTTP_401');
   assert.equal(completions[1].outcome, 'SUCCESS');
 
-  // Verify evaluator.ts releases budgetCharged on Gemini DECISION2_HTTP_401.
-  const evaluatorSrc = readFileSync(new URL('./evaluator.ts', import.meta.url), 'utf8');
-  assert.match(evaluatorSrc, /WHEN provider='gemini' AND \$6='DECISION2_HTTP_401'\s+THEN COALESCE\(request_metadata,'\{\}'::jsonb\) \|\| '\{"budgetCharged":false\}'::jsonb/);
+  // Invoke completeModelCall directly against a fake DB and verify budgetCharged=false on DECISION2_HTTP_401.
+  const sqlCalls: Array<{ sql: string; values: unknown[] }> = [];
+  await completeModelCall({
+    id: 'call-1',
+    outcome: 'ERROR',
+    latencyMs: 42,
+    errorCode: 'DECISION2_HTTP_401',
+  }, {
+    query: async (sql: string, values?: unknown[]) => {
+      sqlCalls.push({ sql, values: values || [] });
+      return { rows: [], rowCount: 1 };
+    },
+  });
+  assert.equal(sqlCalls.length, 1);
+  assert.match(sqlCalls[0].sql, /WHEN provider='gemini' AND \$6='DECISION2_HTTP_401'\s+THEN COALESCE\(request_metadata,'\{\}'::jsonb\) \|\| '\{"budgetCharged":false\}'::jsonb/);
+  assert.equal(sqlCalls[0].values[5], 'DECISION2_HTTP_401');
 
   // Subsequent call MUST skip slot-1 completely (0 HTTP calls to dead-key).
   fetchedRoutes.length = 0;
@@ -727,7 +742,12 @@ test('callDecision2 recovery probe after 24h restores HEALTHY on 200 and re-bloc
     ['slot-1', { state: 'BLOCKED', operation: '*', resumeAt: after24h - 1, reasonCode: 'PROVIDER_ROUTE_UNAUTHORIZED', probeEligible: true }],
   ]);
 
+  // Seed prior unauthorized cache entry at baseMs to confirm recovery clears it.
+  markGeminiRouteUnauthorized({ id: 'gemini-1', key: 'recover-key', orgId: 'slot-1' }, baseMs);
+  assert.equal(isGeminiRouteUnauthorizedBlocked({ id: 'gemini-1', key: 'recover-key', orgId: 'slot-1' }, after24h), false);
+
   let successes = 0;
+  let probeAcquires = 0;
   const recovered = await callDecision2({
     text: 'x',
     channelId: 'UCrec',
@@ -735,19 +755,50 @@ test('callDecision2 recovery probe after 24h restores HEALTHY on 200 and re-bloc
     env,
     now: () => after24h,
     capacity: {
-      getScopeBlocks: async () => probeBlocks,
-      tryAcquireProbe: async (scopeKey, operation) => ({ provider: 'gemini', scopeKey, operation, leaseUntil: new Date(after24h + 120_000).toISOString() }),
+      getScopeBlocks: async () => new Map(probeBlocks),
+      tryAcquireProbe: async (scopeKey, operation) => {
+        probeAcquires++;
+        return { provider: 'gemini', scopeKey, operation, leaseUntil: new Date(after24h + 120_000).toISOString() };
+      },
       releaseProbe: async () => undefined,
       recordExhausted: async (inp) => inp.resumeAt,
-      recordSuccess: async () => { successes++; },
+      recordSuccess: async (inp) => {
+        successes++;
+        probeBlocks.delete(inp.scopeKey);
+      },
     },
     logger: { reserve: async () => 'id-r', complete: async () => undefined },
     fetchImpl: async () => new Response(JSON.stringify({ answers: { is_trading_activity: { noul: 0.9 }, has_substantive_trading_evidence: { noul: 0.9 } } }), { status: 200 }),
   });
   assert.equal(recovered.ok, true);
   assert.equal(successes, 1);
+  assert.equal(probeAcquires, 1);
 
+  // Subsequent call sees HEALTHY state without acquiring any probe.
+  probeAcquires = 0;
+  const postRecovery = await callDecision2({
+    text: 'x',
+    channelId: 'UCrec-post',
+    checksum: 'chk-rec-post',
+    env,
+    now: () => after24h + 1_000,
+    capacity: {
+      getScopeBlocks: async () => new Map(probeBlocks),
+      tryAcquireProbe: async () => { probeAcquires++; return null; },
+      releaseProbe: async () => undefined,
+      recordExhausted: async (inp) => inp.resumeAt,
+      recordSuccess: async () => undefined,
+    },
+    logger: { reserve: async () => 'id-r2', complete: async () => undefined },
+    fetchImpl: async () => new Response(JSON.stringify({ answers: { is_trading_activity: { noul: 0.9 }, has_substantive_trading_evidence: { noul: 0.9 } } }), { status: 200 }),
+  });
+  assert.equal(postRecovery.ok, true);
+  assert.equal(probeAcquires, 0, 'recovered route must serve normally without acquiring a probe');
+
+  // Re-blocking a wildcard probe settles it without calling releaseProbe.
+  probeBlocks.set('slot-1', { state: 'BLOCKED', operation: '*', resumeAt: after24h - 1, reasonCode: 'PROVIDER_ROUTE_UNAUTHORIZED', probeEligible: true });
   const reblocked: Array<{ state: string; resumeAt: number; reasonCode: string }> = [];
+  let released = 0;
   const stillDead = await callDecision2({
     text: 'x',
     channelId: 'UCstilldead',
@@ -755,9 +806,9 @@ test('callDecision2 recovery probe after 24h restores HEALTHY on 200 and re-bloc
     env,
     now: () => after24h + 10_000,
     capacity: {
-      getScopeBlocks: async () => probeBlocks,
-      tryAcquireProbe: async (scopeKey, operation) => ({ provider: 'gemini', scopeKey, operation, leaseUntil: new Date(after24h + 130_000).toISOString() }),
-      releaseProbe: async () => undefined,
+      getScopeBlocks: async () => new Map(probeBlocks),
+      tryAcquireProbe: async (scopeKey) => ({ provider: 'gemini', scopeKey, operation: '*', leaseUntil: new Date(after24h + 130_000).toISOString() }),
+      releaseProbe: async () => { released++; },
       recordExhausted: async (inp) => { reblocked.push({ state: inp.state, resumeAt: inp.resumeAt, reasonCode: inp.reasonCode }); return inp.resumeAt; },
       recordSuccess: async () => undefined,
     },
@@ -769,9 +820,71 @@ test('callDecision2 recovery probe after 24h restores HEALTHY on 200 and re-bloc
   assert.equal(reblocked[0].state, 'BLOCKED');
   assert.equal(reblocked[0].reasonCode, 'PROVIDER_ROUTE_UNAUTHORIZED');
   assert.equal(reblocked[0].resumeAt, after24h + 10_000 + GEMINI_UNAUTHORIZED_ROUTE_BLOCK_MS);
+  assert.equal(released, 0, 'matching wildcard probe must settle without releaseProbe');
+
+  // Operation-specific probe hitting 401 writes '*' BLOCKED AND releases its op-specific lease.
+  resetDecision2Cooldowns();
+  let opReleased = 0;
+  await callDecision2({
+    text: 'x',
+    channelId: 'UCopprobe',
+    checksum: 'chk-op',
+    env,
+    now: () => after24h + 20_000,
+    capacity: {
+      getScopeBlocks: async () => new Map([[
+        'slot-1',
+        { state: 'EXHAUSTED', operation: DECISION_2_OPERATION, resumeAt: after24h, reasonCode: 'DECISION2_HTTP_429', probeEligible: true },
+      ]]),
+      tryAcquireProbe: async (scopeKey) => ({ provider: 'gemini', scopeKey, operation: DECISION_2_OPERATION, leaseUntil: new Date(after24h + 140_000).toISOString() }),
+      releaseProbe: async () => { opReleased++; },
+      recordExhausted: async (inp) => inp.resumeAt,
+      recordSuccess: async () => undefined,
+    },
+    logger: { reserve: async () => 'id-op', complete: async () => undefined },
+    fetchImpl: async () => new Response('{}', { status: 401 }),
+  });
+  assert.equal(opReleased, 1, 'op-specific probe lease must be released when unauthorized block writes * row');
 });
 
-test('GeminiSemanticProvider per-route 401 blocking excludes dead keys across calls, spares shared-org siblings, and recovers cleanly', async () => {
+test('callDecision2 does not refund attemptIndex when logger.complete throws on 401', async () => {
+  resetDecision2Cooldowns();
+  const nowMs = Date.parse('2026-12-31T22:00:00Z');
+  const env: NodeJS.ProcessEnv = { GEMINI_API_KEY: 'dead-key', GEMINI_API_KEY_2: 'live-key' };
+  const firstChannelId = Array.from({ length: 20 }, (_, i) => `UCdeadfirst-${i}`).find(id => {
+    let h = 0;
+    for (let i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) >>> 0;
+    return h % 2 === 0;
+  })!;
+  const charges: boolean[] = [];
+  const res = await callDecision2({
+    text: 'x',
+    channelId: firstChannelId,
+    checksum: 'chk-comp-fail',
+    env,
+    now: () => nowMs,
+    capacity: {
+      getScopeBlocks: async () => new Map(),
+      tryAcquireProbe: async () => null,
+      releaseProbe: async () => undefined,
+      recordExhausted: async (inp) => inp.resumeAt,
+      recordSuccess: async () => undefined,
+    },
+    logger: {
+      reserve: async (inp) => { charges.push(inp.requestMetadata.budgetCharged === true); return `c-${charges.length}`; },
+      complete: async (inp) => { if (inp.errorCode === 'DECISION2_HTTP_401') throw new Error('ledger write failed'); },
+    },
+    fetchImpl: async (_url, init) => {
+      const key = new Headers(init?.headers).get('x-goog-api-key');
+      if (key === 'dead-key') return new Response('{}', { status: 401 });
+      return new Response(JSON.stringify({ answers: { is_trading_activity: { noul: 0.9 }, has_substantive_trading_evidence: { noul: 0.9 } } }), { status: 200 });
+    },
+  });
+  assert.equal(res.ok, true);
+  assert.deepEqual(charges, [true, false], 'must NOT refund attemptIndex if complete() failed to release attempt 1');
+});
+
+test('GeminiSemanticProvider per-route 401 blocking excludes dead keys across calls, ignores 403, spares shared-org siblings, reports 24h retryAt, and preserves BLOCKED on probe release', async () => {
   resetGeminiUnauthorizedRouteCacheForTests();
   const routes = [
     { id: 'gemini-6', key: 'k-dead-6', orgId: 'slot-6' },
@@ -780,6 +893,31 @@ test('GeminiSemanticProvider per-route 401 blocking excludes dead keys across ca
   const persisted: Array<{ scopeKey: string; state: string; reasonCode: string }> = [];
   const calls: string[] = [];
 
+  // HTTP 403 must NOT trigger onRouteUnauthorized (no 24h block).
+  await runGeminiRouteFailover(routes, async route => {
+    calls.push(route.id);
+    if (route.id === 'gemini-6') {
+      throw new ProviderCallError('403', 'CREDENTIALS_EXHAUSTED', true, {
+        status: 403,
+        providerReasons: ['PROVIDER_ROUTE_UNAUTHORIZED'],
+        routeScoped: true,
+      });
+    }
+    return route.id;
+  }, {
+    isRouteBlocked: route => isGeminiRouteUnauthorizedBlocked(route),
+    onRouteUnauthorized: route => persistUnauthorizedGeminiRoute(route, routes, {
+      recordExhausted: async inp => {
+        persisted.push({ scopeKey: inp.scopeKey, state: inp.state, reasonCode: inp.reasonCode });
+        return inp.resumeAt;
+      },
+    }),
+  });
+  assert.deepEqual(persisted, [], 'HTTP 403 must not persist a 24h BLOCKED row');
+  assert.equal(isGeminiRouteUnauthorizedBlocked(routes[0]), false);
+
+  // HTTP 401 immediately blocks gemini-6 and fails over to gemini-10.
+  calls.length = 0;
   const first = await runGeminiRouteFailover(routes, async route => {
     calls.push(route.id);
     if (route.id === 'gemini-6') {
@@ -814,23 +952,61 @@ test('GeminiSemanticProvider per-route 401 blocking excludes dead keys across ca
   assert.equal(second, 'gemini-10');
   assert.deepEqual(calls, ['gemini-10']);
 
+  // Pre-blocked route + remaining route failing 401 -> allRoutesUnauthorized includes BOTH orgs.
+  const allUnauthErr = await runGeminiRouteFailover(routes, async () => {
+    throw new ProviderCallError('401', 'CREDENTIALS_EXHAUSTED', true, {
+      status: 401,
+      providerReasons: ['PROVIDER_ROUTE_UNAUTHORIZED'],
+      routeScoped: true,
+    });
+  }, {
+    isRouteBlocked: route => isGeminiRouteUnauthorizedBlocked(route),
+    onRouteUnauthorized: route => { markGeminiRouteUnauthorized(route); },
+  }).then(() => null, (e: unknown) => e as { allRoutesUnauthorized?: boolean; unauthorizedOrgs?: string[] });
+  assert.equal(allUnauthErr?.allRoutesUnauthorized, true);
+  assert.deepEqual((allUnauthErr?.unauthorizedOrgs || []).sort(), ['slot-10', 'slot-6']);
+
+  // Now all routes are blocked ONLY in memory -> retryAt reflects ~24h expiry, not 90s.
+  const expectedExpiry = Math.min(
+    getGeminiRouteUnauthorizedExpiry(routes[0])!,
+    getGeminiRouteUnauthorizedExpiry(routes[1])!,
+  );
+  const allBlockedErr = await runGeminiRouteFailover(routes, async () => 'never', {
+    isRouteBlocked: route => isGeminiRouteUnauthorizedBlocked(route),
+  }).then(() => null, (e: unknown) => e as { retryAt?: number; providerReasons?: string[] });
+  assert.equal(allBlockedErr?.retryAt, expectedExpiry);
+  assert.deepEqual(allBlockedErr?.providerReasons, ['PROVIDER_ROUTE_UNAUTHORIZED']);
+
   // Recovery clears the in-memory block.
   clearGeminiRouteUnauthorized(routes[0]);
   assert.equal(isGeminiRouteUnauthorizedBlocked(routes[0]), false);
 
-  // Shared-org sibling key is NOT persisted as org BLOCKED when only one sibling fails 401.
-  resetGeminiUnauthorizedRouteCacheForTests();
-  const shared = [
-    { id: 'gemini-a1', key: 'shared-dead', orgId: 'shared-org' },
-    { id: 'gemini-a2', key: 'shared-live', orgId: 'shared-org' },
-  ];
-  const sharedPersisted: string[] = [];
-  await persistUnauthorizedGeminiRoute(shared[0], shared, {
-    recordExhausted: async inp => { sharedPersisted.push(inp.scopeKey); return inp.resumeAt; },
-  });
-  assert.equal(isGeminiRouteUnauthorizedBlocked(shared[0]), true);
-  assert.equal(isGeminiRouteUnauthorizedBlocked(shared[1]), false);
-  assert.deepEqual(sharedPersisted, []);
+  // Shared-org sibling key: withGeminiProbeLease releases probe without 24h org block on 401.
+  let probeBlocked = 0;
+  let probeReleased = 0;
+  await assert.rejects(() => withGeminiProbeLease('shared-org', 'multilingual-semantic-classification', true, async () => {
+    throw new ProviderCallError('401', 'CREDENTIALS_EXHAUSTED', true, {
+      status: 401,
+      providerReasons: ['PROVIDER_ROUTE_UNAUTHORIZED'],
+      routeScoped: true,
+    });
+  }, {
+    isSoleOrgRoute: false,
+    acquireProbe: async (scopeKey, operation) => ({ provider: 'gemini', scopeKey, operation, leaseUntil: '2026-12-31T23:02:00Z' }),
+    releaseProbe: async () => { probeReleased++; },
+    recordExhausted: async (inp) => { probeBlocked++; return inp.resumeAt; },
+    recordSuccess: async () => undefined,
+  }));
+  assert.equal(probeBlocked, 0, 'shared-org 401 probe must not 24h-block healthy sibling');
+  assert.equal(probeReleased, 1);
+
+  // releaseProviderCapacityProbe SQL preserves BLOCKED when reason_code='PROVIDER_ROUTE_UNAUTHORIZED'.
+  const releaseSql: string[] = [];
+  await releaseProviderCapacityProbe(
+    { provider: 'gemini', scopeKey: 'slot-6', operation: '*', leaseUntil: '2026-12-31T23:02:00Z' },
+    { query: async (sql: string) => { releaseSql.push(sql); return { rows: [], rowCount: 1 }; } },
+  );
+  assert.match(releaseSql[0], /CASE WHEN reason_code='PROVIDER_ROUTE_UNAUTHORIZED' THEN 'BLOCKED' ELSE 'EXHAUSTED' END/);
 });
 
 

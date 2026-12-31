@@ -294,6 +294,7 @@ export async function processAiAdjudicationJob(job:{id:string;payload:any;attemp
       const ai = candidateScoringGeminiClientFor(route);
       const orgId = geminiRouteOrg(route);
       const isProbeEligible = blockedOrgs.get(orgId)?.probeEligible === true;
+      const isSoleOrgRoute = routes.filter(candidate => geminiRouteOrg(candidate) === orgId).length === 1;
       try {
         return await withGeminiProbeLease(orgId, 'candidate-adjudication', isProbeEligible, probe =>
           executeProviderCall({
@@ -312,7 +313,7 @@ export async function processAiAdjudicationJob(job:{id:string;payload:any;attemp
             emit: appendProviderCallEvent,
             call: (signal) => ai.models.generateContent({ model, contents: prompt, config: { responseMimeType: 'application/json', abortSignal: signal } }),
           }),
-        );
+        { isSoleOrgRoute });
       } catch (error) {
         attachGeminiRouteErrorSidecar(error, route);
         throw error;

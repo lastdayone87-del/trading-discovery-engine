@@ -1251,6 +1251,7 @@ Return ONLY a valid JSON object with format:
               if (aiRun) aiRun.attempts += 1;
               const orgId = geminiRouteOrg(route);
               const isProbeEligible = blockedOrgs.get(orgId)?.probeEligible === true;
+              const isSoleOrgRoute = geminiRoutes.filter(candidate => geminiRouteOrg(candidate) === orgId).length === 1;
               try {
                 return await withGeminiProbeLease(orgId, 'vocabulary-extraction', isProbeEligible, probe =>
                   executeProviderCall({
@@ -1272,7 +1273,7 @@ Return ONLY a valid JSON object with format:
                       config: { abortSignal: signal },
                     }),
                   }),
-                );
+                { isSoleOrgRoute });
               } catch (error) {
                 attachGeminiRouteErrorSidecar(error, route);
                 if (aiRun && (error as { providerCapacityExhausted?: unknown })?.providerCapacityExhausted === true) {
@@ -1287,7 +1288,10 @@ Return ONLY a valid JSON object with format:
                 return Boolean(block && !block.probeEligible);
               },
               isRouteBlocked: route => isGeminiRouteUnauthorizedBlocked(route),
-              onRouteUnauthorized: route => persistUnauthorizedGeminiRoute(route, geminiRoutes),
+              onRouteUnauthorized: route => {
+                if (aiRun) aiRun.attempts = Math.max(0, aiRun.attempts - 1);
+                return persistUnauthorizedGeminiRoute(route, geminiRoutes);
+              },
               blockedOrgInfo: orgId => {
                 const block = blockedOrgs.get(orgId);
                 return block ? { retryAt: block.resumeAt, reasonCode: block.reasonCode } : undefined;

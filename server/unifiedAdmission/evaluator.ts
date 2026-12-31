@@ -191,15 +191,15 @@ async function reserveModelCall(input: {
   }
 }
 
-async function completeModelCall(input: {
+export async function completeModelCall(input: {
   id: string;
   outcome: 'SUCCESS' | 'ERROR' | 'RATE_LIMITED' | 'SKIPPED';
   latencyMs: number;
   inputTokens?: number | null;
   outputTokens?: number | null;
   errorCode?: string | null;
-}): Promise<void> {
-  const db = await getDb();
+}, dbOverride?: { query: (text: string, values?: unknown[]) => Promise<unknown> }): Promise<void> {
+  const db = dbOverride ?? await getDb();
   // Glyph reserves a provisional budgetCharged=true slot under the advisory
   // lock so concurrent calls cannot exceed an explicit cap; any non-SUCCESS
   // outcome releases the slot by setting budgetCharged=false.
