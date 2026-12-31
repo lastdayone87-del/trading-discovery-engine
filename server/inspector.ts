@@ -7,7 +7,7 @@ import { extractCommunityIntentEvidence } from './communityIntent';
 import { getChannelById, getSiteInspections, upsertSiteInspection, recordCreatorSiteLinks, getSiteProfiles, recordPageCoverage, upsertFrontierQueueItem, countFrontierQueue, accumulateRouteStats, upsertSiteProfile, recordDiscoveryRecoveryAudit, type SiteInspectionRow } from './db';
 import { routePatternFor, shouldAccumulateRouteObservation, evaluateDomainWeightShadow, isDomainWeightExperimentConsumptionEnabled, type DomainWeightShadowEvaluation } from './domainLearner';
 import { decideFrontierStep, scoreFrontierCandidate, classifyBlockedAcquisition, isFrontierEnabled, MAX_FRONTIER_PAGES_PER_SITE, MAX_FRONTIER_QUEUE_PER_SITE, FRONTIER_POLICY_VERSION, type FrontierCrawlOptions } from './frontierManager';
-import { canonicalSiteIdentity, isSiteInspectionReusable, buildBorrowedSiteInspection, hasSameOwnerPendingCandidates, siteInspectionCoversRequest, isSufficientRenderedCoverage, rootCoverageTerminal, mergeRedirectBinding, redirectBindingFor, redirectDestinations, REDIRECT_BINDING_KIND, checksumSiteFacts, SITE_INSPECTION_POLICY_VERSION, isExactBarrierPageCover, aggregateSeedOutcome, SITE_INSPECTION_CLAIM_STATUS, type SiteIdentity, type SiteInspectionStore } from './siteInspectionCache';
+import { canonicalSiteIdentity, isSiteInspectionReusable, isIncompleteSiteInspection, buildBorrowedSiteInspection, hasSameOwnerPendingCandidates, siteInspectionCoversRequest, isSufficientRenderedCoverage, rootCoverageTerminal, mergeRedirectBinding, redirectBindingFor, redirectDestinations, REDIRECT_BINDING_KIND, checksumSiteFacts, SITE_INSPECTION_POLICY_VERSION, SITE_INSPECTION_FRESH_TTL_MS, SITE_INSPECTION_RETRYABLE_FAILURE_TTL_MS, isExactBarrierPageCover, aggregateSeedOutcome, SITE_INSPECTION_CLAIM_STATUS, type SiteIdentity, type SiteInspectionStore } from './siteInspectionCache';
 import { fetchRecentVideoDescriptionsWithIds, type RecentVideoDescription } from './youtube';
 import {candidateFromNativeInvite,extractDiscordCandidates,makeDiscordCandidate,mergeDiscordCandidates,type DiscordCandidate} from './discordCandidates';
 import {canonicalCommunityWorkSurface,normalizeCommunityWorkUrl} from './communityAcquisitionWorkLedger';
@@ -2466,17 +2466,53 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
         // only. The pre-crawl link records what the creator linked; the
         // destination association below records what was inspected.
         const priorAlias=siteRowsByIdentity.get(requestedIdentity.siteIdentity);
-        const priorBindings=priorAlias&&priorAlias.outcome==='REDIRECTED'?priorAlias.observations:[];
-        await siteCache.write({
-          siteIdentity:requestedIdentity.siteIdentity,identityTier:requestedIdentity.tier,identityBasis:requestedIdentity.basis,
-          canonicalUrl:requestedIdentity.crawlUrl,finalUrl:seedFinal,outcome:'REDIRECTED',
-          retryable:false,httpStatus:typeof rollup?.httpStatus==='number'?rollup.httpStatus:null,
-          failureClass:'',detail:`Redirect observed from ${item.url} to ${seedFinal}; destination facts live under ${identity.siteIdentity}`,
-          payloadChecksum:checksumSiteFacts({outcome:'REDIRECTED',inviteCodes:[],finalUrl:seedFinal}),
-          candidates:[],observations:mergeRedirectBinding(priorBindings,{kind:REDIRECT_BINDING_KIND,requestedUrl:item.url,finalUrl:seedFinal,observedAt:now}),
-          renderedCovered:false,
-          provenance:{policyVersion:SITE_INSPECTION_POLICY_VERSION},
-        });
+        const priorHasPending=Boolean(priorAlias&&(priorAlias.claimStatus===SITE_INSPECTION_CLAIM_STATUS.PENDING||(priorAlias.pendingClaims&&Object.values(priorAlias.pendingClaims).some(list=>Array.isArray(list)&&list.length>0))));
+        const priorAgeMs=priorAlias?.lastObservedAt?Math.max(0,Date.now()-Date.parse(priorAlias.lastObservedAt)):Infinity;
+        const priorTtlMs=priorAlias&&(priorAlias.retryable||priorAlias.outcome==='PARTIALLY_INSPECTED'||(priorAlias.outcome==='ACQUISITION_FAILED'&&priorAlias.failureClass==='REDIRECT_LIMIT'))?SITE_INSPECTION_RETRYABLE_FAILURE_TTL_MS:SITE_INSPECTION_FRESH_TTL_MS;
+        const priorExpiredOrDiscarded=Boolean(priorAlias&&(!Number.isFinite(priorAgeMs)||priorAgeMs>priorTtlMs||priorAlias.claimStatus===SITE_INSPECTION_CLAIM_STATUS.DISCARDED||priorAlias.provenance?.coverageBorrowable===false));
+        if(!priorAlias||priorAlias.outcome==='REDIRECTED'||priorAlias.outcome==='ACQUISITION_FAILED'||(!priorHasPending&&priorExpiredOrDiscarded)){
+          const priorBindings=priorAlias&&priorAlias.outcome==='REDIRECTED'?priorAlias.observations:[];
+          const mergedBindings=mergeRedirectBinding(priorBindings,{kind:REDIRECT_BINDING_KIND,requestedUrl:item.url,finalUrl:seedFinal,observedAt:now});
+          const redirectHttpStatus=typeof rollup?.httpStatus==='number'?rollup.httpStatus:null;
+          const redirectDetail=`Redirect observed from ${item.url} to ${seedFinal}; destination facts live under ${identity.siteIdentity}`;
+          const redirectChecksum=checksumSiteFacts({outcome:'REDIRECTED',inviteCodes:[],finalUrl:seedFinal});
+          await siteCache.write({
+            siteIdentity:requestedIdentity.siteIdentity,identityTier:requestedIdentity.tier,identityBasis:requestedIdentity.basis,
+            canonicalUrl:requestedIdentity.crawlUrl,finalUrl:seedFinal,outcome:'REDIRECTED',
+            retryable:false,httpStatus:redirectHttpStatus,
+            failureClass:'',detail:redirectDetail,
+            payloadChecksum:redirectChecksum,
+            candidates:[],observations:mergedBindings,
+            renderedCovered:false,
+            provenance:{policyVersion:SITE_INSPECTION_POLICY_VERSION},
+          });
+          siteRowsByIdentity.set(requestedIdentity.siteIdentity,{
+            ...(priorAlias||{
+              siteIdentity:requestedIdentity.siteIdentity,
+              identityTier:requestedIdentity.tier,
+              identityBasis:requestedIdentity.basis,
+              firstObservedAt:now,
+              observedCount:1,
+              candidates:[],
+              claimStatus:'NONE',
+              pendingClaims:{},
+              communityIntents:[],
+              provenance:{policyVersion:SITE_INSPECTION_POLICY_VERSION},
+              sourceChannelId:null,
+            }),
+            canonicalUrl:requestedIdentity.crawlUrl,
+            finalUrl:seedFinal,
+            outcome:'REDIRECTED',
+            retryable:false,
+            httpStatus:redirectHttpStatus,
+            failureClass:'',
+            detail:redirectDetail,
+            payloadChecksum:redirectChecksum,
+            observations:mergedBindings,
+            renderedCovered:false,
+            lastObservedAt:now,
+          } as unknown as SiteInspectionRow);
+        }
         if(channelData.channelId){
           await siteCache.recordLinks(channelData.channelId,[{siteIdentity:identity.siteIdentity,sourceSurface:'CREATOR_WEBSITES',sourceUrl:seedFinal||item.url}]).catch(()=>undefined);
         }
@@ -2661,7 +2697,7 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
     else{seedCachedRow=undefined;}
   }
   const seedReusable=seedCachedRow?isSiteInspectionReusable(seedCachedRow,Date.now()):false;
-  const seedCovered=seedCachedRow?siteInspectionCoversRequest(seedCachedRow,coverageUrl,{ strictFoundCoverage: strictBorrow }):false;
+  const seedCovered=seedCachedRow?siteInspectionCoversRequest(seedCachedRow,coverageUrl,{ strictFoundCoverage: strictBorrow || seedCachedRow.identityTier === 'C' || seedSiteIdentity?.tier === 'C' }):false;
   // Blocked results are never shared as final across URLs: LOGIN_WALL,
   // PAYWALL_WALL, and PERMANENT_ACCESS_BLOCK rows are coverage facts for
   // their own exact page only when strictBorrow holds; legacy (flag off)
@@ -2686,11 +2722,16 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
   // Phase 1 cache correctness: static-only cached outcomes (clean negative
   // or FOUND without rendered ownership) must not short-circuit a later
   // browser-eligible visit — except same-owner pending-candidate recovery,
-  // which must keep its candidates.
-  if (seedRouteDecision?.route === 'BROWSER_ELIGIBLE' && seedCachedRow && !sameOwnerRecovery
-    && (seedCachedRow.outcome === 'INSPECTED_NO_MATCH' || seedCachedRow.outcome === 'FOUND')
+  // which must keep its candidates. When relevance_enforcement_enabled is off,
+  // fall back to creatorLikelyTrading so static-only misses still escalate.
+  const explicitBrowserEligible = seedRouteDecision?.route === 'BROWSER_ELIGIBLE';
+  const bypassStaticMiss = explicitBrowserEligible || (!relevanceEnforcement && creatorLikelyTrading);
+  const bypassStaticFound = explicitBrowserEligible;
+  if (seedCachedRow && !sameOwnerRecovery
     && (seedCachedRow as { renderedCovered?: boolean }).renderedCovered === false
-    && !seedCachedRow.retryable) {
+    && !seedCachedRow.retryable
+    && ((seedCachedRow.outcome === 'INSPECTED_NO_MATCH' && bypassStaticMiss)
+      || (seedCachedRow.outcome === 'FOUND' && bypassStaticFound))) {
     step5Logs.push(`[Site cache] ${item.url} cached static-only outcome bypassed: current admission route is browser-eligible; recrawling.`);
     seedCachedRow = undefined;
   }
@@ -2716,7 +2757,7 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
       // otherwise fall through and recrawl so unfinished pages are not
       // mistaken for a completed inspection.
       const canBorrowRecovered = seedReusable && seedCovered
-        && !(channelData.bypassBorrowedCoverage && (seedCachedRow!.retryable || seedCachedRow!.outcome === 'PARTIALLY_INSPECTED'));
+        && !(channelData.bypassBorrowedCoverage && isIncompleteSiteInspection(seedCachedRow!));
       if (canBorrowRecovered) {
         acquisitionOutcomes.push(...borrowed.observations as unknown as ExternalAcquisitionObservation[]);
         continue;
@@ -2726,7 +2767,7 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
   if(seedCachedRow&&seedReusable&&!seedCovered){
     step5Logs.push(`[Site cache] ${item.url} not covered by cached inspection for ${seedCachedRow.siteIdentity} (cached ${seedCachedRow.lastObservedAt}); recrawling for full path coverage.`);
   }
-  if(seedCachedRow&&seedReusable&&seedCovered&&!(channelData.bypassBorrowedCoverage&&(seedCachedRow.retryable||seedCachedRow.outcome==='PARTIALLY_INSPECTED'))){
+  if(seedCachedRow&&seedReusable&&seedCovered&&!(channelData.bypassBorrowedCoverage&&isIncompleteSiteInspection(seedCachedRow))){
     // Coverage-only borrow (cross-creator invariant): a freshly covered site
     // is never re-crawled for a later creator, and the originating
     // investigation's discoveries are never transferred. Only coverage

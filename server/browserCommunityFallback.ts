@@ -5413,10 +5413,12 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
     const completeNoMatchReturn = (tierName: string, finalUrl: string, startedAt: number): BrowserFallbackResult => {
       stampTier(startedAt);
       const merged = mergeDiscordCandidates([...discovered]);
+      const visited = Array.from(new Set([finalUrl, seedUrl].filter((u): u is string => typeof u === 'string' && u.length > 0)));
       return {
         foundInvite: merged[0]?.nativeInviteCode || null,
         foundLocation: finalUrl,
         candidates: merged,
+        visitedUrls: visited,
         inspectedPages: 1,
         scrolls: 0,
         clicks: 0,
@@ -5474,15 +5476,17 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
       detail,
       telemetry,
     });
-    const attemptedFailureReturn = (tierName: string, reason: string, startedAt: number): BrowserFallbackResult => {
-      stampTier(startedAt);
-      const noPageEvidence = reason === 'goto-failed'
+    const attemptedFailureReturn = (tierName: string, reason: string, startedAt: number, completedTier?: { startedAt: number }): BrowserFallbackResult => {
+      stampTier(completedTier ? completedTier.startedAt : startedAt);
+      const noPageEvidence = !completedTier && (
+        reason === 'goto-failed'
         || reason === 'page-error'
         || reason === 'connect-failed'
         || reason === 'setup-failed'
         || reason === 'route-guard-unavailable'
         || reason === 'tier-error'
-        || reason === 'budget-exhausted';
+        || reason === 'budget-exhausted'
+      );
       const timedOut = /timeout|budget-exhausted/i.test(reason);
       return {
         foundInvite: null,
@@ -5497,23 +5501,37 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
         telemetry,
       };
     };
-    const budgetExhaustedReturn = (): BrowserFallbackResult => ({
-      foundInvite: null,
-      inspectedPages: 0,
-      scrolls: 0,
-      clicks: 0,
-      complete: false,
-      retryable: true,
-      timedOut: true,
-      failureClass: 'RENDERED_TIMEOUT',
-      detail: 'Rendered inspection budget exhausted by lightweight tiers; retryable timeout deferral.',
-      telemetry,
-    });
+    const budgetExhaustedReturn = (completedTier?: { startedAt: number }): BrowserFallbackResult => {
+      if (completedTier) stampTier(completedTier.startedAt);
+      return {
+        foundInvite: null,
+        inspectedPages: completedTier ? 1 : 0,
+        scrolls: 0,
+        clicks: 0,
+        complete: false,
+        retryable: true,
+        timedOut: true,
+        failureClass: 'RENDERED_TIMEOUT',
+        detail: 'Rendered inspection budget exhausted by lightweight tiers; retryable timeout deferral.',
+        telemetry,
+      };
+    };
     const shouldEscalateCompleteMiss = (outcome: { interactiveEvidence: boolean }): boolean =>
       outcome.interactiveEvidence || creatorCanonical || isAuditSample(seedUrl, auditSamplePctFromEnv());
     const noteTierOutcome = (oc: LightweightTierOutcome | null) => {
       if (oc && oc.kind !== 'bot-wall') lastBotWall = null;
     };
+    // When a lightweight non-interactive tier completes HTML extraction without
+    // an invite but flags interactive/creator/audit escalation, skip remaining
+    // non-interactive fetchers (Moli/Lightpanda) and escalate directly to
+    // Browserless (or local Chromium / terminal escalation-required) instead of
+    // redundantly re-fetching the same static DOM.
+    const escalationSkipReason = remoteTierEnabled
+      ? 'escalated-to-browserless'
+      : localFallback
+        ? 'escalated-to-local-chromium'
+        : 'escalation-required';
+    let escalationSource: { tier: string; finalUrl: string; startedAt: number } | null = null;
     if (bloodTierEnabled) {
       const startedAt = Date.now();
       const oc = await attemptBloodTier(seedUrl, makeTierOpts()).catch(() => null);
@@ -5522,15 +5540,21 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
       deductTierTime(startedAt);
       if (oc?.kind === 'hit') { finishTierTrail('skipped-after-resolution'); return hitReturn('Blood', oc, startedAt); }
       if (oc?.kind === 'bot-wall') lastBotWall = { tier: 'Blood', finalUrl: oc.finalUrl, startedAt };
-      if (oc?.kind === 'complete-no-match' && !shouldEscalateCompleteMiss(oc)) {
-        finishTierTrail('skipped-after-resolution');
-        return completeNoMatchReturn('Blood', oc.finalUrl, startedAt);
+      if (oc?.kind === 'complete-no-match') {
+        if (!shouldEscalateCompleteMiss(oc)) {
+          finishTierTrail('skipped-after-resolution');
+          return completeNoMatchReturn('Blood', oc.finalUrl, startedAt);
+        }
+        escalationSource = { tier: 'Blood', finalUrl: oc.finalUrl, startedAt };
       }
-      if (limits.totalTimeoutMs <= 0) { finishTierTrail('budget-exhausted'); return budgetExhaustedReturn(); }
+      if (limits.totalTimeoutMs <= 0) { finishTierTrail('budget-exhausted'); return budgetExhaustedReturn(escalationSource ?? undefined); }
     } else {
       appendNotStartedTier('blood', 'disabled', 'incomplete');
     }
-    if (moliTierEnabled) {
+    if (escalationSource) {
+      if (moliTierEnabled) appendNotStartedTier('moli', escalationSkipReason, 'incomplete');
+      else appendNotStartedTier('moli', 'disabled', 'incomplete');
+    } else if (moliTierEnabled) {
       const startedAt = Date.now();
       const oc = await attemptMoliTier(seedUrl, makeTierOpts()).catch(() => null);
       noteTierOutcome(oc);
@@ -5538,15 +5562,21 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
       deductTierTime(startedAt);
       if (oc?.kind === 'hit') { finishTierTrail('skipped-after-resolution'); return hitReturn('Moli', oc, startedAt); }
       if (oc?.kind === 'bot-wall') lastBotWall = { tier: 'Moli', finalUrl: oc.finalUrl, startedAt };
-      if (oc?.kind === 'complete-no-match' && !shouldEscalateCompleteMiss(oc)) {
-        finishTierTrail('skipped-after-resolution');
-        return completeNoMatchReturn('Moli', oc.finalUrl, startedAt);
+      if (oc?.kind === 'complete-no-match') {
+        if (!shouldEscalateCompleteMiss(oc)) {
+          finishTierTrail('skipped-after-resolution');
+          return completeNoMatchReturn('Moli', oc.finalUrl, startedAt);
+        }
+        escalationSource = { tier: 'Moli', finalUrl: oc.finalUrl, startedAt };
       }
-      if (limits.totalTimeoutMs <= 0) { finishTierTrail('budget-exhausted'); return budgetExhaustedReturn(); }
+      if (limits.totalTimeoutMs <= 0) { finishTierTrail('budget-exhausted'); return budgetExhaustedReturn(escalationSource ?? undefined); }
     } else {
       appendNotStartedTier('moli', 'disabled', 'incomplete');
     }
-    if (lightpandaTierEnabled) {
+    if (escalationSource) {
+      if (lightpandaTierEnabled) appendNotStartedTier('lightpanda', escalationSkipReason, 'incomplete');
+      else appendNotStartedTier('lightpanda', 'disabled', 'incomplete');
+    } else if (lightpandaTierEnabled) {
       const startedAt = Date.now();
       const oc = await attemptLightpandaTier(seedUrl, makeTierOpts()).catch(() => null);
       noteTierOutcome(oc);
@@ -5554,11 +5584,14 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
       deductTierTime(startedAt);
       if (oc?.kind === 'hit') { finishTierTrail('skipped-after-resolution'); return hitReturn('Lightpanda', oc, startedAt); }
       if (oc?.kind === 'bot-wall') lastBotWall = { tier: 'Lightpanda', finalUrl: oc.finalUrl, startedAt };
-      if (oc?.kind === 'complete-no-match' && !shouldEscalateCompleteMiss(oc)) {
-        finishTierTrail('skipped-after-resolution');
-        return completeNoMatchReturn('Lightpanda', oc.finalUrl, startedAt);
+      if (oc?.kind === 'complete-no-match') {
+        if (!shouldEscalateCompleteMiss(oc)) {
+          finishTierTrail('skipped-after-resolution');
+          return completeNoMatchReturn('Lightpanda', oc.finalUrl, startedAt);
+        }
+        escalationSource = { tier: 'Lightpanda', finalUrl: oc.finalUrl, startedAt };
       }
-      if (limits.totalTimeoutMs <= 0) { finishTierTrail('budget-exhausted'); return budgetExhaustedReturn(); }
+      if (limits.totalTimeoutMs <= 0) { finishTierTrail('budget-exhausted'); return budgetExhaustedReturn(escalationSource ?? undefined); }
     } else {
       appendNotStartedTier('lightpanda', 'disabled', 'incomplete');
     }
@@ -5590,13 +5623,17 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
       if (!localFallback) {
         finishTierTrail('skipped-after-resolution');
         const reason = oc && (oc.kind === 'incomplete' || oc.kind === 'transient-failure') ? oc.reason : 'tier-error';
-        return attemptedFailureReturn('Browserless', reason, startedAt);
+        return attemptedFailureReturn('Browserless', reason, startedAt, escalationSource ?? undefined);
       }
       // Explicit emergency fallback (LOCAL_CHROMIUM_FALLBACK=true): remote
       // deferrals/incomplete/bot-wall/evidence-escalated misses all fall
       // through to the governed local Chromium path below.
     } else {
       appendNotStartedTier('browserless', 'disabled', 'incomplete');
+      if (escalationSource && !localFallback) {
+        finishTierTrail('skipped-after-resolution');
+        return escalationRequiredReturn(escalationSource.tier, escalationSource.finalUrl, escalationSource.startedAt);
+      }
     }
   } catch {
     // Tiers are opportunistic; Chromium path below remains authoritative when

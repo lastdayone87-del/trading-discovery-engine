@@ -184,13 +184,37 @@ export function buildBorrowedSiteInspection(
   row: CachedSiteInspection,
   borrower: { requestedUrl: string; surface: string; required: boolean; wrapperUrl?: string; observedAt: string; channelId?: string },
 ): BorrowedSiteInspection {
-  const observations = (Array.isArray(row.observations) ? row.observations : []).map(item => {
+  const rawObservations = Array.isArray(row.observations) ? row.observations : [];
+  const targetKey = normalizeCoverageKey(borrower.requestedUrl);
+  // Multi-path clean rows merge observations from distinct seeds (e.g. /a and
+  // /b). Replay only the observations matching the requested URL so a borrow
+  // for /a never reports visiting /b or borrows /b's finalUrl/timestamp. Fall
+  // back to the full array when no observation matches directly (e.g. legacy
+  // rows or cross-path FOUND borrows).
+  const matchedObservations = targetKey
+    ? rawObservations.filter(item => {
+        if (!item || typeof item !== 'object') return false;
+        const source = item as Record<string, unknown>;
+        return [source.requestedUrl, source.rootUrl, source.finalUrl].some(
+          candidate => typeof candidate === 'string' && normalizeCoverageKey(candidate) === targetKey,
+        );
+      })
+    : [];
+  const selectedObservations = matchedObservations.length > 0 ? matchedObservations : rawObservations;
+  const hasMatchedPath = matchedObservations.length > 0;
+  const observations = selectedObservations.map(item => {
     const source = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+    const sourceFinalUrl = typeof source.finalUrl === 'string' && source.finalUrl.length > 0
+      ? source.finalUrl
+      : undefined;
+    const sourceObservedAt = typeof source.observedAt === 'string' && source.observedAt.length > 0
+      ? source.observedAt
+      : undefined;
     return {
       ...source,
       requestedUrl: borrower.requestedUrl,
       rootUrl: borrower.requestedUrl,
-      finalUrl: typeof row.finalUrl === 'string' ? row.finalUrl : source.finalUrl,
+      finalUrl: sourceFinalUrl ?? (typeof row.finalUrl === 'string' ? row.finalUrl : source.finalUrl),
       wrapperUrl: borrower.wrapperUrl ?? source.wrapperUrl,
       surface: borrower.surface,
       // Each observation keeps its own required flag (static seeds are
@@ -201,7 +225,7 @@ export function buildBorrowedSiteInspection(
       observedAt: borrower.observedAt,
       siteCacheHit: true,
       siteIdentity: row.siteIdentity,
-      siteObservedAt: row.lastObservedAt,
+      siteObservedAt: hasMatchedPath ? (sourceObservedAt ?? row.lastObservedAt) : row.lastObservedAt,
     };
   });
   // Same-owner candidate recovery (E3): candidates flow back ONLY to the
@@ -303,9 +327,17 @@ export function isSufficientRenderedCoverage(
 function normalizeCoverageKey(raw: string): string | null {
   const trimmed = (raw || '').trim();
   if (!trimmed) return null;
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) return null;
+  const looksLikeBareHostPort = /^(?:localhost|(?:[a-z0-9-]+\.)+[a-z0-9-]+|\d{1,3}(?:\.\d{1,3}){3}):\d+(?:[/?#]|$)/i.test(trimmed);
+  const hasScheme = /^[a-z][a-z0-9+.-]*:/i.test(trimmed) && !looksLikeBareHostPort;
+  const candidate = hasScheme
+    ? trimmed
+    : trimmed.startsWith('//')
+      ? `https:${trimmed}`
+      : `https://${trimmed}`;
   let parsed: URL;
   try {
-    parsed = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
+    parsed = new URL(candidate);
   } catch {
     return null;
   }
@@ -352,8 +384,13 @@ export function siteInspectionCoversRequest(
       if (key) covered.add(key);
     }
   }
+  const nowMs = Date.now();
   for (const item of row.observations || []) {
     const source = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+    if (typeof source.observedAt === 'string') {
+      const obsMs = Date.parse(source.observedAt);
+      if (Number.isFinite(obsMs) && nowMs - obsMs > SITE_INSPECTION_FRESH_TTL_MS) continue;
+    }
     for (const field of ['requestedUrl', 'rootUrl', 'finalUrl'] as const) {
       if (typeof source[field] === 'string') {
         const key = normalizeCoverageKey(source[field] as string);
@@ -457,25 +494,39 @@ export function redirectBindingFor(
   return null;
 }
 
+/** True for incomplete coverage rows that retry-owned reacquisitions must
+ * bypass: retryable failures, PARTIALLY_INSPECTED rows, and non-retryable
+ * ACQUISITION_FAILED rows caused by REDIRECT_LIMIT. */
+export function isIncompleteSiteInspection(
+  row: Pick<CachedSiteInspection, 'outcome' | 'retryable' | 'failureClass'>,
+): boolean {
+  return Boolean(
+    row.retryable === true
+    || row.outcome === 'PARTIALLY_INSPECTED'
+    || (row.outcome === 'ACQUISITION_FAILED' && row.failureClass === 'REDIRECT_LIMIT'),
+  );
+}
+
 /** Exact-page cover check for terminal-barrier rows (LOGIN_WALL,
  * PAYWALL_WALL, PERMANENT_ACCESS_BLOCK): the borrower's URL matches the
  * row's canonical/final URL or a previously requested/root URL on the row
  * (same page, e.g. after a login redirect) — never another path on the same
- * host. Pure and fail-closed (any error → false → recrawl). */
+ * host. Uses RFC-3986-aware normalizeCoverageKey so default ports, host casing,
+ * dot segments, and fragments normalize consistently. Pure and fail-closed. */
 export function isExactBarrierPageCover(
   row: Pick<CachedSiteInspection, 'canonicalUrl' | 'finalUrl' | 'observations'>,
   coverageUrl: string,
 ): boolean {
   try {
-    const norm = (u: unknown): string => String(u || '').trim().toLowerCase().replace(/\/+$/, '');
-    const want = norm(coverageUrl);
+    const want = normalizeCoverageKey(String(coverageUrl || ''));
     if (!want) return false;
-    const finals = [row.canonicalUrl, row.finalUrl].filter(Boolean).map(norm);
-    if (finals.includes(want)) return true;
+    for (const url of [row.canonicalUrl, row.finalUrl]) {
+      if (typeof url === 'string' && url && normalizeCoverageKey(url) === want) return true;
+    }
     for (const item of row.observations || []) {
       const source = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
       for (const field of ['requestedUrl', 'rootUrl'] as const) {
-        if (typeof source[field] === 'string' && norm(source[field] as string) === want) return true;
+        if (typeof source[field] === 'string' && normalizeCoverageKey(source[field] as string) === want) return true;
       }
     }
     return false;
