@@ -13,14 +13,59 @@
  * is the async pre-flight check; the crawler also pins the resolved address at
  * connection time in `pinnedExternalFetch.ts` to close the DNS-rebinding gap.
  */
-import { lookup } from 'node:dns/promises';
+import { lookup, resolve4, resolve6 } from 'node:dns/promises';
 
 export type DnsResolver = (hostname: string) => Promise<string[]>;
+export interface DnsResolveWithTtlResult {
+  addresses: string[];
+  ttlMs: number;
+}
+export type DnsResolverWithTtl = (hostname: string) => Promise<DnsResolveWithTtlResult>;
 
 /** Resolve every A/AAAA answer. Callers decide whether all answers are safe. */
 export async function defaultDnsResolve(hostname: string): Promise<string[]> {
   const records = await lookup(hostname, { all: true, verbatim: true });
   return records.map(record => record.address);
+}
+
+const NO_RECORD_DNS_CODES = new Set(['ENODATA', 'ENOTFOUND']);
+
+/**
+ * Resolve every A/AAAA answer along with the minimum authoritative record TTL
+ * in milliseconds so callers can cache positive decisions only within the
+ * record's own lifetime. Falls back to `defaultDnsResolve` with `ttlMs: 0`
+ * (never cached) on resolver errors outside ENODATA/ENOTFOUND.
+ */
+export async function defaultDnsResolveWithTtl(hostname: string): Promise<DnsResolveWithTtlResult> {
+  const [v4, v6] = await Promise.allSettled([
+    resolve4(hostname, { ttl: true }),
+    resolve6(hostname, { ttl: true }),
+  ]);
+  const addresses: string[] = [];
+  let minTtlSeconds = Number.POSITIVE_INFINITY;
+  let unexpectedError = false;
+  for (const res of [v4, v6]) {
+    if (res.status === 'fulfilled') {
+      for (const rec of res.value) {
+        if (!rec?.address) continue;
+        addresses.push(rec.address);
+        if (Number.isFinite(rec.ttl) && rec.ttl >= 0) {
+          minTtlSeconds = Math.min(minTtlSeconds, rec.ttl);
+        } else {
+          minTtlSeconds = 0;
+        }
+      }
+    } else {
+      const code = String((res.reason as NodeJS.ErrnoException | undefined)?.code || '');
+      if (!NO_RECORD_DNS_CODES.has(code)) unexpectedError = true;
+    }
+  }
+  if (unexpectedError || addresses.length === 0) {
+    const fallbackAddresses = await defaultDnsResolve(hostname);
+    return { addresses: fallbackAddresses, ttlMs: 0 };
+  }
+  const ttlMs = Number.isFinite(minTtlSeconds) ? Math.max(0, minTtlSeconds * 1000) : 0;
+  return { addresses, ttlMs };
 }
 
 function parseIpv4Octets(value: string): number[] | null {

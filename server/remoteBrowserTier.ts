@@ -23,12 +23,36 @@
  * by the remote host's own resolution-time blocklist.
  */
 import { chromium } from 'playwright';
-import { assessPublicDestination, type DnsResolver } from './publicDestination';
+import {
+  assessPublicDestination,
+  defaultDnsResolveWithTtl,
+  type DnsResolver,
+  type DnsResolverWithTtl,
+  type PublicDestinationDecision,
+} from './publicDestination';
 import { extractDiscordCandidates, type DiscordCandidate } from './discordCandidates';
 import { hasCommunityLinkEvidence } from './multilingualCommunityLexicon';
 import type { LightweightTierOutcome } from './browserCommunityFallback';
 
 export type RemoteBrowserTierOutcome = LightweightTierOutcome;
+
+/**
+ * Heavy non-essential resource types aborted at the route guard before any DNS
+ * lookup or remote network fetch. Essential documents, scripts, stylesheets,
+ * XHR/fetch API calls, and sub-frames remain enabled.
+ */
+export const BLOCKED_SUBRESOURCE_TYPES = new Set([
+  'image',
+  'media',
+  'font',
+  'texttrack',
+  'eventsource',
+  'websocket',
+  'manifest',
+]);
+
+/** Upper bound on per-session positive DNS cache lifetime for subresources. */
+export const MAX_SUBRESOURCE_DNS_CACHE_TTL_MS = 15_000;
 
 export interface RemoteBrowserTierConfig {
   enabled: boolean;
@@ -136,8 +160,97 @@ export interface RemoteBrowserTierOptions {
   totalTimeoutMs?: number;
   robotsAllowed?: (url: string) => Promise<'allow' | 'disallow' | 'budget'>;
   resolveHost?: DnsResolver;
+  /** Optional TTL-aware DNS resolver seam for subresource caching tests. */
+  resolveHostWithTtl?: DnsResolverWithTtl;
+  /** Optional max TTL cap for positive subresource DNS cache entries (capped at MAX_SUBRESOURCE_DNS_CACHE_TTL_MS). */
+  subresourceDnsCacheTtlMs?: number;
+  /** Clock seam for TTL expiry tests. */
+  now?: () => number;
   /** Test seam only: production always uses Playwright's CDP connect. */
   connectOverCDP?: (endpoint: string) => Promise<unknown>;
+}
+
+/**
+ * Per-session SSRF assessor for non-document subresources (`script`,
+ * `stylesheet`, `xhr`, `fetch`, etc.):
+ * - Deduplicates concurrent DNS lookups for the same hostname.
+ * - Caches positive PUBLIC decisions strictly up to min(record TTL, maxTtlMs)
+ *   and never caches TTL <= 0.
+ * - Caches non-public denials for the remainder of the session (fail closed).
+ * - Never caches transient DNS timeout/resolution failures.
+ * Navigations (`document`), frames (`sub_frame`), and post-redirect checks
+ * MUST bypass this helper and call `assessPublicDestination` directly.
+ */
+export function createSessionSubresourceAssessor(options: {
+  resolveHost?: DnsResolver;
+  resolveHostWithTtl?: DnsResolverWithTtl;
+  maxTtlMs?: number;
+  now?: () => number;
+} = {}): (rawUrl: string) => Promise<PublicDestinationDecision> {
+  const now = options.now || Date.now;
+  const maxTtlRaw = options.maxTtlMs ?? MAX_SUBRESOURCE_DNS_CACHE_TTL_MS;
+  const maxTtlMs = Number.isFinite(maxTtlRaw) ? Math.min(MAX_SUBRESOURCE_DNS_CACHE_TTL_MS, Math.max(0, maxTtlRaw)) : MAX_SUBRESOURCE_DNS_CACHE_TTL_MS;
+  const positiveCache = new Map<string, { decision: PublicDestinationDecision; expiresAt: number }>();
+  const deniedHosts = new Map<string, PublicDestinationDecision>();
+  const inFlight = new Map<string, Promise<PublicDestinationDecision>>();
+
+  const resolveWithTtl: DnsResolverWithTtl = options.resolveHostWithTtl
+    ? options.resolveHostWithTtl
+    : options.resolveHost
+      ? async (hostname: string) => {
+          const addresses = await options.resolveHost!(hostname);
+          return { addresses, ttlMs: options.maxTtlMs !== undefined ? maxTtlMs : 0 };
+        }
+      : defaultDnsResolveWithTtl;
+
+  return async (rawUrl: string): Promise<PublicDestinationDecision> => {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      return { allowed: false, reason: 'INVALID_URL' };
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { allowed: false, reason: 'NON_HTTP_SCHEME', hostname: parsed.hostname };
+    }
+    const hostname = parsed.hostname.toLowerCase().replace(/\.$/, '');
+    if (!hostname) return { allowed: false, reason: 'INVALID_URL' };
+    // IP literals never need DNS or caching.
+    if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(hostname) || hostname.includes(':')) {
+      return assessPublicDestination(rawUrl, options.resolveHost);
+    }
+    const denied = deniedHosts.get(hostname);
+    if (denied) return denied;
+    const cached = positiveCache.get(hostname);
+    if (cached) {
+      if (now() < cached.expiresAt) return cached.decision;
+      positiveCache.delete(hostname);
+    }
+    const existing = inFlight.get(hostname);
+    if (existing) return existing;
+
+    const pending = (async (): Promise<PublicDestinationDecision> => {
+      let resolvedTtlMs = 0;
+      const decision = await assessPublicDestination(rawUrl, async (host) => {
+        const result = await resolveWithTtl(host);
+        resolvedTtlMs = Number.isFinite(result.ttlMs) ? Math.max(0, result.ttlMs) : 0;
+        return result.addresses;
+      });
+      if (decision.allowed) {
+        const effectiveTtlMs = Math.min(resolvedTtlMs, maxTtlMs);
+        if (effectiveTtlMs > 0) {
+          positiveCache.set(hostname, { decision, expiresAt: now() + effectiveTtlMs });
+        }
+      } else if (decision.reason === 'NON_PUBLIC_ADDRESS' || decision.reason === 'NON_PUBLIC_RESOLVED_ADDRESS') {
+        deniedHosts.set(hostname, decision);
+      }
+      return decision;
+    })().finally(() => {
+      inFlight.delete(hostname);
+    });
+    inFlight.set(hostname, pending);
+    return pending;
+  };
 }
 
 type RemoteRoute = {
@@ -280,15 +393,40 @@ export async function attemptRemoteBrowserTier(
       if (capacity) return capacity;
       return { kind: 'incomplete', reason: 'setup-failed' };
     }
+    const assessSubresource = createSessionSubresourceAssessor({
+      resolveHost: options.resolveHost,
+      resolveHostWithTtl: options.resolveHostWithTtl,
+      maxTtlMs: options.subresourceDnsCacheTtlMs,
+      now: options.now,
+    });
     try {
       await bounded(context.route('**/*', async (route) => {
         try {
           const request = route.request();
-          const dest = await assessPublicDestination(request.url(), options.resolveHost);
-          if (!dest.allowed) { await route.abort().catch(() => { /* settled */ }); return; }
+          const requestUrl = request.url();
+          let protocol = '';
+          try { protocol = new URL(requestUrl).protocol; } catch {
+            await route.abort().catch(() => { /* settled */ });
+            return;
+          }
+          if (protocol !== 'http:' && protocol !== 'https:') {
+            await route.abort().catch(() => { /* settled */ });
+            return;
+          }
           const resourceType = typeof request.resourceType === 'function' ? request.resourceType() : '';
+          if (BLOCKED_SUBRESOURCE_TYPES.has(resourceType)) {
+            await route.abort().catch(() => { /* settled */ });
+            return;
+          }
+          // Documents and sub-frames ALWAYS run a fresh DNS check (never cached)
+          // so navigation/redirect DNS rebinding is caught immediately.
+          const isNavigation = resourceType === 'document' || resourceType === 'sub_frame';
+          const dest = isNavigation
+            ? await assessPublicDestination(requestUrl, options.resolveHost)
+            : await assessSubresource(requestUrl);
+          if (!dest.allowed) { await route.abort().catch(() => { /* settled */ }); return; }
           if (resourceType === 'document' && options.robotsAllowed) {
-            const verdict = await options.robotsAllowed(request.url());
+            const verdict = await options.robotsAllowed(requestUrl);
             if (verdict !== 'allow') { await route.abort().catch(() => { /* settled */ }); return; }
           }
           await route.continue().catch(() => { /* settled */ });
