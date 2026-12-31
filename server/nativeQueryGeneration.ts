@@ -27,8 +27,18 @@ import {
 } from './queryGenerationProvenance';
 import { hasGeneratedCtaOrPlatform, isForbiddenProseQuery } from './queryPlanner';
 import { isSearchableTradingTerm } from './terminologySearchability';
-import { executeProviderCall, resolveGeminiRouteId } from './providerResilience';
-import { geminiOrgIdForSlot } from './evidenceEngine/providers/GeminiSemanticProvider';
+import { executeProviderCall, getGeminiOrgSemanticCooldownExpiry } from './providerResilience';
+import {
+  attachGeminiRouteErrorSidecar,
+  configuredGeminiRoutes,
+  geminiRouteOrg,
+  persistAllRoutesUnauthorized,
+  resolveBlockedGeminiOrgs,
+  resolveCoolingGeminiOrgs,
+  runGeminiRouteFailover,
+  withGeminiProbeLease,
+  type GeminiRoute,
+} from './evidenceEngine/providers/GeminiSemanticProvider';
 
 export const NATIVE_QUERY_PROMPT_VERSION = 'native-query-v1';
 export const NATIVE_QUERY_BATCH_SIZE = 100;
@@ -348,33 +358,83 @@ async function callGroq(prompt: string): Promise<{ text: string; provider: strin
   }
 }
 
+const nativeQueryGeminiClients = new Map<string, GoogleGenAI>();
+function nativeQueryGeminiClientFor(route: GeminiRoute): GoogleGenAI {
+  const existing = nativeQueryGeminiClients.get(route.id);
+  if (existing) return existing;
+  const created = new GoogleGenAI({ apiKey: route.key });
+  nativeQueryGeminiClients.set(route.id, created);
+  return created;
+}
+
 async function callGemini(prompt: string): Promise<{ text: string; provider: string; model: string } | null> {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) return null;
-  const ai = new GoogleGenAI({ apiKey });
+  const routes = configuredGeminiRoutes();
+  if (!routes.length) return null;
   const model = process.env.NATIVE_QUERY_GEMINI_MODEL || 'gemini-3.6-flash';
+  const orgIds = [...new Set(routes.map(route => geminiRouteOrg(route)))];
+  const [coolingOrgs, blockedOrgs] = await Promise.all([
+    orgIds.length > 1
+      ? resolveCoolingGeminiOrgs(orgIds, orgId => getGeminiOrgSemanticCooldownExpiry(orgId))
+      : Promise.resolve(new Set<string>()),
+    resolveBlockedGeminiOrgs(routes, 'native-query-generation'),
+  ]);
+  const rotationKey = createHash('sha256').update(prompt).digest('hex').slice(0, 16);
   try {
-    const response = await executeProviderCall({
-      context: {
-        provider: 'gemini',
-        operation: 'native-query-generation',
-        requestMetadata: {
-          geminiRoute: resolveGeminiRouteId('gemini-1'),
-          geminiOrg: geminiOrgIdForSlot(process.env, 1),
-        },
+    const response = await runGeminiRouteFailover(routes, async route => {
+      const orgId = geminiRouteOrg(route);
+      const isProbeEligible = blockedOrgs.get(orgId)?.probeEligible === true;
+      try {
+        return await withGeminiProbeLease(orgId, 'native-query-generation', isProbeEligible, probe =>
+          executeProviderCall({
+            context: {
+              provider: 'gemini',
+              operation: 'native-query-generation',
+              requestMetadata: {
+                geminiRoute: route.id,
+                geminiOrg: orgId,
+                ...(probe ? { capacityProbeOperation: probe.operation, capacityProbeLease: probe.leaseUntil } : {}),
+              },
+            },
+            timeoutMs: Number(process.env.GEMINI_PROVIDER_TIMEOUT_MS || '45000'),
+            enabled: process.env.PROVIDER_DEADLINES_ENABLED !== 'false',
+            emit: appendProviderCallEvent,
+            call: signal => nativeQueryGeminiClientFor(route).models.generateContent({
+              model,
+              contents: prompt,
+              config: { responseMimeType: 'application/json', abortSignal: signal },
+            }),
+          }),
+        );
+      } catch (error) {
+        attachGeminiRouteErrorSidecar(error, route);
+        throw error;
+      }
+    }, {
+      isOrgCooling: orgId => coolingOrgs.has(orgId),
+      isOrgBlocked: orgId => {
+        const block = blockedOrgs.get(orgId);
+        return Boolean(block && !block.probeEligible);
       },
-      timeoutMs: Number(process.env.GEMINI_PROVIDER_TIMEOUT_MS || '45000'),
-      enabled: process.env.PROVIDER_DEADLINES_ENABLED !== 'false',
-      emit: appendProviderCallEvent,
-      call: signal => ai.models.generateContent({
-        model,
-        contents: prompt,
-        config: { responseMimeType: 'application/json', abortSignal: signal },
-      }),
+      blockedOrgInfo: orgId => {
+        const block = blockedOrgs.get(orgId);
+        return block ? { retryAt: block.resumeAt, reasonCode: block.reasonCode } : undefined;
+      },
+      rotationKey,
+      maxAttempts: routes.length,
+    }).catch(async error => {
+      await persistAllRoutesUnauthorized(error, routes.filter(route => blockedOrgs.get(geminiRouteOrg(route))?.probeEligible !== false));
+      throw error;
     });
     const text = String((response as { text?: string }).text || '').trim();
     return text && parseResponse(text).length ? { text, provider: 'gemini', model } : null;
-  } catch {
+  } catch (error) {
+    const typed = error as { errorClass?: unknown; status?: unknown; providerReasons?: unknown; message?: unknown };
+    console.warn('[NativeQueryGeneration] Gemini failover failed:', JSON.stringify({
+      errorClass: typed?.errorClass || null,
+      status: typed?.status || null,
+      providerReasons: Array.isArray(typed?.providerReasons) ? typed.providerReasons.slice(0, 4) : [],
+      message: String(typed?.message || error).slice(0, 200),
+    }));
     return null;
   }
 }

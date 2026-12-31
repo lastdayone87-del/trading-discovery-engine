@@ -1568,9 +1568,9 @@ test('unifiedDailyBudgetExhausted compares budget-charged usage against the conf
   assert.equal(await unifiedDailyBudgetExhausted({ UNIFIED_ADMISSION_DAILY_CALL_CAP: '10' } as NodeJS.ProcessEnv, async () => 9), false);
   assert.equal(await unifiedDailyBudgetExhausted({ UNIFIED_ADMISSION_DAILY_CALL_CAP: '10' } as NodeJS.ProcessEnv, async () => 10), true);
   assert.equal(await unifiedDailyBudgetExhausted({ ADMISSION_SEMANTIC_DAILY_CALL_CAP: '3' } as NodeJS.ProcessEnv, async () => 4), true);
-  assert.equal(await unifiedDailyBudgetExhausted({} as NodeJS.ProcessEnv, async () => 4999), false);
+  assert.equal(await unifiedDailyBudgetExhausted({} as NodeJS.ProcessEnv, async () => 999999), false);
   await assert.rejects(
-    unifiedDailyBudgetExhausted({} as NodeJS.ProcessEnv, async () => { throw new Error('db down'); }),
+    unifiedDailyBudgetExhausted({ UNIFIED_ADMISSION_DAILY_CALL_CAP: '10' } as NodeJS.ProcessEnv, async () => { throw new Error('db down'); }),
     /db down/,
   );
 });

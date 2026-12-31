@@ -35,6 +35,8 @@ import {
   getAdmissionMode,
   reconcileAdmissionSightings,
   recordAdmissionOutcome,
+  safeJsonStringify,
+  safeSliceText,
   updateAdmissionCandidate,
   type AdmissionCandidateRow,
 } from './store';
@@ -218,6 +220,48 @@ function retryDelayMs(attempt: number): number {
   if (attempt <= 1) return 60 * 60 * 1000;
   if (attempt === 2) return 6 * 60 * 60 * 1000;
   return 24 * 60 * 60 * 1000;
+}
+
+export function isTransientGlmFailureReason(reason: string | null | undefined): boolean {
+  const value = String(reason || '').trim();
+  if (!value) return true;
+  if (
+    value === 'GLM_N_ROUTED_TO_NEXT_STAGE'
+    || value === 'GLM_U_ROUTED_TO_NEXT_STAGE'
+    || value === 'GLM_CASCADE_DISABLED'
+    || value === 'GLM_API_KEY_MISSING'
+    || value === 'NO_EVIDENCE'
+  ) {
+    return false;
+  }
+  if (/^GLM_HTTP_429_(?:1113|1311|1308|1310)\b/i.test(value)) return false;
+  return /^GLM_HTTP_429|^GLM_HTTP_5|^GLM_CALL_FAILED|^GLM_INCOMPLETE_BATCH|^GLM_RESPONSE_BODY_READ_FAILED|^GLM_VERDICT_MISSING|abort|timeout|fetch failed|econnreset|socket hang up/i.test(value);
+}
+
+export function glmDeferAttemptCount(reasonCodes: unknown): number {
+  if (!Array.isArray(reasonCodes)) return 0;
+  let max = 0;
+  for (const code of reasonCodes) {
+    const match = /^GLM_DEFER_ATTEMPT_(\d+)$/.exec(String(code || ''));
+    if (match) max = Math.max(max, Number(match[1]) || 0);
+  }
+  return max;
+}
+
+export function formatPgErrorDiagnostics(error: unknown): Record<string, unknown> {
+  const err = error as Record<string, unknown> | null;
+  if (!err || typeof err !== 'object') return { message: String(error) };
+  return {
+    message: typeof err.message === 'string' ? err.message : String(error),
+    ...(err.code ? { code: String(err.code) } : {}),
+    ...(err.detail ? { detail: String(err.detail) } : {}),
+    ...(err.where ? { where: String(err.where) } : {}),
+    ...(err.schema ? { schema: String(err.schema) } : {}),
+    ...(err.table ? { table: String(err.table) } : {}),
+    ...(err.column ? { column: String(err.column) } : {}),
+    ...(err.position ? { position: String(err.position) } : {}),
+    ...(typeof err.stack === 'string' ? { stack: err.stack.split('\n').slice(0, 8).join('\n') } : {}),
+  };
 }
 
 function admittedChannel(input: {
@@ -1690,7 +1734,7 @@ export async function verifyAdmissionCandidate(
   if (reusedEvidence) {
     console.log(`[ChannelAdmission] reusing complete evidence snapshot for ${input.candidate.channelId} (fetchedAt=${reusedEvidence.fetchedAt})`);
   }
-  const evidence = options.evidenceOverride ?? reusedEvidence ?? await fetchAdmissionEvidence({
+  const rawEvidence = options.evidenceOverride ?? reusedEvidence ?? await fetchAdmissionEvidence({
     candidate: input.candidate,
     targetCountry: input.targetCountry,
     source: input.source,
@@ -1703,6 +1747,7 @@ export async function verifyAdmissionCandidate(
     // the stage-2 playlist search, but never on the initial attempt.
     stage: Number(row.attempts || 0) >= 1 ? 2 : 1,
   });
+  const evidence = JSON.parse(safeJsonStringify(rawEvidence)) as AdmissionEvidence;
   const hash = evidenceHash(evidence);
 
   if (evidence.evidenceCoverage === 'COMPLETE') {
@@ -2167,7 +2212,14 @@ export async function verifyAdmissionCandidate(
               admissionHandoff: true,
             }).catch(() => null);
           }
-          const reasonCodes = ['UNIFIED_SEMANTIC_HOLD', 'GLM_BATCH_PENDING', 'SEMANTIC_HOLD', 'NO_AUTO_ADMIT_ON_PROVIDER_EXHAUSTION'];
+          const priorBatchDefer = glmDeferAttemptCount(row.reason_codes);
+          const reasonCodes = [
+            'UNIFIED_SEMANTIC_HOLD',
+            'GLM_BATCH_PENDING',
+            ...(priorBatchDefer > 0 ? [`GLM_DEFER_ATTEMPT_${priorBatchDefer}`] : []),
+            'SEMANTIC_HOLD',
+            'NO_AUTO_ADMIT_ON_PROVIDER_EXHAUSTION',
+          ];
           if (!options.dryRun) {
             const updated = await updateAdmissionCandidate({
               id: row.id,
@@ -2194,11 +2246,57 @@ export async function verifyAdmissionCandidate(
             priority: 20,
           };
         }
-        // FALLTHROUGH row (GLM N/U/missing verdict recorded): never rejects.
-        // Decision 2 is still exhausted this pass, so hold attempt-free for
-        // the recovery successor instead of falling into the legacy judge.
+        // Separate transient GLM provider failures (429 1302/1305, 5xx,
+        // aborts/timeouts, missing/incomplete batch verdicts) from genuine
+        // N/U verdicts, and replace the infinite 1h attempts=0 loop with
+        // bounded exponential backoff (1h -> 6h -> 24h for transient errors;
+        // 6h -> 24h for genuine N/U fallthrough).
         if (glmRow && glmRow.route_action === 'FALLTHROUGH') {
-          const reasonCodes = ['UNIFIED_SEMANTIC_HOLD', 'GLM_FALLTHROUGH', 'SEMANTIC_HOLD', 'NO_AUTO_ADMIT_ON_PROVIDER_EXHAUSTION'];
+          const failureReason = String(glmRow.failure_reason || '').trim();
+          const isGenuineVerdictFallthrough = failureReason === 'GLM_N_ROUTED_TO_NEXT_STAGE'
+            || failureReason === 'GLM_U_ROUTED_TO_NEXT_STAGE';
+          const isTransientGlmError = isTransientGlmFailureReason(failureReason);
+          const priorDeferCount = glmDeferAttemptCount(row.reason_codes);
+          const nextDeferCount = priorDeferCount + 1;
+          const delayMs = isTransientGlmError
+            ? retryDelayMs(nextDeferCount)
+            : retryDelayMs(Math.max(2, nextDeferCount + 1));
+          const createdAtMs = glmRow.created_at ? new Date(String(glmRow.created_at)).getTime() : NaN;
+          const transientStale = isTransientGlmError
+            && Number.isFinite(createdAtMs)
+            && (Date.now() - createdAtMs) >= retryDelayMs(Math.max(1, priorDeferCount));
+          let retryEnqueued = false;
+          if (transientStale && glmCascadeOperational() && !options.dryRun) {
+            const alreadyPending = await glmPendingExists(evidence.channelId).catch(() => false);
+            if (!alreadyPending) {
+              const enqueuedId = await glmEnqueue(evidence.channelId, 'admission_glm_transient_retry', {
+                targetCountry: input.targetCountry,
+                source: input.source,
+                enrichmentStage: evidence.evidenceStage || 1,
+                quotaOrigin: input.candidate.quotaOrigin,
+                snapshot: gateSnapshot,
+                candidate: boundGlmCandidate(classificationCandidateForAdmission(input.candidate, { ...row, evidence_snapshot: evidence }) as unknown as Record<string, unknown>),
+                admissionHandoff: true,
+                retryAttempt: nextDeferCount,
+              }).catch(() => null);
+              retryEnqueued = Boolean(enqueuedId);
+            }
+          }
+          const categoryReason = isTransientGlmError
+            ? 'GLM_TRANSIENT_FAILURE'
+            : isGenuineVerdictFallthrough
+              ? 'GLM_VERDICT_FALLTHROUGH'
+              : 'GLM_NON_VERDICT_FALLTHROUGH';
+          const reasonCodes = [
+            'UNIFIED_SEMANTIC_HOLD',
+            categoryReason,
+            'GLM_FALLTHROUGH',
+            ...(retryEnqueued ? ['GLM_TRANSIENT_RETRY_ENQUEUED'] : []),
+            ...(failureReason ? [`GLM_REASON:${safeSliceText(failureReason, 80)}`] : []),
+            `GLM_DEFER_ATTEMPT_${nextDeferCount}`,
+            'SEMANTIC_HOLD',
+            'NO_AUTO_ADMIT_ON_PROVIDER_EXHAUSTION',
+          ];
           if (!options.dryRun) {
             const updated = await updateAdmissionCandidate({
               id: row.id,
@@ -2207,7 +2305,7 @@ export async function verifyAdmissionCandidate(
               reasonCodes,
               evidence,
               evidenceHash: hash,
-              nextCheckAt: new Date(Date.now() + retryDelayMs(1)).toISOString(),
+              nextCheckAt: new Date(Date.now() + delayMs).toISOString(),
               expectedStatus: row.status,
               expectedAttempts: row.attempts,
             });
@@ -2231,7 +2329,14 @@ export async function verifyAdmissionCandidate(
       if (!classified) {
         // Both semantic lanes unavailable this pass (GLM not operational,
         // capped, or tier errored): attempt-free hold, zero model calls.
-        const reasonCodes = ['UNIFIED_SEMANTIC_HOLD', 'DECISION2_CAPACITY_EXHAUSTED', 'SEMANTIC_HOLD', 'NO_AUTO_ADMIT_ON_PROVIDER_EXHAUSTION'];
+        const priorCapacityDefer = glmDeferAttemptCount(row.reason_codes);
+        const reasonCodes = [
+          'UNIFIED_SEMANTIC_HOLD',
+          'DECISION2_CAPACITY_EXHAUSTED',
+          ...(priorCapacityDefer > 0 ? [`GLM_DEFER_ATTEMPT_${priorCapacityDefer}`] : []),
+          'SEMANTIC_HOLD',
+          'NO_AUTO_ADMIT_ON_PROVIDER_EXHAUSTION',
+        ];
         if (!options.dryRun) {
           const updated = await updateAdmissionCandidate({
             id: row.id,

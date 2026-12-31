@@ -196,7 +196,10 @@ export function applyGlyphSecondOpinion(
  */
 export function unifiedLaneUnavailable(evaluation: { reasonCodes?: string[] } | null | undefined): boolean {
   return Boolean(evaluation?.reasonCodes?.some(code =>
-    code === 'DECISION2_NO_KEY_CONFIGURED' || code === 'DECISION2_HTTP_401' || code === 'DECISION2_HTTP_403'));
+    code === 'DECISION2_NO_KEY_CONFIGURED'
+    || code === 'DECISION2_HTTP_401'
+    || code === 'DECISION2_HTTP_403'
+    || code === 'PROVIDER_ROUTE_UNAUTHORIZED'));
 }
 
 /**

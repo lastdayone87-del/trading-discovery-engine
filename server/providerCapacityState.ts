@@ -120,14 +120,21 @@ export async function recordProviderCapacitySuccess(input: {
   operation: string;
   /** When the successful call started. A later failure must not be cleared. */
   observedAt: number | string;
+  /** Exact lease timestamp when settling an acquired probe; protects active replacement probes. */
+  probeLeaseUntil?: string | null;
+  /** Exact operation leased by the probe so a wildcard/op lease only clears its own active row. */
+  probeOperation?: string | null;
 }, dbOverride?: CapacityDb): Promise<void> {
   const observedAtMs = new Date(input.observedAt).getTime();
   const observedAt = Number.isFinite(observedAtMs) ? new Date(observedAtMs).toISOString() : null;
+  const leaseMs = input.probeLeaseUntil ? new Date(input.probeLeaseUntil).getTime() : NaN;
+  const probeLeaseUntil = input.probeLeaseUntil && Number.isFinite(leaseMs) ? String(input.probeLeaseUntil) : null;
+  const probeOperation = input.probeOperation ? String(input.probeOperation) : null;
   const client = await db(dbOverride);
-  // A reset that has passed is authoritative on the database clock. Before
-  // that, a success may still close the row only when its call started well
-  // after the failure was recorded; the 30-second band absorbs application/
-  // database clock skew for calls that were in flight during the failure.
+  // Active PROBING leases may only be closed by the holder of that exact lease
+  // so a slow probe whose lease expired cannot clear a replacement worker's
+  // active probe. Expired/non-PROBING rows fall back to the resume_at and
+  // observed_at ordering guards.
   const result = await client.query(
     `UPDATE provider_capacity_state
         SET state='HEALTHY', resume_at=NULL, probe_lease_until=NULL,
@@ -135,10 +142,23 @@ export async function recordProviderCapacitySuccess(input: {
       WHERE provider=$1 AND scope_key=$2 AND (operation=$3 OR operation='*')
         AND state <> 'HEALTHY'
         AND (
-          resume_at IS NULL OR resume_at <= now()
-          OR ($4::timestamptz IS NOT NULL AND observed_at <= $4::timestamptz - interval '30 seconds')
+          (
+            state = 'PROBING'
+            AND probe_lease_until IS NOT NULL
+            AND probe_lease_until > now()
+            AND $5::timestamptz IS NOT NULL
+            AND probe_lease_until = $5::timestamptz
+            AND ($6::text IS NULL OR operation = $6)
+          )
+          OR (
+            NOT (state = 'PROBING' AND probe_lease_until IS NOT NULL AND probe_lease_until > now())
+            AND (
+              resume_at IS NULL OR resume_at <= now()
+              OR ($4::timestamptz IS NOT NULL AND observed_at <= $4::timestamptz - interval '30 seconds')
+            )
+          )
         )`,
-    [input.provider, input.scopeKey, input.operation, observedAt],
+    [input.provider, input.scopeKey, input.operation, observedAt, probeLeaseUntil, probeOperation],
   );
   // A no-op update (already healthy, or an older success racing a newer
   // failure) must not churn the shared capacity cache.
@@ -182,8 +202,15 @@ const CAPACITY_ROWS_SQL = `SELECT provider, scope_key, operation, state, resume_
        FROM provider_capacity_state
       WHERE provider IN ('gemini','groq') AND operation IN ('*','multilingual-semantic-classification')`;
 
-async function readCapacityRows(client: CapacityDb): Promise<CapacityRow[]> {
-  return (await client.query(CAPACITY_ROWS_SQL)).rows as CapacityRow[];
+const DEFAULT_CAPACITY_OPERATION = 'multilingual-semantic-classification';
+
+async function readCapacityRows(client: CapacityDb, operation: string = DEFAULT_CAPACITY_OPERATION): Promise<CapacityRow[]> {
+  return (await client.query(
+    `SELECT provider, scope_key, operation, state, resume_at, probe_lease_until, reason_code
+       FROM provider_capacity_state
+      WHERE provider IN ('gemini','groq') AND operation IN ('*',$1)`,
+    [operation],
+  )).rows as CapacityRow[];
 }
 
 interface EffectiveCapacity {
@@ -197,12 +224,12 @@ interface EffectiveCapacity {
  * lease-granting status read and the non-mutating peek so the two can
  * never disagree about which rows block a route set.
  */
-function effectiveCapacity(rows: CapacityRow[], accounts: ProviderCapacityAccount[]): EffectiveCapacity {
+function effectiveCapacity(rows: CapacityRow[], accounts: ProviderCapacityAccount[], operation: string = DEFAULT_CAPACITY_OPERATION): EffectiveCapacity {
   const configured = new Map<string, ProviderCapacityAccount>();
   for (const account of accounts) configured.set(accountKey(account.provider, account.scopeKey), account);
   // With no explicit account list, derive the universe from persisted rows.
   if (!configured.size) {
-    for (const row of rows) configured.set(accountKey(row.provider, row.scope_key), { provider: row.provider as 'gemini' | 'groq', scopeKey: row.scope_key });
+    for (const row of rows) configured.set(accountKey(row.provider, row.scope_key), { provider: row.provider as 'gemini', scopeKey: row.scope_key });
   }
   const rowsByAccount = new Map<string, CapacityRow[]>();
   for (const row of rows) {
@@ -218,7 +245,7 @@ function effectiveCapacity(rows: CapacityRow[], accounts: ProviderCapacityAccoun
       continue;
     }
     const daily = accountRows.find(row => row.operation === '*');
-    const exact = accountRows.find(row => row.operation === 'multilingual-semantic-classification');
+    const exact = accountRows.find(row => row.operation === operation);
     const effective = daily && daily.state !== 'HEALTHY' ? daily : exact || daily;
     if (!effective || effective.state === 'HEALTHY') {
       healthy = true;
@@ -265,7 +292,7 @@ export async function getSemanticCapacityStatus(
         // commits and finds no eligible row, so exactly one caller receives
         // the reset probe even across processes. Only the effective blocker
         // for each account is eligible: an expired minute row must never
-        // bypass a future daily ('*') failure or a BLOCKED account.
+        // bypass a future daily ('*') failure or a non-expired BLOCKED account.
         const blockerJson = JSON.stringify(
           blockers.map(row => ({ provider: row.provider, scope_key: row.scope_key, operation: row.operation })),
         );
@@ -279,8 +306,10 @@ export async function getSemanticCapacityStatus(
                JOIN eligible_blocks a
                  ON a.provider=s.provider AND a.scope_key=s.scope_key AND a.operation=s.operation
               WHERE s.operation IN ('*','multilingual-semantic-classification')
-                AND s.state IN ('EXHAUSTED','PROBING')
-                AND (s.resume_at IS NULL OR s.resume_at <= now())
+                AND (
+                  (s.state IN ('EXHAUSTED','PROBING') AND (s.resume_at IS NULL OR s.resume_at <= now()))
+                  OR (s.state = 'BLOCKED' AND s.resume_at IS NOT NULL AND s.resume_at <= now())
+                )
                 AND (s.probe_lease_until IS NULL OR s.probe_lease_until <= now())
               ORDER BY COALESCE(s.resume_at, to_timestamp(0)), s.provider, s.scope_key
               LIMIT 1
@@ -356,22 +385,154 @@ export async function peekSemanticCapacityAvailable(
   accounts: ProviderCapacityAccount[] = [],
   nowMs: number = Date.now(),
   dbOverride?: CapacityDb,
+  operation: string = DEFAULT_CAPACITY_OPERATION,
 ): Promise<boolean> {
   const client = await db(dbOverride);
-  const rows = await readCapacityRows(client);
-  const { healthy, blockers } = effectiveCapacity(rows, accounts);
+  const rows = await readCapacityRows(client, operation);
+  const { healthy, blockers } = effectiveCapacity(rows, accounts, operation);
   if (healthy) return true;
-  // Mirror the probe-eligibility rules of getSemanticCapacityStatus: a
-  // BLOCKED row never counts as available, and another worker's active
-  // PROBING lease must not be bypassed. Only EXHAUSTED/PROBING rows whose
-  // resume time has passed (and whose lease, if any, has expired) count.
+  // Mirror probe eligibility: active PROBING leases and future resume_at block;
+  // expired EXHAUSTED/PROBING/BLOCKED rows may run one controlled recovery probe.
   return blockers.every(row => {
-    if (row.state === 'BLOCKED') return false;
     const leaseMs = expiryMs(row.probe_lease_until);
     if (leaseMs !== null && leaseMs > nowMs) return false;
     const resumeMs = expiryMs(row.resume_at);
-    return resumeMs === null || resumeMs <= nowMs;
+    return row.state === 'BLOCKED'
+      ? resumeMs !== null && resumeMs <= nowMs
+      : resumeMs === null || resumeMs <= nowMs;
   });
+}
+
+export interface GeminiCapacityScopeBlock {
+  state: ProviderCapacityName;
+  operation: string;
+  resumeAt: number | null;
+  reasonCode: string | null;
+  probeEligible: boolean;
+}
+
+/**
+ * Per-account lockout lookup against provider_capacity_state. Returns only
+ * non-healthy accounts for the requested scope keys:
+ *  - `BLOCKED` before `resume_at` (or with null `resume_at`): hard-blocked.
+ *  - `BLOCKED` at/past `resume_at` with no active lease: `probeEligible: true`
+ *    so replaced credentials can recover via one controlled probe.
+ *  - `EXHAUSTED`/`PROBING` with an active `probe_lease_until > nowMs`: hard-blocked
+ *    so concurrent workers do not race the probe holder.
+ *  - `EXHAUSTED`/`PROBING` with a future `resume_at > nowMs`: hard-blocked until reset.
+ *  - `EXHAUSTED`/`PROBING` with past/null `resume_at` and no active lease:
+ *    `probeEligible: true` (caller must acquire an atomic probe lease before calling).
+ * A daily (`operation='*'`) non-healthy row always overrides an operation-specific row.
+ */
+export async function getGeminiCapacityScopeBlocks(
+  scopeKeys: string[],
+  operation: string,
+  nowMs: number = Date.now(),
+  dbOverride?: CapacityDb,
+): Promise<Map<string, GeminiCapacityScopeBlock>> {
+  const uniqueScopes = [...new Set(scopeKeys.map(s => String(s || '').trim()).filter(Boolean))];
+  const blocks = new Map<string, GeminiCapacityScopeBlock>();
+  if (!uniqueScopes.length) return blocks;
+  const client = await db(dbOverride);
+  const rows = (await client.query(
+    `SELECT provider, scope_key, operation, state, resume_at, probe_lease_until, reason_code
+       FROM provider_capacity_state
+      WHERE provider = 'gemini'
+        AND scope_key = ANY($1::text[])
+        AND operation IN ('*', $2)`,
+    [uniqueScopes, operation],
+  )).rows as CapacityRow[];
+  const byScope = new Map<string, CapacityRow[]>();
+  for (const row of rows) {
+    const existing = byScope.get(row.scope_key) || [];
+    existing.push(row);
+    byScope.set(row.scope_key, existing);
+  }
+  for (const scope of uniqueScopes) {
+    const scopeRows = byScope.get(scope);
+    if (!scopeRows?.length) continue;
+    const daily = scopeRows.find(row => row.operation === '*');
+    const exact = scopeRows.find(row => row.operation === operation);
+    const effective = daily && daily.state !== 'HEALTHY' ? daily : exact || daily;
+    if (!effective || effective.state === 'HEALTHY') continue;
+    const resumeAt = expiryMs(effective.resume_at);
+    const leaseMs = expiryMs(effective.probe_lease_until);
+    const leaseClear = leaseMs === null || leaseMs <= nowMs;
+    const probeEligible = leaseClear && (
+      effective.state === 'BLOCKED'
+        ? resumeAt !== null && resumeAt <= nowMs
+        : resumeAt === null || resumeAt <= nowMs
+    );
+    blocks.set(scope, {
+      state: effective.state,
+      operation: effective.operation,
+      resumeAt,
+      reasonCode: effective.reason_code || null,
+      probeEligible,
+    });
+  }
+  return blocks;
+}
+
+/**
+ * Atomically claim a single probe lease for one reset-eligible scope key.
+ * Enforces daily ('*') precedence inside the locked candidate query so an
+ * operation row can never be leased while a non-healthy daily row exists.
+ * Allows a controlled recovery probe on expired BLOCKED rows after resume_at.
+ */
+export async function tryAcquireGeminiScopeProbe(
+  scopeKey: string,
+  operation: string,
+  dbOverride?: CapacityDb,
+): Promise<ProviderCapacityProbe | null> {
+  const cleanScope = String(scopeKey || '').trim();
+  if (!cleanScope) return null;
+  const client = await db(dbOverride);
+  const probe = await client.query(
+    `WITH candidate AS (
+       SELECT s.provider, s.scope_key, s.operation
+         FROM provider_capacity_state s
+        WHERE s.provider = 'gemini'
+          AND s.scope_key = $1
+          AND s.operation IN ('*', $2)
+          AND (
+            s.operation = '*'
+            OR NOT EXISTS (
+              SELECT 1
+                FROM provider_capacity_state daily
+               WHERE daily.provider = s.provider
+                 AND daily.scope_key = s.scope_key
+                 AND daily.operation = '*'
+                 AND daily.state <> 'HEALTHY'
+            )
+          )
+          AND (
+            (s.state IN ('EXHAUSTED','PROBING') AND (s.resume_at IS NULL OR s.resume_at <= now()))
+            OR (s.state = 'BLOCKED' AND s.resume_at IS NOT NULL AND s.resume_at <= now())
+          )
+          AND (s.probe_lease_until IS NULL OR s.probe_lease_until <= now())
+        ORDER BY CASE WHEN s.operation = '*' THEN 0 ELSE 1 END
+        LIMIT 1
+        FOR UPDATE OF s
+     )
+     UPDATE provider_capacity_state s
+        SET state='PROBING',
+            probe_lease_until=now()+($3::int * interval '1 millisecond'),
+            updated_at=now()
+       FROM candidate c
+      WHERE s.provider=c.provider AND s.scope_key=c.scope_key AND s.operation=c.operation
+      RETURNING s.provider, s.scope_key, s.operation, s.probe_lease_until::text AS probe_lease_until_text`,
+    [cleanScope, operation, PROBE_LEASE_MS],
+  );
+  if (!probe.rowCount) return null;
+  const leased = probe.rows[0];
+  invalidate();
+  return {
+    provider: 'gemini',
+    scopeKey: String(leased.scope_key),
+    operation: String(leased.operation),
+    leaseUntil: String(leased.probe_lease_until_text),
+  };
 }
 
 export async function getProviderCapacitySnapshot(dbOverride?: CapacityDb): Promise<Array<Record<string, unknown>>> {

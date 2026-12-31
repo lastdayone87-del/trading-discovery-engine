@@ -95,7 +95,12 @@ export async function callGlyph(input: {
       model,
       channelId: input.channelId,
       evidenceChecksum: input.checksum,
-      requestMetadata: { promptVersion: 'unified-admission-v1' },
+      // Reserve a provisional charged slot so concurrent and sequential Glyph
+      // calls strictly respect an explicit daily cap under the advisory lock.
+      // completeModelCall flips budgetCharged to false on any non-SUCCESS
+      // outcome so failed calls (403, 429, 5xx, timeout, malformed reply)
+      // never count against any budget.
+      requestMetadata: { promptVersion: 'unified-admission-v1', budgetCharged: true },
     });
   } catch (error) {
     return failure(`GLYPH_BUDGET_UNAVAILABLE:${error instanceof Error ? error.name : 'UNKNOWN'}`, true, 0);
@@ -146,13 +151,27 @@ export async function callGlyph(input: {
       }).catch(error => console.warn('[UnifiedAdmission] Glyph ledger complete failed:', error instanceof Error ? error.message : String(error)));
       return failure('GLYPH_INVALID_RESPONSE', true, latencyMs);
     }
-    await input.logger.complete({
+    const successPayload = {
       id: callId,
-      outcome: 'SUCCESS',
+      outcome: 'SUCCESS' as const,
       latencyMs,
       inputTokens: Number.isFinite(inputTokens) ? inputTokens : null,
       outputTokens: Number.isFinite(outputTokens) ? outputTokens : null,
-    }).catch(error => console.warn('[UnifiedAdmission] Glyph ledger complete failed:', error instanceof Error ? error.message : String(error)));
+    };
+    let successRecorded = false;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        await input.logger.complete(successPayload);
+        successRecorded = true;
+        break;
+      } catch (error) {
+        console.warn('[UnifiedAdmission] Glyph ledger complete failed:', error instanceof Error ? error.message : String(error));
+        if (attempt === 0) await new Promise(resolve => setTimeout(resolve, 50));
+      }
+    }
+    if (!successRecorded) {
+      return failure('GLYPH_LEDGER_COMPLETE_FAILED', true, latencyMs);
+    }
     return {
       ok: true,
       source: 'GLYPH_CLUSTER',
