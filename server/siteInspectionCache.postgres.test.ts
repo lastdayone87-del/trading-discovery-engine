@@ -39,16 +39,20 @@ maybe('site inspections upsert, read back, and converge across writers', async t
   assert.equal(first[0].outcome, 'FOUND');
   assert.equal(first[0].observedCount, 1);
   assert.deepEqual(first[0].candidates, [{ candidateId: 'c1' }]);
-  // A concurrent first crawl converges: last writer wins, count advances.
+  // A lower-ranked rendered miss never erases a fresh FOUND row: count advances,
+  // stronger facts stay intact, and the clean observation merges.
   await upsertSiteInspection({
     siteIdentity: SITE, identityTier: 'A', identityBasis: 'test',
     canonicalUrl: `https://${SITE}/`, outcome: 'INSPECTED_NO_MATCH', retryable: false,
-    candidates: [], observations: [{ outcome: 'INSPECTED_NO_MATCH' }],
+    candidates: [], observations: [{ outcome: 'INSPECTED_NO_MATCH', requestedUrl: `https://${SITE}/other` }],
     renderedCovered: true, provenance: {},
   });
   const second = await getSiteInspections([SITE]);
   assert.equal(second[0].observedCount, 2);
-  assert.equal(second[0].renderedCovered, true);
+  assert.equal(second[0].outcome, 'FOUND');
+  assert.equal(second[0].renderedCovered, false);
+  assert.deepEqual(second[0].candidates, [{ candidateId: 'c1' }]);
+  assert.equal(second[0].observations.length, 2);
   assert.equal(await getSiteInspections([]).then(rows => rows.length), 0, 'empty input reads nothing');
 });
 

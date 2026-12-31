@@ -219,23 +219,33 @@ export async function fetchUrlFailureHistory(
   }
   const cleanUrls = [...expanded];
   if (cleanUrls.length > 0) {
+    // Normalize scheme+host case, strip default ports (:443 for https, :80 for
+    // http), and drop root trailing slash while preserving pathname/query case.
+    const stripDefaultPort = (expr: string) =>
+      `REGEXP_REPLACE(REGEXP_REPLACE(${expr}, '^(https://[^/?#:]+):443([/?#]|$)', '\\1\\2', 'i'), '^(http://[^/?#:]+):80([/?#]|$)', '\\1\\2', 'i')`;
+    const canonicalSql = (col: string) => {
+      const noPort = stripDefaultPort(col);
+      return `CASE WHEN ${noPort} ~* '^https?://[^/?#]+' THEN LOWER(SUBSTRING(${noPort} FROM '^https?://[^/?#]+')) || REGEXP_REPLACE(SUBSTRING(${noPort} FROM '^https?://[^/?#]+(.*)$'), '^/+$', '') ELSE ${col} END`;
+    };
+    const normalizedTargets = [...new Set(cleanUrls.map(u => {
+      const norm = normalizeSkipUrl(u) || u;
+      return /^https?:\/\/[^/?#]+\/$/i.test(norm) ? norm.slice(0, -1) : norm;
+    }))];
+    const reqKeyExpr = canonicalSql('requested_url');
     const res = await db.query(
       `SELECT requested_url AS "requestedUrl", failure_class AS "failureClass",
               outcome, observed_at AS "observedAt",
               http_status AS "httpStatus", final_url AS "finalUrl"
        FROM (SELECT requested_url, failure_class, outcome, observed_at, http_status, final_url,
                     ROW_NUMBER() OVER (
-                      PARTITION BY CASE
-                        WHEN requested_url ~* '^https?://[^/?#]+/$' THEN RTRIM(requested_url, '/')
-                        ELSE requested_url
-                      END
+                      PARTITION BY ${reqKeyExpr}
                       ORDER BY observed_at DESC, id DESC
                     ) AS rn
              FROM external_acquisition_observations
-             WHERE channel_id = $1 AND requested_url = ANY($2::text[])) ranked
+             WHERE channel_id = $1 AND ${reqKeyExpr} = ANY($2::text[])) ranked
        WHERE rn <= $3
        ORDER BY requested_url, observed_at DESC`,
-      [channelId, cleanUrls, Math.min(100, Math.max(1, Math.floor(perUrlLimit) || 12))]
+      [channelId, normalizedTargets, Math.min(100, Math.max(1, Math.floor(perUrlLimit) || 12))]
     );
     return res.rows as UrlFailureRow[];
   }

@@ -7,7 +7,7 @@ import { extractCommunityIntentEvidence } from './communityIntent';
 import { getChannelById, getSiteInspections, upsertSiteInspection, recordCreatorSiteLinks, getSiteProfiles, recordPageCoverage, upsertFrontierQueueItem, countFrontierQueue, accumulateRouteStats, upsertSiteProfile, recordDiscoveryRecoveryAudit, type SiteInspectionRow } from './db';
 import { routePatternFor, shouldAccumulateRouteObservation, evaluateDomainWeightShadow, isDomainWeightExperimentConsumptionEnabled, type DomainWeightShadowEvaluation } from './domainLearner';
 import { decideFrontierStep, scoreFrontierCandidate, classifyBlockedAcquisition, isFrontierEnabled, MAX_FRONTIER_PAGES_PER_SITE, MAX_FRONTIER_QUEUE_PER_SITE, FRONTIER_POLICY_VERSION, type FrontierCrawlOptions } from './frontierManager';
-import { canonicalSiteIdentity, isSiteInspectionReusable, isIncompleteSiteInspection, buildBorrowedSiteInspection, hasSameOwnerPendingCandidates, siteInspectionCoversRequest, isSufficientRenderedCoverage, rootCoverageTerminal, mergeRedirectBinding, redirectBindingFor, redirectDestinations, REDIRECT_BINDING_KIND, checksumSiteFacts, SITE_INSPECTION_POLICY_VERSION, isExactBarrierPageCover, aggregateSeedOutcome, SITE_INSPECTION_CLAIM_STATUS, type SiteIdentity, type SiteInspectionStore } from './siteInspectionCache';
+import { canonicalSiteIdentity, isSiteInspectionReusable, isIncompleteSiteInspection, buildBorrowedSiteInspection, hasSameOwnerPendingCandidates, siteInspectionCoversRequest, isSufficientRenderedCoverage, rootCoverageTerminal, mergeRedirectBinding, redirectBindingFor, redirectDestinations, REDIRECT_BINDING_KIND, checksumSiteFacts, SITE_INSPECTION_POLICY_VERSION, SITE_INSPECTION_FRESH_TTL_MS, SITE_INSPECTION_RETRYABLE_FAILURE_TTL_MS, isExactBarrierPageCover, aggregateSeedOutcome, SITE_INSPECTION_CLAIM_STATUS, type SiteIdentity, type SiteInspectionStore } from './siteInspectionCache';
 import { fetchRecentVideoDescriptionsWithIds, type RecentVideoDescription } from './youtube';
 import {candidateFromNativeInvite,extractDiscordCandidates,makeDiscordCandidate,mergeDiscordCandidates,type DiscordCandidate} from './discordCandidates';
 import {canonicalCommunityWorkSurface,normalizeCommunityWorkUrl} from './communityAcquisitionWorkLedger';
@@ -437,7 +437,7 @@ export function normalizeExternalUrl(raw:string):NormalizedExternalUrl|null {
     if(!assessCrawlAdmission(parsed.toString()).eligible)return null;
     parsed.hash='';
     for(const key of [...parsed.searchParams.keys()])if(/^utm_|^(fbclid|gclid|feature)$/i.test(key))parsed.searchParams.delete(key);
-    parsed.hostname=host;parsed.pathname=parsed.pathname.replace(/\/+$/,'')||'/';
+    parsed.hostname=host;parsed.pathname=parsed.pathname.replace(/\/$/,'')||'/';
     // Messaging previews (Telegram/WhatsApp) are never ordinary websites: they
     // use the lightweight MESSAGING_PREVIEW path (static-only by default, render
     // only on bridge evidence). This is classification, not a blacklist — every
@@ -2466,7 +2466,11 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
         // only. The pre-crawl link records what the creator linked; the
         // destination association below records what was inspected.
         const priorAlias=siteRowsByIdentity.get(requestedIdentity.siteIdentity);
-        if(!priorAlias||priorAlias.outcome==='REDIRECTED'||!isSiteInspectionReusable(priorAlias,Date.now())){
+        const priorHasPending=Boolean(priorAlias&&(priorAlias.claimStatus===SITE_INSPECTION_CLAIM_STATUS.PENDING||(priorAlias.pendingClaims&&Object.values(priorAlias.pendingClaims).some(list=>Array.isArray(list)&&list.length>0))));
+        const priorAgeMs=priorAlias?.lastObservedAt?Math.max(0,Date.now()-Date.parse(priorAlias.lastObservedAt)):Infinity;
+        const priorTtlMs=priorAlias&&(priorAlias.retryable||priorAlias.outcome==='PARTIALLY_INSPECTED'||(priorAlias.outcome==='ACQUISITION_FAILED'&&priorAlias.failureClass==='REDIRECT_LIMIT'))?SITE_INSPECTION_RETRYABLE_FAILURE_TTL_MS:SITE_INSPECTION_FRESH_TTL_MS;
+        const priorExpiredOrDiscarded=Boolean(priorAlias&&(!Number.isFinite(priorAgeMs)||priorAgeMs>priorTtlMs||priorAlias.claimStatus===SITE_INSPECTION_CLAIM_STATUS.DISCARDED||priorAlias.provenance?.coverageBorrowable===false));
+        if(!priorAlias||priorAlias.outcome==='REDIRECTED'||(!priorHasPending&&priorExpiredOrDiscarded)){
           const priorBindings=priorAlias&&priorAlias.outcome==='REDIRECTED'?priorAlias.observations:[];
           const mergedBindings=mergeRedirectBinding(priorBindings,{kind:REDIRECT_BINDING_KIND,requestedUrl:item.url,finalUrl:seedFinal,observedAt:now});
           const redirectHttpStatus=typeof rollup?.httpStatus==='number'?rollup.httpStatus:null;
@@ -2693,7 +2697,7 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
     else{seedCachedRow=undefined;}
   }
   const seedReusable=seedCachedRow?isSiteInspectionReusable(seedCachedRow,Date.now()):false;
-  const seedCovered=seedCachedRow?siteInspectionCoversRequest(seedCachedRow,coverageUrl,{ strictFoundCoverage: strictBorrow || seedCachedRow.identityTier === 'C' }):false;
+  const seedCovered=seedCachedRow?siteInspectionCoversRequest(seedCachedRow,coverageUrl,{ strictFoundCoverage: strictBorrow || seedCachedRow.identityTier === 'C' || seedSiteIdentity?.tier === 'C' }):false;
   // Blocked results are never shared as final across URLs: LOGIN_WALL,
   // PAYWALL_WALL, and PERMANENT_ACCESS_BLOCK rows are coverage facts for
   // their own exact page only when strictBorrow holds; legacy (flag off)

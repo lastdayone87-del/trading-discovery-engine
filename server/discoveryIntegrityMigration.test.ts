@@ -146,10 +146,10 @@ test('claim handshake only finalizes PENDING rows for the executing channel and 
 });
 
 test('site-cache upsert preserves all writers pending candidates independently', () => {
-  assert.match(dbCore, /site_inspections\.claim_status='PENDING' AND jsonb_array_length\(site_inspections\.candidates\)>0 AND jsonb_array_length\(excluded\.candidates\)=0 THEN site_inspections\.candidates/);
+  assert.match(dbCore, /site_inspections\.claim_status='PENDING' AND jsonb_array_length\((?:site_inspections\.candidates|\$\{arrOrEmpty\('site_inspections\.candidates'\)\})\)>0 AND jsonb_array_length\((?:excluded\.candidates|\$\{arrOrEmpty\('excluded\.candidates'\)\})\)=0 THEN site_inspections\.candidates/);
   assert.match(dbCore, /pending_claims=CASE[\s\S]*?jsonb_build_object\(\s*excluded\.source_channel_id,/);
   assert.match(dbCore, /SELECT DISTINCT ON \(COALESCE\(NULLIF\(candidate->>'candidateId',''\), 'ord:'\|\|ord\)\)/, 'same-channel seed writes merge by candidate id');
-  assert.match(dbCore, /COALESCE\(site_inspections\.pending_claims->excluded\.source_channel_id,'\[\]'::jsonb\)/, 'the merge retains this channel\'s earlier seed candidates');
+  assert.match(dbCore, /(?:COALESCE\(site_inspections\.pending_claims->excluded\.source_channel_id,'\[\]'::jsonb\)|\$\{arrOrEmpty\("site_inspections\.pending_claims->excluded\.source_channel_id"\)\})/, 'the merge retains this channel\'s earlier seed candidates');
   assert.match(siteCache, /const ownPending = typeof borrower\.channelId === 'string'/);
   assert.match(siteCache, /row: \{ \.\.\.row, candidates: \[\], pendingClaims: \{\} \}/);
 });

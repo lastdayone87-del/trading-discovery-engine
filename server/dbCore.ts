@@ -4295,14 +4295,14 @@ export async function upsertSiteInspection(row: {
     ? { [claimChannel]: row.candidates }
     : {};
   const arrOrEmpty = (col: string) => `(CASE WHEN jsonb_typeof(${col}) = 'array' THEN ${col} ELSE '[]'::jsonb END)`;
-  const cappedMergedObs = (keyExpr: string) => `COALESCE((
+  const cappedMergedObs = (keyExpr: string, distinctOrderExpr = 'ord DESC') => `COALESCE((
           SELECT jsonb_agg(obs ORDER BY ord DESC)
             FROM (
               SELECT obs, ord
                 FROM (
                   SELECT DISTINCT ON (${keyExpr}) obs, ord
                     FROM jsonb_array_elements(${arrOrEmpty('site_inspections.observations')} || ${arrOrEmpty('excluded.observations')}) WITH ORDINALITY AS t(obs, ord)
-                   ORDER BY ${keyExpr}, ord DESC
+                   ORDER BY ${keyExpr}, ${distinctOrderExpr}
                 ) deduped
                ORDER BY ord DESC
                LIMIT 50
@@ -4349,8 +4349,9 @@ export async function upsertSiteInspection(row: {
       OR (site_inspections.outcome = 'INSPECTED_NO_MATCH' AND site_inspections.rendered_covered AND NOT site_inspections.retryable)
     )
   )`;
-  const obsKeyExpr = `LOWER(REGEXP_REPLACE(COALESCE(NULLIF(obs->>'requestedUrl',''), NULLIF(obs->>'finalUrl',''), 'ord:'||ord), '/+$', ''))`;
-  const redirectKeyExpr = `LOWER(REGEXP_REPLACE(COALESCE(NULLIF(obs->>'requestedUrl',''), 'ord:'||ord), '/+$', ''))`;
+  const normalizeObsKey = (rawExpr: string) => `(CASE WHEN (${rawExpr}) ~* '^https?://[^/?#]+' THEN LOWER(SUBSTRING((${rawExpr}) FROM '^https?://[^/?#]+')) || REGEXP_REPLACE(SUBSTRING((${rawExpr}) FROM '^https?://[^/?#]+(.*)$'), '^/+$', '') ELSE (${rawExpr}) END)`;
+  const obsKeyExpr = normalizeObsKey(`COALESCE(NULLIF(obs->>'requestedUrl',''), NULLIF(obs->>'finalUrl',''), 'ord:'||ord)`);
+  const redirectKeyExpr = normalizeObsKey(`COALESCE(NULLIF(obs->>'requestedUrl',''), 'ord:'||ord)`);
   await db.query(`INSERT INTO site_inspections(site_identity,identity_tier,identity_basis,canonical_url,final_url,outcome,retryable,http_status,failure_class,detail,payload_checksum,candidates,observations,rendered_covered,source_channel_id,claim_status,community_intents,provenance,pending_claims,first_observed_at,last_observed_at,observed_count)
     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,now(),now(),1)
     ON CONFLICT(site_identity) DO UPDATE SET
@@ -4369,7 +4370,7 @@ export async function upsertSiteInspection(row: {
         WHEN ${keepExistingFacts} THEN site_inspections.candidates
         ELSE excluded.candidates END,
       observations=CASE
-        WHEN ${mergeRedirectBindings} THEN ${cappedMergedObs(redirectKeyExpr)}
+        WHEN ${mergeRedirectBindings} THEN ${cappedMergedObs(redirectKeyExpr, "NULLIF(obs->>'observedAt','') DESC NULLS LAST, ord DESC")}
         WHEN ${mergeCleanObservations} THEN ${cappedMergedObs(obsKeyExpr)}
         WHEN ${keepExistingFacts} THEN site_inspections.observations
         ELSE excluded.observations END,
@@ -4379,7 +4380,6 @@ export async function upsertSiteInspection(row: {
         WHEN ${keepExistingFacts} THEN site_inspections.source_channel_id
         ELSE excluded.source_channel_id END,
       community_intents=CASE
-        WHEN ${keepExistingFacts} AND jsonb_array_length(${arrOrEmpty('site_inspections.community_intents')})>0 THEN site_inspections.community_intents
         WHEN jsonb_array_length(${arrOrEmpty('excluded.community_intents')})=0 AND jsonb_array_length(${arrOrEmpty('site_inspections.community_intents')})>0 THEN site_inspections.community_intents
         ELSE excluded.community_intents END,
       provenance=CASE WHEN ${keepExistingFacts} THEN site_inspections.provenance ELSE excluded.provenance END,

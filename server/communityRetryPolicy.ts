@@ -700,7 +700,8 @@ export function isCommunityRetryableObservation(item: CommunityRetryObservation)
 export function timeoutSuppressionKey(rawUrl: unknown): string {
   const url = String(rawUrl || '').trim();
   if (!url) return '';
-  const hasScheme = /^[a-z][a-z0-9+.-]*:/i.test(url);
+  const looksLikeBareHostPort = /^(?:localhost|(?:[a-z0-9-]+\.)+[a-z0-9-]+|\d{1,3}(?:\.\d{1,3}){3}):\d+(?:[/?#]|$)/i.test(url);
+  const hasScheme = /^[a-z][a-z0-9+.-]*:/i.test(url) && !looksLikeBareHostPort;
   if (url.startsWith('/') && !url.startsWith('//')) return url;
   const withScheme = hasScheme
     ? url

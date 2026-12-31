@@ -13,12 +13,13 @@ test('isIncompleteSiteInspection includes REDIRECT_LIMIT ACQUISITION_FAILED alon
   assert.equal(isIncompleteSiteInspection({ outcome: 'ACQUISITION_FAILED', retryable: false, failureClass: 'HTTP_ERROR' }), false);
 });
 
-test('isExactBarrierPageCover uses RFC-3986 URL normalization and rejects non-HTTP or relative URLs', () => {
+test('isExactBarrierPageCover uses RFC-3986 URL normalization, handles bare host:port, and rejects non-HTTP or relative URLs', () => {
   const row = {
     canonicalUrl: 'https://Example.COM:443/login/./page/#top',
     finalUrl: 'https://example.com/login/page',
     observations: [
       { requestedUrl: 'http://EXAMPLE.com:80/auth?next=/a' },
+      { requestedUrl: 'https://example.com:8080/portal' },
       { requestedUrl: 'https://login/page' },
       { requestedUrl: 'https://ftp://example.com/file' },
     ],
@@ -26,6 +27,7 @@ test('isExactBarrierPageCover uses RFC-3986 URL normalization and rejects non-HT
   assert.equal(isExactBarrierPageCover(row, 'https://example.com/login/page/'), true);
   assert.equal(isExactBarrierPageCover(row, 'https://example.com:443/login/page#other'), true);
   assert.equal(isExactBarrierPageCover(row, 'http://example.com/auth?next=/a'), true);
+  assert.equal(isExactBarrierPageCover(row, 'example.com:8080/portal'), true, 'bare host:port must not be misread as URI scheme');
   assert.equal(isExactBarrierPageCover(row, 'https://example.com/auth?next=/b'), false, 'query string remains distinct');
   assert.equal(isExactBarrierPageCover(row, 'https://example.com/other'), false);
   assert.equal(isExactBarrierPageCover(row, '/login/page'), false, 'relative path must not coerce to https://login/page');
@@ -34,10 +36,12 @@ test('isExactBarrierPageCover uses RFC-3986 URL normalization and rejects non-HT
   assert.equal(isExactBarrierPageCover(row, 'not a valid url !@#'), false);
 });
 
-test('normalizeSkipUrl matches timeoutSuppressionKey for HTTP, bare hosts, protocol-relative, non-HTTP, and relative paths', () => {
+test('normalizeSkipUrl matches timeoutSuppressionKey for HTTP, bare hosts, host:port, protocol-relative, non-HTTP, and relative paths', () => {
   const cases = [
     ['  example.com/x  ', 'https://example.com/x'],
     ['example.com', 'https://example.com/'],
+    ['example.com:8080/path', 'https://example.com:8080/path'],
+    ['localhost:3000/a', 'https://localhost:3000/a'],
     ['HTTPS://EXAMPLE.COM:443/a/./b#frag', 'https://example.com/a/b'],
     ['http://EXAMPLE.COM:80/a', 'http://example.com/a'],
     ['//Example.COM:443/c#hash', 'https://example.com/c'],
@@ -63,14 +67,16 @@ test('skippedUrlsFromHistory unites legacy untrailing-slashed and slashed origin
   assert.ok(skippedUrlsFromHistory(rows).has('https://example.com/'));
 });
 
-test('fetchUrlFailureHistory expands and partitions origin-only trailing-slash variants', () => {
+test('fetchUrlFailureHistory normalizes scheme/host case, default ports, and origin-only trailing slashes in SQL', () => {
   const src = readFileSync(new URL('./crawlUrlSkipPolicy.ts', import.meta.url), 'utf8');
-  assert.match(src, /\/\^https\?:\\\/\\\/\[\^\/\?#\]\+\\\/\$\/i/);
-  assert.match(src, /PARTITION BY CASE/);
-  assert.match(src, /RTRIM\(requested_url, '\/'\)/);
+  assert.match(src, /stripDefaultPort/);
+  assert.match(src, /:443/);
+  assert.match(src, /:80/);
+  assert.match(src, /PARTITION BY \$\{reqKeyExpr\}/);
+  assert.match(src, /\$\{reqKeyExpr\} = ANY\(\$2::text\[\]\)/);
 });
 
-test('upsertSiteInspection protects fresh stronger facts, bounds merged observations, avoids stale TTL pinning, and guards non-array JSONB', () => {
+test('upsertSiteInspection protects stronger facts, preserves path case and observedAt ordering, bounds observations, and keeps non-empty intents', () => {
   const dbCore = readFileSync(new URL('./dbCore.ts', import.meta.url), 'utf8');
   const start = dbCore.indexOf('export async function upsertSiteInspection');
   assert.ok(start >= 0);
@@ -78,6 +84,9 @@ test('upsertSiteInspection protects fresh stronger facts, bounds merged observat
   const fn = dbCore.slice(start, end > start ? end : start + 12000);
   assert.match(fn, /jsonb_typeof\(/);
   assert.match(fn, /ORDER BY ord DESC\s+LIMIT 50/);
+  assert.match(fn, /NULLIF\(obs->>'observedAt',''\) DESC NULLS LAST, ord DESC/);
+  assert.match(fn, /LOWER\(SUBSTRING\(\(\$\{rawExpr\}\) FROM '\^https\?:\/\/\[\^\/\?#\]\+'\)\) \|\| REGEXP_REPLACE\(SUBSTRING/);
+  assert.doesNotMatch(fn, /obsKeyExpr = `LOWER\(REGEXP_REPLACE/);
   assert.match(fn, /coverageBorrowable/);
   assert.match(fn, /claim_status <> 'DISCARDED'/);
   assert.match(fn, /WHEN \$\{prefix\}\.outcome = 'FOUND' AND \$\{prefix\}\.rendered_covered AND NOT \$\{prefix\}\.retryable THEN 5/);
@@ -89,7 +98,7 @@ test('upsertSiteInspection protects fresh stronger facts, bounds merged observat
   assert.match(fn, /failure_class = 'REDIRECT_LIMIT'/);
   assert.match(fn, /mergeRedirectBindings/);
   assert.match(fn, /mergeCleanObservations/);
-  assert.match(fn, /WHEN \$\{keepExistingFacts\} AND jsonb_array_length\(\$\{arrOrEmpty\('site_inspections\.community_intents'\)\}\)>0 THEN site_inspections\.community_intents/);
+  assert.doesNotMatch(fn, /WHEN \$\{keepExistingFacts\} AND jsonb_array_length\(\$\{arrOrEmpty\('site_inspections\.community_intents'\)\}\)>0/);
   assert.match(fn, /last_observed_at=CASE WHEN \$\{keepExistingFacts\} THEN site_inspections\.last_observed_at ELSE now\(\) END/);
 });
 
@@ -105,10 +114,10 @@ test('browserCommunityFallback populates visitedUrls, gates escalation skip reas
   assert.match(src, /if \(escalationSource && !localFallback\)/);
 });
 
-test('inspector separates static-only FOUND vs miss bypass, replaces stale redirect alias rows, and populates alias metadata', () => {
+test('inspector preserves Tier C strict FOUND across redirects, guards PENDING alias rows, and separates static-only bypass', () => {
   const src = readFileSync(new URL('./inspector.ts', import.meta.url), 'utf8');
-  assert.match(src, /parsed\.pathname=parsed\.pathname\.replace\(\/\\\/\+\$\/,''\)\|\|'\/'/);
-  assert.match(src, /strictFoundCoverage: strictBorrow \|\| seedCachedRow\.identityTier === 'C'/);
+  assert.match(src, /parsed\.pathname=parsed\.pathname\.replace\(\/\\\/\$\/,''\)\|\|'\/'/);
+  assert.match(src, /strictFoundCoverage: strictBorrow \|\| seedCachedRow\.identityTier === 'C' \|\| seedSiteIdentity\?\.tier === 'C'/);
   assert.match(src, /const explicitBrowserEligible = seedRouteDecision\?\.route === 'BROWSER_ELIGIBLE';/);
   assert.match(src, /const bypassStaticMiss = explicitBrowserEligible \|\| \(!relevanceEnforcement && creatorLikelyTrading\);/);
   assert.match(src, /const bypassStaticFound = explicitBrowserEligible;/);
@@ -116,7 +125,7 @@ test('inspector separates static-only FOUND vs miss bypass, replaces stale redir
   assert.match(src, /seedCachedRow\.outcome === 'FOUND' && bypassStaticFound/);
   assert.match(src, /isIncompleteSiteInspection\(seedCachedRow!\)/);
   assert.match(src, /isIncompleteSiteInspection\(seedCachedRow\)/);
-  assert.match(src, /if\(!priorAlias\|\|priorAlias\.outcome==='REDIRECTED'\|\|!isSiteInspectionReusable\(priorAlias,Date\.now\(\)\)\)/);
+  assert.match(src, /if\(!priorAlias\|\|priorAlias\.outcome==='REDIRECTED'\|\|\(!priorHasPending&&priorExpiredOrDiscarded\)\)/);
   assert.match(src, /httpStatus:redirectHttpStatus,/);
   assert.match(src, /payloadChecksum:redirectChecksum,/);
   assert.match(src, /siteRowsByIdentity\.set\(requestedIdentity\.siteIdentity,/);

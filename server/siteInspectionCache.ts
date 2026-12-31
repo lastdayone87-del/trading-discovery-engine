@@ -304,7 +304,8 @@ function normalizeCoverageKey(raw: string): string | null {
   const trimmed = (raw || '').trim();
   if (!trimmed) return null;
   if (trimmed.startsWith('/') && !trimmed.startsWith('//')) return null;
-  const hasScheme = /^[a-z][a-z0-9+.-]*:/i.test(trimmed);
+  const looksLikeBareHostPort = /^(?:localhost|(?:[a-z0-9-]+\.)+[a-z0-9-]+|\d{1,3}(?:\.\d{1,3}){3}):\d+(?:[/?#]|$)/i.test(trimmed);
+  const hasScheme = /^[a-z][a-z0-9+.-]*:/i.test(trimmed) && !looksLikeBareHostPort;
   const candidate = hasScheme
     ? trimmed
     : trimmed.startsWith('//')
