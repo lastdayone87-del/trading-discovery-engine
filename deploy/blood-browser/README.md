@@ -23,7 +23,14 @@ This directory contains the draft isolation config for running `blood-browser se
    sudo chown 65534:65534 /etc/blood-browser/token && sudo chmod 0400 /etc/blood-browser/token
    ```
 3. Verify the container's image UID and `read_only` compatibility on pull before starting.
-4. Install and enable the systemd unit (`sudo cp blood-browser.service /etc/systemd/system/ && sudo systemctl enable --now blood-browser.service`), which runs `iptables-blood-egress.sh --apply` before `docker compose up -d`.
+4. Install the runtime files at `/opt/blood-browser` and enable the systemd unit (which runs `iptables-blood-egress.sh --apply` before `docker compose up -d`):
+   ```bash
+   sudo mkdir -p /opt/blood-browser
+   sudo cp docker-compose.blood.yml iptables-blood-egress.sh /opt/blood-browser/
+   sudo chmod 0755 /opt/blood-browser/iptables-blood-egress.sh
+   sudo cp blood-browser.service /etc/systemd/system/
+   sudo systemctl daemon-reload && sudo systemctl enable --now blood-browser.service
+   ```
 5. Attach the app container to `blood-net` (Coolify custom Docker network / additional network config) and set:
    - `BLOOD_BASE_URL=http://blood-browser:9222`
    - `BLOOD_BROWSER_TOKEN=<matching token>`
