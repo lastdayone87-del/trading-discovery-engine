@@ -4,6 +4,8 @@ import { readFileSync } from 'node:fs';
 import {
   classificationResolutionRecoveryApplyEnabled,
   createOperationalMaintenanceScheduler,
+  QUERY_SATURATION_SWEEP_INITIAL_DELAY_MS,
+  QUERY_SATURATION_SWEEP_INTERVAL_MS,
   type OperationalMaintenanceDependencies
 } from './operationalMaintenanceScheduler';
 import { STALE_CHANNEL_LOCK_RECOVERY_INTERVAL_MS } from './staleChannelLockRecovery';
@@ -465,3 +467,84 @@ test('qwen projector interval: unset/invalid default 2m, sub-minute clamps to 1m
   assert.equal(qwenProjectorIntervalMs({ QWEN_PROJECTOR_INTERVAL_MINUTES: '3' } as NodeJS.ProcessEnv), 180_000);
   assert.equal(qwenProjectorIntervalMs({ QWEN_PROJECTOR_INTERVAL_MINUTES: '99' } as NodeJS.ProcessEnv), 600_000);
 });
+
+test('query saturation sweep delays first run by 10 minutes and preserves the hourly recurring interval', async () => {
+  assert.equal(QUERY_SATURATION_SWEEP_INITIAL_DELAY_MS, 10 * 60_000);
+  assert.equal(QUERY_SATURATION_SWEEP_INTERVAL_MS, 60 * 60_000);
+
+  const { calls, dependencies } = createDeps();
+  dependencies.sweepQuerySaturation = async () => { calls.push('saturation'); };
+  let clock = 10_000_000;
+  const scheduler = createOperationalMaintenanceScheduler(dependencies, { now: () => clock });
+  const saturationCalls = () => calls.filter(call => call === 'saturation').length;
+
+  await scheduler.run();
+  assert.equal(saturationCalls(), 0, 'startup tick must not execute the saturation sweep');
+
+  clock += QUERY_SATURATION_SWEEP_INITIAL_DELAY_MS - 1;
+  await scheduler.run();
+  assert.equal(saturationCalls(), 0, 'tick just before initial delay elapses must skip the sweep');
+
+  clock += 1;
+  await scheduler.run();
+  assert.equal(saturationCalls(), 1, 'sweep executes once the 10-minute initial delay elapses');
+
+  clock += QUERY_SATURATION_SWEEP_INTERVAL_MS - 1;
+  await scheduler.run();
+  assert.equal(saturationCalls(), 1, 'recurring interval remains 60 minutes after first run');
+
+  clock += 1;
+  await scheduler.run();
+  assert.equal(saturationCalls(), 2, 'second sweep executes at the 60-minute boundary');
+});
+
+test('query saturation sweep handles custom zero, negative, and NaN initial delays safely and isolates failures', async () => {
+  const zeroDeps = createDeps();
+  zeroDeps.dependencies.sweepQuerySaturation = async () => { zeroDeps.calls.push('saturation'); };
+  const zeroScheduler = createOperationalMaintenanceScheduler(zeroDeps.dependencies, {
+    now: () => 1_000_000,
+    querySaturationSweepInitialDelayMs: 0,
+  });
+  await zeroScheduler.run();
+  assert.equal(zeroDeps.calls.filter(c => c === 'saturation').length, 1, 'explicit 0 delay runs immediately');
+
+  const negDeps = createDeps();
+  negDeps.dependencies.sweepQuerySaturation = async () => { negDeps.calls.push('saturation'); };
+  const negScheduler = createOperationalMaintenanceScheduler(negDeps.dependencies, {
+    now: () => 1_000_000,
+    querySaturationSweepInitialDelayMs: -5000,
+  });
+  await negScheduler.run();
+  assert.equal(negDeps.calls.filter(c => c === 'saturation').length, 1, 'negative delay clamps to 0');
+
+  const nanDeps = createDeps();
+  let nanClock = 2_000_000;
+  let attempts = 0;
+  nanDeps.dependencies.sweepQuerySaturation = async () => {
+    attempts += 1;
+    if (attempts === 1) throw new Error('boom');
+  };
+  const nanScheduler = createOperationalMaintenanceScheduler(nanDeps.dependencies, {
+    now: () => nanClock,
+    querySaturationSweepInitialDelayMs: Number.NaN,
+  });
+  const origErr = console.error;
+  console.error = () => undefined;
+  try {
+    await nanScheduler.run();
+    assert.equal(attempts, 0, 'NaN delay falls back to default 10-minute initial delay');
+    nanClock += QUERY_SATURATION_SWEEP_INITIAL_DELAY_MS;
+    await nanScheduler.run();
+    assert.equal(attempts, 1, 'first run fires after default delay and isolates failure');
+    assert.equal(nanScheduler.snapshot().failures, 1);
+    nanClock += QUERY_SATURATION_SWEEP_INTERVAL_MS - 1;
+    await nanScheduler.run();
+    assert.equal(attempts, 1, 'failed sweep still backs off for the full 60-minute interval');
+    nanClock += 1;
+    await nanScheduler.run();
+    assert.equal(attempts, 2, 'retries after the recurring interval elapses');
+  } finally {
+    console.error = origErr;
+  }
+});
+
