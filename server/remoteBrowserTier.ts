@@ -51,6 +51,18 @@ export const BLOCKED_SUBRESOURCE_TYPES = new Set([
   'manifest',
 ]);
 
+/**
+ * Only these non-navigation subresource types may use the short-lived
+ * per-session DNS cache. Unknown/empty types and navigations/sub-frames always
+ * perform a fresh uncached lookup.
+ */
+export const CACHEABLE_SUBRESOURCE_TYPES = new Set([
+  'script',
+  'stylesheet',
+  'xhr',
+  'fetch',
+]);
+
 /** Upper bound on per-session positive DNS cache lifetime for subresources. */
 export const MAX_SUBRESOURCE_DNS_CACHE_TTL_MS = 15_000;
 
@@ -187,7 +199,7 @@ export function createSessionSubresourceAssessor(options: {
   maxTtlMs?: number;
   now?: () => number;
 } = {}): (rawUrl: string) => Promise<PublicDestinationDecision> {
-  const now = options.now || Date.now;
+  const now = options.now || (() => performance.now());
   const maxTtlRaw = options.maxTtlMs ?? MAX_SUBRESOURCE_DNS_CACHE_TTL_MS;
   const maxTtlMs = Number.isFinite(maxTtlRaw) ? Math.min(MAX_SUBRESOURCE_DNS_CACHE_TTL_MS, Math.max(0, maxTtlRaw)) : MAX_SUBRESOURCE_DNS_CACHE_TTL_MS;
   const positiveCache = new Map<string, { decision: PublicDestinationDecision; expiresAt: number }>();
@@ -198,8 +210,9 @@ export function createSessionSubresourceAssessor(options: {
     ? options.resolveHostWithTtl
     : options.resolveHost
       ? async (hostname: string) => {
+          // TTL-less resolvers never cache across requests (singleflight only).
           const addresses = await options.resolveHost!(hostname);
-          return { addresses, ttlMs: options.maxTtlMs !== undefined ? maxTtlMs : 0 };
+          return { addresses, ttlMs: 0 };
         }
       : defaultDnsResolveWithTtl;
 
@@ -229,6 +242,7 @@ export function createSessionSubresourceAssessor(options: {
     const existing = inFlight.get(hostname);
     if (existing) return existing;
 
+    const queryStartedAt = now();
     const pending = (async (): Promise<PublicDestinationDecision> => {
       let resolvedTtlMs = 0;
       const decision = await assessPublicDestination(rawUrl, async (host) => {
@@ -238,8 +252,9 @@ export function createSessionSubresourceAssessor(options: {
       });
       if (decision.allowed) {
         const effectiveTtlMs = Math.min(resolvedTtlMs, maxTtlMs);
-        if (effectiveTtlMs > 0) {
-          positiveCache.set(hostname, { decision, expiresAt: now() + effectiveTtlMs });
+        const expiresAt = queryStartedAt + effectiveTtlMs;
+        if (effectiveTtlMs > 0 && now() < expiresAt) {
+          positiveCache.set(hostname, { decision, expiresAt });
         }
       } else if (decision.reason === 'NON_PUBLIC_ADDRESS' || decision.reason === 'NON_PUBLIC_RESOLVED_ADDRESS') {
         deniedHosts.set(hostname, decision);
@@ -418,12 +433,15 @@ export async function attemptRemoteBrowserTier(
             await route.abort().catch(() => { /* settled */ });
             return;
           }
-          // Documents and sub-frames ALWAYS run a fresh DNS check (never cached)
-          // so navigation/redirect DNS rebinding is caught immediately.
-          const isNavigation = resourceType === 'document' || resourceType === 'sub_frame';
-          const dest = isNavigation
-            ? await assessPublicDestination(requestUrl, options.resolveHost)
-            : await assessSubresource(requestUrl);
+          // Only allowlisted subresources use the short-lived per-session DNS
+          // cache. Navigations, sub-frames, and unknown/empty resource types
+          // always run a fresh lookup. (Note: Playwright context.route does not
+          // fire on server-side HTTP 3xx hops; those remain guarded by
+          // Browserless's built-in blocklist and post-load preDest/finalDest/
+          // frameDest checks.)
+          const dest = CACHEABLE_SUBRESOURCE_TYPES.has(resourceType)
+            ? await assessSubresource(requestUrl)
+            : await assessPublicDestination(requestUrl, options.resolveHost);
           if (!dest.allowed) { await route.abort().catch(() => { /* settled */ }); return; }
           if (resourceType === 'document' && options.robotsAllowed) {
             const verdict = await options.robotsAllowed(requestUrl);

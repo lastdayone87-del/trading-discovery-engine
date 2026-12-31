@@ -6,6 +6,7 @@ import {
   createSessionSubresourceAssessor,
   MAX_SUBRESOURCE_DNS_CACHE_TTL_MS,
 } from './remoteBrowserTier';
+import { resolveDnsWithTtl } from './publicDestination';
 
 const PUBLIC_RESOLVER = async () => ['93.184.216.1'];
 const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
@@ -589,7 +590,7 @@ test('subresource DNS cache enforces TTL expiry, caps max TTL, singleflights con
   assert.equal(transientCalls, 2);
 });
 
-test('document redirects and sub_frame requests always bypass subresource DNS cache', async () => {
+test('client-side document navigations, sub_frame, and unknown resource types always bypass subresource DNS cache', async () => {
   setRemoteEnv();
   let handler: ((route: {
     request: () => { url: () => string; resourceType: () => string };
@@ -599,6 +600,8 @@ test('document redirects and sub_frame requests always bypass subresource DNS ca
   let hostIps = ['93.184.216.1'];
   let docLookups = 0;
   let subLookups = 0;
+  let robotsVerdict: 'allow' | 'disallow' | 'budget' = 'allow';
+  let robotsCalls = 0;
   const page = createFakePage().page;
   const context = {
     route: async (_pattern: string, installed: typeof handler) => { handler = installed; },
@@ -613,6 +616,7 @@ test('document redirects and sub_frame requests always bypass subresource DNS ca
     connectOverCDP: async () => browser,
     resolveHost: async () => { docLookups++; return hostIps; },
     resolveHostWithTtl: async () => { subLookups++; return { addresses: hostIps, ttlMs: 15_000 }; },
+    robotsAllowed: async () => { robotsCalls++; return robotsVerdict; },
     now: () => 50_000,
   });
   assert.ok(handler);
@@ -628,20 +632,112 @@ test('document redirects and sub_frame requests always bypass subresource DNS ca
   assert.equal(continued, 1);
   assert.equal(subLookups, 1);
 
-  // Flip DNS to loopback immediately — document redirect & sub_frame must bypass cache and abort.
+  // robotsAllowed still gates document requests (allow then disallow).
+  await handler!({
+    request: () => ({ url: () => 'https://rebind.example/page', resourceType: () => 'document' }),
+    abort: async () => { aborted++; },
+    continue: async () => { continued++; },
+  });
+  assert.equal(robotsCalls, 1);
+  assert.equal(continued, 2);
+  robotsVerdict = 'disallow';
+  await handler!({
+    request: () => ({ url: () => 'https://rebind.example/disallowed', resourceType: () => 'document' }),
+    abort: async () => { aborted++; },
+    continue: async () => { continued++; },
+  });
+  assert.equal(robotsCalls, 2);
+  assert.equal(aborted, 1);
+  robotsVerdict = 'allow';
+
+  // Flip DNS to loopback immediately — document, sub_frame, and unknown/empty types must bypass cache and abort.
   hostIps = ['127.0.0.1'];
   const docLookupsBefore = docLookups;
-  await handler!({
-    request: () => ({ url: () => 'https://rebind.example/redirect-target', resourceType: () => 'document' }),
-    abort: async () => { aborted++; },
-    continue: async () => { continued++; },
+  for (const rt of ['document', 'sub_frame', '']) {
+    await handler!({
+      request: () => ({ url: () => 'https://rebind.example/target', resourceType: () => rt }),
+      abort: async () => { aborted++; },
+      continue: async () => { continued++; },
+    });
+  }
+  assert.equal(aborted, 4, 'document, sub_frame, and unknown resource types must abort on rebind even while subresource cache is warm');
+  assert.equal(docLookups, docLookupsBefore + 3, 'all three must perform fresh DNS lookups');
+});
+
+test('resolveDnsWithTtl preserves private IPs on partial failure, fails closed on fallback error, and normalizes TTLs', async () => {
+  const errTimeout = Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' });
+  const errNoData = Object.assign(new Error('nodata'), { code: 'ENODATA' });
+
+  // Private IPv4 already observed + IPv6 unexpected error -> preserve private IP immediately with ttlMs=0.
+  let fallbackCalled = false;
+  const privatePartial = await resolveDnsWithTtl('evil.example', {
+    resolveV4: async () => [{ address: '127.0.0.1', ttl: 300 }],
+    resolveV6: async () => { throw errTimeout; },
+    fallbackResolve: async () => { fallbackCalled = true; return ['93.184.216.1']; },
   });
-  await handler!({
-    request: () => ({ url: () => 'https://rebind.example/embed', resourceType: () => 'sub_frame' }),
-    abort: async () => { aborted++; },
-    continue: async () => { continued++; },
+  assert.deepEqual(privatePartial, { addresses: ['127.0.0.1'], ttlMs: 0 });
+  assert.equal(fallbackCalled, false);
+
+  // Public IPv4 + IPv6 unexpected error + fallback fails -> fail closed (reject).
+  await assert.rejects(() => resolveDnsWithTtl('flaky.example', {
+    resolveV4: async () => [{ address: '93.184.216.1', ttl: 60 }],
+    resolveV6: async () => { throw errTimeout; },
+    fallbackResolve: async () => { throw errTimeout; },
+  }));
+
+  // Public IPv4 + IPv6 ENODATA -> uses minimum positive TTL.
+  const ok = await resolveDnsWithTtl('cdn.example', {
+    resolveV4: async () => [{ address: '93.184.216.1', ttl: 12 }, { address: '93.184.216.2', ttl: 5 }],
+    resolveV6: async () => { throw errNoData; },
+    fallbackResolve: async () => { throw new Error('must not call fallback'); },
   });
-  assert.equal(aborted, 2, 'document redirect and sub_frame must abort on rebind even while subresource cache is warm');
-  assert.equal(docLookups, docLookupsBefore + 2, 'both navigation checks must perform fresh DNS lookups');
+  assert.deepEqual(ok, { addresses: ['93.184.216.1', '93.184.216.2'], ttlMs: 5000 });
+
+  // Negative/non-finite TTL normalizes to 0.
+  const badTtl = await resolveDnsWithTtl('weird.example', {
+    resolveV4: async () => [{ address: '93.184.216.1', ttl: -5 }],
+    resolveV6: async () => { throw errNoData; },
+  });
+  assert.equal(badTtl.ttlMs, 0);
+});
+
+test('subresource cache normalizes denied hostnames, anchors TTL to query start, and never caches TTL-less resolveHost', async () => {
+  let clock = 10_000;
+  let calls = 0;
+  const assessDenied = createSessionSubresourceAssessor({
+    now: () => clock,
+    resolveHostWithTtl: async () => {
+      calls++;
+      return { addresses: ['10.0.0.5'], ttlMs: 10_000 };
+    },
+  });
+  assert.equal((await assessDenied('https://INTERNAL.Example./a.js')).allowed, false);
+  assert.equal((await assessDenied('https://internal.example/b.js')).allowed, false);
+  assert.equal(calls, 1, 'uppercase and trailing-dot hostnames share the deniedHosts entry');
+
+  // TTL anchored to query start: a lookup taking 2s with ttlMs=2000 expires immediately (never cached).
+  let slowCalls = 0;
+  const assessSlow = createSessionSubresourceAssessor({
+    now: () => clock,
+    resolveHostWithTtl: async () => {
+      slowCalls++;
+      clock += 2_000;
+      return { addresses: ['93.184.216.1'], ttlMs: 2_000 };
+    },
+  });
+  assert.equal((await assessSlow('https://slow.example/1.js')).allowed, true);
+  assert.equal((await assessSlow('https://slow.example/2.js')).allowed, true);
+  assert.equal(slowCalls, 2);
+
+  // TTL-less resolveHost must NOT cache across requests even when maxTtlMs is set.
+  let plainCalls = 0;
+  const assessPlain = createSessionSubresourceAssessor({
+    now: () => clock,
+    maxTtlMs: 10_000,
+    resolveHost: async () => { plainCalls++; return ['93.184.216.1']; },
+  });
+  assert.equal((await assessPlain('https://plain.example/1.js')).allowed, true);
+  assert.equal((await assessPlain('https://plain.example/2.js')).allowed, true);
+  assert.equal(plainCalls, 2);
 });
 
