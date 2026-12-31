@@ -23,7 +23,7 @@ const UNTRUSTED_END = '</UNTRUSTED_CREATOR_EVIDENCE>';
 import { safeSliceText } from './store';
 
 function bounded(value: string, max: number): string {
-  const clean = safeSliceText(value, max + 1);
+  const clean = safeSliceText(value, max + 2);
   return clean.length <= max ? clean : `${safeSliceText(value, max)}…`;
 }
 

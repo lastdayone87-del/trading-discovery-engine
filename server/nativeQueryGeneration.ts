@@ -377,7 +377,7 @@ async function callGemini(prompt: string): Promise<{ text: string; provider: str
       : Promise.resolve(new Set<string>()),
     resolveBlockedGeminiOrgs(routes, 'native-query-generation'),
   ]);
-  const rotationKey = createHash('sha256').update(prompt.slice(0, 512)).digest('hex').slice(0, 16);
+  const rotationKey = createHash('sha256').update(prompt).digest('hex').slice(0, 16);
   try {
     const response = await runGeminiRouteFailover(routes, async route => {
       try {
@@ -414,8 +414,9 @@ async function callGemini(prompt: string): Promise<{ text: string; provider: str
         return block ? { retryAt: block.resumeAt, reasonCode: block.reasonCode } : undefined;
       },
       rotationKey,
+      maxAttempts: routes.length,
     }).catch(async error => {
-      await persistAllRoutesUnauthorized(error, routes);
+      await persistAllRoutesUnauthorized(error, routes.filter(route => blockedOrgs.get(geminiRouteOrg(route))?.probeEligible !== false));
       throw error;
     });
     const text = String((response as { text?: string }).text || '').trim();

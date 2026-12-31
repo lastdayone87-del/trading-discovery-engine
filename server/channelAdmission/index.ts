@@ -35,6 +35,7 @@ import {
   getAdmissionMode,
   reconcileAdmissionSightings,
   recordAdmissionOutcome,
+  safeJsonStringify,
   safeSliceText,
   updateAdmissionCandidate,
   type AdmissionCandidateRow,
@@ -233,6 +234,7 @@ export function isTransientGlmFailureReason(reason: string | null | undefined): 
   ) {
     return false;
   }
+  if (/^GLM_HTTP_429_(?:1113|1311|1308|1310)\b/i.test(value)) return false;
   return /^GLM_HTTP_429|^GLM_HTTP_5|^GLM_CALL_FAILED|^GLM_INCOMPLETE_BATCH|^GLM_RESPONSE_BODY_READ_FAILED|^GLM_VERDICT_MISSING|abort|timeout|fetch failed|econnreset|socket hang up/i.test(value);
 }
 
@@ -1732,7 +1734,7 @@ export async function verifyAdmissionCandidate(
   if (reusedEvidence) {
     console.log(`[ChannelAdmission] reusing complete evidence snapshot for ${input.candidate.channelId} (fetchedAt=${reusedEvidence.fetchedAt})`);
   }
-  const evidence = options.evidenceOverride ?? reusedEvidence ?? await fetchAdmissionEvidence({
+  const rawEvidence = options.evidenceOverride ?? reusedEvidence ?? await fetchAdmissionEvidence({
     candidate: input.candidate,
     targetCountry: input.targetCountry,
     source: input.source,
@@ -1745,6 +1747,7 @@ export async function verifyAdmissionCandidate(
     // the stage-2 playlist search, but never on the initial attempt.
     stage: Number(row.attempts || 0) >= 1 ? 2 : 1,
   });
+  const evidence = JSON.parse(safeJsonStringify(rawEvidence)) as AdmissionEvidence;
   const hash = evidenceHash(evidence);
 
   if (evidence.evidenceCoverage === 'COMPLETE') {
@@ -2209,7 +2212,14 @@ export async function verifyAdmissionCandidate(
               admissionHandoff: true,
             }).catch(() => null);
           }
-          const reasonCodes = ['UNIFIED_SEMANTIC_HOLD', 'GLM_BATCH_PENDING', 'SEMANTIC_HOLD', 'NO_AUTO_ADMIT_ON_PROVIDER_EXHAUSTION'];
+          const priorBatchDefer = glmDeferAttemptCount(row.reason_codes);
+          const reasonCodes = [
+            'UNIFIED_SEMANTIC_HOLD',
+            'GLM_BATCH_PENDING',
+            ...(priorBatchDefer > 0 ? [`GLM_DEFER_ATTEMPT_${priorBatchDefer}`] : []),
+            'SEMANTIC_HOLD',
+            'NO_AUTO_ADMIT_ON_PROVIDER_EXHAUSTION',
+          ];
           if (!options.dryRun) {
             const updated = await updateAdmissionCandidate({
               id: row.id,
@@ -2255,10 +2265,11 @@ export async function verifyAdmissionCandidate(
           const transientStale = isTransientGlmError
             && Number.isFinite(createdAtMs)
             && (Date.now() - createdAtMs) >= retryDelayMs(Math.max(1, priorDeferCount));
+          let retryEnqueued = false;
           if (transientStale && glmCascadeOperational() && !options.dryRun) {
             const alreadyPending = await glmPendingExists(evidence.channelId).catch(() => false);
             if (!alreadyPending) {
-              await glmEnqueue(evidence.channelId, 'admission_glm_transient_retry', {
+              const enqueuedId = await glmEnqueue(evidence.channelId, 'admission_glm_transient_retry', {
                 targetCountry: input.targetCountry,
                 source: input.source,
                 enrichmentStage: evidence.evidenceStage || 1,
@@ -2266,7 +2277,9 @@ export async function verifyAdmissionCandidate(
                 snapshot: gateSnapshot,
                 candidate: boundGlmCandidate(classificationCandidateForAdmission(input.candidate, { ...row, evidence_snapshot: evidence }) as unknown as Record<string, unknown>),
                 admissionHandoff: true,
+                retryAttempt: nextDeferCount,
               }).catch(() => null);
+              retryEnqueued = Boolean(enqueuedId);
             }
           }
           const categoryReason = isTransientGlmError
@@ -2278,6 +2291,7 @@ export async function verifyAdmissionCandidate(
             'UNIFIED_SEMANTIC_HOLD',
             categoryReason,
             'GLM_FALLTHROUGH',
+            ...(retryEnqueued ? ['GLM_TRANSIENT_RETRY_ENQUEUED'] : []),
             ...(failureReason ? [`GLM_REASON:${safeSliceText(failureReason, 80)}`] : []),
             `GLM_DEFER_ATTEMPT_${nextDeferCount}`,
             'SEMANTIC_HOLD',
@@ -2315,7 +2329,14 @@ export async function verifyAdmissionCandidate(
       if (!classified) {
         // Both semantic lanes unavailable this pass (GLM not operational,
         // capped, or tier errored): attempt-free hold, zero model calls.
-        const reasonCodes = ['UNIFIED_SEMANTIC_HOLD', 'DECISION2_CAPACITY_EXHAUSTED', 'SEMANTIC_HOLD', 'NO_AUTO_ADMIT_ON_PROVIDER_EXHAUSTION'];
+        const priorCapacityDefer = glmDeferAttemptCount(row.reason_codes);
+        const reasonCodes = [
+          'UNIFIED_SEMANTIC_HOLD',
+          'DECISION2_CAPACITY_EXHAUSTED',
+          ...(priorCapacityDefer > 0 ? [`GLM_DEFER_ATTEMPT_${priorCapacityDefer}`] : []),
+          'SEMANTIC_HOLD',
+          'NO_AUTO_ADMIT_ON_PROVIDER_EXHAUSTION',
+        ];
         if (!options.dryRun) {
           const updated = await updateAdmissionCandidate({
             id: row.id,

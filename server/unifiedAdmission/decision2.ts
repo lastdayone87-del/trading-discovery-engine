@@ -245,33 +245,36 @@ export async function callDecision2(input: {
   }
   const nowMs = now();
   const orgIds = [...new Set(slots.map(slot => slot.orgId))];
-  const scopeBlocks = await capacity.getScopeBlocks(orgIds, DECISION_2_OPERATION, nowMs).catch(() => new Map<string, GeminiCapacityScopeBlock>());
+  let scopeBlocks: Map<string, GeminiCapacityScopeBlock>;
+  try {
+    scopeBlocks = await capacity.getScopeBlocks(orgIds, DECISION_2_OPERATION, nowMs);
+  } catch (error) {
+    return failure({
+      errorCode: `DECISION2_CAPACITY_UNAVAILABLE:${error instanceof Error ? error.name : 'UNKNOWN'}`,
+      retryable: true,
+      latencyMs: 0,
+    });
+  }
 
   const inMemoryReady = slots.filter(slot => cooldownRemaining(slot.routeId, nowMs) === 0);
   const healthySlots = inMemoryReady.filter(slot => !scopeBlocks.has(slot.orgId));
   const probeEligibleSlots = inMemoryReady.filter(slot => scopeBlocks.get(slot.orgId)?.probeEligible === true);
 
-  // Never call BLOCKED orgs, orgs before resume_at, or orgs with an active
-  // PROBING lease held by another worker. Rotate by org (not raw key slot) so
-  // shared-project keys share quota fate and load spreads evenly across orgs.
-  let ordered: GeminiKeySlot[] = [];
-  if (healthySlots.length > 0) {
+  // Never call BLOCKED orgs before resume_at, orgs before resume_at, or orgs
+  // with an active PROBING lease held by another worker. Rotate by org and
+  // append reset-eligible orgs after healthy orgs so they remain available as
+  // fallback routes (acquiring an atomic probe lease only if actually tried).
+  const rotateByOrg = (list: GeminiKeySlot[]): GeminiKeySlot[] => {
+    if (!list.length) return [];
     const byOrg = new Map<string, GeminiKeySlot[]>();
-    for (const slot of healthySlots) {
+    for (const slot of list) {
       byOrg.set(slot.orgId, [...(byOrg.get(slot.orgId) || []), slot]);
     }
-    const healthyOrgs = [...byOrg.keys()];
-    const start = geminiRouteRotationStart(input.channelId || input.checksum, healthyOrgs.length);
-    ordered = [...healthyOrgs.slice(start), ...healthyOrgs.slice(0, start)].flatMap(org => byOrg.get(org) || []);
-  } else if (probeEligibleSlots.length > 0) {
-    const byOrg = new Map<string, GeminiKeySlot[]>();
-    for (const slot of probeEligibleSlots) {
-      byOrg.set(slot.orgId, [...(byOrg.get(slot.orgId) || []), slot]);
-    }
-    const probeOrgs = [...byOrg.keys()];
-    const start = geminiRouteRotationStart(input.channelId || input.checksum, probeOrgs.length);
-    ordered = [...probeOrgs.slice(start), ...probeOrgs.slice(0, start)].flatMap(org => byOrg.get(org) || []);
-  }
+    const orgs = [...byOrg.keys()];
+    const start = geminiRouteRotationStart(input.channelId || input.checksum, orgs.length);
+    return [...orgs.slice(start), ...orgs.slice(0, start)].flatMap(org => byOrg.get(org) || []);
+  };
+  const ordered: GeminiKeySlot[] = [...rotateByOrg(healthySlots), ...rotateByOrg(probeEligibleSlots)];
 
   if (!ordered.length) {
     const resumeTimes: number[] = [];
@@ -294,7 +297,6 @@ export async function callDecision2(input: {
   let authCount = 0;
   const attemptedOrgs = new Set<string>();
   const exhaustedOrgs = new Set<string>();
-  const isProbeMode = healthySlots.length === 0 && probeEligibleSlots.length > 0;
   const recordFailure = (candidate: UnifiedProviderFailure) => {
     last = candidate;
     attemptedCount += 1;
@@ -314,8 +316,9 @@ export async function callDecision2(input: {
   for (const slot of ordered) {
     // Skip sibling keys whose org already hit 429/503 during this evaluation.
     if (exhaustedOrgs.has(slot.orgId)) continue;
+    const isProbeOrg = scopeBlocks.get(slot.orgId)?.probeEligible === true;
     let heldProbe: ProviderCapacityProbe | null = null;
-    if (isProbeMode) {
+    if (isProbeOrg) {
       heldProbe = await capacity.tryAcquireProbe(slot.orgId, DECISION_2_OPERATION).catch(() => null);
       if (!heldProbe) continue;
     }
@@ -368,15 +371,30 @@ export async function callDecision2(input: {
           const { untilMs, isDaily } = rateLimitCooldownInfo(response, errorText, now());
           setCooldown(slot.routeId, untilMs);
           exhaustedOrgs.add(slot.orgId);
-          probeSettled = true;
-          await capacity.recordExhausted({
-            provider: 'gemini',
-            scopeKey: slot.orgId,
-            operation: isDaily ? '*' : DECISION_2_OPERATION,
-            state: 'EXHAUSTED',
-            reasonCode: isDaily ? 'PROVIDER_QUOTA_DAILY' : `DECISION2_HTTP_${response.status}`,
-            resumeAt: untilMs,
-          }).catch(() => undefined);
+          try {
+            await capacity.recordExhausted({
+              provider: 'gemini',
+              scopeKey: slot.orgId,
+              operation: isDaily ? '*' : DECISION_2_OPERATION,
+              state: 'EXHAUSTED',
+              reasonCode: isDaily ? 'PROVIDER_QUOTA_DAILY' : `DECISION2_HTTP_${response.status}`,
+              resumeAt: untilMs,
+            });
+            // If this probe held the wildcard ('*') row and received a non-daily
+            // 429, settle the wildcard row healthy so it does not linger PROBING
+            // and mask the newly recorded operation-specific cooldown.
+            if (heldProbe && heldProbe.operation === '*' && !isDaily) {
+              await capacity.recordSuccess({
+                provider: 'gemini',
+                scopeKey: slot.orgId,
+                operation: '*',
+                observedAt: startedAt,
+              });
+            }
+            probeSettled = true;
+          } catch {
+            // Leave probeSettled=false so finally releases the lease.
+          }
         }
         const errorCode = `DECISION2_HTTP_${response.status}`;
         await input.logger.complete({
@@ -410,13 +428,17 @@ export async function callDecision2(input: {
         recordFailure(failure({ errorCode: 'DECISION2_INVALID_RESPONSE', retryable: true, latencyMs }));
         continue;
       }
-      probeSettled = true;
-      await capacity.recordSuccess({
-        provider: 'gemini',
-        scopeKey: slot.orgId,
-        operation: DECISION_2_OPERATION,
-        observedAt: startedAt,
-      }).catch(() => undefined);
+      try {
+        await capacity.recordSuccess({
+          provider: 'gemini',
+          scopeKey: slot.orgId,
+          operation: heldProbe?.operation || DECISION_2_OPERATION,
+          observedAt: startedAt,
+        });
+        probeSettled = true;
+      } catch {
+        // Leave probeSettled=false so finally releases the lease.
+      }
       await input.logger.complete({
         id: callId,
         outcome: 'SUCCESS',
@@ -467,7 +489,7 @@ export async function callDecision2(input: {
     || permanentFailure
     || last
     || failure({
-      errorCode: isProbeMode ? `DECISION2_ALL_KEYS_COOLING:${60_000}` : 'DECISION2_UNAVAILABLE',
+      errorCode: probeEligibleSlots.length > 0 && healthySlots.length === 0 ? `DECISION2_ALL_KEYS_COOLING:${60_000}` : 'DECISION2_UNAVAILABLE',
       retryable: true,
       latencyMs: 0,
     });

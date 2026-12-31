@@ -770,11 +770,22 @@ export async function acquireGeminiCapacity(context:ProviderCallContext,signal?:
         const leaseMs = effectiveRow.probe_lease_until ? new Date(String(effectiveRow.probe_lease_until)).getTime() : NaN;
         const validResume = Number.isFinite(resumeAtMs) ? resumeAtMs : null;
         const validLease = Number.isFinite(leaseMs) ? leaseMs : null;
-        const probeEligible = effectiveRow.state !== 'BLOCKED'
-          && (validLease === null || validLease <= nowMs)
-          && (validResume === null || validResume <= nowMs);
+        const callerProbe = (context.requestMetadata as { capacityProbe?: { scopeKey?: string; operation?: string; leaseUntil?: string } } | undefined)?.capacityProbe;
+        const ownsActiveLease = Boolean(
+          callerProbe
+          && callerProbe.scopeKey === orgId
+          && callerProbe.operation === effectiveRow.operation
+          && callerProbe.leaseUntil
+          && validLease !== null
+          && Date.parse(callerProbe.leaseUntil) === validLease
+          && validLease > nowMs,
+        );
+        const resumeExpired = effectiveRow.state === 'BLOCKED'
+          ? validResume !== null && validResume <= nowMs
+          : validResume === null || validResume <= nowMs;
+        const probeEligible = ownsActiveLease || ((validLease === null || validLease <= nowMs) && resumeExpired);
         if (!probeEligible) {
-          const retryAt = validResume && validResume > nowMs ? validResume : nowMs + 90_000;
+          const retryAt = Math.max(nowMs + 90_000, validResume ?? 0, validLease ?? 0);
           const reasonCode = effectiveRow.reason_code || (effectiveRow.state === 'BLOCKED' ? 'PROVIDER_CREDENTIALS_EXHAUSTED' : 'GEMINI_CAPACITY_EXHAUSTED');
           await unlockAndRelease();
           throw Object.assign(

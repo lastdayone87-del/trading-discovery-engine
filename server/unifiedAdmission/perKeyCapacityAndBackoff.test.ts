@@ -72,8 +72,10 @@ test('callDecision2 rotates evenly across all configured keys (1..N) instead of 
     recordSuccess: async () => undefined,
   };
   const firstRoutes = new Set<string>();
+  const seenKeys = new Set<string>();
   for (let n = 0; n < 80; n += 1) {
     let seenRoute = '';
+    let sentKey = '';
     const res = await callDecision2({
       text: 'trading channel',
       channelId: `UCchannel_${n}`,
@@ -87,17 +89,24 @@ test('callDecision2 rotates evenly across all configured keys (1..N) instead of 
         },
         complete: async () => undefined,
       },
-      fetchImpl: async () => new Response(JSON.stringify({
-        answers: {
-          is_trading_activity: { noul: 0.9 },
-          has_substantive_trading_evidence: { noul: 0.85 },
-        },
-      }), { status: 200 }),
+      fetchImpl: async (_url, init) => {
+        sentKey = String((init?.headers as Record<string, string> | undefined)?.['x-goog-api-key'] || '');
+        return new Response(JSON.stringify({
+          answers: {
+            is_trading_activity: { noul: 0.9 },
+            has_substantive_trading_evidence: { noul: 0.85 },
+          },
+        }), { status: 200 });
+      },
     });
     assert.equal(res.ok, true);
+    const slotNum = seenRoute.replace('gemini-', '');
+    assert.equal(sentKey, `key-${slotNum}`, `expected x-goog-api-key for ${seenRoute}`);
     firstRoutes.add(seenRoute);
+    seenKeys.add(sentKey);
   }
   assert.ok(firstRoutes.size >= 15, `expected rotation across >=15 of 20 keys, got ${firstRoutes.size}`);
+  assert.equal(seenKeys.size, firstRoutes.size);
   assert.ok([...firstRoutes].some(r => Number(r.replace('gemini-', '')) > 15), 'must rotate beyond slot 15');
 });
 
@@ -323,6 +332,10 @@ test('runGeminiRouteFailover hard-skips isOrgBlocked routes and throws immediate
 test('isTransientGlmFailureReason and glmDeferAttemptCount distinguish transient errors, config/evidence states, and genuine N/U fallthrough', () => {
   assert.equal(isTransientGlmFailureReason('GLM_HTTP_429_1305'), true);
   assert.equal(isTransientGlmFailureReason('GLM_HTTP_429_1302'), true);
+  assert.equal(isTransientGlmFailureReason('GLM_HTTP_429_1113'), false);
+  assert.equal(isTransientGlmFailureReason('GLM_HTTP_429_1311'), false);
+  assert.equal(isTransientGlmFailureReason('GLM_HTTP_429_1308'), false);
+  assert.equal(isTransientGlmFailureReason('GLM_HTTP_429_1310'), false);
   assert.equal(isTransientGlmFailureReason('GLM_HTTP_500_500'), true);
   assert.equal(isTransientGlmFailureReason('GLM_CALL_FAILED'), true);
   assert.equal(isTransientGlmFailureReason('This operation was aborted'), true);
@@ -337,6 +350,138 @@ test('isTransientGlmFailureReason and glmDeferAttemptCount distinguish transient
 
   assert.equal(glmDeferAttemptCount(['GLM_FALLTHROUGH']), 0);
   assert.equal(glmDeferAttemptCount(['GLM_FALLTHROUGH', 'GLM_DEFER_ATTEMPT_2']), 2);
+});
+
+test('callDecision2 fails closed on scope lookup error, appends reset-eligible orgs as fallback, releases probe on write failure, and settles wildcard probe on non-daily 429', async () => {
+  resetDecision2Cooldowns();
+  const nowMs = Date.parse('2026-12-31T15:00:00Z');
+  const env: NodeJS.ProcessEnv = { GEMINI_API_KEY: 'k1', GEMINI_API_KEY_2: 'k2' };
+
+  // 1. Scope block DB lookup throws -> fail closed (ZERO HTTP calls).
+  let fetched = false;
+  const closed = await callDecision2({
+    text: 'x', channelId: 'UCfailclosed', checksum: 'chk-fc', env, now: () => nowMs,
+    capacity: {
+      getScopeBlocks: async () => { throw new Error('db down'); },
+      tryAcquireProbe: async () => null,
+      releaseProbe: async () => undefined,
+      recordExhausted: async (inp) => inp.resumeAt,
+      recordSuccess: async () => undefined,
+    },
+    logger: { reserve: async () => 'id-fc', complete: async () => undefined },
+    fetchImpl: async () => { fetched = true; return new Response('{}', { status: 200 }); },
+  });
+  assert.equal(closed.ok, false);
+  assert.equal(fetched, false);
+  assert.match((closed as { errorCode: string }).errorCode, /^DECISION2_CAPACITY_UNAVAILABLE:/);
+
+  // 2. Active PROBING block on slot-1 prevents calling slot-1 while slot-2 serves.
+  const activeProbeBlocks = new Map<string, GeminiCapacityScopeBlock>([
+    ['slot-1', { state: 'PROBING', operation: '*', resumeAt: nowMs - 1000, reasonCode: 'PROVIDER_QUOTA_DAILY', probeEligible: false }],
+  ]);
+  const probingCalled: string[] = [];
+  const probeOk = await callDecision2({
+    text: 'x', channelId: 'UCactiveprobe', checksum: 'chk-ap', env, now: () => nowMs,
+    capacity: {
+      getScopeBlocks: async () => activeProbeBlocks,
+      tryAcquireProbe: async () => null,
+      releaseProbe: async () => undefined,
+      recordExhausted: async (inp) => inp.resumeAt,
+      recordSuccess: async () => undefined,
+    },
+    logger: { reserve: async (inp) => { probingCalled.push(String(inp.requestMetadata.route)); return 'id-ap'; }, complete: async () => undefined },
+    fetchImpl: async () => new Response(JSON.stringify({ answers: { is_trading_activity: { noul: 0.9 }, has_substantive_trading_evidence: { noul: 0.9 } } }), { status: 200 }),
+  });
+  assert.equal(probeOk.ok, true);
+  assert.deepEqual(probingCalled, ['gemini-2']);
+
+  // 3. Healthy slot-1 returns 500 -> reset-eligible slot-2 serves as fallback.
+  resetDecision2Cooldowns();
+  const fallbackBlocks = new Map<string, GeminiCapacityScopeBlock>([
+    ['slot-2', { state: 'EXHAUSTED', operation: '*', resumeAt: nowMs - 1000, reasonCode: 'PROVIDER_QUOTA_DAILY', probeEligible: true }],
+  ]);
+  const acquired: string[] = [];
+  const settledSuccess: string[] = [];
+  const fbRes = await callDecision2({
+    text: 'x', channelId: 'UCfb-probe', checksum: 'chk-fbp', env, now: () => nowMs,
+    capacity: {
+      getScopeBlocks: async () => fallbackBlocks,
+      tryAcquireProbe: async (scopeKey, operation) => {
+        acquired.push(`${scopeKey}:${operation}`);
+        return { provider: 'gemini', scopeKey, operation: '*', leaseUntil: '2026-12-31T15:02:00Z' };
+      },
+      releaseProbe: async () => undefined,
+      recordExhausted: async (inp) => inp.resumeAt,
+      recordSuccess: async (inp) => { settledSuccess.push(`${inp.scopeKey}:${inp.operation}`); },
+    },
+    logger: { reserve: async () => 'id-fbp', complete: async () => undefined },
+    fetchImpl: async (_url, init) => {
+      const k = (init?.headers as Record<string, string>)?.['x-goog-api-key'];
+      if (k === 'k1') return new Response('{}', { status: 500 });
+      return new Response(JSON.stringify({ answers: { is_trading_activity: { noul: 0.85 }, has_substantive_trading_evidence: { noul: 0.8 } } }), { status: 200 });
+    },
+  });
+  assert.equal(fbRes.ok, true);
+  assert.deepEqual(acquired, ['slot-2:unified-admission-decision2']);
+  assert.deepEqual(settledSuccess, ['slot-2:*']);
+
+  // 4. Wildcard probe receives non-daily 429 -> settles '*' healthy and records op cooldown.
+  resetDecision2Cooldowns();
+  const opsExhausted: string[] = [];
+  const opsSucceeded: string[] = [];
+  const releasedWildcard: string[] = [];
+  await callDecision2({
+    text: 'x', channelId: 'UCwild429', checksum: 'chk-w429', env: { GEMINI_API_KEY: 'k1' }, now: () => nowMs,
+    capacity: {
+      getScopeBlocks: async () => new Map([['slot-1', { state: 'EXHAUSTED', operation: '*', resumeAt: nowMs - 1000, reasonCode: 'PROVIDER_QUOTA_DAILY', probeEligible: true }]]),
+      tryAcquireProbe: async (scopeKey) => ({ provider: 'gemini', scopeKey, operation: '*', leaseUntil: '2026-12-31T15:02:00Z' }),
+      releaseProbe: async (p) => { releasedWildcard.push(p.operation); },
+      recordExhausted: async (inp) => { opsExhausted.push(inp.operation); return inp.resumeAt; },
+      recordSuccess: async (inp) => { opsSucceeded.push(inp.operation); },
+    },
+    logger: { reserve: async () => 'id-w', complete: async () => undefined },
+    fetchImpl: async () => new Response(JSON.stringify({ error: { message: 'rate limit per minute' } }), { status: 429 }),
+  });
+  assert.deepEqual(opsExhausted, ['unified-admission-decision2']);
+  assert.deepEqual(opsSucceeded, ['*']);
+  assert.deepEqual(releasedWildcard, []);
+
+  // 5. recordExhausted throws during probe -> releaseProbe MUST run.
+  resetDecision2Cooldowns();
+  const releasedOnErr: string[] = [];
+  await callDecision2({
+    text: 'x', channelId: 'UCprobe-err', checksum: 'chk-pe', env: { GEMINI_API_KEY: 'k1' }, now: () => nowMs,
+    capacity: {
+      getScopeBlocks: async () => new Map([['slot-1', { state: 'EXHAUSTED', operation: '*', resumeAt: nowMs - 1000, reasonCode: 'PROVIDER_QUOTA_DAILY', probeEligible: true }]]),
+      tryAcquireProbe: async (scopeKey, op) => ({ provider: 'gemini', scopeKey, operation: op, leaseUntil: '2026-12-31T15:02:00Z' }),
+      releaseProbe: async (p) => { releasedOnErr.push(p.scopeKey); },
+      recordExhausted: async () => { throw new Error('write failed'); },
+      recordSuccess: async () => undefined,
+    },
+    logger: { reserve: async () => 'id-pe', complete: async () => undefined },
+    fetchImpl: async () => new Response(JSON.stringify({ error: { message: 'rate limit' } }), { status: 429 }),
+  });
+  assert.deepEqual(releasedOnErr, ['slot-1']);
+
+  // 6. Unanimous multi-key 401/403 marks all attempted orgs BLOCKED.
+  resetDecision2Cooldowns();
+  const blockedOrgsRecorded: string[] = [];
+  await callDecision2({
+    text: 'x', channelId: 'UCmulti401', checksum: 'chk-m401', env, now: () => nowMs,
+    capacity: {
+      getScopeBlocks: async () => new Map(),
+      tryAcquireProbe: async () => null,
+      releaseProbe: async () => undefined,
+      recordExhausted: async (inp) => { if (inp.state === 'BLOCKED') blockedOrgsRecorded.push(inp.scopeKey); return inp.resumeAt; },
+      recordSuccess: async () => undefined,
+    },
+    logger: { reserve: async () => 'id-m', complete: async () => undefined },
+    fetchImpl: async (_url, init) => {
+      const k = (init?.headers as Record<string, string>)?.['x-goog-api-key'];
+      return new Response('{}', { status: k === 'k1' ? 401 : 403 });
+    },
+  });
+  assert.deepEqual(blockedOrgsRecorded.sort(), ['slot-1', 'slot-2']);
 });
 
 test('surrogate-safe helpers prevent unpaired UTF-16 surrogates from reaching Postgres JSONB', () => {
@@ -368,4 +513,5 @@ test('formatPgErrorDiagnostics extracts Postgres code, detail, where, column, po
   assert.equal(diag.column, 'evidence_snapshot');
   assert.equal(diag.position, '42');
   assert.equal(typeof diag.stack, 'string');
+  assert.ok(String(diag.stack).split('\n').length <= 8, 'stack must be bounded to <= 8 lines');
 });

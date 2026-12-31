@@ -1661,10 +1661,14 @@ async function processChannelThroughPipelineInContext(
     if (!unifiedReevaluation) {
       const { configuredGeminiRoutes, geminiRouteOrg } = await import('./evidenceEngine/providers/GeminiSemanticProvider');
       const { peekSemanticCapacityAvailable } = await import('./providerCapacityState');
+      const { DECISION_2_OPERATION } = await import('./unifiedAdmission/decision2');
       const accounts = configuredGeminiRoutes().map(route => ({ provider: 'gemini' as const, scopeKey: geminiRouteOrg(route) }));
+      let capacityDenied = false;
       const capacityOk = accounts.length === 0
         ? true
-        : await peekSemanticCapacityAvailable(accounts).catch(() => false);
+        : await peekSemanticCapacityAvailable(accounts, Date.now(), undefined, DECISION_2_OPERATION)
+            .then(ok => { if (!ok) capacityDenied = true; return ok; })
+            .catch(() => false);
       if (capacityOk) {
         unifiedReevaluation = await evaluateUnifiedAdmission({
           channelId: candidate.channelId,
@@ -1673,6 +1677,29 @@ async function processChannelThroughPipelineInContext(
           console.warn(`[UnifiedAdmission] classification re-evaluation failed for ${candidate.channelId}:`, error instanceof Error ? error.message : String(error));
           return null;
         });
+      } else if (capacityDenied) {
+        unifiedReevaluation = {
+          evaluationKey: `${candidate.channelId}:${liveUnifiedChecksum}:${UNIFIED_ADMISSION_POLICY_VERSION}:${UNIFIED_ADMISSION_PROMPT_VERSION}`,
+          channelId: candidate.channelId,
+          evidenceChecksum: liveUnifiedChecksum as string,
+          policyVersion: UNIFIED_ADMISSION_POLICY_VERSION,
+          promptVersion: UNIFIED_ADMISSION_PROMPT_VERSION,
+          decision: 'UNCERTAIN',
+          source: 'GEMINI_DECISION_2',
+          model: 'gemini-decision-2',
+          provider: 'gemini',
+          probability: 0,
+          activityProbability: 0,
+          citations: [],
+          reasonCodes: ['DECISION2_UNAVAILABLE', 'DECISION2_CAPACITY_EXHAUSTED', 'SEMANTIC_HOLD'],
+          secondOpinion: null,
+          evidenceSnapshot: canonicalEvidenceSnapshot(classifierInput),
+          latencyMs: 0,
+          inputTokens: null,
+          outputTokens: null,
+          createdAt: new Date().toISOString(),
+          reused: false,
+        };
       }
     }
     // Mirror Admission's unprovisioned-lane degradation: when the lane has no

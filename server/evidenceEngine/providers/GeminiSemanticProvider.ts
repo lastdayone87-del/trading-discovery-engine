@@ -356,9 +356,15 @@ export function attachGeminiRouteErrorSidecar(error: unknown, route: GeminiRoute
  */
 export async function persistAllRoutesUnauthorized(error: unknown, routes: GeminiRoute[]): Promise<void> {
   if ((error as { allRoutesUnauthorized?: unknown })?.allRoutesUnauthorized !== true) return;
+  const carriedOrgs = (error as { unauthorizedOrgs?: unknown })?.unauthorizedOrgs;
+  const allowedOrgs = Array.isArray(carriedOrgs)
+    ? new Set(carriedOrgs.map(org => String(org || '').trim()).filter(Boolean))
+    : null;
+  const orgs = [...new Set(routes.map(geminiRouteOrg))].filter(org => !allowedOrgs || allowedOrgs.has(org));
+  if (!orgs.length) return;
   const resumeAt = Date.now() + 24 * 60 * 60_000;
   let persistedResumeAt = resumeAt;
-  for (const org of [...new Set(routes.map(geminiRouteOrg))]) {
+  for (const org of orgs) {
     try {
       persistedResumeAt = Math.max(persistedResumeAt, await recordProviderCapacityExhausted({
         provider: 'gemini',
@@ -439,6 +445,7 @@ export async function runGeminiRouteFailover<T>(
   }
   let lastError: unknown;
   let unauthorizedFailures = 0;
+  const unauthorizedOrgs = new Set<string>();
   // Count tried routes by outcome instead of comparing cumulative credential
   // failures to the refunded attempt counter: a pool with dead keys plus
   // transient/timeout failures must not look "all unauthorized" just because
@@ -508,8 +515,12 @@ export async function runGeminiRouteFailover<T>(
       const routeUnauthorized = error instanceof ProviderCallError
         && error.routeScoped === true
         && routeScopedReasons.includes('PROVIDER_ROUTE_UNAUTHORIZED');
-      if (routeUnauthorized) unauthorizedFailures += 1;
-      else nonUnauthorizedFailures += 1;
+      if (routeUnauthorized) {
+        unauthorizedFailures += 1;
+        unauthorizedOrgs.add(failedGeminiOrg(error, route));
+      } else {
+        nonUnauthorizedFailures += 1;
+      }
       // Local deferrals never reached upstream: refund the attempt slot.
       if (isLocalProviderDeferral(error)) {
         attemptsMade -= 1;
@@ -548,7 +559,10 @@ export async function runGeminiRouteFailover<T>(
           // every configured route rejected its credential cannot recover
           // without rotation. Mark it so the provider can open a pool block.
           if (unauthorizedFailures >= ordered.length) {
-            Object.assign(error, { allRoutesUnauthorized: true });
+            Object.assign(error, {
+              allRoutesUnauthorized: true,
+              unauthorizedOrgs: [...unauthorizedOrgs],
+            });
           }
           throw error;
         }

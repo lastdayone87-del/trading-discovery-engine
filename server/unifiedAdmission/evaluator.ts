@@ -157,13 +157,15 @@ async function reserveModelCall(input: {
     // By default, capacity scales purely by actual per-key exhaustion.
     const cap = dailyCap(process.env);
     const budgetCharged = input.requestMetadata?.budgetCharged !== false;
-    if (cap !== null && budgetCharged) {
+    if (cap !== null && (budgetCharged || input.provider === 'freeai')) {
       await client.query(`SELECT pg_advisory_xact_lock(hashtext('semantic_admission_model_budget'))`);
       const count = await client.query(
         `SELECT COUNT(*)::int AS used FROM semantic_admission_model_calls
           WHERE created_at >= date_trunc('day', now())
-            AND (request_metadata->>'budgetCharged') IS DISTINCT FROM 'false'
-            AND (provider <> 'freeai' OR outcome = 'SUCCESS')`,
+            AND (
+              ((request_metadata->>'budgetCharged') IS DISTINCT FROM 'false' AND (provider <> 'freeai' OR outcome = 'SUCCESS'))
+              OR (provider = 'freeai' AND outcome = 'IN_PROGRESS')
+            )`,
       );
       if (Number(count.rows[0]?.used || 0) >= cap) {
         await client.query('ROLLBACK');

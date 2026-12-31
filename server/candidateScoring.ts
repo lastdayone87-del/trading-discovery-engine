@@ -320,8 +320,9 @@ export async function processAiAdjudicationJob(job:{id:string;payload:any;attemp
         return block ? { retryAt: block.resumeAt, reasonCode: block.reasonCode } : undefined;
       },
       rotationKey: String(job.id || p.featureSnapshotId || ''),
+      maxAttempts: routes.length,
     }).catch(async error => {
-      await persistAllRoutesUnauthorized(error, routes);
+      await persistAllRoutesUnauthorized(error, routes.filter(route => blockedOrgs.get(geminiRouteOrg(route))?.probeEligible !== false));
       throw error;
     });
     responseText = response.text || '';

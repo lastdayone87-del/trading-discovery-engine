@@ -1310,6 +1310,9 @@ Return ONLY a valid JSON object with format:
                 });
               } catch (error) {
                 attachGeminiRouteErrorSidecar(error, route);
+                if (aiRun && (error as { providerCapacityExhausted?: unknown })?.providerCapacityExhausted === true) {
+                  aiRun.attempts = Math.max(0, aiRun.attempts - 1);
+                }
                 throw error;
               }
             }, {
@@ -1323,8 +1326,9 @@ Return ONLY a valid JSON object with format:
                 return block ? { retryAt: block.resumeAt, reasonCode: block.reasonCode } : undefined;
               },
               rotationKey: channel.channel_id,
+              maxAttempts: geminiRoutes.length,
             }).catch(async error => {
-              await persistAllRoutesUnauthorized(error, geminiRoutes);
+              await persistAllRoutesUnauthorized(error, geminiRoutes.filter(route => blockedOrgs.get(geminiRouteOrg(route))?.probeEligible !== false));
               throw error;
             });
           });
