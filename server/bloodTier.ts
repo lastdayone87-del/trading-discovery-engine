@@ -171,7 +171,7 @@ function hasInteractiveCommunityControl(html: string): boolean {
   const lower = html.toLowerCase();
   let pos = 0;
   let inspected = 0;
-  while (pos < lower.length && inspected < 500) {
+  while (pos < lower.length) {
     const lt = lower.indexOf('<', pos);
     if (lt < 0) break;
     let tagEnd = lt + 1;
@@ -189,6 +189,8 @@ function hasInteractiveCommunityControl(html: string): boolean {
     const isButtonRole = (tagName === 'div' || tagName === 'span')
       && (readHtmlAttr(openTag, 'role') || '').trim().toLowerCase() === 'button';
     if (tagName !== 'a' && tagName !== 'button' && !isButtonRole) continue;
+    // Truncating past 500 controls could hide a community button; escalate instead of certifying a clean miss.
+    if (inspected >= 500) return true;
     inspected++;
     const ariaLabel = readHtmlAttr(openTag, 'aria-label') || '';
     if (COMMUNITY_CONTROL_RE.test(ariaLabel)) return true;
@@ -201,14 +203,25 @@ function hasInteractiveCommunityControl(html: string): boolean {
   return false;
 }
 
-function safeOriginPath(rawUrl: string): string {
+function safeOrigin(rawUrl: string): string {
   try {
-    const u = new URL(rawUrl);
-    return `${u.origin}${u.pathname}`;
+    return new URL(rawUrl).origin;
   } catch {
     return 'invalid-url';
   }
 }
+
+function hasEmbeddedUrlCredentials(rawUrl: string): boolean {
+  try {
+    const u = new URL(rawUrl);
+    return u.username.length > 0 || u.password.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+const MAX_HTML_BYTES = 8 * 1024 * 1024;
+const MAX_RESPONSE_BYTES = 12 * 1024 * 1024;
 
 function logAttempt(fields: {
   requestId?: string;
@@ -220,7 +233,7 @@ function logAttempt(fields: {
   reason?: string;
   seedUrl: string;
 }): void {
-  // Structured single-line log; never emits tokens, headers, cookies, or query strings.
+  // Structured single-line log; never emits tokens, headers, cookies, paths, or query strings.
   console.log(JSON.stringify({
     event: 'blood_tier_attempt',
     engine: 'blood',
@@ -231,7 +244,7 @@ function logAttempt(fields: {
     htmlBytes: fields.htmlBytes,
     outcome: fields.outcome,
     reason: fields.reason,
-    target: safeOriginPath(fields.seedUrl),
+    target: safeOrigin(fields.seedUrl),
   }));
 }
 
@@ -262,6 +275,11 @@ interface BloodServeErrorBody {
 const SERVICE_TRANSIENT_CODES = new Set(['worker_crashed', 'worker_crash', 'pool_unavailable', 'internal_error']);
 const SATURATION_OR_TIMEOUT_CODES = new Set(['timeout', 'memory_limit', 'queue_full', 'saturated', 'cancelled']);
 
+function destBlockReason(reason: string | undefined, privateLabel: string, fallbackLabel: string): string {
+  if (reason === 'NON_PUBLIC_ADDRESS' || reason === 'NON_PUBLIC_RESOLVED_ADDRESS') return privateLabel;
+  return reason || fallbackLabel;
+}
+
 /**
  * Attempt the isolated Blood Browser HTTP tier for one public seed URL.
  * Never throws: every error/gap returns an explicit `LightweightTierOutcome`
@@ -281,6 +299,11 @@ export async function attemptBloodTier(
     : config.pageTimeoutMs + config.connectTimeoutMs;
   const deadlineAt = startedAt + totalBudgetMs;
 
+  if (hasEmbeddedUrlCredentials(seedUrl)) {
+    logAttempt({ durationMs: Date.now() - startedAt, outcome: 'incomplete', reason: 'credentialed-url', seedUrl });
+    return { kind: 'incomplete', reason: 'credentialed-url' };
+  }
+
   if (!bloodSemaphore) bloodSemaphore = new BloodSemaphore(config.concurrency);
   bloodSemaphore.max = config.concurrency;
   const queueWaitMs = Math.min(5000, Math.max(0, deadlineAt - Date.now()));
@@ -299,8 +322,9 @@ export async function attemptBloodTier(
     if (seedRemaining <= 0) return { kind: 'incomplete', reason: 'budget-exhausted' };
     const seedDest = await assessPublicDestination(seedUrl, options.resolveHost, seedRemaining);
     if (!seedDest.allowed) {
-      logAttempt({ durationMs: Date.now() - startedAt, outcome: 'incomplete', reason: 'private-seed-url', seedUrl });
-      return { kind: 'incomplete', reason: 'private-seed-url' };
+      const reason = destBlockReason(seedDest.reason, 'private-seed-url', 'seed-url-blocked');
+      logAttempt({ durationMs: Date.now() - startedAt, outcome: 'incomplete', reason, seedUrl });
+      return { kind: 'incomplete', reason };
     }
 
     if (options.robotsAllowed) {
@@ -364,6 +388,13 @@ export async function attemptBloodTier(
     }
 
     const headerReqId = resp.headers.get('x-request-id') || undefined;
+    const contentLengthHeader = resp.headers.get('content-length');
+    const declaredLength = contentLengthHeader ? Number.parseInt(contentLengthHeader, 10) : NaN;
+    if (Number.isFinite(declaredLength) && declaredLength > MAX_RESPONSE_BYTES) {
+      logAttempt({ requestId: headerReqId, durationMs: Date.now() - startedAt, httpStatus: resp.status, htmlBytes: declaredLength, outcome: 'incomplete', reason: 'oversized-html', seedUrl });
+      return { kind: 'incomplete', reason: 'oversized-html' };
+    }
+
     let parsed: (BloodServeSuccessBody & BloodServeErrorBody) | null = null;
     try {
       parsed = await resp.json() as BloodServeSuccessBody & BloodServeErrorBody;
@@ -414,50 +445,66 @@ export async function attemptBloodTier(
     const title = String(parsed.title || '');
     const contentType = String(parsed.content_type || '').toLowerCase();
     const html = String(parsed.content || '');
+    const htmlBytes = Buffer.byteLength(html, 'utf8');
+
+    if (hasEmbeddedUrlCredentials(finalUrl)) {
+      logAttempt({ requestId, durationMs: Date.now() - startedAt, httpStatus: targetStatus, htmlBytes, outcome: 'incomplete', reason: 'credentialed-url', seedUrl });
+      return { kind: 'incomplete', reason: 'credentialed-url', finalUrl };
+    }
+
+    if (htmlBytes > MAX_HTML_BYTES) {
+      logAttempt({ requestId, durationMs: Date.now() - startedAt, httpStatus: targetStatus, htmlBytes, outcome: 'incomplete', reason: 'oversized-html', seedUrl });
+      return { kind: 'incomplete', reason: 'oversized-html', finalUrl };
+    }
 
     // Reject expired deadline instead of clamping to 1 ms.
     const finalRemaining = deadlineAt - Date.now();
     if (finalRemaining <= 0) {
-      logAttempt({ requestId, durationMs: Date.now() - startedAt, httpStatus: targetStatus, htmlBytes: html.length, outcome: 'incomplete', reason: 'budget-exhausted', seedUrl });
+      logAttempt({ requestId, durationMs: Date.now() - startedAt, httpStatus: targetStatus, htmlBytes, outcome: 'incomplete', reason: 'budget-exhausted', seedUrl });
       return { kind: 'incomplete', reason: 'budget-exhausted', finalUrl };
     }
     const finalDest = await assessPublicDestination(finalUrl, options.resolveHost, finalRemaining);
     if (!finalDest.allowed) {
-      logAttempt({ requestId, durationMs: Date.now() - startedAt, httpStatus: targetStatus, htmlBytes: html.length, outcome: 'incomplete', reason: 'private-final-url', seedUrl });
-      return { kind: 'incomplete', reason: 'private-final-url', finalUrl };
+      const reason = destBlockReason(finalDest.reason, 'private-final-url', 'final-url-blocked');
+      logAttempt({ requestId, durationMs: Date.now() - startedAt, httpStatus: targetStatus, htmlBytes, outcome: 'incomplete', reason, seedUrl });
+      return { kind: 'incomplete', reason, finalUrl };
     }
     // Check robots policy on redirected finalUrl before accepting/extracting HTML.
     if (options.robotsAllowed && finalUrl !== seedUrl) {
       const finalRobots = await options.robotsAllowed(finalUrl).catch(() => 'allow' as const);
       if (finalRobots === 'disallow') {
-        logAttempt({ requestId, durationMs: Date.now() - startedAt, httpStatus: targetStatus, htmlBytes: html.length, outcome: 'incomplete', reason: 'robots-disallowed', seedUrl });
+        logAttempt({ requestId, durationMs: Date.now() - startedAt, httpStatus: targetStatus, htmlBytes, outcome: 'incomplete', reason: 'robots-disallowed', seedUrl });
         return { kind: 'incomplete', reason: 'robots-disallowed', finalUrl };
       }
       if (finalRobots === 'budget') {
         return { kind: 'incomplete', reason: 'robots-budget', finalUrl };
       }
+      if (deadlineAt - Date.now() <= 0) {
+        logAttempt({ requestId, durationMs: Date.now() - startedAt, httpStatus: targetStatus, htmlBytes, outcome: 'incomplete', reason: 'budget-exhausted', seedUrl });
+        return { kind: 'incomplete', reason: 'budget-exhausted', finalUrl };
+      }
     }
 
     if (targetStatus === 403 || targetStatus === 429) {
-      logAttempt({ requestId, durationMs: Date.now() - startedAt, httpStatus: targetStatus, htmlBytes: html.length, outcome: 'bot-wall', reason: `http-${targetStatus}`, seedUrl });
+      logAttempt({ requestId, durationMs: Date.now() - startedAt, httpStatus: targetStatus, htmlBytes, outcome: 'bot-wall', reason: `http-${targetStatus}`, seedUrl });
       return { kind: 'bot-wall', finalUrl };
     }
     if (targetStatus !== undefined && targetStatus >= 400) {
-      logAttempt({ requestId, durationMs: Date.now() - startedAt, httpStatus: targetStatus, htmlBytes: html.length, outcome: 'incomplete', reason: `http-${targetStatus}`, seedUrl });
+      logAttempt({ requestId, durationMs: Date.now() - startedAt, httpStatus: targetStatus, htmlBytes, outcome: 'incomplete', reason: `http-${targetStatus}`, seedUrl });
       return { kind: 'incomplete', reason: `http-${targetStatus}`, finalUrl };
     }
 
     if (contentType && !contentType.includes('html') && !contentType.includes('xhtml')) {
-      logAttempt({ requestId, durationMs: Date.now() - startedAt, httpStatus: targetStatus, htmlBytes: html.length, outcome: 'incomplete', reason: 'non-html', seedUrl });
+      logAttempt({ requestId, durationMs: Date.now() - startedAt, httpStatus: targetStatus, htmlBytes, outcome: 'incomplete', reason: 'non-html', seedUrl });
       return { kind: 'incomplete', reason: 'non-html', finalUrl };
     }
-    if (html.length < config.minHtmlBytes) {
-      logAttempt({ requestId, durationMs: Date.now() - startedAt, httpStatus: targetStatus, htmlBytes: html.length, outcome: 'incomplete', reason: 'short-html', seedUrl });
+    if (htmlBytes < config.minHtmlBytes) {
+      logAttempt({ requestId, durationMs: Date.now() - startedAt, httpStatus: targetStatus, htmlBytes, outcome: 'incomplete', reason: 'short-html', seedUrl });
       return { kind: 'incomplete', reason: 'short-html', finalUrl };
     }
 
     if (looksLikeBotWall(title, html)) {
-      logAttempt({ requestId, durationMs: Date.now() - startedAt, httpStatus: targetStatus, htmlBytes: html.length, outcome: 'bot-wall', reason: 'challenge-page', seedUrl });
+      logAttempt({ requestId, durationMs: Date.now() - startedAt, httpStatus: targetStatus, htmlBytes, outcome: 'bot-wall', reason: 'challenge-page', seedUrl });
       return { kind: 'bot-wall', finalUrl };
     }
 
@@ -465,7 +512,7 @@ export async function attemptBloodTier(
     const candidates = extractDiscordCandidates(`${html}\n${hrefs.join('\n')}`, 'CREATOR_WEBSITES', finalUrl)
       .filter(candidate => Boolean(candidate.nativeInviteCode));
     if (candidates.length > 0) {
-      logAttempt({ requestId, durationMs: Date.now() - startedAt, httpStatus: targetStatus, htmlBytes: html.length, outcome: 'hit', seedUrl });
+      logAttempt({ requestId, durationMs: Date.now() - startedAt, httpStatus: targetStatus, htmlBytes, outcome: 'hit', seedUrl });
       return { kind: 'hit', candidates, finalUrl, truncated: false };
     }
 
@@ -475,7 +522,7 @@ export async function attemptBloodTier(
       requestId,
       durationMs: Date.now() - startedAt,
       httpStatus: targetStatus,
-      htmlBytes: html.length,
+      htmlBytes,
       outcome: 'complete-no-match',
       reason: interactiveEvidence ? 'interactive-evidence' : 'clean-miss',
       seedUrl,

@@ -13,6 +13,7 @@ const ENV_KEYS = [
   'BLOOD_PAGE_TIMEOUT_MS',
   'BLOOD_CONNECT_TIMEOUT_MS',
   'BLOOD_MIN_HTML_BYTES',
+  'BLOOD_SETTLE_MS',
   'BLOOD_EGRESS_PROXY_URL',
 ];
 
@@ -312,4 +313,118 @@ test('bloodTier anchor scanner stays linear on pathological unclosed anchor tags
     assert.ok(Date.now() - t0 < 500, 'scanner must complete quickly without ReDoS');
     assert.equal(out.kind, 'complete-no-match');
   });
+});
+
+test('bloodTier rejects credentialed URLs, logs origin only, caps HTML size, escalates truncated controls, counts UTF-8 bytes, and preserves DNS block reasons', async () => {
+  await withEnv({ BLOOD_ENABLED: 'true', BLOOD_BASE_URL: 'http://blood-browser:9222', BLOOD_MIN_HTML_BYTES: '512' }, async () => {
+    // 1. Embedded credentials in seedUrl must be rejected before fetching.
+    let fetched = false;
+    const credOut = await attemptBloodTier('https://user:secret@creator.example/private/path', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => {
+        fetched = true;
+        throw new Error('must not fetch credentialed URL');
+      }) as typeof fetch,
+    });
+    assert.equal(fetched, false);
+    assert.deepEqual(credOut, { kind: 'incomplete', reason: 'credentialed-url' });
+
+    // 2. Log sanitizer must emit origin only (no pathname).
+    const logs: string[] = [];
+    const origLog = console.log;
+    console.log = (...args: unknown[]) => { logs.push(args.map(String).join(' ')); };
+    try {
+      await attemptBloodTier('https://creator.example/secret/account/id-123', {
+        resolveHost: privateResolver,
+      });
+    } finally {
+      console.log = origLog;
+    }
+    const logged = logs.find(line => line.includes('blood_tier_attempt')) || '';
+    assert.match(logged, /"target":"https:\/\/creator\.example"/);
+    assert.doesNotMatch(logged, /secret\/account/);
+
+    // 3. Non-private destination assessment errors keep their reason instead of private-seed-url.
+    const dnsOut = await attemptBloodTier('https://creator.example/', {
+      resolveHost: async () => { throw new Error('EAI_AGAIN'); },
+    });
+    assert.equal(dnsOut.kind, 'incomplete');
+    if (dnsOut.kind === 'incomplete') assert.notEqual(dnsOut.reason, 'private-seed-url');
+
+    // 4. Oversized rendered HTML (> 8 MiB) returns incomplete oversized-html.
+    const oversized = 'x'.repeat(8 * 1024 * 1024 + 1);
+    const oversizedOut = await attemptBloodTier('https://creator.example/', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://creator.example/',
+        status: 200,
+        title: 'Huge',
+        content_type: 'text/html',
+        content: oversized,
+      })) as typeof fetch,
+    });
+    assert.deepEqual(oversizedOut, { kind: 'incomplete', reason: 'oversized-html', finalUrl: 'https://creator.example/' });
+
+    // 5. Over 500 controls without community keywords escalates instead of certifying a clean miss.
+    const manyButtons = '<a href="/p1">1</a><a href="/p2">2</a><a href="/p3">3</a>' + '<button>Ok</button>'.repeat(502);
+    const truncOut = await attemptBloodTier('https://creator.example/', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://creator.example/',
+        status: 200,
+        title: 'Many Controls',
+        content_type: 'text/html',
+        content: paddedHtml(manyButtons),
+      })) as typeof fetch,
+    });
+    assert.equal(truncOut.kind, 'complete-no-match');
+    if (truncOut.kind === 'complete-no-match') assert.equal(truncOut.interactiveEvidence, true);
+
+    // 6. UTF-8 byte length: 300 2-byte chars = 600 bytes (>= 512), though html.length is only 300.
+    const utf8Body = `<html><body><a href="/1">1</a><a href="/2">2</a><a href="/3">3</a><a href="/4">4</a>${'é'.repeat(250)}</body></html>`;
+    assert.ok(utf8Body.length < 512 && Buffer.byteLength(utf8Body, 'utf8') >= 512);
+    const utf8Out = await attemptBloodTier('https://creator.example/', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://creator.example/',
+        status: 200,
+        title: 'UTF8',
+        content_type: 'text/html',
+        content: utf8Body,
+      })) as typeof fetch,
+    });
+    assert.equal(utf8Out.kind, 'complete-no-match');
+
+    // 7. Exhausted deadline after redirected finalUrl robots check must not return a hit.
+    const finalRobotsExhausted = await attemptBloodTier('https://creator.example/', {
+      totalTimeoutMs: 25,
+      resolveHost: publicResolver,
+      robotsAllowed: async (url) => {
+        if (url.includes('/redirected')) await new Promise(r => setTimeout(r, 40));
+        return 'allow';
+      },
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://creator.example/redirected',
+        status: 200,
+        title: 'Redirected',
+        content_type: 'text/html',
+        content: paddedHtml('<a href="https://discord.gg/lateHit">Join</a>'),
+      })) as typeof fetch,
+    });
+    assert.deepEqual(finalRobotsExhausted, { kind: 'incomplete', reason: 'budget-exhausted', finalUrl: 'https://creator.example/redirected' });
+  });
+});
+
+test('bloodTier withEnv isolates BLOOD_SETTLE_MS', async () => {
+  const prev = process.env.BLOOD_SETTLE_MS;
+  process.env.BLOOD_SETTLE_MS = '9999';
+  try {
+    await withEnv({ BLOOD_ENABLED: 'true', BLOOD_BASE_URL: 'http://blood-browser:9222' }, async () => {
+      assert.equal(bloodTierConfigFromEnv().settleMs, 1500);
+    });
+    assert.equal(process.env.BLOOD_SETTLE_MS, '9999');
+  } finally {
+    if (prev === undefined) delete process.env.BLOOD_SETTLE_MS;
+    else process.env.BLOOD_SETTLE_MS = prev;
+  }
 });

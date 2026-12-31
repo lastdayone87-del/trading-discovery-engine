@@ -5,11 +5,13 @@ Requires=docker.service
 Wants=network-online.target
 
 [Service]
-Type=oneshot
-RemainAfterExit=yes
+Type=simple
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
 WorkingDirectory=/opt/blood-browser
 ExecStartPre=/opt/blood-browser/iptables-blood-egress.sh --apply
-ExecStart=/usr/bin/docker compose -f /opt/blood-browser/docker-compose.blood.yml up -d --remove-orphans
+ExecStart=/usr/bin/docker compose -f /opt/blood-browser/docker-compose.blood.yml up --exit-code-from blood-browser --abort-on-container-exit --remove-orphans
 ExecStop=/usr/bin/docker compose -f /opt/blood-browser/docker-compose.blood.yml down
 
 [Install]

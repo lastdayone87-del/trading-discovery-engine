@@ -1,30 +1,67 @@
 #!/usr/bin/env bash
 # Draft/production firewall script for Blood Browser on `blood-net` (br-blood).
 # Restricts traffic from `blood-net` (172.30.99.0/24) to PUBLIC destinations only:
-#   - Uses a dedicated `BLOOD-EGRESS` chain jumped to at position 1 of DOCKER-USER,
-#     so rules ALWAYS execute before any pre-existing terminal DOCKER-USER RETURN
-#     (Docker <= 27 or upgraded hosts).
+#   - Uses dedicated `BLOOD-EGRESS` / `BLOOD-EGRESS6` chains updated atomically
+#     via `iptables-restore --noflush` / `ip6tables-restore --noflush` (no
+#     fail-open flush window) and jumped to at position 1 of DOCKER-USER so rules
+#     ALWAYS execute before any pre-existing terminal DOCKER-USER RETURN.
 #   - Allows ESTABLISHED,RELATED reply packets and same-bridge TCP port 9222
-#     (app -> Blood Browser) only; drops all other private/host traffic.
+#     strictly TO Blood's pinned IP (app -> 172.30.99.2:9222 only); drops all
+#     other same-bridge (including reverse/peer) and special-use/private/host
+#     traffic while permitting other outbound traffic to public destinations.
 #   - Adds IPv4 and IPv6 INPUT rules blocking new connections from br-blood to
 #     the VPS host itself (e.g., 45.94.58.135).
 #
 # Usage:
 #   ./iptables-blood-egress.sh --dry-run   # print rules without applying (no root required)
-#   ./iptables-blood-egress.sh --apply     # apply rules idempotently
+#   ./iptables-blood-egress.sh --apply     # apply rules atomically and idempotently
 #   ./iptables-blood-egress.sh --remove    # remove rules cleanly
 
 set -euo pipefail
 
 IFACE="${BLOOD_BRIDGE_IFACE:-br-blood}"
 SUBNET_V4="${BLOOD_SUBNET_V4:-172.30.99.0/24}"
+BLOOD_IP_V4="${BLOOD_IP_V4:-172.30.99.2}"
+BLOOD_IP_V6="${BLOOD_IP_V6:-}"
 BLOOD_PORT="${BLOOD_PORT:-9222}"
 VPS_PUBLIC_IP="${VPS_PUBLIC_IP:-45.94.58.135}"
 CHAIN_V4="BLOOD-EGRESS"
 CHAIN_V6="BLOOD-EGRESS6"
 MODE="${1:---dry-run}"
 
+# RFC 1918 / RFC 6890 special-use IPv4 ranges + VPS public IP.
 BLOCKED_V4=(
+  "0.0.0.0/8"
+  "10.0.0.0/8"
+  "100.64.0.0/10"
+  "127.0.0.0/8"
+  "169.254.0.0/16"
+  "172.16.0.0/12"
+  "192.0.0.0/24"
+  "192.0.2.0/24"
+  "192.168.0.0/16"
+  "198.18.0.0/15"
+  "198.51.100.0/24"
+  "203.0.113.0/24"
+  "224.0.0.0/4"
+  "240.0.0.0/4"
+  "255.255.255.255/32"
+  "${VPS_PUBLIC_IP}/32"
+)
+
+BLOCKED_V6=(
+  "::/128"
+  "::1/128"
+  "::ffff:0:0/96"
+  "100::/64"
+  "2001:db8::/32"
+  "fc00::/7"
+  "fe80::/10"
+  "ff00::/8"
+)
+
+# Legacy CIDRs previously written directly into DOCKER-USER (cleaned up on --apply/--remove).
+LEGACY_BLOCKED_V4=(
   "10.0.0.0/8"
   "172.16.0.0/12"
   "192.168.0.0/16"
@@ -36,65 +73,77 @@ BLOCKED_V4=(
   "${VPS_PUBLIC_IP}/32"
 )
 
-BLOCKED_V6=(
-  "::1/128"
-  "fc00::/7"
-  "fe80::/10"
-  "ff00::/8"
-)
+build_v4_restore() {
+  cat <<EOF
+*filter
+:${CHAIN_V4} - [0:0]
+-A ${CHAIN_V4} -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+-A ${CHAIN_V4} -i ${IFACE} -o ${IFACE} -s ${SUBNET_V4} -d ${BLOOD_IP_V4}/32 -p tcp --dport ${BLOOD_PORT} -j RETURN
+EOF
+  for cidr in "${BLOCKED_V4[@]}"; do
+    printf -- '-A %s -i %s ! -o %s -s %s -d %s -j DROP\n' "$CHAIN_V4" "$IFACE" "$IFACE" "$SUBNET_V4" "$cidr"
+  done
+  cat <<EOF
+-A ${CHAIN_V4} -i ${IFACE} -o ${IFACE} -s ${SUBNET_V4} -d ${SUBNET_V4} -j DROP
+-A ${CHAIN_V4} -j RETURN
+COMMIT
+EOF
+}
 
-run_cmd() {
-  if [ "$MODE" = "--dry-run" ]; then
-    printf '[dry-run] %s\n' "$*"
-  else
-    "$@"
+build_v6_restore() {
+  cat <<EOF
+*filter
+:${CHAIN_V6} - [0:0]
+-A ${CHAIN_V6} -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+EOF
+  if [ -n "$BLOOD_IP_V6" ]; then
+    printf -- '-A %s -i %s -o %s -d %s -p tcp --dport %s -j RETURN\n' "$CHAIN_V6" "$IFACE" "$IFACE" "$BLOOD_IP_V6" "$BLOOD_PORT"
   fi
+  for cidr in "${BLOCKED_V6[@]}"; do
+    printf -- '-A %s -i %s ! -o %s -d %s -j DROP\n' "$CHAIN_V6" "$IFACE" "$IFACE" "$cidr"
+  done
+  # Restrict same-bridge IPv6 traffic: drop everything except optional BLOOD_IP_V6:BLOOD_PORT above.
+  cat <<EOF
+-A ${CHAIN_V6} -i ${IFACE} -o ${IFACE} -j DROP
+-A ${CHAIN_V6} -j RETURN
+COMMIT
+EOF
 }
 
 apply_v4() {
-  # 1. Block new inbound connections from br-blood to the VPS host itself.
-  if [ "$MODE" = "--dry-run" ] || ! iptables -C INPUT -i "$IFACE" -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP 2>/dev/null; then
-    run_cmd iptables -I INPUT 1 -i "$IFACE" -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP
+  if [ "$MODE" = "--dry-run" ]; then
+    printf '[dry-run] iptables -I INPUT 1 -i %s -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP\n' "$IFACE"
+    printf '[dry-run] iptables-restore --noflush <<'\''EOF'\''\n'
+    build_v4_restore
+    printf 'EOF\n'
+    printf '[dry-run] iptables -I DOCKER-USER 1 -i %s -j %s\n' "$IFACE" "$CHAIN_V4"
+    return 0
   fi
 
-  # 2. Rebuild dedicated BLOOD-EGRESS chain in guaranteed order.
-  if [ "$MODE" = "--dry-run" ]; then
-    run_cmd iptables -N "$CHAIN_V4"
-    run_cmd iptables -F "$CHAIN_V4"
-  else
-    iptables -N "$CHAIN_V4" 2>/dev/null || true
-    iptables -F "$CHAIN_V4"
+  # 1. Block new inbound connections from br-blood to the VPS host itself.
+  if ! iptables -C INPUT -i "$IFACE" -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP 2>/dev/null; then
+    iptables -I INPUT 1 -i "$IFACE" -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP
   fi
-  run_cmd iptables -A "$CHAIN_V4" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
-  # Allow app -> blood-browser:9222 on the same bridge only (never arbitrary ports).
-  run_cmd iptables -A "$CHAIN_V4" -i "$IFACE" -o "$IFACE" -s "$SUBNET_V4" -d "$SUBNET_V4" -p tcp --dport "$BLOOD_PORT" -j RETURN
-  for cidr in "${BLOCKED_V4[@]}"; do
-    run_cmd iptables -A "$CHAIN_V4" -i "$IFACE" ! -o "$IFACE" -s "$SUBNET_V4" -d "$cidr" -j DROP
-  done
-  # Also block Blood from initiating connections to non-9222 ports on same bridge.
-  run_cmd iptables -A "$CHAIN_V4" -i "$IFACE" -o "$IFACE" -s "$SUBNET_V4" -d "$SUBNET_V4" -j DROP
-  run_cmd iptables -A "$CHAIN_V4" -j RETURN
+
+  # 2. Atomically create/replace BLOOD-EGRESS (no fail-open flush window).
+  build_v4_restore | iptables-restore --noflush
 
   # 3. Clean up any legacy direct DOCKER-USER rules from earlier versions, then
   #    ensure jump sits at position 1 (before any existing terminal RETURN).
-  if [ "$MODE" = "--apply" ]; then
-    while iptables -C DOCKER-USER -i "$IFACE" -s "$SUBNET_V4" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN 2>/dev/null; do
-      iptables -D DOCKER-USER -i "$IFACE" -s "$SUBNET_V4" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+  while iptables -C DOCKER-USER -i "$IFACE" -s "$SUBNET_V4" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN 2>/dev/null; do
+    iptables -D DOCKER-USER -i "$IFACE" -s "$SUBNET_V4" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+  done
+  for cidr in "${LEGACY_BLOCKED_V4[@]}"; do
+    while iptables -C DOCKER-USER -i "$IFACE" -s "$SUBNET_V4" -d "$cidr" -j DROP 2>/dev/null; do
+      iptables -D DOCKER-USER -i "$IFACE" -s "$SUBNET_V4" -d "$cidr" -j DROP
     done
-    for cidr in "${BLOCKED_V4[@]}"; do
-      while iptables -C DOCKER-USER -i "$IFACE" -s "$SUBNET_V4" -d "$cidr" -j DROP 2>/dev/null; do
-        iptables -D DOCKER-USER -i "$IFACE" -s "$SUBNET_V4" -d "$cidr" -j DROP
-      done
-    done
-    while iptables -C DOCKER-USER -i "$IFACE" -j "$CHAIN_V4" 2>/dev/null; do
-      iptables -D DOCKER-USER -i "$IFACE" -j "$CHAIN_V4"
-    done
-  fi
-  run_cmd iptables -I DOCKER-USER 1 -i "$IFACE" -j "$CHAIN_V4"
+  done
+  while iptables -C DOCKER-USER -i "$IFACE" -j "$CHAIN_V4" 2>/dev/null; do
+    iptables -D DOCKER-USER -i "$IFACE" -j "$CHAIN_V4"
+  done
+  iptables -I DOCKER-USER 1 -i "$IFACE" -j "$CHAIN_V4"
 
-  if [ "$MODE" = "--apply" ]; then
-    echo "Applied IPv4 INPUT and DOCKER-USER -> ${CHAIN_V4} rules for ${IFACE} (${SUBNET_V4})."
-  fi
+  echo "Applied IPv4 INPUT and DOCKER-USER -> ${CHAIN_V4} rules atomically for ${IFACE} (${SUBNET_V4}, Blood=${BLOOD_IP_V4})."
 }
 
 remove_v4() {
@@ -104,11 +153,10 @@ remove_v4() {
   while iptables -C DOCKER-USER -i "$IFACE" -j "$CHAIN_V4" 2>/dev/null; do
     iptables -D DOCKER-USER -i "$IFACE" -j "$CHAIN_V4"
   done
-  # Also remove any legacy direct rules.
   while iptables -C DOCKER-USER -i "$IFACE" -s "$SUBNET_V4" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN 2>/dev/null; do
     iptables -D DOCKER-USER -i "$IFACE" -s "$SUBNET_V4" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
   done
-  for cidr in "${BLOCKED_V4[@]}"; do
+  for cidr in "${LEGACY_BLOCKED_V4[@]}"; do
     while iptables -C DOCKER-USER -i "$IFACE" -s "$SUBNET_V4" -d "$cidr" -j DROP 2>/dev/null; do
       iptables -D DOCKER-USER -i "$IFACE" -s "$SUBNET_V4" -d "$cidr" -j DROP
     done
@@ -122,33 +170,27 @@ remove_v4() {
 
 apply_v6() {
   if [ "$MODE" = "--dry-run" ]; then
-    run_cmd ip6tables -I INPUT 1 -i "$IFACE" -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP
-    run_cmd ip6tables -N "$CHAIN_V6"
-    run_cmd ip6tables -F "$CHAIN_V6"
-    run_cmd ip6tables -A "$CHAIN_V6" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
-    for cidr in "${BLOCKED_V6[@]}"; do
-      run_cmd ip6tables -A "$CHAIN_V6" -i "$IFACE" -d "$cidr" -j DROP
-    done
-    run_cmd ip6tables -A "$CHAIN_V6" -j RETURN
-    run_cmd ip6tables -I DOCKER-USER 1 -i "$IFACE" -j "$CHAIN_V6"
+    printf '[dry-run] ip6tables -I INPUT 1 -i %s -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP\n' "$IFACE"
+    printf '[dry-run] ip6tables-restore --noflush <<'\''EOF'\''\n'
+    build_v6_restore
+    printf 'EOF\n'
+    printf '[dry-run] ip6tables -I DOCKER-USER 1 -i %s -j %s\n' "$IFACE" "$CHAIN_V6"
     return 0
   fi
+
   command -v ip6tables >/dev/null 2>&1 || return 0
+  command -v ip6tables-restore >/dev/null 2>&1 || return 0
   if ! ip6tables -C INPUT -i "$IFACE" -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP 2>/dev/null; then
     ip6tables -I INPUT 1 -i "$IFACE" -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP
   fi
   ip6tables -L DOCKER-USER >/dev/null 2>&1 || return 0
-  ip6tables -N "$CHAIN_V6" 2>/dev/null || true
-  ip6tables -F "$CHAIN_V6"
-  ip6tables -A "$CHAIN_V6" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
-  for cidr in "${BLOCKED_V6[@]}"; do
-    ip6tables -A "$CHAIN_V6" -i "$IFACE" -d "$cidr" -j DROP
-  done
-  ip6tables -A "$CHAIN_V6" -j RETURN
+  # Atomically create/replace BLOOD-EGRESS6 (no fail-open flush window).
+  build_v6_restore | ip6tables-restore --noflush
   while ip6tables -C DOCKER-USER -i "$IFACE" -j "$CHAIN_V6" 2>/dev/null; do
     ip6tables -D DOCKER-USER -i "$IFACE" -j "$CHAIN_V6"
   done
   ip6tables -I DOCKER-USER 1 -i "$IFACE" -j "$CHAIN_V6"
+  echo "Applied IPv6 INPUT and DOCKER-USER -> ${CHAIN_V6} rules atomically for ${IFACE}."
 }
 
 remove_v6() {

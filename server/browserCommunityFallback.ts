@@ -5289,7 +5289,7 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
   retain(seedUrl,seedUrl);
 
   const tierTrail: TierTrailEntry[] = [];
-  const tierEngines = ['moli', 'lightpanda', 'browserless', 'chromium-local'] as const;
+  const tierEngines = ['blood', 'moli', 'lightpanda', 'browserless', 'chromium-local'] as const;
   const bloodTierEnabled = bloodTierConfigFromEnv().enabled;
   const moliTierEnabled = moliTierConfigFromEnv().enabled;
   const lightpandaTierEnabled = lightpandaTierConfigFromEnv().enabled;
@@ -5317,7 +5317,8 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
         else appendNotStartedTier(engine, reason, 'skipped');
         continue;
       }
-      const disabled = engine === 'moli' ? !moliTierEnabled
+      const disabled = engine === 'blood' ? !bloodTierEnabled
+        : engine === 'moli' ? !moliTierEnabled
         : engine === 'lightpanda' ? !lightpandaTierEnabled
         : !remoteTierEnabled;
       if (disabled) appendNotStartedTier(engine, 'disabled', 'incomplete');
@@ -5526,6 +5527,8 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
         return completeNoMatchReturn('Blood', oc.finalUrl, startedAt);
       }
       if (limits.totalTimeoutMs <= 0) { finishTierTrail('budget-exhausted'); return budgetExhaustedReturn(); }
+    } else {
+      appendNotStartedTier('blood', 'disabled', 'incomplete');
     }
     if (moliTierEnabled) {
       const startedAt = Date.now();
@@ -5600,10 +5603,10 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
     // fallback is enabled. Record any lightweight tier that never produced an
     // outcome as not-started/tier-error, but leave chromium-local open so the
     // hard gate or the actual local execution path records it truthfully.
-    if (bloodTierEnabled && !hasTierTrail('blood')) appendNotStartedTier('blood', 'tier-error', 'incomplete');
-    for (const engine of ['moli', 'lightpanda', 'browserless'] as const) {
+    for (const engine of ['blood', 'moli', 'lightpanda', 'browserless'] as const) {
       if (hasTierTrail(engine)) continue;
-      const disabled = engine === 'moli' ? !moliTierEnabled
+      const disabled = engine === 'blood' ? !bloodTierEnabled
+        : engine === 'moli' ? !moliTierEnabled
         : engine === 'lightpanda' ? !lightpandaTierEnabled
         : !remoteTierEnabled;
       if (disabled) appendNotStartedTier(engine, 'disabled', 'incomplete');

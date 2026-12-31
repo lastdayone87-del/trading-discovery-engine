@@ -10,8 +10,8 @@ This directory contains the draft isolation config for running `blood-browser se
 - **Auth:** `--token-file /run/secrets/blood_browser_token` (read-only secret file; app sends `BLOOD_BROWSER_TOKEN` as Bearer token).
 - **Hardening:** non-root (`65534:65534`), `read_only: true`, `tmpfs` `/tmp` (`noexec,nosuid,nodev`), `cap_drop: [ALL]`, `no-new-privileges:true`, `pids_limit: 128`.
 - **Resource caps:** `cpus: "1.5"`, `mem_limit: 1024m`, `memswap_limit: 1024m`, `--workers 2 --in-flight 2 --queue 16 --memory-mb 512 --max-pages 100 --timeout-ms 25000 --io-timeout 8000`.
-- **Network isolation:** Never attach `blood-browser` to the `coolify` network. Only the app container joins `blood-net` as a client. `iptables-blood-egress.sh` installs a dedicated `BLOOD-EGRESS` chain at position 1 of `DOCKER-USER` (ahead of any terminal `RETURN`), allows only `ESTABLISHED,RELATED` and same-bridge TCP `9222` (app -> Blood), and drops new inbound (`INPUT`) and outbound traffic to RFC1918, loopback, link-local, CGNAT, multicast, reserved ranges, and the VPS public IP.
-- **Reboot safety:** `restart: "no"` in Compose; enable `blood-browser.service` (`After=docker.service`) so firewall rules are applied before the container starts on every boot.
+- **Network isolation:** Never attach `blood-browser` to the `coolify` network. Only the app container joins `blood-net` as a client. `iptables-blood-egress.sh` atomically installs a dedicated `BLOOD-EGRESS` chain at position 1 of `DOCKER-USER` (ahead of any terminal `RETURN`), allows established replies and same-bridge TCP `9222` strictly to Blood's pinned IP (`172.30.99.2`, app -> Blood only), permits other outbound traffic to non-blocked public destinations, drops new inbound (`INPUT`), non-`9222` / reverse same-bridge traffic (including all new same-bridge IPv6 traffic unless `BLOOD_IP_V6` is set), and outbound traffic to RFC1918, loopback, link-local, CGNAT, multicast, reserved ranges, and the VPS public IP.
+- **Reboot & crash safety:** `restart: "no"` in Compose; `blood-browser.service` runs `docker compose up` in the foreground (`Type=simple`, `Restart=on-failure`, `After=docker.service`) with `ExecStartPre=/opt/blood-browser/iptables-blood-egress.sh --apply`, so firewall rules are applied before every boot, crash, or OOM restart.
 - **Scope:** Public GET pages only — no logins, cookies, or credentials.
 
 ## Pre-launch Checklist (when approved)
@@ -23,7 +23,7 @@ This directory contains the draft isolation config for running `blood-browser se
    sudo chown 65534:65534 /etc/blood-browser/token && sudo chmod 0400 /etc/blood-browser/token
    ```
 3. Verify the container's image UID and `read_only` compatibility on pull before starting.
-4. Install the runtime files at `/opt/blood-browser` and enable the systemd unit (which runs `iptables-blood-egress.sh --apply` before `docker compose up -d`):
+4. Install the runtime files at `/opt/blood-browser` and enable the systemd unit (which runs `iptables-blood-egress.sh --apply` before foreground `docker compose up`):
    ```bash
    sudo mkdir -p /opt/blood-browser
    sudo cp docker-compose.blood.yml iptables-blood-egress.sh /opt/blood-browser/
