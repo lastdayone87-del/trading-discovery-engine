@@ -5499,18 +5499,21 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
         telemetry,
       };
     };
-    const budgetExhaustedReturn = (): BrowserFallbackResult => ({
-      foundInvite: null,
-      inspectedPages: 0,
-      scrolls: 0,
-      clicks: 0,
-      complete: false,
-      retryable: true,
-      timedOut: true,
-      failureClass: 'RENDERED_TIMEOUT',
-      detail: 'Rendered inspection budget exhausted by lightweight tiers; retryable timeout deferral.',
-      telemetry,
-    });
+    const budgetExhaustedReturn = (completedTier?: { startedAt: number }): BrowserFallbackResult => {
+      if (completedTier) stampTier(completedTier.startedAt);
+      return {
+        foundInvite: null,
+        inspectedPages: completedTier ? 1 : 0,
+        scrolls: 0,
+        clicks: 0,
+        complete: false,
+        retryable: true,
+        timedOut: true,
+        failureClass: 'RENDERED_TIMEOUT',
+        detail: 'Rendered inspection budget exhausted by lightweight tiers; retryable timeout deferral.',
+        telemetry,
+      };
+    };
     const shouldEscalateCompleteMiss = (outcome: { interactiveEvidence: boolean }): boolean =>
       outcome.interactiveEvidence || creatorCanonical || isAuditSample(seedUrl, auditSamplePctFromEnv());
     const noteTierOutcome = (oc: LightweightTierOutcome | null) => {
@@ -5519,7 +5522,13 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
     // When a lightweight non-interactive tier completes HTML extraction without
     // an invite but flags interactive/creator/audit escalation, skip remaining
     // non-interactive fetchers (Moli/Lightpanda) and escalate directly to
-    // Browserless instead of redundantly re-fetching the same static DOM.
+    // Browserless (or local Chromium / terminal escalation-required) instead of
+    // redundantly re-fetching the same static DOM.
+    const escalationSkipReason = remoteTierEnabled
+      ? 'escalated-to-browserless'
+      : localFallback
+        ? 'escalated-to-local-chromium'
+        : 'escalation-required';
     let escalationSource: { tier: string; finalUrl: string; startedAt: number } | null = null;
     if (bloodTierEnabled) {
       const startedAt = Date.now();
@@ -5536,12 +5545,12 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
         }
         escalationSource = { tier: 'Blood', finalUrl: oc.finalUrl, startedAt };
       }
-      if (limits.totalTimeoutMs <= 0) { finishTierTrail('budget-exhausted'); return budgetExhaustedReturn(); }
+      if (limits.totalTimeoutMs <= 0) { finishTierTrail('budget-exhausted'); return budgetExhaustedReturn(escalationSource ?? undefined); }
     } else {
       appendNotStartedTier('blood', 'disabled', 'incomplete');
     }
     if (escalationSource) {
-      if (moliTierEnabled) appendNotStartedTier('moli', 'escalated-to-browserless', 'incomplete');
+      if (moliTierEnabled) appendNotStartedTier('moli', escalationSkipReason, 'incomplete');
       else appendNotStartedTier('moli', 'disabled', 'incomplete');
     } else if (moliTierEnabled) {
       const startedAt = Date.now();
@@ -5558,12 +5567,12 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
         }
         escalationSource = { tier: 'Moli', finalUrl: oc.finalUrl, startedAt };
       }
-      if (limits.totalTimeoutMs <= 0) { finishTierTrail('budget-exhausted'); return budgetExhaustedReturn(); }
+      if (limits.totalTimeoutMs <= 0) { finishTierTrail('budget-exhausted'); return budgetExhaustedReturn(escalationSource ?? undefined); }
     } else {
       appendNotStartedTier('moli', 'disabled', 'incomplete');
     }
     if (escalationSource) {
-      if (lightpandaTierEnabled) appendNotStartedTier('lightpanda', 'escalated-to-browserless', 'incomplete');
+      if (lightpandaTierEnabled) appendNotStartedTier('lightpanda', escalationSkipReason, 'incomplete');
       else appendNotStartedTier('lightpanda', 'disabled', 'incomplete');
     } else if (lightpandaTierEnabled) {
       const startedAt = Date.now();
@@ -5580,7 +5589,7 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
         }
         escalationSource = { tier: 'Lightpanda', finalUrl: oc.finalUrl, startedAt };
       }
-      if (limits.totalTimeoutMs <= 0) { finishTierTrail('budget-exhausted'); return budgetExhaustedReturn(); }
+      if (limits.totalTimeoutMs <= 0) { finishTierTrail('budget-exhausted'); return budgetExhaustedReturn(escalationSource ?? undefined); }
     } else {
       appendNotStartedTier('lightpanda', 'disabled', 'incomplete');
     }

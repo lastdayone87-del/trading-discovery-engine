@@ -4294,25 +4294,47 @@ export async function upsertSiteInspection(row: {
   const initialPendingClaims = (row.claimStatus || 'NONE') === 'PENDING' && claimChannel && Array.isArray(row.candidates) && row.candidates.length
     ? { [claimChannel]: row.candidates }
     : {};
-  // Rank existing vs incoming facts so a weaker failure (e.g., RENDERED_TIMEOUT
-  // or a REDIRECTED alias write) can never erase a fresh FOUND or clean
-  // rendered INSPECTED_NO_MATCH row. Stale rows past their trust TTL (30d for
-  // complete facts, 24h for incomplete/retryable) may always be replaced.
+  const arrOrEmpty = (col: string) => `(CASE WHEN jsonb_typeof(${col}) = 'array' THEN ${col} ELSE '[]'::jsonb END)`;
+  const cappedMergedObs = (keyExpr: string) => `COALESCE((
+          SELECT jsonb_agg(obs ORDER BY ord DESC)
+            FROM (
+              SELECT obs, ord
+                FROM (
+                  SELECT DISTINCT ON (${keyExpr}) obs, ord
+                    FROM jsonb_array_elements(${arrOrEmpty('site_inspections.observations')} || ${arrOrEmpty('excluded.observations')}) WITH ORDINALITY AS t(obs, ord)
+                   ORDER BY ${keyExpr}, ord DESC
+                ) deduped
+               ORDER BY ord DESC
+               LIMIT 50
+            ) capped
+        ), excluded.observations)`;
+  // Rank existing vs incoming facts so weaker writes (e.g., RENDERED_TIMEOUT,
+  // unrendered FOUND retry, or a REDIRECTED alias) never erase fresh stronger
+  // facts. Demote discarded/non-borrowable rows so fresh clean coverage can
+  // replace them. Stale rows past trust TTL (30d complete, 24h incomplete)
+  // may always be replaced.
+  const existingBorrowable = `(COALESCE(site_inspections.provenance->>'coverageBorrowable','') <> 'false' AND site_inspections.claim_status <> 'DISCARDED')`;
   const existingFresh = `(
+    ${existingBorrowable} AND
     CASE
-      WHEN site_inspections.retryable OR site_inspections.outcome IN ('PARTIALLY_INSPECTED','ACQUISITION_FAILED','REDIRECTED')
+      WHEN site_inspections.retryable
+        OR site_inspections.outcome = 'PARTIALLY_INSPECTED'
+        OR (site_inspections.outcome = 'ACQUISITION_FAILED' AND site_inspections.failure_class = 'REDIRECT_LIMIT')
         THEN site_inspections.last_observed_at >= now() - interval '24 hours'
       ELSE site_inspections.last_observed_at >= now() - interval '30 days'
     END
   )`;
   const rankExpr = (prefix: string) => `(
     CASE
-      WHEN ${prefix}.outcome = 'FOUND' THEN 4
-      WHEN ${prefix}.outcome = 'INSPECTED_NO_MATCH' AND ${prefix}.rendered_covered AND NOT ${prefix}.retryable THEN 3
-      WHEN ${prefix}.outcome IN ('INSPECTED_NO_MATCH','PARTIALLY_INSPECTED') THEN 2
-      ELSE 1
+      WHEN ${prefix}.outcome = 'FOUND' AND ${prefix}.rendered_covered AND NOT ${prefix}.retryable THEN 5
+      WHEN ${prefix}.outcome = 'FOUND' AND NOT ${prefix}.retryable THEN 4
+      WHEN ${prefix}.outcome = 'FOUND' THEN 3
+      WHEN ${prefix}.outcome = 'INSPECTED_NO_MATCH' AND ${prefix}.rendered_covered AND NOT ${prefix}.retryable THEN 2
+      WHEN ${prefix}.outcome IN ('INSPECTED_NO_MATCH','PARTIALLY_INSPECTED') THEN 1
+      ELSE 0
     END
   )`;
+  const incomingCleanRendered = `(excluded.outcome = 'INSPECTED_NO_MATCH' AND excluded.rendered_covered AND NOT excluded.retryable)`;
   const keepExistingFacts = `(
     (${existingFresh} AND ${rankExpr('excluded')} < ${rankExpr('site_inspections')})
     OR (${existingFresh} AND excluded.outcome = 'REDIRECTED' AND site_inspections.outcome <> 'REDIRECTED')
@@ -4320,11 +4342,15 @@ export async function upsertSiteInspection(row: {
   const mergeRedirectBindings = `(
     excluded.outcome = 'REDIRECTED' AND site_inspections.outcome = 'REDIRECTED'
   )`;
-  const mergeSameRankClean = `(
-    excluded.outcome = 'INSPECTED_NO_MATCH' AND excluded.rendered_covered AND NOT excluded.retryable
-    AND site_inspections.outcome = 'INSPECTED_NO_MATCH' AND site_inspections.rendered_covered AND NOT site_inspections.retryable
-    AND ${existingFresh}
+  const mergeCleanObservations = `(
+    ${existingFresh} AND ${incomingCleanRendered}
+    AND (
+      site_inspections.outcome = 'FOUND'
+      OR (site_inspections.outcome = 'INSPECTED_NO_MATCH' AND site_inspections.rendered_covered AND NOT site_inspections.retryable)
+    )
   )`;
+  const obsKeyExpr = `LOWER(REGEXP_REPLACE(COALESCE(NULLIF(obs->>'requestedUrl',''), NULLIF(obs->>'finalUrl',''), 'ord:'||ord), '/+$', ''))`;
+  const redirectKeyExpr = `LOWER(REGEXP_REPLACE(COALESCE(NULLIF(obs->>'requestedUrl',''), 'ord:'||ord), '/+$', ''))`;
   await db.query(`INSERT INTO site_inspections(site_identity,identity_tier,identity_basis,canonical_url,final_url,outcome,retryable,http_status,failure_class,detail,payload_checksum,candidates,observations,rendered_covered,source_channel_id,claim_status,community_intents,provenance,pending_claims,first_observed_at,last_observed_at,observed_count)
     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,now(),now(),1)
     ON CONFLICT(site_identity) DO UPDATE SET
@@ -4339,44 +4365,31 @@ export async function upsertSiteInspection(row: {
       detail=CASE WHEN ${keepExistingFacts} THEN site_inspections.detail ELSE excluded.detail END,
       payload_checksum=CASE WHEN ${keepExistingFacts} THEN site_inspections.payload_checksum ELSE excluded.payload_checksum END,
       candidates=CASE
-        WHEN site_inspections.claim_status='PENDING' AND jsonb_array_length(site_inspections.candidates)>0 AND jsonb_array_length(excluded.candidates)=0 THEN site_inspections.candidates
+        WHEN site_inspections.claim_status='PENDING' AND jsonb_array_length(${arrOrEmpty('site_inspections.candidates')})>0 AND jsonb_array_length(${arrOrEmpty('excluded.candidates')})=0 THEN site_inspections.candidates
         WHEN ${keepExistingFacts} THEN site_inspections.candidates
         ELSE excluded.candidates END,
       observations=CASE
-        WHEN ${mergeRedirectBindings} THEN COALESCE((
-          SELECT jsonb_agg(obs ORDER BY ord DESC)
-            FROM (
-              SELECT DISTINCT ON (COALESCE(NULLIF(obs->>'requestedUrl',''), 'ord:'||ord)) obs, ord
-                FROM jsonb_array_elements(COALESCE(site_inspections.observations,'[]'::jsonb) || COALESCE(excluded.observations,'[]'::jsonb)) WITH ORDINALITY AS t(obs, ord)
-               ORDER BY COALESCE(NULLIF(obs->>'requestedUrl',''), 'ord:'||ord), ord DESC
-            ) deduped
-           LIMIT 50
-        ), excluded.observations)
-        WHEN ${mergeSameRankClean} THEN COALESCE((
-          SELECT jsonb_agg(obs ORDER BY ord DESC)
-            FROM (
-              SELECT DISTINCT ON (COALESCE(NULLIF(obs->>'requestedUrl',''), NULLIF(obs->>'finalUrl',''), 'ord:'||ord)) obs, ord
-                FROM jsonb_array_elements(COALESCE(site_inspections.observations,'[]'::jsonb) || COALESCE(excluded.observations,'[]'::jsonb)) WITH ORDINALITY AS t(obs, ord)
-               ORDER BY COALESCE(NULLIF(obs->>'requestedUrl',''), NULLIF(obs->>'finalUrl',''), 'ord:'||ord), ord DESC
-            ) deduped
-           LIMIT 50
-        ), excluded.observations)
+        WHEN ${mergeRedirectBindings} THEN ${cappedMergedObs(redirectKeyExpr)}
+        WHEN ${mergeCleanObservations} THEN ${cappedMergedObs(obsKeyExpr)}
         WHEN ${keepExistingFacts} THEN site_inspections.observations
         ELSE excluded.observations END,
       rendered_covered=CASE WHEN ${keepExistingFacts} THEN site_inspections.rendered_covered ELSE excluded.rendered_covered END,
       source_channel_id=CASE
-        WHEN site_inspections.claim_status='PENDING' AND jsonb_array_length(site_inspections.candidates)>0 AND jsonb_array_length(excluded.candidates)=0 THEN site_inspections.source_channel_id
+        WHEN site_inspections.claim_status='PENDING' AND jsonb_array_length(${arrOrEmpty('site_inspections.candidates')})>0 AND jsonb_array_length(${arrOrEmpty('excluded.candidates')})=0 THEN site_inspections.source_channel_id
         WHEN ${keepExistingFacts} THEN site_inspections.source_channel_id
         ELSE excluded.source_channel_id END,
-      community_intents=CASE WHEN jsonb_array_length(excluded.community_intents)=0 AND jsonb_array_length(site_inspections.community_intents)>0 THEN site_inspections.community_intents ELSE excluded.community_intents END,
+      community_intents=CASE
+        WHEN ${keepExistingFacts} AND jsonb_array_length(${arrOrEmpty('site_inspections.community_intents')})>0 THEN site_inspections.community_intents
+        WHEN jsonb_array_length(${arrOrEmpty('excluded.community_intents')})=0 AND jsonb_array_length(${arrOrEmpty('site_inspections.community_intents')})>0 THEN site_inspections.community_intents
+        ELSE excluded.community_intents END,
       provenance=CASE WHEN ${keepExistingFacts} THEN site_inspections.provenance ELSE excluded.provenance END,
       pending_claims=CASE
-        WHEN excluded.claim_status='PENDING' AND excluded.source_channel_id IS NOT NULL AND jsonb_array_length(excluded.candidates)>0
+        WHEN excluded.claim_status='PENDING' AND excluded.source_channel_id IS NOT NULL AND jsonb_array_length(${arrOrEmpty('excluded.candidates')})>0
         THEN (
           CASE WHEN COALESCE(site_inspections.pending_claims,'{}'::jsonb)='{}'::jsonb
                     AND site_inspections.claim_status='PENDING'
                     AND site_inspections.source_channel_id IS NOT NULL
-                    AND jsonb_array_length(site_inspections.candidates)>0
+                    AND jsonb_array_length(${arrOrEmpty('site_inspections.candidates')})>0
                THEN jsonb_build_object(site_inspections.source_channel_id,site_inspections.candidates)
                ELSE COALESCE(site_inspections.pending_claims,'{}'::jsonb) END
         ) || jsonb_build_object(
@@ -4387,8 +4400,8 @@ export async function upsertSiteInspection(row: {
                 SELECT DISTINCT ON (COALESCE(NULLIF(candidate->>'candidateId',''), 'ord:'||ord))
                        candidate, ord
                   FROM jsonb_array_elements(
-                         COALESCE(site_inspections.pending_claims->excluded.source_channel_id,'[]'::jsonb)
-                         || excluded.candidates
+                         ${arrOrEmpty("site_inspections.pending_claims->excluded.source_channel_id")}
+                         || ${arrOrEmpty('excluded.candidates')}
                        ) WITH ORDINALITY AS t(candidate, ord)
                  ORDER BY COALESCE(NULLIF(candidate->>'candidateId',''), 'ord:'||ord), ord DESC
               ) merged
@@ -4396,12 +4409,13 @@ export async function upsertSiteInspection(row: {
         )
         ELSE COALESCE(site_inspections.pending_claims,'{}'::jsonb) END,
       claim_status=CASE
-        WHEN excluded.claim_status='PENDING' AND excluded.source_channel_id IS NOT NULL AND jsonb_array_length(excluded.candidates)>0 THEN 'PENDING'
+        WHEN excluded.claim_status='PENDING' AND excluded.source_channel_id IS NOT NULL AND jsonb_array_length(${arrOrEmpty('excluded.candidates')})>0 THEN 'PENDING'
         WHEN COALESCE(site_inspections.pending_claims,'{}'::jsonb) <> '{}'::jsonb THEN 'PENDING'
-        WHEN site_inspections.claim_status='PENDING' AND jsonb_array_length(site_inspections.candidates)>0 AND jsonb_array_length(excluded.candidates)=0 THEN 'PENDING'
+        WHEN site_inspections.claim_status='PENDING' AND jsonb_array_length(${arrOrEmpty('site_inspections.candidates')})>0 AND jsonb_array_length(${arrOrEmpty('excluded.candidates')})=0 THEN 'PENDING'
         WHEN ${keepExistingFacts} THEN site_inspections.claim_status
         ELSE excluded.claim_status END,
-      last_observed_at=now(),observed_count=site_inspections.observed_count+1`,
+      last_observed_at=CASE WHEN ${keepExistingFacts} THEN site_inspections.last_observed_at ELSE now() END,
+      observed_count=site_inspections.observed_count+1`,
     [row.siteIdentity, row.identityTier || 'A', row.identityBasis || '', row.canonicalUrl, row.finalUrl || null, row.outcome, row.retryable, row.httpStatus ?? null, row.failureClass || '', row.detail || '', row.payloadChecksum || null, JSON.stringify(row.candidates || []), JSON.stringify(row.observations || []), row.renderedCovered, row.sourceChannelId || null, row.claimStatus || 'NONE', JSON.stringify(row.communityIntents || []), JSON.stringify(row.provenance || {}), JSON.stringify(initialPendingClaims)]);
 }
 

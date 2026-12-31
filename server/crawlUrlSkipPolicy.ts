@@ -1,4 +1,5 @@
 import { getDb } from './db';
+import { timeoutSuppressionKey } from './communityRetryPolicy';
 
 /**
  * Deterministic terminal failure classes whose repeat is provably futile:
@@ -29,24 +30,13 @@ export interface UrlFailureRow {
 }
 
 /**
- * Normalizes a candidate URL exactly the way crawlExternalLinks normalizes
- * seed URLs before recording them (trim + https:// prefix), so skip lookups
- * match ledger keys. URL variants that differ beyond this (e.g. trailing
- * slash) are treated as distinct targets.
+ * Normalizes a candidate URL identically to `timeoutSuppressionKey` (using
+ * `URL()` for scheme/host-case/default-port/dot-segment/fragment parity,
+ * without rewriting non-HTTP schemes or relative paths into fake `https://`
+ * URLs).
  */
 export function normalizeSkipUrl(rawUrl: string): string {
-  const url = String(rawUrl || '').trim();
-  if (!url) return '';
-  const withScheme = /^https?:\/\//i.test(url) ? url : `https://${url}`;
-  try {
-    const parsed = new URL(withScheme);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return withScheme;
-    parsed.hash = '';
-    parsed.hostname = parsed.hostname.toLowerCase();
-    return parsed.toString();
-  } catch {
-    return withScheme;
-  }
+  return timeoutSuppressionKey(rawUrl);
 }
 
 /**
@@ -209,14 +199,38 @@ export async function fetchUrlFailureHistory(
   perUrlLimit = 12,
 ): Promise<UrlFailureRow[]> {
   const db = await getDb();
-  const cleanUrls = [...new Set((urls || []).map(url => String(url || '').trim()).filter(Boolean))];
+  const expanded = new Set<string>();
+  for (const raw of urls || []) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) continue;
+    expanded.add(trimmed);
+    const normalized = normalizeSkipUrl(trimmed);
+    if (normalized) expanded.add(normalized);
+    // Legacy rows from crawlExternalLinks may store origin-only URLs without a
+    // trailing slash (e.g. "https://example.com") while URL().toString() adds
+    // one ("https://example.com/"). Match both forms in SQL.
+    for (const candidate of [trimmed, normalized]) {
+      if (/^https?:\/\/[^/?#]+\/$/i.test(candidate)) {
+        expanded.add(candidate.slice(0, -1));
+      } else if (/^https?:\/\/[^/?#]+$/i.test(candidate)) {
+        expanded.add(`${candidate}/`);
+      }
+    }
+  }
+  const cleanUrls = [...expanded];
   if (cleanUrls.length > 0) {
     const res = await db.query(
       `SELECT requested_url AS "requestedUrl", failure_class AS "failureClass",
               outcome, observed_at AS "observedAt",
               http_status AS "httpStatus", final_url AS "finalUrl"
        FROM (SELECT requested_url, failure_class, outcome, observed_at, http_status, final_url,
-                    ROW_NUMBER() OVER (PARTITION BY requested_url ORDER BY observed_at DESC, id DESC) AS rn
+                    ROW_NUMBER() OVER (
+                      PARTITION BY CASE
+                        WHEN requested_url ~* '^https?://[^/?#]+/$' THEN RTRIM(requested_url, '/')
+                        ELSE requested_url
+                      END
+                      ORDER BY observed_at DESC, id DESC
+                    ) AS rn
              FROM external_acquisition_observations
              WHERE channel_id = $1 AND requested_url = ANY($2::text[])) ranked
        WHERE rn <= $3

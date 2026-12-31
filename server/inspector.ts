@@ -2466,15 +2466,18 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
         // only. The pre-crawl link records what the creator linked; the
         // destination association below records what was inspected.
         const priorAlias=siteRowsByIdentity.get(requestedIdentity.siteIdentity);
-        if(!priorAlias||priorAlias.outcome==='REDIRECTED'){
+        if(!priorAlias||priorAlias.outcome==='REDIRECTED'||!isSiteInspectionReusable(priorAlias,Date.now())){
           const priorBindings=priorAlias&&priorAlias.outcome==='REDIRECTED'?priorAlias.observations:[];
           const mergedBindings=mergeRedirectBinding(priorBindings,{kind:REDIRECT_BINDING_KIND,requestedUrl:item.url,finalUrl:seedFinal,observedAt:now});
+          const redirectHttpStatus=typeof rollup?.httpStatus==='number'?rollup.httpStatus:null;
+          const redirectDetail=`Redirect observed from ${item.url} to ${seedFinal}; destination facts live under ${identity.siteIdentity}`;
+          const redirectChecksum=checksumSiteFacts({outcome:'REDIRECTED',inviteCodes:[],finalUrl:seedFinal});
           await siteCache.write({
             siteIdentity:requestedIdentity.siteIdentity,identityTier:requestedIdentity.tier,identityBasis:requestedIdentity.basis,
             canonicalUrl:requestedIdentity.crawlUrl,finalUrl:seedFinal,outcome:'REDIRECTED',
-            retryable:false,httpStatus:typeof rollup?.httpStatus==='number'?rollup.httpStatus:null,
-            failureClass:'',detail:`Redirect observed from ${item.url} to ${seedFinal}; destination facts live under ${identity.siteIdentity}`,
-            payloadChecksum:checksumSiteFacts({outcome:'REDIRECTED',inviteCodes:[],finalUrl:seedFinal}),
+            retryable:false,httpStatus:redirectHttpStatus,
+            failureClass:'',detail:redirectDetail,
+            payloadChecksum:redirectChecksum,
             candidates:[],observations:mergedBindings,
             renderedCovered:false,
             provenance:{policyVersion:SITE_INSPECTION_POLICY_VERSION},
@@ -2497,6 +2500,10 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
             finalUrl:seedFinal,
             outcome:'REDIRECTED',
             retryable:false,
+            httpStatus:redirectHttpStatus,
+            failureClass:'',
+            detail:redirectDetail,
+            payloadChecksum:redirectChecksum,
             observations:mergedBindings,
             renderedCovered:false,
             lastObservedAt:now,
@@ -2713,12 +2720,14 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
   // browser-eligible visit — except same-owner pending-candidate recovery,
   // which must keep its candidates. When relevance_enforcement_enabled is off,
   // fall back to creatorLikelyTrading so static-only misses still escalate.
-  const browserEligibleForBypass = seedRouteDecision?.route === 'BROWSER_ELIGIBLE'
-    || (!relevanceEnforcement && creatorLikelyTrading);
-  if (browserEligibleForBypass && seedCachedRow && !sameOwnerRecovery
-    && (seedCachedRow.outcome === 'INSPECTED_NO_MATCH' || seedCachedRow.outcome === 'FOUND')
+  const explicitBrowserEligible = seedRouteDecision?.route === 'BROWSER_ELIGIBLE';
+  const bypassStaticMiss = explicitBrowserEligible || (!relevanceEnforcement && creatorLikelyTrading);
+  const bypassStaticFound = explicitBrowserEligible;
+  if (seedCachedRow && !sameOwnerRecovery
     && (seedCachedRow as { renderedCovered?: boolean }).renderedCovered === false
-    && !seedCachedRow.retryable) {
+    && !seedCachedRow.retryable
+    && ((seedCachedRow.outcome === 'INSPECTED_NO_MATCH' && bypassStaticMiss)
+      || (seedCachedRow.outcome === 'FOUND' && bypassStaticFound))) {
     step5Logs.push(`[Site cache] ${item.url} cached static-only outcome bypassed: current admission route is browser-eligible; recrawling.`);
     seedCachedRow = undefined;
   }

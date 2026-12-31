@@ -303,9 +303,16 @@ export function isSufficientRenderedCoverage(
 function normalizeCoverageKey(raw: string): string | null {
   const trimmed = (raw || '').trim();
   if (!trimmed) return null;
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) return null;
+  const hasScheme = /^[a-z][a-z0-9+.-]*:/i.test(trimmed);
+  const candidate = hasScheme
+    ? trimmed
+    : trimmed.startsWith('//')
+      ? `https:${trimmed}`
+      : `https://${trimmed}`;
   let parsed: URL;
   try {
-    parsed = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
+    parsed = new URL(candidate);
   } catch {
     return null;
   }
