@@ -165,7 +165,7 @@ export interface SemanticJudgment {
   explanation: string;
   model?: string;
   /** Provider that produced the decisive judgment (not inferred from the model name). */
-  provider?: 'gemini_semantic' | 'groq_semantic' | 'gemini_free_semantic' | 'qwen_semantic' | 'gemini_decision2' | 'glyph_cluster' | 'glm_cascade';
+  provider?: 'gemini_semantic' | 'gemini_free_semantic' | 'qwen_semantic' | 'gemini_decision2' | 'glyph_cluster' | 'glm_cascade';
   raw?: unknown;
 }
 

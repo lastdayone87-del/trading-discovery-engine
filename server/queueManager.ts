@@ -193,8 +193,8 @@ import { startGlmLane, stopGlmLane } from './glmLane/worker';
 import { glmCascadeOperational, glmEnabled } from './glmLane/policy';
 export { stopQwenLane, stopGlmLane };
 import { evaluateQueryAdmissionGuard } from './channelAdmission/queryGuard';
-import { allRoutesCoolingDown, groqFallbackCoolingDown } from './channelAdmission/routeHealth';
-export { allRoutesCoolingDown, groqFallbackCoolingDown, judgeRoutePoolHealthy } from './channelAdmission/routeHealth';
+import { allRoutesCoolingDown } from './channelAdmission/routeHealth';
+export { allRoutesCoolingDown, judgeRoutePoolHealthy } from './channelAdmission/routeHealth';
 import { getAdmissionPageOutcomes, getAdmissionRunOutcomes, quarantineQuery, replayAdmissionOutcomesForPage } from './channelAdmission/store';
 import { processAiAdjudicationJob, processCandidateScoringJob, SCORING_BATCH_GROUPS } from './candidateScoring';
 import { processConceptResolutionJob } from './conceptGraph';
@@ -206,9 +206,8 @@ import { processPlaylistInspectionJob } from './playlistAdapterWorker';
 import { processFeaturedChannelInspectionJob } from './featuredChannelAdapterWorker';
 import { processCountryBoundaryReprocessJob } from './countryBoundaryRecovery';
 import { QuotaAllocationExhaustedError } from './quotaCapacity';
-import { isGeminiSemanticCooldownActive, isGeminiOrgCooldownActive, isGroqSemanticCooldownActive, isGroqOrgCooldownActive, isGeminiFreeSemanticCooldownActive } from './providerResilience';
+import { isGeminiSemanticCooldownActive, isGeminiOrgCooldownActive, isGeminiFreeSemanticCooldownActive } from './providerResilience';
 import { getSemanticCapacityStatus, releaseProviderCapacityProbe, type ProviderCapacityProbe, type ProviderCapacityStatus } from './providerCapacityState';
-import { shouldUseGroqSemantic, configuredGroqRoutes, groqOrgCooldownRemainingMs, groqRouteOrg } from './evidenceEngine/providers/GroqSemanticProvider';
 import { configuredGeminiRoutes, geminiRouteOrg } from './evidenceEngine/providers/GeminiSemanticProvider';
 import { shouldUseGeminiFreeSemantic, configuredGeminiFreeRoutes, geminiFreeCredentialExhausted } from './evidenceEngine/providers/GeminiFreeSemanticProvider';
 import { recordExecutionStage, withExecutionTrace } from './executionTrace';
@@ -360,30 +359,18 @@ export function resolveInnertubeRunOutcome(input: {
 
 /**
  * Pure ENRICH_CHANNEL claim gate over the active semantic route's cooldown.
- * Each route consults only its own provider's cooldown: Groq-selected claims
- * pause while the Groq cooldown is active, free-Gemini-selected claims pause
- * while the free-Gemini cooldown is active, and paid-Gemini claims pause
- * while the paid cooldown is active — a stale cooldown on any idle route
- * never stalls the serving one. When paid Gemini is primary but cooling down,
- * a configured and healthy Groq fallback route still allows the claim so the
- * job can reach the already-working fallback instead of stalling in queue.
- * Unit-testable without a database; the async cooldown reads stay at the
- * call site.
+ * Free-Gemini-selected claims pause while the free-Gemini cooldown is active,
+ * and paid-Gemini claims pause while both paid Gemini and any healthy
+ * free-Gemini fallback are unavailable.
  */
 export function enrichChannelClaimableDuringCooldown(input: {
-  groqSelected: boolean;
   geminiFreeSelected?: boolean;
   geminiCooldownActive: boolean;
-  groqCooldownActive: boolean;
   geminiFreeCooldownActive?: boolean;
-  groqFallbackConfigured?: boolean;
-  groqFallbackCooldownActive?: boolean;
+  freeTierFallbackHealthy?: boolean;
 }): boolean {
-  if (input.groqSelected) return !input.groqCooldownActive;
   if (input.geminiFreeSelected) return !(input.geminiFreeCooldownActive ?? false);
-  if (!input.geminiCooldownActive) return true;
-  if (input.groqFallbackConfigured && !input.groqFallbackCooldownActive) return true;
-  return false;
+  return !input.geminiCooldownActive || Boolean(input.freeTierFallbackHealthy);
 }
 
 /** Bounded probe cadence while every semantic route is cooling. The probe
@@ -2261,20 +2248,9 @@ export async function processNextSearchJob(
   const geminiFreeFallbackForGate = semanticGateNeeded && !geminiFreeSelectedForGate
     && process.env.SEMANTIC_PROVIDER_FORCE_GEMINI !== 'true'
     && configuredGeminiFreeRoutes().length > 0;
-  const semanticCapacityAccounts: Array<{ provider: 'gemini' | 'groq'; scopeKey: string }> = [];
-  if (semanticGateNeeded) {
-    if (geminiFreeSelectedForGate) {
-      if (process.env.SEMANTIC_PROVIDER_FORCE_GEMINI !== 'true') {
-        for (const route of configuredGroqRoutes()) semanticCapacityAccounts.push({ provider: 'groq', scopeKey: groqRouteOrg(route) });
-      }
-    } else if (shouldUseGroqSemantic()) {
-      for (const route of configuredGroqRoutes()) semanticCapacityAccounts.push({ provider: 'groq', scopeKey: groqRouteOrg(route) });
-    } else {
-      for (const route of configuredGeminiRoutes()) semanticCapacityAccounts.push({ provider: 'gemini', scopeKey: geminiRouteOrg(route) });
-      if (process.env.SEMANTIC_PROVIDER_FORCE_GEMINI !== 'true') {
-        for (const route of configuredGroqRoutes()) semanticCapacityAccounts.push({ provider: 'groq', scopeKey: groqRouteOrg(route) });
-      }
-    }
+  const semanticCapacityAccounts: Array<{ provider: 'gemini'; scopeKey: string }> = [];
+  if (semanticGateNeeded && !geminiFreeSelectedForGate) {
+    for (const route of configuredGeminiRoutes()) semanticCapacityAccounts.push({ provider: 'gemini', scopeKey: geminiRouteOrg(route) });
   }
   let freeFallbackAvailable: boolean | null = null;
   const freeTierFallbackHealthy = async (): Promise<boolean> => {
@@ -2284,26 +2260,11 @@ export async function processNextSearchJob(
     }
     return freeFallbackAvailable;
   };
-  const groqRoutesServing = async (): Promise<boolean> => {
-    if (process.env.SEMANTIC_PROVIDER_FORCE_GEMINI === 'true') return false;
-    const routes = configuredGroqRoutes();
-    if (!routes.length) return false;
-    return !allRoutesCoolingDown(await Promise.all(routes.map(async route => {
-      const org = groqRouteOrg(route);
-      return groqFallbackCoolingDown(await isGroqOrgCooldownActive(org), groqOrgCooldownRemainingMs(org));
-    })));
-  };
   const freePrimaryServing = async (): Promise<boolean> =>
     !(await isGeminiFreeSemanticCooldownActive()) && !geminiFreeCredentialExhausted();
-  // Admission claims were previously gated only by the durable circuit. Under
-  // local token-bucket pressure the provider is deferred before any upstream
-  // call, so no circuit row exists and a missing row looks healthy. Use the
-  // same route-cooldown truth as the enrichment gate so admission parks while
-  // every serving route is actually cooling.
   const semanticRoutesCooling = async (): Promise<boolean> => {
     if (await freeTierFallbackHealthy()) return false;
-    if (shouldUseGeminiFreeSemantic()) return !(await freePrimaryServing()) && !(await groqRoutesServing());
-    if (shouldUseGroqSemantic()) return !(await groqRoutesServing());
+    if (shouldUseGeminiFreeSemantic()) return !(await freePrimaryServing());
     const geminiBucketFullByOrg = async (): Promise<Map<string, boolean>> => {
       const now = Date.now();
       if (geminiBucketPressureCache && now - geminiBucketPressureCache.at < GEMINI_BUCKET_PRESSURE_CACHE_MS) {
@@ -2330,18 +2291,14 @@ export async function processNextSearchJob(
           })));
         })()
       : await isGeminiSemanticCooldownActive();
-    if (!geminiCooling) return false;
-    if (process.env.SEMANTIC_PROVIDER_FORCE_GEMINI === 'true') return true;
-    return !(await groqRoutesServing());
+    return geminiCooling;
   };
   let semanticCapacityProbe: Promise<ProviderCapacityStatus> | null = null;
   let takenCapacityProbe: ProviderCapacityProbe | null = null;
   const semanticCapacity = async (): Promise<boolean> => {
     if (!semanticGateNeeded) return true;
     if (geminiFreeSelectedForGate) {
-      if (await freePrimaryServing()) return true;
-      if (!(await groqRoutesServing())) return false;
-      // Fall through: the Groq fallback must also pass the durable circuit.
+      return freePrimaryServing();
     } else if (await freeTierFallbackHealthy()) {
       return true;
     }
@@ -2390,38 +2347,24 @@ export async function processNextSearchJob(
   // creating a ~1Hz DEFER storm. This gate pauses ENRICH_CHANNEL claims
   // while the serving pool is cooling. Each provider account cools
   // independently: paid-Gemini claims consult every configured Gemini
-  // account, Groq-selected claims consult every Groq organization, and a
-  // stale cooldown on any idle route or exhausted account never stalls the
-  // healthy ones. When paid Gemini is cooling on all accounts, a configured
-  // Groq organization that is clear of BOTH its persisted cooldown and its
-  // process-local cooldown still allows the claim so jobs can reach the
-  // already-working fallback.
+  // account, and a stale cooldown on any idle route or exhausted account never
+  // stalls the healthy ones. When paid Gemini is cooling on all accounts, a
+  // healthy free-Gemini fallback still allows the claim so jobs can reach it.
   let enrichProbeOnly = false;
   let classificationCooldownNonAiOnly = false;
   const admissionModeActive = (await getAdmissionMode()) === 'ACTIVE';
   const admissionSemanticClaimable = admissionModeActive;
   if (!pauseStates.channelProcessing && (!claimableOverride || claimableOverride.includes('ENRICH_CHANNEL') || claimableOverride.includes(CLASSIFICATION_JOB_TYPE) || claimableOverride.includes('PROCESS_DISCOVERED_CHANNEL'))) {
-    const groqSelected = shouldUseGroqSemantic();
-    const geminiFreeSelected = !groqSelected && shouldUseGeminiFreeSemantic();
-    const geminiRoutes = !groqSelected && !geminiFreeSelected ? configuredGeminiRoutes() : [];
+    const geminiFreeSelected = shouldUseGeminiFreeSemantic();
+    const geminiRoutes = !geminiFreeSelected ? configuredGeminiRoutes() : [];
     const geminiCooldownActive = geminiRoutes.length > 0
       ? allRoutesCoolingDown(await Promise.all(geminiRoutes.map(route => isGeminiOrgCooldownActive(geminiRouteOrg(route)))))
-      : (!groqSelected && !geminiFreeSelected ? await isGeminiSemanticCooldownActive() : false);
-    const groqRoutes = groqSelected ? configuredGroqRoutes() : [];
-    const groqCooldownActive = groqRoutes.length > 0
-      ? allRoutesCoolingDown(await Promise.all(groqRoutes.map(async route => groqFallbackCoolingDown(await isGroqOrgCooldownActive(groqRouteOrg(route)), groqOrgCooldownRemainingMs(groqRouteOrg(route))))))
-      : (groqSelected ? await isGroqSemanticCooldownActive() : false);
+      : (!geminiFreeSelected ? await isGeminiSemanticCooldownActive() : false);
     const geminiFreeCooldownActive = geminiFreeSelected
       ? (await isGeminiFreeSemanticCooldownActive()) || geminiFreeCredentialExhausted()
       : false;
-    let groqFallbackConfigured = false;
-    let groqFallbackCooldownActive = false;
-    if (!groqSelected && !geminiFreeSelected && geminiCooldownActive) {
-      const fallbackRoutes = configuredGroqRoutes();
-      groqFallbackConfigured = fallbackRoutes.length > 0 && process.env.SEMANTIC_PROVIDER_FORCE_GEMINI !== 'true';
-      if (groqFallbackConfigured) groqFallbackCooldownActive = allRoutesCoolingDown(await Promise.all(fallbackRoutes.map(async route => groqFallbackCoolingDown(await isGroqOrgCooldownActive(groqRouteOrg(route)), groqOrgCooldownRemainingMs(groqRouteOrg(route))))));
-    }
-    const enrichmentFullyClaimable = enrichChannelClaimableDuringCooldown({ groqSelected, geminiFreeSelected, geminiCooldownActive, groqCooldownActive, geminiFreeCooldownActive, groqFallbackConfigured, groqFallbackCooldownActive });
+    const enrichmentFallbackHealthy = !geminiFreeSelected && geminiCooldownActive ? await freeTierFallbackHealthy() : false;
+    const enrichmentFullyClaimable = enrichChannelClaimableDuringCooldown({ geminiFreeSelected, geminiCooldownActive, geminiFreeCooldownActive, freeTierFallbackHealthy: enrichmentFallbackHealthy });
     const nowMs = Date.now();
     const probeTimeAllowed = !enrichmentFullyClaimable && semanticCooldownProbeAllowed(lastSemanticCooldownEnrichProbeAt, nowMs);
     // Reserve the interval before awaiting the scan. Empty results and
@@ -2436,7 +2379,7 @@ export async function processNextSearchJob(
       : 0;
     const enrichmentProbe = probeTimeAllowed && probeStagesAvailable > 0;
     enrichProbeOnly = enrichmentProbe && !enrichmentFullyClaimable;
-    if ((enrichmentFullyClaimable || enrichmentProbe || (geminiFreeSelected && await groqRoutesServing())) && await semanticCapacity() && (!claimableOverride || claimableOverride.includes('ENRICH_CHANNEL'))) {
+    if ((enrichmentFullyClaimable || enrichmentProbe) && await semanticCapacity() && (!claimableOverride || claimableOverride.includes('ENRICH_CHANNEL'))) {
       claimableTypes.push('ENRICH_CHANNEL');
       // Classification jobs require the semantic decision and remain gated
       // while every semantic route is cooling. ENRICH is allowed as a bounded

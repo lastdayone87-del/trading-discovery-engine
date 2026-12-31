@@ -11,10 +11,6 @@ import {
   defaultClient as freeDefaultClient,
   resetGeminiFreeCooldownForTests,
 } from './evidenceEngine/providers/GeminiFreeSemanticProvider';
-import {
-  GroqSemanticProvider,
-  defaultClient as groqDefaultClient,
-} from './evidenceEngine/providers/GroqSemanticProvider';
 import { ProviderCallError } from './providerResilience';
 
 const input = {
@@ -52,7 +48,7 @@ function assertSemanticAttribution(actual: any, label = 'semantic provider') {
 }
 
 test('every semantic provider forwards job and run attribution to its model client', async () => {
-  for (const Provider of [GeminiSemanticProvider, GeminiFreeSemanticProvider, GroqSemanticProvider]) {
+  for (const Provider of [GeminiSemanticProvider, GeminiFreeSemanticProvider]) {
     const seen: unknown[] = [];
     const client = {
       async classify(_prompt: string, _model: string, observability?: unknown) {
@@ -105,36 +101,11 @@ test('free-tier deferral ledger event carries job and run attribution', async ()
   }
 });
 
-test('groq success ledger event carries job and run attribution', async () => {
-  const savedFetch = globalThis.fetch;
-  const savedKey = process.env.GROQ_API_KEY;
-  globalThis.fetch = (async () => new Response(
-    JSON.stringify({ choices: [{ message: { content: '{"ok":true}' } }] }),
-    { status: 200, headers: { 'content-type': 'application/json' } },
-  )) as unknown as typeof fetch;
-  process.env.GROQ_API_KEY = 'test-key';
-  const events: Array<{ jobId?: string; runId?: string }> = [];
-  try {
-    const client = groqDefaultClient(async event => { events.push(event as never); }, {
-      persistedCooldownExpiryMs: async () => undefined,
-    });
-    await client!.classify('prompt', 'model', { jobId: 'job-groq', runId: 'run-groq' });
-    assert.equal(events.length, 1);
-    assert.equal(events[0].jobId, 'job-groq');
-    assert.equal(events[0].runId, 'run-groq');
-  } finally {
-    globalThis.fetch = savedFetch;
-    if (savedKey === undefined) delete process.env.GROQ_API_KEY;
-    else process.env.GROQ_API_KEY = savedKey;
-  }
-});
-
 test('every provider writer uses the shared attribution path', () => {
   const paid = readFileSync(new URL('./evidenceEngine/providers/GeminiSemanticProvider.ts', import.meta.url), 'utf8');
   assert.match(paid, /context: geminiSemanticProviderContext\(observability/);
   for (const relative of [
     'evidenceEngine/providers/GeminiFreeSemanticProvider.ts',
-    'evidenceEngine/providers/GroqSemanticProvider.ts',
   ]) {
     const source = readFileSync(new URL(`./${relative}`, import.meta.url), 'utf8');
     assert.match(source, /\.\.\.semanticObservabilityFields\(observability\)/, relative);
@@ -160,17 +131,13 @@ test('404 model fallback forwards attribution on every retry for all providers',
     MULTILINGUAL_ADJUDICATOR_MODEL: process.env.MULTILINGUAL_ADJUDICATOR_MODEL,
     GEMINI_FREE_CANDIDATE_MODEL: process.env.GEMINI_FREE_CANDIDATE_MODEL,
     GEMINI_FREE_ADJUDICATOR_MODEL: process.env.GEMINI_FREE_ADJUDICATOR_MODEL,
-    GROQ_CANDIDATE_MODEL: process.env.GROQ_CANDIDATE_MODEL,
-    GROQ_ADJUDICATOR_MODEL: process.env.GROQ_ADJUDICATOR_MODEL,
   };
   process.env.MULTILINGUAL_CANDIDATE_MODEL = 'candidate-model';
   process.env.MULTILINGUAL_ADJUDICATOR_MODEL = 'fallback-model';
   process.env.GEMINI_FREE_CANDIDATE_MODEL = 'candidate-model';
   process.env.GEMINI_FREE_ADJUDICATOR_MODEL = 'fallback-model';
-  process.env.GROQ_CANDIDATE_MODEL = 'candidate-model';
-  process.env.GROQ_ADJUDICATOR_MODEL = 'fallback-model';
   try {
-    for (const Provider of [GeminiSemanticProvider, GeminiFreeSemanticProvider, GroqSemanticProvider]) {
+    for (const Provider of [GeminiSemanticProvider, GeminiFreeSemanticProvider]) {
       const seen: unknown[] = [];
       const client = {
         async classify(_prompt: string, _model: string, observability?: unknown) {
@@ -215,24 +182,9 @@ test('adjudication forwards attribution on the second semantic call', async () =
   }
 });
 
-test('groq citation repair forwards attribution on the repair call', async () => {
-  const seen: unknown[] = [];
-  const client = {
-    async classify(_prompt: string, _model: string, observability?: unknown) {
-      seen.push(observability);
-      return seen.length === 1
-        ? { ...unrelatedResult, confidence: 96, citations: [] }
-        : unrelatedResult;
-    },
-  };
-  await new GroqSemanticProvider(client as any).collectEvidence(input, {} as any);
-  assert.equal(seen.length, 2);
-  assertSemanticAttribution(seen[1]);
-});
-
 test('invalid model citations abstain and are stripped from evidence provenance', async () => {
   const invalid = { ...unrelatedResult, citations: [{ field: 'video_title', index: 999 }] };
-  for (const Provider of [GeminiSemanticProvider, GeminiFreeSemanticProvider, GroqSemanticProvider]) {
+  for (const Provider of [GeminiSemanticProvider, GeminiFreeSemanticProvider]) {
     const provider = new Provider({ async classify() { return invalid; } } as any);
     const evidence = await provider.collectEvidence(input, {} as any);
     assert.equal(evidence[0]?.category, 'SEMANTIC_ABSTENTION', Provider.name);

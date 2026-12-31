@@ -397,6 +397,7 @@ async function reconcileClassificationResolutionGapsInner(
                  AND pd.created_at > now()-interval '30 days'
                  AND EXISTS (
                    SELECT 1 FROM jsonb_array_elements(COALESCE(pd.evidence_items,'[]'::jsonb)) e
+                  -- Include retired 'groq_semantic' for the 30-day historical lookback.
                     WHERE e->>'source' IN ('gemini_semantic','groq_semantic','gemini_free_semantic')
                       AND e->>'polarity'='POSITIVE'
                  )

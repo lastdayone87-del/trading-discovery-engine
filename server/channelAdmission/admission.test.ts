@@ -1485,13 +1485,9 @@ test('one valid trading citation is enough when the video evidence contains a tr
 
 
 test('admission semantic route health treats unconfigured providers as unavailable', () => {
-  assert.equal(judgeRoutePoolHealthy({ gemini: false, groq: false }, { gemini: false, groq: false }), false);
-  assert.equal(judgeRoutePoolHealthy({ gemini: true, groq: false }, { gemini: false, groq: false }), true);
-  assert.equal(judgeRoutePoolHealthy({ gemini: true, groq: false }, { gemini: true, groq: false }), false);
-  assert.equal(judgeRoutePoolHealthy({ gemini: false, groq: true }, { gemini: false, groq: false }), true);
-  assert.equal(judgeRoutePoolHealthy({ gemini: false, groq: true }, { gemini: false, groq: true }), false);
-  assert.equal(judgeRoutePoolHealthy({ gemini: true, groq: true }, { gemini: true, groq: false }), true);
-  assert.equal(judgeRoutePoolHealthy({ gemini: true, groq: true }, { gemini: true, groq: true }), false);
+  assert.equal(judgeRoutePoolHealthy({ gemini: false }, { gemini: false }), false);
+  assert.equal(judgeRoutePoolHealthy({ gemini: true }, { gemini: false }), true);
+  assert.equal(judgeRoutePoolHealthy({ gemini: true }, { gemini: true }), false);
 });
 
 test('playlist citations are validated as creator-owned admission evidence', () => {

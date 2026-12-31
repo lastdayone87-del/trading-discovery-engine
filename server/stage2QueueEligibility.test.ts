@@ -120,7 +120,6 @@ test('hasExplicitSemanticProvenance rejects defaulted SEMANTIC labels from resum
 
   // Explicit semantic provider, rawSource, or model names qualify.
   assert.equal(hasExplicitSemanticProvenance({ decisionSource: 'SEMANTIC', provider: 'gemini_semantic' }), true);
-  assert.equal(hasExplicitSemanticProvenance({ decisionSource: 'SEMANTIC', provider: 'groq_semantic' }), true);
   assert.equal(hasExplicitSemanticProvenance({ decisionSource: 'SEMANTIC', provider: 'gemini_free_semantic' }), true);
   assert.equal(hasExplicitSemanticProvenance({ decisionSource: 'SEMANTIC', provider: 'qwen_semantic' }), true);
   assert.equal(hasExplicitSemanticProvenance({ decisionSource: 'SEMANTIC', rawSource: 'SEMANTIC' }), true);

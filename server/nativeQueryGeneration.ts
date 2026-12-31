@@ -347,17 +347,6 @@ function assessCandidate(input: {
   };
 }
 
-async function callGroq(prompt: string): Promise<{ text: string; provider: string; model: string } | null> {
-  try {
-    const { runGroqTextCompletion } = await import('./evidenceEngine/providers/GroqSemanticProvider');
-    const text = await runGroqTextCompletion({ prompt, operation: 'native-query-generation' });
-    if (!text?.trim() || !parseResponse(text).length) return null;
-    return { text, provider: 'groq', model: process.env.GROQ_CANDIDATE_MODEL || 'groq' };
-  } catch {
-    return null;
-  }
-}
-
 const nativeQueryGeminiClients = new Map<string, GoogleGenAI>();
 function nativeQueryGeminiClientFor(route: GeminiRoute): GoogleGenAI {
   const existing = nativeQueryGeminiClients.get(route.id);
@@ -440,7 +429,7 @@ async function callGemini(prompt: string): Promise<{ text: string; provider: str
 }
 
 async function defaultGenerateText(prompt: string): Promise<{ text: string; provider: string; model: string } | null> {
-  return await callGroq(prompt) || await callGemini(prompt);
+  return callGemini(prompt);
 }
 
 /**
@@ -452,7 +441,7 @@ async function defaultGenerateText(prompt: string): Promise<{ text: string; prov
 export async function generateNativeQueriesWithLlm(input: {
   context: NativeQueryGenerationContext;
   count?: number;
-  /** Deterministic test seam; production uses Groq then Gemini. */
+  /** Deterministic test seam; production uses Gemini. */
   generateText?: TextGenerator;
   /** Deterministic test seam; production uses the database-backed store. */
   memoryStore?: NativeQueryGenerationMemoryStore;

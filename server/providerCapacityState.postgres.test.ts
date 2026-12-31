@@ -31,10 +31,6 @@ function gemini(scopeKey: string): ProviderCapacityAccount {
   return { provider: 'gemini', scopeKey };
 }
 
-function groq(scopeKey: string): ProviderCapacityAccount {
-  return { provider: 'groq', scopeKey };
-}
-
 before(async () => {
   if (!dedicatedUrl) return;
   pool = new pg.Pool({ connectionString: dedicatedUrl, max: 4 });
@@ -108,8 +104,8 @@ maybe('a blocked credential route remains unavailable until success or operator 
   await db.query(`DELETE FROM provider_capacity_state`);
   resetProviderCapacityCacheForTests();
   await recordProviderCapacityExhausted({
-    provider: 'groq',
-    scopeKey: 'groq-org-1',
+    provider: 'gemini',
+    scopeKey: 'gemini-project-9',
     operation: '*',
     state: 'BLOCKED',
     reasonCode: 'PROVIDER_CREDENTIALS_EXHAUSTED',
@@ -117,12 +113,12 @@ maybe('a blocked credential route remains unavailable until success or operator 
     sourceEventId: 'event-2',
   }, db);
   resetProviderCapacityCacheForTests();
-  const blocked = await getSemanticCapacityStatus([groq('groq-org-1')], Date.now(), db);
+  const blocked = await getSemanticCapacityStatus([gemini('gemini-project-9')], Date.now(), db);
   assert.equal(blocked.available, false);
   await db.query(`UPDATE provider_capacity_state SET observed_at=now()-interval '60 seconds'`);
-  await recordProviderCapacitySuccess({ provider: 'groq', scopeKey: 'groq-org-1', operation: '*', observedAt: Date.now() }, db);
+  await recordProviderCapacitySuccess({ provider: 'gemini', scopeKey: 'gemini-project-9', operation: '*', observedAt: Date.now() }, db);
   resetProviderCapacityCacheForTests();
-  assert.equal((await getSemanticCapacityStatus([groq('groq-org-1')], Date.now(), db)).available, true);
+  assert.equal((await getSemanticCapacityStatus([gemini('gemini-project-9')], Date.now(), db)).available, true);
 });
 
 maybe('a configured account with no state row keeps the pool available', async () => {

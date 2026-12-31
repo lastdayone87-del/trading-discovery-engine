@@ -89,16 +89,14 @@ export class ProviderCooldownReadCache {
     }
   }
 
-  /** Invalidate only one provider family (gemini, gemini-free, groq). */
+  /** Invalidate only one provider family (gemini, gemini-free). */
   invalidateProvider(provider: string): void {
     const prefix = provider === 'gemini-free'
       ? 'gemini-free:'
       : provider === 'gemini'
         ? 'gemini:'
-        : provider === 'groq'
-          ? 'groq:'
-          : '';
-    // The cache only holds these three provider families. A rate-limit event
+        : '';
+    // The cache only holds these two provider families. A rate-limit event
     // from YouTube or another provider must not flush unrelated entries.
     if (!prefix) return;
     for (const key of new Set([...this.entries.keys(), ...this.inFlight.keys()])) {
@@ -112,7 +110,7 @@ export class ProviderCooldownReadCache {
    * aggregates every org; unaffected org entries remain cached.
    */
   invalidateProviderEvent(provider: string, orgId?: string | null): void {
-    if ((provider === 'gemini' || provider === 'groq') && orgId) {
+    if (provider === 'gemini' && orgId) {
       this.bump(`${provider}:org:${orgId}`);
       this.bump(`${provider}:pool`);
       return;

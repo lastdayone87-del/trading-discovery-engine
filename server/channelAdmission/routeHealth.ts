@@ -1,13 +1,8 @@
 import { configuredGeminiRoutes, geminiRouteOrg } from '../evidenceEngine/providers/GeminiSemanticProvider';
-import { configuredGroqRoutes, groqOrgCooldownRemainingMs, groqRouteOrg } from '../evidenceEngine/providers/GroqSemanticProvider';
-import { isGeminiOrgCooldownActive, isGroqOrgCooldownActive } from '../providerResilience';
+import { isGeminiOrgCooldownActive } from '../providerResilience';
 
 export function allRoutesCoolingDown(perRouteCooling: boolean[]): boolean {
   return perRouteCooling.length === 0 || perRouteCooling.every(Boolean);
-}
-
-export function groqFallbackCoolingDown(persistedCooldownActive: boolean, localCooldownRemainingMs: number): boolean {
-  return persistedCooldownActive || localCooldownRemainingMs > 0;
 }
 
 /**
@@ -15,10 +10,10 @@ export function groqFallbackCoolingDown(persistedCooldownActive: boolean, localC
  * unconfigured provider is unavailable, not healthy.
  */
 export function judgeRoutePoolHealthy(
-  configured: { gemini: boolean; groq: boolean },
-  cooling: { gemini: boolean; groq: boolean },
+  configured: { gemini: boolean },
+  cooling: { gemini: boolean },
 ): boolean {
-  return (configured.gemini && !cooling.gemini) || (configured.groq && !cooling.groq);
+  return configured.gemini && !cooling.gemini;
 }
 
 /**
@@ -29,22 +24,13 @@ export function judgeRoutePoolHealthy(
  */
 export async function preCatalogSemanticRouteAvailable(): Promise<boolean> {
   const geminiRoutes = configuredGeminiRoutes();
-  const groqRoutes = configuredGroqRoutes();
-  if (geminiRoutes.length === 0 && groqRoutes.length === 0) return false;
-  const [geminiCooling, groqCooling] = await Promise.all([
-    geminiRoutes.length > 0
-      ? allRoutesCoolingDown(await Promise.all(geminiRoutes.map(route => isGeminiOrgCooldownActive(geminiRouteOrg(route)))))
-      : true,
-    groqRoutes.length > 0
-      ? allRoutesCoolingDown(await Promise.all(groqRoutes.map(async route => groqFallbackCoolingDown(
-        await isGroqOrgCooldownActive(groqRouteOrg(route)),
-        groqOrgCooldownRemainingMs(groqRouteOrg(route)),
-      ))))
-      : true,
-  ]);
+  if (geminiRoutes.length === 0) return false;
+  const geminiCooling = allRoutesCoolingDown(
+    await Promise.all(geminiRoutes.map(route => isGeminiOrgCooldownActive(geminiRouteOrg(route)))),
+  );
   return judgeRoutePoolHealthy(
-    { gemini: geminiRoutes.length > 0, groq: groqRoutes.length > 0 },
-    { gemini: geminiCooling, groq: groqCooling },
+    { gemini: true },
+    { gemini: geminiCooling },
   );
 }
 

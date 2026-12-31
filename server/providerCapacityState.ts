@@ -1,7 +1,7 @@
 export type ProviderCapacityName = 'HEALTHY' | 'EXHAUSTED' | 'PROBING' | 'BLOCKED';
 
 export interface ProviderCapacityProbe {
-  provider: 'gemini' | 'groq';
+  provider: 'gemini';
   scopeKey: string;
   operation: string;
   /** Exact lease timestamp; prevents an expired worker releasing a newer probe. */
@@ -18,7 +18,7 @@ export interface ProviderCapacityStatus {
 }
 
 export interface ProviderCapacityAccount {
-  provider: 'gemini' | 'groq';
+  provider: 'gemini';
   scopeKey: string;
 }
 
@@ -60,8 +60,8 @@ function accountKey(provider: string, scopeKey: string): string {
 
 /**
  * Cache key for a route set. The same process serves callers with different
- * eligible-route sets (for example a Groq-only deployment and a worker that
- * explicitly asks about Gemini), so a status computed for one set must never
+ * eligible-route sets (for example a single-account probe and a worker checking
+ * all configured Gemini accounts), so a status computed for one set must never
  * be reused for another.
  */
 function accountsSignature(accounts: ProviderCapacityAccount[]): string {
@@ -74,7 +74,7 @@ function accountsSignature(accounts: ProviderCapacityAccount[]): string {
  * must not open or extend a provider circuit.
  */
 export async function recordProviderCapacityExhausted(input: {
-  provider: 'gemini' | 'groq';
+  provider: 'gemini';
   scopeKey: string;
   operation: string;
   state: 'EXHAUSTED' | 'BLOCKED';
@@ -115,7 +115,7 @@ export async function recordProviderCapacityExhausted(input: {
 
 /** A successful upstream call closes the circuit for that account/operation. */
 export async function recordProviderCapacitySuccess(input: {
-  provider: 'gemini' | 'groq';
+  provider: 'gemini';
   scopeKey: string;
   operation: string;
   /** When the successful call started. A later failure must not be cleared. */
@@ -200,7 +200,7 @@ interface CapacityRow {
 
 const CAPACITY_ROWS_SQL = `SELECT provider, scope_key, operation, state, resume_at, probe_lease_until, reason_code
        FROM provider_capacity_state
-      WHERE provider IN ('gemini','groq') AND operation IN ('*','multilingual-semantic-classification')`;
+      WHERE provider = 'gemini' AND operation IN ('*','multilingual-semantic-classification')`;
 
 const DEFAULT_CAPACITY_OPERATION = 'multilingual-semantic-classification';
 
@@ -208,7 +208,7 @@ async function readCapacityRows(client: CapacityDb, operation: string = DEFAULT_
   return (await client.query(
     `SELECT provider, scope_key, operation, state, resume_at, probe_lease_until, reason_code
        FROM provider_capacity_state
-      WHERE provider IN ('gemini','groq') AND operation IN ('*',$1)`,
+      WHERE provider = 'gemini' AND operation IN ('*',$1)`,
     [operation],
   )).rows as CapacityRow[];
 }
@@ -332,7 +332,7 @@ export async function getSemanticCapacityStatus(
             resumeAt: null,
             reason: 'PROBE',
             probeAccount: {
-              provider: leased.provider as 'gemini' | 'groq',
+              provider: leased.provider as 'gemini',
               scopeKey: String(leased.scope_key),
               operation: String(leased.operation),
               leaseUntil: String(leased.probe_lease_until_text),

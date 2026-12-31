@@ -5,7 +5,7 @@ export * from './dbCore';
 
 import { isOfficialYouTubeQuotaFenceError } from './officialYouTubeQuotaFence';
 import { isYouTubePermanentInputError } from './youtubeKeyHealth';
-import { getDb, isRetryableInfrastructureFailure, resolveGeminiSemanticCooldownExpiryMs, resolveGeminiOrgSemanticCooldownExpiryMs, resolveGeminiOrgBucketExpiryMs, resolveGroqSemanticCooldownExpiryMs, resolveGroqOrgCooldownExpiryMs, resolveGeminiFreeSemanticCooldownExpiryMs, failedProviderOrg } from './dbCore';
+import { getDb, isRetryableInfrastructureFailure, resolveGeminiSemanticCooldownExpiryMs, resolveGeminiOrgSemanticCooldownExpiryMs, resolveGeminiOrgBucketExpiryMs, resolveGeminiFreeSemanticCooldownExpiryMs, failedProviderOrg } from './dbCore';
 import { acquisitionJobClockV2Enabled, CAPACITY_LEASE_DURATION_MS, capacityLeaseRefreshSetSql, capacityLeaseRunAfter, isCapacityLeaseFailure, normalizeCapacityLeaseRunAfter } from './acquisitionJobClockPolicy';
 import { acquisitionEvidenceFromError, classifyAcquisitionFailure, type AcquisitionFailureClassification } from './acquisitionFailureClassification';
 import { bumpJobFailureClassification, bumpJobFailureClassificationFallback, bumpJobFailureDisposition, jobDispositionExecutionKey, markJobDispositionCounted, markJobFailureClassificationCounted } from './operationsTelemetry';
@@ -156,7 +156,6 @@ export async function failJob(jobId:string,error:any,deps?:{db?:JobFailureDb;now
   // route, retry aligns with that account's window; otherwise the pool-wide
   // window applies as before.
   let geminiSemanticCooldownExpiryMs: number|undefined=undefined;
-  let groqSemanticCooldownExpiryMs: number|undefined=undefined;
   let geminiFreeSemanticCooldownExpiryMs: number|undefined=undefined;
   const providerReasons=Array.isArray(error?.providerReasons)?error.providerReasons.map(String):[];
   if(providerReasons.includes('SEMANTIC_DEFERRED_RATE_PRESSURE')||providerReasons.includes('GEMINI_CAPACITY_DEFERRED')||(providerReasons.includes('PROVIDER_RATE_LIMIT')&&failedProviderOrg(error,['PROVIDER_RATE_LIMIT'],['gemini_semantic'])!==undefined)){
@@ -171,14 +170,6 @@ export async function failJob(jobId:string,error:any,deps?:{db?:JobFailureDb;now
     const bucketExpiry=failedGeminiOrg?await resolveGeminiOrgBucketExpiryMs(failedGeminiOrg,now):undefined;
     if(bucketExpiry!==undefined)geminiSemanticCooldownExpiryMs=Math.max(geminiSemanticCooldownExpiryMs??0,bucketExpiry);
   }
-  // Groq cooldown from the same persisted ledger (provider='groq'), scoped to
-  // the failed organization when the error carries one: a Groq 429 defers the
-  // retry past that org's window instead of ticking, and never penalizes
-  // healthy orgs. Without an org tag, the pool-wide window applies as before.
-  if(providerReasons.includes('GROQ_RATE_LIMITED')){
-    const failedGroqOrg=failedProviderOrg(error,['GROQ_RATE_LIMITED']);
-    groqSemanticCooldownExpiryMs=failedGroqOrg?await resolveGroqOrgCooldownExpiryMs(failedGroqOrg,now):await resolveGroqSemanticCooldownExpiryMs(now);
-  }
   // Free-Gemini pool cooldown from its own persisted ledger
   // (provider='gemini-free'): a free-tier 429 defers the retry past the free
   // pool's shared window instead of ticking. Never touches the paid 'gemini'
@@ -187,7 +178,7 @@ export async function failJob(jobId:string,error:any,deps?:{db?:JobFailureDb;now
     geminiFreeSemanticCooldownExpiryMs=await resolveGeminiFreeSemanticCooldownExpiryMs(now);
   }
 
-  const decision=(await import('./dbCore')).decideJobFailure(error,attempts,max_attempts,now,firstFailureAt,geminiSemanticCooldownExpiryMs,groqSemanticCooldownExpiryMs,geminiFreeSemanticCooldownExpiryMs);
+  const decision=(await import('./dbCore')).decideJobFailure(error,attempts,max_attempts,now,firstFailureAt,geminiSemanticCooldownExpiryMs,undefined,geminiFreeSemanticCooldownExpiryMs);
   // A capacity wait is attempt-free regardless of the generic classification:
   // no acquisition work ran, so it cannot spend a durable attempt or age into
   // a false terminal. The run_after schedule still honors provider hints.

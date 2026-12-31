@@ -356,7 +356,6 @@ export async function markChannelAdmitted(input: {
 
 const SEMANTIC_ADMISSION_PROVIDERS = new Set([
   'gemini_semantic',
-  'groq_semantic',
   'gemini_free_semantic',
   'qwen_semantic',
 ]);
@@ -1550,6 +1549,7 @@ export async function resumeAdmittedCandidate(input: AdmissionCandidateInput, ro
     : Number(savedConfidence);
   input.candidate.admissionCitations = Array.isArray(semanticOutput?.citations) ? semanticOutput.citations : [];
   input.candidate.admissionModel = semanticOutput?.model || undefined;
+  // Retain retired 'groq_semantic' so pre-removal admission replays keep their historical attribution.
   input.candidate.admissionProvider = ['gemini_semantic', 'groq_semantic', 'gemini_free_semantic', 'qwen_semantic', 'gemini_decision2', 'glyph_cluster', 'glm_cascade'].includes(String(semanticOutput?.provider || ''))
     ? semanticOutput.provider
     : undefined;
@@ -2537,15 +2537,13 @@ export async function verifyAdmissionCandidate(
           priority: 20,
         };
       }
-      const semanticProvider = decision.classificationMethod === 'SEMANTIC_GROQ'
-        ? 'groq_semantic'
-        : decision.classificationMethod === 'SEMANTIC_GEMINI_FREE'
-          ? 'gemini_free_semantic'
-          : decision.classificationMethod === 'SEMANTIC_GEMINI'
-            ? 'gemini_semantic'
-            : decision.classificationMethod === 'GLM_CASCADE_DIRECT'
-              ? 'glm_cascade'
-              : undefined;
+      const semanticProvider = decision.classificationMethod === 'SEMANTIC_GEMINI_FREE'
+        ? 'gemini_free_semantic'
+        : decision.classificationMethod === 'SEMANTIC_GEMINI'
+          ? 'gemini_semantic'
+          : decision.classificationMethod === 'GLM_CASCADE_DIRECT'
+            ? 'glm_cascade'
+            : undefined;
       const semanticModel = preSemanticDecisionSource === 'CLASSIFIER_V13'
         ? (decision.positiveEvidence[0]?.provenance?.semantic?.modelVersion || 'classifier-v13')
         : preSemanticDecisionSource === 'CLASSIFIER_V12'

@@ -23,7 +23,6 @@ import {
   DEFAULT_GEMINI_FREE_CANDIDATE_MODEL,
   defaultClient as geminiFreeDefaultClient,
 } from '../server/evidenceEngine/providers/GeminiFreeSemanticProvider';
-import { defaultClient as groqDefaultClient } from '../server/evidenceEngine/providers/GroqSemanticProvider';
 import type { SemanticModelClient } from '../server/evidenceEngine/providers/GeminiSemanticProvider';
 
 interface PreservedResult {
@@ -221,8 +220,9 @@ function semanticClientsAllowedToWriteTelemetry(): boolean {
 
 function semanticConfigured(): boolean {
   if (!semanticClientsAllowedToWriteTelemetry()) return false;
-  const requested = String(process.env.COHORT_SEMANTIC_PROVIDER || 'auto').trim().toLowerCase();
-  if (!['auto', 'gemini', 'gemini-free', 'groq'].includes(requested)) {
+  const rawRequested = String(process.env.COHORT_SEMANTIC_PROVIDER || 'auto').trim().toLowerCase();
+  const requested = rawRequested === 'groq' ? 'gemini' : rawRequested;
+  if (!['auto', 'gemini', 'gemini-free'].includes(requested)) {
     throw new Error('INVALID_COHORT_SEMANTIC_PROVIDER');
   }
   // The unified classifier reads SEMANTIC_PROVIDER. Map the cohort selector
@@ -232,8 +232,7 @@ function semanticConfigured(): boolean {
     process.env.SEMANTIC_PROVIDER = requested;
   }
   return ((requested === 'auto' || requested === 'gemini') && Boolean(geminiDefaultClient()))
-    || ((requested === 'auto' || requested === 'gemini-free') && Boolean(geminiFreeDefaultClient()))
-    || ((requested === 'auto' || requested === 'groq') && Boolean(groqDefaultClient()));
+    || ((requested === 'auto' || requested === 'gemini-free') && Boolean(geminiFreeDefaultClient()));
 }
 
 function finalFromUnified(evidence: AdmissionEvidence, decision: Awaited<ReturnType<typeof classifyTradingRelevanceDetailed>>['decision']): Record<string, unknown> {

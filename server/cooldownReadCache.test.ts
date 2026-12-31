@@ -19,8 +19,8 @@ test('an expired cooldown becomes available before the cache TTL without another
   const cache = new ProviderCooldownReadCache(5_000);
   let loads = 0;
   const loader = async () => { loads += 1; return 3_000; };
-  assert.equal(await cache.get('groq:org:a', 1_000, loader), 3_000);
-  assert.equal(await cache.get('groq:org:a', 3_000, loader), undefined, 'expiry instant is no longer active');
+  assert.equal(await cache.get('gemini:org:a', 1_000, loader), 3_000);
+  assert.equal(await cache.get('gemini:org:a', 3_000, loader), undefined, 'expiry instant is no longer active');
   assert.equal(loads, 1, 'the cached value is still authoritative inside the TTL');
 });
 
@@ -55,11 +55,11 @@ test('invalidation makes a new rate-limit visible immediately', async () => {
   let loads = 0;
   let value: number | undefined;
   const loader = async () => { loads += 1; return value; };
-  assert.equal(await cache.get('groq:pool', 1_000, loader), undefined);
+  assert.equal(await cache.get('gemini-free:pool', 1_000, loader), undefined);
   value = 15_000;
-  assert.equal(await cache.get('groq:pool', 1_100, loader), undefined);
-  cache.invalidate('groq:pool');
-  assert.equal(await cache.get('groq:pool', 1_100, loader), 15_000);
+  assert.equal(await cache.get('gemini-free:pool', 1_100, loader), undefined);
+  cache.invalidate('gemini-free:pool');
+  assert.equal(await cache.get('gemini-free:pool', 1_100, loader), 15_000);
   assert.equal(loads, 2);
 });
 
@@ -92,8 +92,8 @@ test('an in-flight read cannot repopulate stale state after invalidation', async
     if (loads === 1) return new Promise<number | undefined>(resolve => { resolveOld = resolve; });
     return Promise.resolve(value);
   };
-  const pending = cache.get('groq:org:a', 1_000, loader);
-  cache.invalidateProvider('groq');
+  const pending = cache.get('gemini:org:a', 1_000, loader);
+  cache.invalidateProvider('gemini');
   resolveOld(undefined); // stale read completes after the new rate-limit landed
   assert.equal(await pending, 20_000, 'the retry must observe the post-invalidation state');
   assert.equal(loads, 2);
@@ -102,12 +102,12 @@ test('an in-flight read cannot repopulate stale state after invalidation', async
 test('provider-scoped invalidation does not discard unrelated provider reads', async () => {
   const cache = new ProviderCooldownReadCache(5_000);
   let geminiLoads = 0;
-  let groqLoads = 0;
+  let freeLoads = 0;
   await cache.get('gemini:org:a', 1_000, async () => { geminiLoads += 1; return 8_000; });
-  await cache.get('groq:org:a', 1_000, async () => { groqLoads += 1; return 9_000; });
+  await cache.get('gemini-free:pool', 1_000, async () => { freeLoads += 1; return 9_000; });
   cache.invalidateProvider('gemini');
-  assert.equal(await cache.get('groq:org:a', 1_100, async () => { groqLoads += 1; return 9_000; }), 9_000);
-  assert.equal(groqLoads, 1);
+  assert.equal(await cache.get('gemini-free:pool', 1_100, async () => { freeLoads += 1; return 9_000; }), 9_000);
+  assert.equal(freeLoads, 1);
   assert.equal(await cache.get('gemini:org:a', 1_100, async () => { geminiLoads += 1; return 8_000; }), 8_000);
   assert.equal(geminiLoads, 2);
 });

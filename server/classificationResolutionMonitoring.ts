@@ -209,6 +209,7 @@ export async function getClassificationResolutionOverview(
                 CASE WHEN latest.decision->'deterministicRouting' ? 'semanticUsed'
                   THEN COALESCE(latest.decision->'deterministicRouting'->>'semanticUsed','false')
                   ELSE CASE WHEN EXISTS(
+                    -- Include retired 'groq_semantic' so historical decisions stay accurately attributed.
                     SELECT 1 FROM jsonb_array_elements(COALESCE(latest.decision->'evidenceCollection'->'providers','[]'::jsonb)) p
                      WHERE p->>'provider' IN('gemini_semantic','groq_semantic','gemini_free_semantic','qwen_semantic')
                        AND p->>'outcome'='EXECUTED_WITH_EVIDENCE'

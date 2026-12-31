@@ -151,6 +151,8 @@ test('creator-derived generator uses the channels schema and governed vocabulary
   assert.match(source, /pilotPolicyVersion: options\.pilotPolicyVersion/);
   assert.match(source, /dedupDiscriminator: options\.pilotAssignmentKey \|\| options\.pilotQuotaDay/);
   assert.doesNotMatch(source, /c\.title/);
+  assert.match(source, /configuredGeminiRoutes\(\)\.length > 0/);
+  assert.doesNotMatch(source, /process\.env\.GEMINI_API_KEY\b/);
 });
 
 test('cached generation selection rotates through the batch instead of repeating the first slots', () => {

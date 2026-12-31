@@ -53,7 +53,7 @@ function decision(overrides: DecisionOverrides = {}): VerificationDecision {
   } as VerificationDecision;
 }
 
-const semanticProvider = (outcome: string, provider: 'gemini_semantic' | 'groq_semantic' = 'gemini_semantic', availability: 'AVAILABLE' | 'FAILED' = 'AVAILABLE') => ({
+const semanticProvider = (outcome: string, provider: 'gemini_semantic' | 'gemini_free_semantic' = 'gemini_semantic', availability: 'AVAILABLE' | 'FAILED' = 'AVAILABLE') => ({
   provider,
   availability,
   evidenceCount: 1,
@@ -187,7 +187,7 @@ test('non-trading without terminal creator-level negative evidence goes to human
 
 test('all semantic providers failed defers to enrich, not review', () => {
   const routed = resolveClassificationRouting(decision({
-    providers: [semanticProvider('FAILED_PROVIDER', 'gemini_semantic', 'FAILED'), semanticProvider('FAILED_TIMEOUT', 'groq_semantic', 'FAILED')],
+    providers: [semanticProvider('FAILED_PROVIDER', 'gemini_semantic', 'FAILED'), semanticProvider('FAILED_TIMEOUT', 'gemini_free_semantic', 'FAILED')],
     recognitionState: 'AMBIGUOUS_THIN',
     semanticPolicy: 'BOUNDED_WAIT',
   }), { independentEvidence: true });
@@ -201,7 +201,7 @@ test('an unavailable route does not hide a total outage of attempted providers',
   const routed = resolveClassificationRouting(decision({
     providers: [
       semanticProvider('UNAVAILABLE_CONFIGURATION', 'gemini_semantic', 'AVAILABLE'),
-      semanticProvider('FAILED_PROVIDER', 'groq_semantic', 'FAILED'),
+      semanticProvider('FAILED_PROVIDER', 'gemini_free_semantic', 'FAILED'),
     ],
     recognitionState: 'AMBIGUOUS_THIN',
     semanticPolicy: 'BOUNDED_WAIT',
@@ -212,7 +212,7 @@ test('an unavailable route does not hide a total outage of attempted providers',
 
 test('a failed primary with a successful fallback is not a provider failure', () => {
   const routed = resolveClassificationRouting(decision({
-    providers: [semanticProvider('FAILED_PROVIDER', 'gemini_semantic', 'FAILED'), semanticProvider('EXECUTED_WITH_EVIDENCE', 'groq_semantic')],
+    providers: [semanticProvider('FAILED_PROVIDER', 'gemini_semantic', 'FAILED'), semanticProvider('EXECUTED_WITH_EVIDENCE', 'gemini_free_semantic')],
     recognitionState: 'AMBIGUOUS_THIN',
     semanticPolicy: 'BOUNDED_WAIT',
   }), { independentEvidence: true });
@@ -222,7 +222,7 @@ test('a failed primary with a successful fallback is not a provider failure', ()
 
 test('a failed primary with an abstaining fallback is completed ambiguity, not a provider failure', () => {
   const routed = resolveClassificationRouting(decision({
-    providers: [semanticProvider('FAILED_PROVIDER', 'gemini_semantic', 'FAILED'), semanticProvider('ABSTAINED_LOW_CONFIDENCE', 'groq_semantic')],
+    providers: [semanticProvider('FAILED_PROVIDER', 'gemini_semantic', 'FAILED'), semanticProvider('ABSTAINED_LOW_CONFIDENCE', 'gemini_free_semantic')],
     recognitionState: 'AMBIGUOUS_THIN',
     semanticPolicy: 'BOUNDED_WAIT',
   }), { independentEvidence: true });
