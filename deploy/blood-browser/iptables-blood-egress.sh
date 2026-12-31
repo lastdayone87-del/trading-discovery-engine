@@ -49,6 +49,10 @@ run_cmd() {
 }
 
 apply_v4() {
+  # Block new inbound connections from br-blood to the VPS host itself (e.g. 45.94.58.135).
+  if [ "$MODE" = "--dry-run" ] || ! iptables -C INPUT -i "$IFACE" -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP 2>/dev/null; then
+    run_cmd iptables -I INPUT 1 -i "$IFACE" -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP
+  fi
   # Allow reply packets (e.g., HTTP responses back to the app container).
   if [ "$MODE" = "--dry-run" ] || ! iptables -C DOCKER-USER -i "$IFACE" -s "$SUBNET_V4" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN 2>/dev/null; then
     run_cmd iptables -I DOCKER-USER 1 -i "$IFACE" -s "$SUBNET_V4" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
@@ -60,11 +64,14 @@ apply_v4() {
   done
   # Ensure explicit rule ordering: keep RETURN before DROPs, and DROP before final DOCKER-USER RETURN.
   if [ "$MODE" = "--apply" ]; then
-    echo "Applied IPv4 DOCKER-USER egress rules for ${IFACE} (${SUBNET_V4})."
+    echo "Applied IPv4 INPUT and DOCKER-USER egress rules for ${IFACE} (${SUBNET_V4})."
   fi
 }
 
 remove_v4() {
+  while iptables -C INPUT -i "$IFACE" -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP 2>/dev/null; do
+    iptables -D INPUT -i "$IFACE" -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP
+  done
   while iptables -C DOCKER-USER -i "$IFACE" -s "$SUBNET_V4" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN 2>/dev/null; do
     iptables -D DOCKER-USER -i "$IFACE" -s "$SUBNET_V4" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
   done
@@ -73,11 +80,14 @@ remove_v4() {
       iptables -D DOCKER-USER -i "$IFACE" -s "$SUBNET_V4" -d "$cidr" -j DROP
     done
   done
-  echo "Removed IPv4 DOCKER-USER egress rules for ${IFACE} (${SUBNET_V4})."
+  echo "Removed IPv4 INPUT and DOCKER-USER egress rules for ${IFACE} (${SUBNET_V4})."
 }
 
 apply_v6() {
   command -v ip6tables >/dev/null 2>&1 || return 0
+  if [ "$MODE" = "--dry-run" ] || ! ip6tables -C INPUT -i "$IFACE" -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP 2>/dev/null; then
+    run_cmd ip6tables -I INPUT 1 -i "$IFACE" -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP
+  fi
   ip6tables -L DOCKER-USER >/dev/null 2>&1 || return 0
   for cidr in "${BLOCKED_V6[@]}"; do
     if [ "$MODE" = "--dry-run" ] || ! ip6tables -C DOCKER-USER -i "$IFACE" -d "$cidr" -j DROP 2>/dev/null; then
@@ -88,6 +98,9 @@ apply_v6() {
 
 remove_v6() {
   command -v ip6tables >/dev/null 2>&1 || return 0
+  while ip6tables -C INPUT -i "$IFACE" -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP 2>/dev/null; do
+    ip6tables -D INPUT -i "$IFACE" -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP
+  done
   ip6tables -L DOCKER-USER >/dev/null 2>&1 || return 0
   for cidr in "${BLOCKED_V6[@]}"; do
     while ip6tables -C DOCKER-USER -i "$IFACE" -d "$cidr" -j DROP 2>/dev/null; do

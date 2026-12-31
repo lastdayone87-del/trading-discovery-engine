@@ -9,8 +9,8 @@ This directory contains the draft isolation config for running `blood-browser se
 - **Listener:** `http://blood-browser:9222` on the private `blood-net` bridge only. Zero host ports published.
 - **Auth:** `--token-file /run/secrets/blood_browser_token` (read-only secret file; app sends `BLOOD_BROWSER_TOKEN` as Bearer token).
 - **Hardening:** non-root (`65534:65534`), `read_only: true`, `tmpfs` `/tmp` (`noexec,nosuid,nodev`), `cap_drop: [ALL]`, `no-new-privileges:true`, `pids_limit: 128`.
-- **Resource caps:** `cpus: "1.0"`, `mem_limit: 1024m`, `memswap_limit: 1024m`, `--workers 1 --in-flight 1 --queue 16 --memory-mb 512 --max-pages 100 --timeout-ms 25000 --io-timeout 8000`.
-- **Network isolation:** Never attach `blood-browser` to the `coolify` network. Only the app container joins `blood-net` as a client. `iptables-blood-egress.sh` drops new outbound traffic to RFC1918, loopback, link-local, CGNAT, multicast, reserved ranges, and the VPS public IP.
+- **Resource caps:** `cpus: "1.5"`, `mem_limit: 1024m`, `memswap_limit: 1024m`, `--workers 2 --in-flight 2 --queue 16 --memory-mb 512 --max-pages 100 --timeout-ms 25000 --io-timeout 8000`.
+- **Network isolation:** Never attach `blood-browser` to the `coolify` network. Only the app container joins `blood-net` as a client. `iptables-blood-egress.sh` drops new inbound packets to the host (`INPUT`) and outbound traffic (`DOCKER-USER`) to RFC1918, loopback, link-local, CGNAT, multicast, reserved ranges, and the VPS public IP.
 - **Scope:** Public GET pages only — no logins, cookies, or credentials.
 
 ## Pre-launch Checklist (when approved)
@@ -26,7 +26,7 @@ This directory contains the draft isolation config for running `blood-browser se
 5. Attach the app container to `blood-net` (Coolify custom Docker network / additional network config) and set:
    - `BLOOD_BASE_URL=http://blood-browser:9222`
    - `BLOOD_BROWSER_TOKEN=<matching token>`
-   - `BLOOD_CONCURRENCY=1`
+   - `BLOOD_CONCURRENCY=2`
    - `BLOOD_PAGE_TIMEOUT_MS=20000`
    - `BLOOD_CONNECT_TIMEOUT_MS=3000`
 6. Smoke-test isolation from inside `blood-browser-isolated`: confirm prod PG (`4anodpyfvgjn9ybl2jqs9eoa:5432`), `coolify-db:5432`, and `45.94.58.135` are **unreachable**, while `https://example.com` succeeds via authenticated `/v1/html`.

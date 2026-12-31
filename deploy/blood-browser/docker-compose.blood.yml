@@ -17,7 +17,7 @@ services:
     security_opt:
       - no-new-privileges:true
     pids_limit: 128
-    cpus: "1.0"
+    cpus: "1.5"
     mem_limit: 1024m
     memswap_limit: 1024m
     # No host ports published — reachable only by app container on blood-net.
@@ -29,9 +29,9 @@ services:
       - --port
       - "9222"
       - --workers
-      - "1"
+      - "2"
       - --in-flight
-      - "1"
+      - "2"
       - --queue
       - "16"
       - --memory-mb
