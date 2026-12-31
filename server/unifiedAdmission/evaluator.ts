@@ -191,15 +191,15 @@ async function reserveModelCall(input: {
   }
 }
 
-async function completeModelCall(input: {
+export async function completeModelCall(input: {
   id: string;
   outcome: 'SUCCESS' | 'ERROR' | 'RATE_LIMITED' | 'SKIPPED';
   latencyMs: number;
   inputTokens?: number | null;
   outputTokens?: number | null;
   errorCode?: string | null;
-}): Promise<void> {
-  const db = await getDb();
+}, dbOverride?: { query: (text: string, values?: unknown[]) => Promise<unknown> }): Promise<void> {
+  const db = dbOverride ?? await getDb();
   // Glyph reserves a provisional budgetCharged=true slot under the advisory
   // lock so concurrent calls cannot exceed an explicit cap; any non-SUCCESS
   // outcome releases the slot by setting budgetCharged=false.
@@ -214,6 +214,8 @@ async function completeModelCall(input: {
               WHEN provider='freeai' AND $2='SUCCESS'
                 THEN COALESCE(request_metadata,'{}'::jsonb) || '{"budgetCharged":true}'::jsonb
               WHEN provider='freeai' AND $2<>'SUCCESS'
+                THEN COALESCE(request_metadata,'{}'::jsonb) || '{"budgetCharged":false}'::jsonb
+              WHEN provider='gemini' AND $6='DECISION2_HTTP_401'
                 THEN COALESCE(request_metadata,'{}'::jsonb) || '{"budgetCharged":false}'::jsonb
               ELSE request_metadata
             END

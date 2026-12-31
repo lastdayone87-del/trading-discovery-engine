@@ -32,7 +32,9 @@ import {
   attachGeminiRouteErrorSidecar,
   configuredGeminiRoutes,
   geminiRouteOrg,
+  isGeminiRouteUnauthorizedBlocked,
   persistAllRoutesUnauthorized,
+  persistUnauthorizedGeminiRoute,
   resolveBlockedGeminiOrgs,
   resolveCoolingGeminiOrgs,
   runGeminiRouteFailover,
@@ -372,6 +374,7 @@ async function callGemini(prompt: string): Promise<{ text: string; provider: str
     const response = await runGeminiRouteFailover(routes, async route => {
       const orgId = geminiRouteOrg(route);
       const isProbeEligible = blockedOrgs.get(orgId)?.probeEligible === true;
+      const isSoleOrgRoute = routes.filter(candidate => geminiRouteOrg(candidate) === orgId).length === 1;
       try {
         return await withGeminiProbeLease(orgId, 'native-query-generation', isProbeEligible, probe =>
           executeProviderCall({
@@ -393,7 +396,7 @@ async function callGemini(prompt: string): Promise<{ text: string; provider: str
               config: { responseMimeType: 'application/json', abortSignal: signal },
             }),
           }),
-        );
+        { isSoleOrgRoute });
       } catch (error) {
         attachGeminiRouteErrorSidecar(error, route);
         throw error;
@@ -404,6 +407,8 @@ async function callGemini(prompt: string): Promise<{ text: string; provider: str
         const block = blockedOrgs.get(orgId);
         return Boolean(block && !block.probeEligible);
       },
+      isRouteBlocked: route => isGeminiRouteUnauthorizedBlocked(route),
+      onRouteUnauthorized: route => persistUnauthorizedGeminiRoute(route, routes),
       blockedOrgInfo: orgId => {
         const block = blockedOrgs.get(orgId);
         return block ? { retryAt: block.resumeAt, reasonCode: block.reasonCode } : undefined;

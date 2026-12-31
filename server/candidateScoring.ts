@@ -6,7 +6,9 @@ import {
   attachGeminiRouteErrorSidecar,
   configuredGeminiRoutes,
   geminiRouteOrg,
+  isGeminiRouteUnauthorizedBlocked,
   persistAllRoutesUnauthorized,
+  persistUnauthorizedGeminiRoute,
   resolveBlockedGeminiOrgs,
   resolveCoolingGeminiOrgs,
   runGeminiRouteFailover,
@@ -292,6 +294,7 @@ export async function processAiAdjudicationJob(job:{id:string;payload:any;attemp
       const ai = candidateScoringGeminiClientFor(route);
       const orgId = geminiRouteOrg(route);
       const isProbeEligible = blockedOrgs.get(orgId)?.probeEligible === true;
+      const isSoleOrgRoute = routes.filter(candidate => geminiRouteOrg(candidate) === orgId).length === 1;
       try {
         return await withGeminiProbeLease(orgId, 'candidate-adjudication', isProbeEligible, probe =>
           executeProviderCall({
@@ -310,7 +313,7 @@ export async function processAiAdjudicationJob(job:{id:string;payload:any;attemp
             emit: appendProviderCallEvent,
             call: (signal) => ai.models.generateContent({ model, contents: prompt, config: { responseMimeType: 'application/json', abortSignal: signal } }),
           }),
-        );
+        { isSoleOrgRoute });
       } catch (error) {
         attachGeminiRouteErrorSidecar(error, route);
         throw error;
@@ -321,6 +324,8 @@ export async function processAiAdjudicationJob(job:{id:string;payload:any;attemp
         const block = blockedOrgs.get(orgId);
         return Boolean(block && !block.probeEligible);
       },
+      isRouteBlocked: route => isGeminiRouteUnauthorizedBlocked(route),
+      onRouteUnauthorized: route => persistUnauthorizedGeminiRoute(route, routes),
       blockedOrgInfo: orgId => {
         const block = blockedOrgs.get(orgId);
         return block ? { retryAt: block.resumeAt, reasonCode: block.reasonCode } : undefined;

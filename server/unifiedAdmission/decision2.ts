@@ -1,6 +1,15 @@
 import type { UnifiedProviderFailure, UnifiedProviderOutcome, UnifiedProviderResult } from './types';
 import { extractGoogleQuotaFailure, nextPacificMidnightMs } from '../providerResilience';
-import { geminiOrgIdForSlot, geminiRouteRotationStart } from '../evidenceEngine/providers/GeminiSemanticProvider';
+import {
+  clearGeminiRouteUnauthorized,
+  geminiOrgIdForSlot,
+  geminiRouteRotationStart,
+  getGeminiRouteUnauthorizedExpiry,
+  getGeminiRouteUnauthorizedGeneration,
+  isGeminiRouteUnauthorizedBlocked,
+  markGeminiRouteUnauthorized,
+  resetGeminiUnauthorizedRouteCacheForTests,
+} from '../evidenceEngine/providers/GeminiSemanticProvider';
 import {
   getGeminiCapacityScopeBlocks,
   recordProviderCapacityExhausted,
@@ -83,19 +92,23 @@ export function geminiKeySlots(env: NodeJS.ProcessEnv = process.env): GeminiKeyS
 /** Test/operator seam: clear in-process key cooldowns without restarting. */
 export function resetDecision2Cooldowns(): void {
   cooldowns.clear();
+  resetGeminiUnauthorizedRouteCacheForTests();
 }
 
 /**
  * True when every configured Decision 2 key is inside its in-process
- * cooldown (429/503 rate-limit windows, which never reach the durable
- * provider_capacity_state circuit). Admission's Guardrail-1 precheck
- * ORs this with the durable circuit so a cooling Decision 2 routes to
- * the GLM tier instead of parking as PROVIDER_DEFERRED.
+ * cooldown (429/503 rate-limit windows or fingerprinted 401 blocks, which
+ * never reach the durable provider_capacity_state circuit). Admission's
+ * Guardrail-1 precheck ORs this with the durable circuit so a cooling
+ * Decision 2 routes to the GLM tier instead of parking as PROVIDER_DEFERRED.
  */
 export function decision2AllKeysCooling(env: NodeJS.ProcessEnv = process.env, nowMs: number = Date.now()): boolean {
   const slots = geminiKeySlots(env);
   if (!slots.length) return false;
-  return slots.every(slot => cooldownRemaining(slot.routeId, nowMs) > 0);
+  return slots.every(slot => (
+    cooldownRemaining(slot.routeId, nowMs) > 0
+    || isGeminiRouteUnauthorizedBlocked({ id: slot.routeId, key: slot.key, orgId: slot.orgId }, nowMs)
+  ));
 }
 
 function cooldownRemaining(routeId: string, nowMs: number): number {
@@ -258,7 +271,10 @@ export async function callDecision2(input: {
     });
   }
 
-  const inMemoryReady = slots.filter(slot => cooldownRemaining(slot.routeId, nowMs) === 0);
+  const inMemoryReady = slots.filter(slot => (
+    cooldownRemaining(slot.routeId, nowMs) === 0
+    && !isGeminiRouteUnauthorizedBlocked({ id: slot.routeId, key: slot.key, orgId: slot.orgId }, nowMs)
+  ));
   const healthySlots = inMemoryReady.filter(slot => !scopeBlocks.has(slot.orgId));
   const probeEligibleSlots = inMemoryReady.filter(slot => scopeBlocks.get(slot.orgId)?.probeEligible === true);
 
@@ -283,6 +299,8 @@ export async function callDecision2(input: {
     for (const slot of slots) {
       const local = Number(cooldowns.get(slot.routeId) || 0);
       if (local > nowMs) resumeTimes.push(local);
+      const authExpiry = getGeminiRouteUnauthorizedExpiry({ id: slot.routeId, key: slot.key, orgId: slot.orgId }, nowMs);
+      if (authExpiry && authExpiry > nowMs) resumeTimes.push(authExpiry);
       const block = scopeBlocks.get(slot.orgId);
       if (block?.resumeAt && block.resumeAt > nowMs) resumeTimes.push(block.resumeAt);
     }
@@ -298,7 +316,9 @@ export async function callDecision2(input: {
   let attemptedCount = 0;
   let authCount = 0;
   const attemptedOrgs = new Set<string>();
+  const attemptedRouteIds = new Set<string>();
   const exhaustedOrgs = new Set<string>();
+  const persistedAuthOrgs = new Set<string>();
   const recordFailure = (candidate: UnifiedProviderFailure) => {
     last = candidate;
     attemptedCount += 1;
@@ -318,11 +338,18 @@ export async function callDecision2(input: {
   for (const slot of ordered) {
     // Skip sibling keys whose org already hit 429/503 during this evaluation.
     if (exhaustedOrgs.has(slot.orgId)) continue;
+    const slotRoute = { id: slot.routeId, key: slot.key, orgId: slot.orgId };
+    if (isGeminiRouteUnauthorizedBlocked(slotRoute, now())) continue;
+    const authBlockGenBeforeCall = getGeminiRouteUnauthorizedGeneration(slotRoute);
     const isProbeOrg = scopeBlocks.get(slot.orgId)?.probeEligible === true;
     let heldProbe: ProviderCapacityProbe | null = null;
     if (isProbeOrg) {
       heldProbe = await capacity.tryAcquireProbe(slot.orgId, DECISION_2_OPERATION).catch(() => null);
       if (!heldProbe) continue;
+      if (isGeminiRouteUnauthorizedBlocked(slotRoute, now())) {
+        await capacity.releaseProbe(heldProbe).catch(() => undefined);
+        continue;
+      }
     }
     attemptIndex += 1;
     let callId: string | null = null;
@@ -356,6 +383,7 @@ export async function callDecision2(input: {
     }
     try {
       attemptedOrgs.add(slot.orgId);
+      attemptedRouteIds.add(slot.routeId);
       const response = await fetchImpl(endpoint, {
         method: 'POST',
         headers: { 'x-goog-api-key': slot.key, 'Content-Type': 'application/json' },
@@ -369,6 +397,7 @@ export async function callDecision2(input: {
       if (!response.ok) {
         const errorText = `${response.status} ${JSON.stringify(body).slice(0, 500)}`;
         const rateLimited = response.status === 429 || response.status === 503;
+        const unauthorized = response.status === 401;
         if (rateLimited) {
           const { untilMs, isDaily } = rateLimitCooldownInfo(response, errorText, now());
           setCooldown(slot.routeId, untilMs);
@@ -402,16 +431,51 @@ export async function callDecision2(input: {
           } catch {
             // Leave probeSettled=false so finally releases the lease.
           }
+        } else if (unauthorized) {
+          const authUntilMs = markGeminiRouteUnauthorized({ id: slot.routeId, key: slot.key, orgId: slot.orgId }, now());
+          // Persist an org-wide BLOCKED row immediately when this key is the
+          // sole configured route in its org, even if sibling orgs stay healthy.
+          // Shared-org pools keep sibling keys alive unless all fail below.
+          if (slots.filter(candidate => candidate.orgId === slot.orgId).length === 1) {
+            try {
+              await capacity.recordExhausted({
+                provider: 'gemini',
+                scopeKey: slot.orgId,
+                operation: '*',
+                state: 'BLOCKED',
+                reasonCode: 'PROVIDER_ROUTE_UNAUTHORIZED',
+                resumeAt: authUntilMs,
+              });
+              persistedAuthOrgs.add(slot.orgId);
+              // Only settle when there is no held probe or it leased '*'.
+              // Leave an op-specific probe unsettled so finally releases it.
+              if (!heldProbe || heldProbe.operation === '*') {
+                probeSettled = true;
+              }
+            } catch {
+              // Leave probeSettled=false so finally releases the lease.
+            }
+          }
         }
         const errorCode = `DECISION2_HTTP_${response.status}`;
-        await input.logger.complete({
-          id: callId,
-          outcome: rateLimited ? 'RATE_LIMITED' : 'ERROR',
-          latencyMs,
-          inputTokens: Number.isFinite(inputTokens) ? inputTokens : null,
-          outputTokens: Number.isFinite(outputTokens) ? outputTokens : null,
-          errorCode,
-        }).catch(error => console.warn('[UnifiedAdmission] Decision 2 ledger complete failed:', error instanceof Error ? error.message : String(error)));
+        let completeSucceeded = false;
+        try {
+          await input.logger.complete({
+            id: callId,
+            outcome: rateLimited ? 'RATE_LIMITED' : 'ERROR',
+            latencyMs,
+            inputTokens: Number.isFinite(inputTokens) ? inputTokens : null,
+            outputTokens: Number.isFinite(outputTokens) ? outputTokens : null,
+            errorCode,
+          });
+          completeSucceeded = true;
+        } catch (error) {
+          console.warn('[UnifiedAdmission] Decision 2 ledger complete failed:', error instanceof Error ? error.message : String(error));
+        }
+        // Only refund the attempt-1 budgetCharged slot after complete() releases it.
+        if (unauthorized && completeSucceeded) {
+          attemptIndex = Math.max(0, attemptIndex - 1);
+        }
         recordFailure(failure({
           errorCode,
           retryable: rateLimited || response.status >= 500,
@@ -435,6 +499,8 @@ export async function callDecision2(input: {
         recordFailure(failure({ errorCode: 'DECISION2_INVALID_RESPONSE', retryable: true, latencyMs }));
         continue;
       }
+      cooldowns.delete(slot.routeId);
+      clearGeminiRouteUnauthorized({ id: slot.routeId, key: slot.key, orgId: slot.orgId }, authBlockGenBeforeCall);
       try {
         await capacity.recordSuccess({
           provider: 'gemini',
@@ -483,6 +549,10 @@ export async function callDecision2(input: {
   if (authFailure && attemptedCount > 0 && authCount === attemptedCount) {
     const resumeAt = now() + 24 * 60 * 60_000;
     for (const org of attemptedOrgs) {
+      if (persistedAuthOrgs.has(org)) continue;
+      // Do not block a shared org if a sibling key was skipped due to rate-limit cooldown.
+      const orgSlots = slots.filter(candidate => candidate.orgId === org);
+      if (orgSlots.length > 1 && !orgSlots.every(candidate => attemptedRouteIds.has(candidate.routeId))) continue;
       await capacity.recordExhausted({
         provider: 'gemini',
         scopeKey: org,

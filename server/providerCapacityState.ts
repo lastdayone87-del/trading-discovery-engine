@@ -177,7 +177,8 @@ export async function releaseProviderCapacityProbe(
   const client = await db(dbOverride);
   const result = await client.query(
     `UPDATE provider_capacity_state
-        SET state='EXHAUSTED', probe_lease_until=NULL, updated_at=now()
+        SET state=CASE WHEN reason_code='PROVIDER_ROUTE_UNAUTHORIZED' THEN 'BLOCKED' ELSE 'EXHAUSTED' END,
+            probe_lease_until=NULL, updated_at=now()
       WHERE provider=$1 AND scope_key=$2 AND operation=$3
         AND state='PROBING'
         AND probe_lease_until IS NOT NULL
