@@ -141,6 +141,9 @@ test('scale gate mirrors classification provider routing', () => {
     'runtime routing is exact-case; the gate must not normalize it');
   assert.equal(semanticScaleGateProvider({ SEMANTIC_PROVIDER: 'gemini-free' } as any), 'gemini');
   assert.equal(semanticScaleGateProvider({ SEMANTIC_PROVIDER: 'gemini-free', GEMINI_FREE_API_KEY: 'k', SEMANTIC_PROVIDER_FORCE_GEMINI: 'true' } as any), 'gemini');
+  assert.equal(semanticScaleGateProvider({ SEMANTIC_PROVIDER: 'groq' } as any), 'gemini',
+    'retired groq selection must route to Gemini');
+  assert.equal(semanticScaleGateProvider({ SEMANTIC_PROVIDER: 'groq', SEMANTIC_PROVIDER_FORCE_GEMINI: 'true' } as any), 'gemini');
 });
 
 test('metrics queries inherit the live deadline and abort signal', async () => {

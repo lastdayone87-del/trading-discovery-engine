@@ -99,7 +99,8 @@ function deterministicEngine(): EvidenceBasedTradingEngine {
   ]);
 }
 
-const SEMANTIC_PROVIDERS = new Set(['gemini_semantic', 'gemini_free_semantic']);
+// Include retired 'groq_semantic' so pre-removal diagnostic exports are not replayed as deterministic rows.
+const SEMANTIC_PROVIDERS = new Set(['gemini_semantic', 'groq_semantic', 'gemini_free_semantic']);
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);

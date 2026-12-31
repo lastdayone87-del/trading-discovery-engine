@@ -60,8 +60,8 @@ function accountKey(provider: string, scopeKey: string): string {
 
 /**
  * Cache key for a route set. The same process serves callers with different
- * eligible-route sets (for example a Groq-only deployment and a worker that
- * explicitly asks about Gemini), so a status computed for one set must never
+ * eligible-route sets (for example a single-account probe and a worker checking
+ * all configured Gemini accounts), so a status computed for one set must never
  * be reused for another.
  */
 function accountsSignature(accounts: ProviderCapacityAccount[]): string {

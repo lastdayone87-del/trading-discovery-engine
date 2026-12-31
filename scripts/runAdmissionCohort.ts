@@ -220,7 +220,8 @@ function semanticClientsAllowedToWriteTelemetry(): boolean {
 
 function semanticConfigured(): boolean {
   if (!semanticClientsAllowedToWriteTelemetry()) return false;
-  const requested = String(process.env.COHORT_SEMANTIC_PROVIDER || 'auto').trim().toLowerCase();
+  const rawRequested = String(process.env.COHORT_SEMANTIC_PROVIDER || 'auto').trim().toLowerCase();
+  const requested = rawRequested === 'groq' ? 'gemini' : rawRequested;
   if (!['auto', 'gemini', 'gemini-free'].includes(requested)) {
     throw new Error('INVALID_COHORT_SEMANTIC_PROVIDER');
   }

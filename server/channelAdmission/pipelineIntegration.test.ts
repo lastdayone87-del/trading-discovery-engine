@@ -761,7 +761,7 @@ test('confirmed admission carries citations and flags missing confidence for rev
       admissionConfirmedTrading: true,
       admissionTradingConfidence: 88,
       admissionCategory: 'General Trading',
-      admissionModel: 'gemini-3.5-flash-lite',
+      admissionModel: 'gemini-2.5-flash-lite',
       admissionProvider: 'gemini_free_semantic',
       admissionCitations: [
         { field: 'bio', quote: 'technical analysis', supports: 'TRADING' },

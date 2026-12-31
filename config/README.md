@@ -8,7 +8,6 @@ It contains:
 
 - Admission model: `ADMISSION_PRIMARY_MODEL=gemini-flash-lite-latest`
 - Classification models: `gemini-3.5-flash-lite`
-- Groq candidate model
 - Enrichment/search/community-retry worker requests
 - Enrichment scale gate
 - Classification rendered wait
@@ -43,13 +42,8 @@ produced by `npm run build`, so it does not depend on the development-only
 The verifier checks:
 
 1. The running environment against the allowlisted `environment` keys.
-2. The admission, classification, and Groq model code defaults against the
-   manifest.
+2. The admission and classification model code defaults against the manifest.
 3. Required secrets and provider-key minimum counts.
-
-`ADMISSION_SECONDARY_MODEL` is intentionally `null` in the manifest (no
-runtime override). The verifier checks its code fallback
-(`openai/gpt-oss-120b`) as a separate literal check.
 
 It exits non-zero on drift. Useful flags:
 
@@ -113,8 +107,6 @@ Provider-key minimums use the runtime loaders' canonical slot rules:
   as `YOUTUBE_API_KEY_1_QUOTA_GROUP` is ignored; `MY_*` placeholders are
   ignored; duplicate values count once)
 - 5 Gemini keys (`GEMINI_API_KEY`, `GEMINI_API_KEY_2..N`; malformed suffixes
-  ignored; duplicate values count once)
-- 7 Groq keys (`GROQ_API_KEY`, `GROQ_API_KEY_2..N`; malformed suffixes
   ignored; duplicate values count once)
 
 Plus `DATABASE_URL`, `ADMIN_API_TOKEN`, and `OPERATOR_API_TOKEN`.

@@ -360,15 +360,17 @@ export function resolveInnertubeRunOutcome(input: {
 /**
  * Pure ENRICH_CHANNEL claim gate over the active semantic route's cooldown.
  * Free-Gemini-selected claims pause while the free-Gemini cooldown is active,
- * and paid-Gemini claims pause while the paid cooldown is active.
+ * and paid-Gemini claims pause while both paid Gemini and any healthy
+ * free-Gemini fallback are unavailable.
  */
 export function enrichChannelClaimableDuringCooldown(input: {
   geminiFreeSelected?: boolean;
   geminiCooldownActive: boolean;
   geminiFreeCooldownActive?: boolean;
+  freeTierFallbackHealthy?: boolean;
 }): boolean {
   if (input.geminiFreeSelected) return !(input.geminiFreeCooldownActive ?? false);
-  return !input.geminiCooldownActive;
+  return !input.geminiCooldownActive || Boolean(input.freeTierFallbackHealthy);
 }
 
 /** Bounded probe cadence while every semantic route is cooling. The probe
@@ -2345,12 +2347,9 @@ export async function processNextSearchJob(
   // creating a ~1Hz DEFER storm. This gate pauses ENRICH_CHANNEL claims
   // while the serving pool is cooling. Each provider account cools
   // independently: paid-Gemini claims consult every configured Gemini
-  // account, Groq-selected claims consult every Groq organization, and a
-  // stale cooldown on any idle route or exhausted account never stalls the
-  // healthy ones. When paid Gemini is cooling on all accounts, a configured
-  // Groq organization that is clear of BOTH its persisted cooldown and its
-  // process-local cooldown still allows the claim so jobs can reach the
-  // already-working fallback.
+  // account, and a stale cooldown on any idle route or exhausted account never
+  // stalls the healthy ones. When paid Gemini is cooling on all accounts, a
+  // healthy free-Gemini fallback still allows the claim so jobs can reach it.
   let enrichProbeOnly = false;
   let classificationCooldownNonAiOnly = false;
   const admissionModeActive = (await getAdmissionMode()) === 'ACTIVE';
@@ -2364,7 +2363,8 @@ export async function processNextSearchJob(
     const geminiFreeCooldownActive = geminiFreeSelected
       ? (await isGeminiFreeSemanticCooldownActive()) || geminiFreeCredentialExhausted()
       : false;
-    const enrichmentFullyClaimable = enrichChannelClaimableDuringCooldown({ geminiFreeSelected, geminiCooldownActive, geminiFreeCooldownActive });
+    const enrichmentFallbackHealthy = !geminiFreeSelected && geminiCooldownActive ? await freeTierFallbackHealthy() : false;
+    const enrichmentFullyClaimable = enrichChannelClaimableDuringCooldown({ geminiFreeSelected, geminiCooldownActive, geminiFreeCooldownActive, freeTierFallbackHealthy: enrichmentFallbackHealthy });
     const nowMs = Date.now();
     const probeTimeAllowed = !enrichmentFullyClaimable && semanticCooldownProbeAllowed(lastSemanticCooldownEnrichProbeAt, nowMs);
     // Reserve the interval before awaiting the scan. Empty results and

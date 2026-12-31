@@ -197,13 +197,13 @@ test('uncoveredFailedProviders exempts only covered semantic failures', async ()
 
 test('failed semantic report preserves its quota org into the operational wrapper', () => {
   const r = report(true, ['PROVIDER_RATE_LIMIT'], 'SUFFICIENT');
-  r.providers[0].provider = 'gemini_free_semantic';
+  r.providers[0].provider = 'gemini_semantic';
   (r.providers[0] as { orgId?: string }).orgId = 'slot-2';
   const error = enrichmentOperationalFailure(r, true, false);
   assert.ok(error, 'degraded enrichment without decision-grade support must throw');
   const failures = (error as unknown as { providerFailures: Array<{ provider: string; reasonCodes: string[]; orgId?: string }> }).providerFailures;
   assert.equal(failures[0].orgId, 'slot-2');
-  assert.match(error!.message, /gemini_free_semantic\[PROVIDER_RATE_LIMIT\]/, 'message shape unchanged by org tracking');
+  assert.match(error!.message, /gemini_semantic\[PROVIDER_RATE_LIMIT\]/, 'message shape unchanged by org tracking');
 });
 
 test('reports without an org produce wrapper entries without an org', () => {

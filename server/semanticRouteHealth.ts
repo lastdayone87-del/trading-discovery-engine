@@ -130,7 +130,7 @@ export async function getSemanticRouteHealth(nowMs: number = Date.now(), deps?: 
   const configuredProvider = process.env.SEMANTIC_PROVIDER;
   const semanticProvider = process.env.SEMANTIC_PROVIDER_FORCE_GEMINI === 'true'
     ? 'gemini'
-    : configuredProvider === 'gemini-free' && Boolean(process.env.GEMINI_FREE_API_KEY)
+    : configuredProvider === 'gemini-free' && Object.keys(process.env).some(name => /^GEMINI_FREE_API_KEY(_[2-9][0-9]*)?$/.test(name) && String(process.env[name] || '').trim().length > 0)
       ? 'gemini-free'
       : 'gemini';
   return {

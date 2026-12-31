@@ -381,7 +381,7 @@ async function defaultGenerateText(prompt: string): Promise<{ text: string; prov
 export async function generateNativeQueriesWithLlm(input: {
   context: NativeQueryGenerationContext;
   count?: number;
-  /** Deterministic test seam; production uses Groq then Gemini. */
+  /** Deterministic test seam; production uses Gemini. */
   generateText?: TextGenerator;
   /** Deterministic test seam; production uses the database-backed store. */
   memoryStore?: NativeQueryGenerationMemoryStore;

@@ -96,7 +96,7 @@ export class ProviderCooldownReadCache {
       : provider === 'gemini'
         ? 'gemini:'
         : '';
-    // The cache only holds these three provider families. A rate-limit event
+    // The cache only holds these two provider families. A rate-limit event
     // from YouTube or another provider must not flush unrelated entries.
     if (!prefix) return;
     for (const key of new Set([...this.entries.keys(), ...this.inFlight.keys()])) {

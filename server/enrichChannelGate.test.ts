@@ -8,8 +8,10 @@ test('gemini healthy allows ENRICH claim', () => {
   assert.equal(enrichChannelClaimableDuringCooldown({ geminiCooldownActive: false, geminiFreeCooldownActive: true }), true);
 });
 
-test('gemini cooldown blocks ENRICH claim', () => {
+test('gemini cooldown blocks ENRICH claim unless healthy free-tier fallback exists', () => {
   assert.equal(enrichChannelClaimableDuringCooldown({ geminiCooldownActive: true }), false);
+  assert.equal(enrichChannelClaimableDuringCooldown({ geminiCooldownActive: true, freeTierFallbackHealthy: false }), false);
+  assert.equal(enrichChannelClaimableDuringCooldown({ geminiCooldownActive: true, freeTierFallbackHealthy: true }), true);
 });
 
 test('gemini claim gate consults per-account cooldowns, never a global window', () => {

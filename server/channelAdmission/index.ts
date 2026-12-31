@@ -1505,7 +1505,8 @@ export async function resumeAdmittedCandidate(input: AdmissionCandidateInput, ro
     : Number(savedConfidence);
   input.candidate.admissionCitations = Array.isArray(semanticOutput?.citations) ? semanticOutput.citations : [];
   input.candidate.admissionModel = semanticOutput?.model || undefined;
-  input.candidate.admissionProvider = ['gemini_semantic', 'gemini_free_semantic', 'qwen_semantic', 'gemini_decision2', 'glyph_cluster', 'glm_cascade'].includes(String(semanticOutput?.provider || ''))
+  // Retain retired 'groq_semantic' so pre-removal admission replays keep their historical attribution.
+  input.candidate.admissionProvider = ['gemini_semantic', 'groq_semantic', 'gemini_free_semantic', 'qwen_semantic', 'gemini_decision2', 'glyph_cluster', 'glm_cascade'].includes(String(semanticOutput?.provider || ''))
     ? semanticOutput.provider
     : undefined;
   const decisionRow = decision?.rows[0] || null;

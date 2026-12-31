@@ -88,7 +88,7 @@ test('environment comparison distinguishes unset overrides, drift, and redacted 
     version: 1,
     environment: {
       ADMISSION_PRIMARY_MODEL: 'gemini-flash-lite-latest',
-      ADMISSION_SECONDARY_MODEL: null,
+      ENRICHMENT_ONLY_WORKER_CONCURRENCY: null,
       DATABASE_URL: 'expected-placeholder',
     },
     secretGroups: [],
@@ -106,19 +106,19 @@ test('environment comparison distinguishes unset overrides, drift, and redacted 
 
   const unsetAsEmpty = compareEnvironment(manifest, {
     ADMISSION_PRIMARY_MODEL: 'gemini-flash-lite-latest',
-    ADMISSION_SECONDARY_MODEL: '',
+    ENRICHMENT_ONLY_WORKER_CONCURRENCY: '',
   } as NodeJS.ProcessEnv);
   assert.equal(unsetAsEmpty[1]?.ok, true);
 
   const unsetAsWhitespace = compareEnvironment(manifest, {
     ADMISSION_PRIMARY_MODEL: 'gemini-flash-lite-latest',
-    ADMISSION_SECONDARY_MODEL: '   ',
+    ENRICHMENT_ONLY_WORKER_CONCURRENCY: '   ',
   } as NodeJS.ProcessEnv);
   assert.equal(unsetAsWhitespace[1]?.ok, true);
 
   const drift = compareEnvironment(manifest, {
     ADMISSION_PRIMARY_MODEL: 'gemini-3.6-flash',
-    ADMISSION_SECONDARY_MODEL: 'some-model',
+    ENRICHMENT_ONLY_WORKER_CONCURRENCY: '2',
   } as NodeJS.ProcessEnv);
   assert.equal(drift[0]?.ok, false);
   assert.equal(drift[1]?.ok, false);

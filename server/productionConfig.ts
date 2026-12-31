@@ -34,7 +34,6 @@ const SECRET_GROUP_KINDS = new Set<SecretGroupKind>(['youtube', 'gemini']);
 /** The manifest is a closed contract: only these non-secret settings may be compared. */
 export const ALLOWED_MANIFEST_ENV_KEYS = new Set([
   'ADMISSION_PRIMARY_MODEL',
-  'ADMISSION_SECONDARY_MODEL',
   'MULTILINGUAL_CANDIDATE_MODEL',
   'MULTILINGUAL_ADJUDICATOR_MODEL',
   'SEMANTIC_PROVIDER',
