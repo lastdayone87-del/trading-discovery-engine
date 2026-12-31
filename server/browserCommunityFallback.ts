@@ -5476,15 +5476,17 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
       detail,
       telemetry,
     });
-    const attemptedFailureReturn = (tierName: string, reason: string, startedAt: number): BrowserFallbackResult => {
-      stampTier(startedAt);
-      const noPageEvidence = reason === 'goto-failed'
+    const attemptedFailureReturn = (tierName: string, reason: string, startedAt: number, completedTier?: { startedAt: number }): BrowserFallbackResult => {
+      stampTier(completedTier ? completedTier.startedAt : startedAt);
+      const noPageEvidence = !completedTier && (
+        reason === 'goto-failed'
         || reason === 'page-error'
         || reason === 'connect-failed'
         || reason === 'setup-failed'
         || reason === 'route-guard-unavailable'
         || reason === 'tier-error'
-        || reason === 'budget-exhausted';
+        || reason === 'budget-exhausted'
+      );
       const timedOut = /timeout|budget-exhausted/i.test(reason);
       return {
         foundInvite: null,
@@ -5621,7 +5623,7 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
       if (!localFallback) {
         finishTierTrail('skipped-after-resolution');
         const reason = oc && (oc.kind === 'incomplete' || oc.kind === 'transient-failure') ? oc.reason : 'tier-error';
-        return attemptedFailureReturn('Browserless', reason, startedAt);
+        return attemptedFailureReturn('Browserless', reason, startedAt, escalationSource ?? undefined);
       }
       // Explicit emergency fallback (LOCAL_CHROMIUM_FALLBACK=true): remote
       // deferrals/incomplete/bot-wall/evidence-escalated misses all fall

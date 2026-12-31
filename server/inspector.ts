@@ -2470,7 +2470,7 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
         const priorAgeMs=priorAlias?.lastObservedAt?Math.max(0,Date.now()-Date.parse(priorAlias.lastObservedAt)):Infinity;
         const priorTtlMs=priorAlias&&(priorAlias.retryable||priorAlias.outcome==='PARTIALLY_INSPECTED'||(priorAlias.outcome==='ACQUISITION_FAILED'&&priorAlias.failureClass==='REDIRECT_LIMIT'))?SITE_INSPECTION_RETRYABLE_FAILURE_TTL_MS:SITE_INSPECTION_FRESH_TTL_MS;
         const priorExpiredOrDiscarded=Boolean(priorAlias&&(!Number.isFinite(priorAgeMs)||priorAgeMs>priorTtlMs||priorAlias.claimStatus===SITE_INSPECTION_CLAIM_STATUS.DISCARDED||priorAlias.provenance?.coverageBorrowable===false));
-        if(!priorAlias||priorAlias.outcome==='REDIRECTED'||(!priorHasPending&&priorExpiredOrDiscarded)){
+        if(!priorAlias||priorAlias.outcome==='REDIRECTED'||priorAlias.outcome==='ACQUISITION_FAILED'||(!priorHasPending&&priorExpiredOrDiscarded)){
           const priorBindings=priorAlias&&priorAlias.outcome==='REDIRECTED'?priorAlias.observations:[];
           const mergedBindings=mergeRedirectBinding(priorBindings,{kind:REDIRECT_BINDING_KIND,requestedUrl:item.url,finalUrl:seedFinal,observedAt:now});
           const redirectHttpStatus=typeof rollup?.httpStatus==='number'?rollup.httpStatus:null;

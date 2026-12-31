@@ -4296,7 +4296,7 @@ export async function upsertSiteInspection(row: {
     : {};
   const arrOrEmpty = (col: string) => `(CASE WHEN jsonb_typeof(${col}) = 'array' THEN ${col} ELSE '[]'::jsonb END)`;
   const cappedMergedObs = (keyExpr: string, distinctOrderExpr = 'ord DESC') => `COALESCE((
-          SELECT jsonb_agg(obs ORDER BY ord DESC)
+          SELECT jsonb_agg(obs ORDER BY ord ASC)
             FROM (
               SELECT obs, ord
                 FROM (
@@ -4337,17 +4337,17 @@ export async function upsertSiteInspection(row: {
   const incomingCleanRendered = `(excluded.outcome = 'INSPECTED_NO_MATCH' AND excluded.rendered_covered AND NOT excluded.retryable)`;
   const keepExistingFacts = `(
     (${existingFresh} AND ${rankExpr('excluded')} < ${rankExpr('site_inspections')})
-    OR (${existingFresh} AND excluded.outcome = 'REDIRECTED' AND site_inspections.outcome <> 'REDIRECTED')
+    OR (${existingFresh} AND excluded.outcome = 'REDIRECTED' AND site_inspections.outcome NOT IN ('REDIRECTED','ACQUISITION_FAILED'))
+    OR (${existingFresh} AND site_inspections.outcome = 'REDIRECTED' AND excluded.outcome NOT IN ('FOUND','INSPECTED_NO_MATCH','REDIRECTED'))
   )`;
   const mergeRedirectBindings = `(
     excluded.outcome = 'REDIRECTED' AND site_inspections.outcome = 'REDIRECTED'
   )`;
   const mergeCleanObservations = `(
     ${existingFresh} AND ${incomingCleanRendered}
-    AND (
-      site_inspections.outcome = 'FOUND'
-      OR (site_inspections.outcome = 'INSPECTED_NO_MATCH' AND site_inspections.rendered_covered AND NOT site_inspections.retryable)
-    )
+    AND site_inspections.outcome = 'INSPECTED_NO_MATCH'
+    AND site_inspections.rendered_covered
+    AND NOT site_inspections.retryable
   )`;
   const normalizeObsKey = (rawExpr: string) => `(CASE WHEN (${rawExpr}) ~* '^https?://[^/?#]+' THEN LOWER(COALESCE(SUBSTRING((${rawExpr}) FROM '(?i)^https?://[^/?#]+'), '')) || REGEXP_REPLACE(COALESCE(SUBSTRING((${rawExpr}) FROM '(?i)^https?://[^/?#]+(.*)$'), ''), '/+$', '') ELSE (${rawExpr}) END)`;
   const obsKeyExpr = normalizeObsKey(`COALESCE(NULLIF(obs->>'requestedUrl',''), NULLIF(obs->>'finalUrl',''), 'ord:'||ord)`);

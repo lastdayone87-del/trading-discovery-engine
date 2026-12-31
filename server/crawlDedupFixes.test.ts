@@ -83,6 +83,7 @@ test('upsertSiteInspection protects stronger facts, preserves path case and obse
   const end = dbCore.indexOf('\n/** Finalizes one channel', start);
   const fn = dbCore.slice(start, end > start ? end : start + 12000);
   assert.match(fn, /jsonb_typeof\(/);
+  assert.match(fn, /jsonb_agg\(obs ORDER BY ord ASC\)/);
   assert.match(fn, /ORDER BY ord DESC\s+LIMIT 50/);
   assert.match(fn, /NULLIF\(obs->>'observedAt',''\) DESC NULLS LAST, ord DESC/);
   assert.match(fn, /LOWER\(COALESCE\(SUBSTRING\(\(\$\{rawExpr\}\) FROM '\(\?i\)\^https\?:\/\/\[\^\/\?#\]\+'\), ''\)\) \|\| REGEXP_REPLACE\(COALESCE\(SUBSTRING\(\(\$\{rawExpr\}\) FROM '\(\?i\)\^https\?:\/\/\[\^\/\?#\]\+\(\.\*\)\$'\), ''\), '\/\+\$', ''\)/);
@@ -92,7 +93,8 @@ test('upsertSiteInspection protects stronger facts, preserves path case and obse
   assert.match(fn, /WHEN \$\{prefix\}\.outcome = 'FOUND' AND \$\{prefix\}\.rendered_covered AND NOT \$\{prefix\}\.retryable THEN 5/);
   assert.match(fn, /WHEN \$\{prefix\}\.outcome = 'FOUND' AND NOT \$\{prefix\}\.retryable THEN 4/);
   assert.match(fn, /WHEN \$\{prefix\}\.outcome = 'FOUND' THEN 3/);
-  assert.match(fn, /excluded\.outcome = 'REDIRECTED' AND site_inspections\.outcome <> 'REDIRECTED'/);
+  assert.match(fn, /excluded\.outcome = 'REDIRECTED' AND site_inspections\.outcome NOT IN \('REDIRECTED','ACQUISITION_FAILED'\)/);
+  assert.match(fn, /site_inspections\.outcome = 'REDIRECTED' AND excluded\.outcome NOT IN \('FOUND','INSPECTED_NO_MATCH','REDIRECTED'\)/);
   assert.match(fn, /interval '30 days'/);
   assert.match(fn, /interval '24 hours'/);
   assert.match(fn, /failure_class = 'REDIRECT_LIMIT'/);
@@ -110,6 +112,7 @@ test('browserCommunityFallback populates visitedUrls, gates escalation skip reas
   assert.match(src, /appendNotStartedTier\('moli', escalationSkipReason, 'incomplete'\)/);
   assert.match(src, /appendNotStartedTier\('lightpanda', escalationSkipReason, 'incomplete'\)/);
   assert.match(src, /budgetExhaustedReturn\(escalationSource \?\? undefined\)/);
+  assert.match(src, /attemptedFailureReturn\('Browserless', reason, startedAt, escalationSource \?\? undefined\)/);
   assert.match(src, /inspectedPages: completedTier \? 1 : 0/);
   assert.match(src, /if \(escalationSource && !localFallback\)/);
 });
@@ -125,7 +128,7 @@ test('inspector preserves Tier C strict FOUND across redirects, guards PENDING a
   assert.match(src, /seedCachedRow\.outcome === 'FOUND' && bypassStaticFound/);
   assert.match(src, /isIncompleteSiteInspection\(seedCachedRow!\)/);
   assert.match(src, /isIncompleteSiteInspection\(seedCachedRow\)/);
-  assert.match(src, /if\(!priorAlias\|\|priorAlias\.outcome==='REDIRECTED'\|\|\(!priorHasPending&&priorExpiredOrDiscarded\)\)/);
+  assert.match(src, /if\(!priorAlias\|\|priorAlias\.outcome==='REDIRECTED'\|\|priorAlias\.outcome==='ACQUISITION_FAILED'\|\|\(!priorHasPending&&priorExpiredOrDiscarded\)\)/);
   assert.match(src, /httpStatus:redirectHttpStatus,/);
   assert.match(src, /payloadChecksum:redirectChecksum,/);
   assert.match(src, /siteRowsByIdentity\.set\(requestedIdentity\.siteIdentity,/);

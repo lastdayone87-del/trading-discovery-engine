@@ -360,8 +360,13 @@ export function siteInspectionCoversRequest(
       if (key) covered.add(key);
     }
   }
+  const nowMs = Date.now();
   for (const item of row.observations || []) {
     const source = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+    if (typeof source.observedAt === 'string') {
+      const obsMs = Date.parse(source.observedAt);
+      if (Number.isFinite(obsMs) && nowMs - obsMs > SITE_INSPECTION_FRESH_TTL_MS) continue;
+    }
     for (const field of ['requestedUrl', 'rootUrl', 'finalUrl'] as const) {
       if (typeof source[field] === 'string') {
         const key = normalizeCoverageKey(source[field] as string);
