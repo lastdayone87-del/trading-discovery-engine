@@ -235,9 +235,9 @@ export class ProviderAdmissionJudge implements AdmissionJudge {
   async judge(evidence: AdmissionEvidence, role: 'PRIMARY' | 'SECOND'): Promise<SemanticJudgment> {
     const primaryModel = this.options.primaryModel || resolveAdmissionPrimaryModel();
     // After Groq removal, SECOND intentionally runs as a same-model second
-    // pass using the SECOND role prompt unless a caller injects a distinct
-    // secondaryClient. Unified Admission keeps cross-model diversity via
-    // Decision 2 + Glyph.
+    // pass using the SECOND role prompt; an injected secondaryClient is tried
+    // only if the primary attempt fails. Unified Admission keeps cross-model
+    // diversity via Decision 2 + Glyph.
     const attempts = [
       { client: this.options.primaryClient ?? geminiDefaultClient(), model: primaryModel },
       ...(this.options.secondaryClient ? [{ client: this.options.secondaryClient, model: this.options.secondaryModel || primaryModel }] : []),
