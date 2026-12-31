@@ -440,6 +440,12 @@ test('bloodTier withEnv isolates BLOOD_SETTLE_MS', async () => {
     await withEnv({ BLOOD_ENABLED: 'true', BLOOD_BASE_URL: 'http://blood-browser:9222' }, async () => {
       assert.equal(bloodTierConfigFromEnv().settleMs, 1500);
     });
+    await withEnv({ BLOOD_ENABLED: 'true', BLOOD_BASE_URL: 'http://blood-browser:9222', BLOOD_SETTLE_MS: '0' }, async () => {
+      assert.equal(bloodTierConfigFromEnv().settleMs, 1);
+    });
+    await withEnv({ BLOOD_ENABLED: 'true', BLOOD_BASE_URL: 'http://blood-browser:9222', BLOOD_SETTLE_MS: '-5' }, async () => {
+      assert.equal(bloodTierConfigFromEnv().settleMs, 1);
+    });
     assert.equal(process.env.BLOOD_SETTLE_MS, '9999');
   } finally {
     if (prev === undefined) delete process.env.BLOOD_SETTLE_MS;

@@ -50,7 +50,8 @@ export function bloodTierConfigFromEnv(env: NodeJS.ProcessEnv = process.env): Bl
   const minBytesRaw = Number.parseInt(String(env.BLOOD_MIN_HTML_BYTES || ''), 10);
   const minHtmlBytes = Number.isFinite(minBytesRaw) ? Math.min(8192, Math.max(64, minBytesRaw)) : 512;
   const settleRaw = Number.parseInt(String(env.BLOOD_SETTLE_MS || ''), 10);
-  const settleMs = Number.isFinite(settleRaw) ? Math.min(10000, Math.max(0, settleRaw)) : 1500;
+  // Blood v0.1.12 rejects settle_ms=0 with HTTP 400 ("must be a whole number from 1 to 3600000").
+  const settleMs = Number.isFinite(settleRaw) ? Math.min(10000, Math.max(1, settleRaw)) : 1500;
   const egressProxyUrl = String(env.BLOOD_EGRESS_PROXY_URL || '').trim() || undefined;
   return {
     enabled,

@@ -259,18 +259,51 @@ remove_v6() {
   fi
 }
 
+# L2 bridge guard (br_netfilter is not loaded on Ubuntu 24.04).
+apply_l2_nft() {
+  if [ "$MODE" = "--dry-run" ]; then
+    printf '[dry-run] nft table bridge blood_l2 forward guard on %s for %s:%s\n' "$IFACE" "$BLOOD_IP_V4" "$BLOOD_PORT"
+    return 0
+  fi
+  command -v nft >/dev/null 2>&1 || { echo "WARN: nft not found; L2 bridge isolation not applied" >&2; return 1; }
+  nft -f - <<EOF
+table bridge blood_l2
+flush table bridge blood_l2
+table bridge blood_l2 {
+  chain forward {
+    type filter hook forward priority -200; policy accept;
+    meta ibrname != "${IFACE}" accept
+    ether type arp accept
+    ip saddr ${SUBNET_V4} ip daddr ${BLOOD_IP_V4} tcp dport ${BLOOD_PORT} accept
+    ip saddr ${BLOOD_IP_V4} ip daddr ${SUBNET_V4} tcp sport ${BLOOD_PORT} tcp flags & (syn | ack) != syn accept
+    ip saddr ${BLOOD_IP_V4} counter drop
+    ether type ip6 counter drop
+  }
+}
+EOF
+  echo "Applied nftables bridge blood_l2 L2 isolation for Blood=${BLOOD_IP_V4} on ${IFACE}."
+}
+
+remove_l2_nft() {
+  command -v nft >/dev/null 2>&1 || return 0
+  nft delete table bridge blood_l2 2>/dev/null || true
+}
+
 case "$MODE" in
   --dry-run)
     apply_v4
     apply_v6
+    apply_l2_nft
     ;;
   --apply)
     apply_v4
     apply_v6
+    apply_l2_nft
     ;;
   --remove)
     remove_v4
     remove_v6
+    remove_l2_nft
     ;;
   *)
     echo "Usage: $0 [--dry-run|--apply|--remove]" >&2
