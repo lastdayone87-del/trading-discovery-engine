@@ -23,12 +23,65 @@
  * by the remote host's own resolution-time blocklist.
  */
 import { chromium } from 'playwright';
-import { assessPublicDestination, type DnsResolver } from './publicDestination';
+import {
+  assessPublicDestination,
+  defaultDnsResolveWithTtl,
+  type DnsResolver,
+  type DnsResolverWithTtl,
+  type PublicDestinationDecision,
+} from './publicDestination';
 import { extractDiscordCandidates, type DiscordCandidate } from './discordCandidates';
 import { hasCommunityLinkEvidence } from './multilingualCommunityLexicon';
 import type { LightweightTierOutcome } from './browserCommunityFallback';
 
 export type RemoteBrowserTierOutcome = LightweightTierOutcome;
+
+/**
+ * Heavy non-essential resource types aborted at the route guard before any DNS
+ * lookup or remote network fetch. Essential documents, scripts, stylesheets,
+ * XHR/fetch API calls, and sub-frames remain enabled.
+ */
+export const BLOCKED_SUBRESOURCE_TYPES = new Set([
+  'image',
+  'media',
+  'font',
+  'texttrack',
+  'eventsource',
+  'manifest',
+]);
+
+/**
+ * Heavy binary asset URL patterns blocked directly inside Chromium via CDP
+ * `Network.setBlockedURLs` `urlPatterns` (WHATWG URLPattern) BEFORE
+ * `Fetch.requestPaused` crosses the remote tunnel to the VPS. URLPattern
+ * matches pathname only (ignoring query strings), so URLs like
+ * `/api/community?avatar=cover.png` or `/app.js?img=hero.png` are preserved.
+ * `*.svg` is omitted to avoid collapsing icon-only buttons.
+ * Note: CDP `setBlockedURLs` still matches by URL pattern rather than resource
+ * type, so an API/document path literally ending in e.g. `.png` or `.mp4`
+ * could match; older Chromium builds that ignore or reject `urlPatterns`
+ * fall back cleanly to the `context.route` guard.
+ */
+export const BLOCKED_ASSET_URL_PATTERNS = [
+  'png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'bmp', 'ico',
+  'mp4', 'webm', 'mov', 'avi', 'mp3', 'wav', 'ogg', 'm4a',
+  'woff', 'woff2', 'ttf', 'otf', 'eot',
+].map(ext => `*://*:*/*.${ext}`);
+
+/**
+ * Only these non-navigation subresource types may use the short-lived
+ * per-session DNS cache. Unknown/empty types and navigations/sub-frames always
+ * perform a fresh uncached lookup.
+ */
+export const CACHEABLE_SUBRESOURCE_TYPES = new Set([
+  'script',
+  'stylesheet',
+  'xhr',
+  'fetch',
+]);
+
+/** Upper bound on per-session positive DNS cache lifetime for subresources. */
+export const MAX_SUBRESOURCE_DNS_CACHE_TTL_MS = 15_000;
 
 export interface RemoteBrowserTierConfig {
   enabled: boolean;
@@ -136,8 +189,100 @@ export interface RemoteBrowserTierOptions {
   totalTimeoutMs?: number;
   robotsAllowed?: (url: string) => Promise<'allow' | 'disallow' | 'budget'>;
   resolveHost?: DnsResolver;
+  /** Optional TTL-aware DNS resolver seam for subresource caching tests. */
+  resolveHostWithTtl?: DnsResolverWithTtl;
+  /** Optional max TTL cap for positive subresource DNS cache entries (capped at MAX_SUBRESOURCE_DNS_CACHE_TTL_MS). */
+  subresourceDnsCacheTtlMs?: number;
+  /** Clock seam for TTL expiry tests. */
+  now?: () => number;
   /** Test seam only: production always uses Playwright's CDP connect. */
   connectOverCDP?: (endpoint: string) => Promise<unknown>;
+}
+
+/**
+ * Per-session SSRF assessor for non-document subresources (`script`,
+ * `stylesheet`, `xhr`, `fetch`, etc.):
+ * - Deduplicates concurrent DNS lookups for the same hostname.
+ * - Caches positive PUBLIC decisions strictly up to min(record TTL, maxTtlMs)
+ *   and never caches TTL <= 0.
+ * - Caches non-public denials for the remainder of the session (fail closed).
+ * - Never caches transient DNS timeout/resolution failures.
+ * Navigations (`document`), frames (`sub_frame`), and post-redirect checks
+ * MUST bypass this helper and call `assessPublicDestination` directly.
+ */
+export function createSessionSubresourceAssessor(options: {
+  resolveHost?: DnsResolver;
+  resolveHostWithTtl?: DnsResolverWithTtl;
+  maxTtlMs?: number;
+  now?: () => number;
+} = {}): (rawUrl: string) => Promise<PublicDestinationDecision> {
+  const now = options.now || (() => performance.now());
+  const maxTtlRaw = options.maxTtlMs ?? MAX_SUBRESOURCE_DNS_CACHE_TTL_MS;
+  const maxTtlMs = Number.isFinite(maxTtlRaw) ? Math.min(MAX_SUBRESOURCE_DNS_CACHE_TTL_MS, Math.max(0, maxTtlRaw)) : MAX_SUBRESOURCE_DNS_CACHE_TTL_MS;
+  const positiveCache = new Map<string, { decision: PublicDestinationDecision; expiresAt: number }>();
+  const deniedHosts = new Map<string, PublicDestinationDecision>();
+  const inFlight = new Map<string, Promise<PublicDestinationDecision>>();
+
+  const resolveWithTtl: DnsResolverWithTtl = options.resolveHostWithTtl
+    ? options.resolveHostWithTtl
+    : options.resolveHost
+      ? async (hostname: string) => {
+          // TTL-less resolvers never cache across requests (singleflight only).
+          const addresses = await options.resolveHost!(hostname);
+          return { addresses, ttlMs: 0 };
+        }
+      : defaultDnsResolveWithTtl;
+
+  return async (rawUrl: string): Promise<PublicDestinationDecision> => {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      return { allowed: false, reason: 'INVALID_URL' };
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { allowed: false, reason: 'NON_HTTP_SCHEME', hostname: parsed.hostname };
+    }
+    const hostname = parsed.hostname.toLowerCase().replace(/\.$/, '');
+    if (!hostname) return { allowed: false, reason: 'INVALID_URL' };
+    // IP literals never need DNS or caching.
+    if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(hostname) || hostname.includes(':')) {
+      return assessPublicDestination(rawUrl, options.resolveHost);
+    }
+    const denied = deniedHosts.get(hostname);
+    if (denied) return denied;
+    const cached = positiveCache.get(hostname);
+    if (cached) {
+      if (now() < cached.expiresAt) return cached.decision;
+      positiveCache.delete(hostname);
+    }
+    const existing = inFlight.get(hostname);
+    if (existing) return existing;
+
+    const queryStartedAt = now();
+    const pending = (async (): Promise<PublicDestinationDecision> => {
+      let resolvedTtlMs = 0;
+      const decision = await assessPublicDestination(rawUrl, async (host) => {
+        const result = await resolveWithTtl(host);
+        resolvedTtlMs = Number.isFinite(result.ttlMs) ? Math.max(0, result.ttlMs) : 0;
+        return result.addresses;
+      });
+      if (decision.allowed) {
+        const effectiveTtlMs = Math.min(resolvedTtlMs, maxTtlMs);
+        const expiresAt = queryStartedAt + effectiveTtlMs;
+        if (effectiveTtlMs > 0 && now() < expiresAt) {
+          positiveCache.set(hostname, { decision, expiresAt });
+        }
+      } else if (decision.reason === 'NON_PUBLIC_ADDRESS' || decision.reason === 'NON_PUBLIC_RESOLVED_ADDRESS') {
+        deniedHosts.set(hostname, decision);
+      }
+      return decision;
+    })().finally(() => {
+      inFlight.delete(hostname);
+    });
+    inFlight.set(hostname, pending);
+    return pending;
+  };
 }
 
 type RemoteRoute = {
@@ -164,9 +309,15 @@ type RemotePopupPage = {
   waitForLoadState: (state: string, opts?: { timeout?: number }) => Promise<void>;
   close: () => Promise<void>;
 };
+type RemoteCdpSession = {
+  send: (method: string, params?: Record<string, unknown>) => Promise<unknown>;
+  detach?: () => Promise<unknown>;
+};
 type RemoteContext = {
   newPage: () => Promise<RemotePage>;
   route: (pattern: string, handler: (route: RemoteRoute) => Promise<void>) => Promise<void>;
+  routeWebSocket?: (pattern: RegExp, handler: (ws: { close: () => Promise<unknown> }) => Promise<void> | void) => Promise<void>;
+  newCDPSession?: (page: RemotePage) => Promise<RemoteCdpSession>;
 };
 type RemoteBrowser = {
   contexts: () => RemoteContext[];
@@ -280,15 +431,44 @@ export async function attemptRemoteBrowserTier(
       if (capacity) return capacity;
       return { kind: 'incomplete', reason: 'setup-failed' };
     }
+    const assessSubresource = createSessionSubresourceAssessor({
+      resolveHost: options.resolveHost,
+      resolveHostWithTtl: options.resolveHostWithTtl,
+      maxTtlMs: options.subresourceDnsCacheTtlMs,
+      now: options.now,
+    });
     try {
       await bounded(context.route('**/*', async (route) => {
         try {
           const request = route.request();
-          const dest = await assessPublicDestination(request.url(), options.resolveHost);
-          if (!dest.allowed) { await route.abort().catch(() => { /* settled */ }); return; }
+          const requestUrl = request.url();
+          let parsedUrl: URL;
+          try { parsedUrl = new URL(requestUrl); } catch {
+            await route.abort().catch(() => { /* settled */ });
+            return;
+          }
+          if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+            await route.abort().catch(() => { /* settled */ });
+            return;
+          }
           const resourceType = typeof request.resourceType === 'function' ? request.resourceType() : '';
+          const isSvgImage = resourceType === 'image' && parsedUrl.pathname.toLowerCase().endsWith('.svg');
+          if (BLOCKED_SUBRESOURCE_TYPES.has(resourceType) && !isSvgImage) {
+            await route.abort().catch(() => { /* settled */ });
+            return;
+          }
+          // Only allowlisted subresources use the short-lived per-session DNS
+          // cache. Navigations, sub-frames, and unknown/empty resource types
+          // always run a fresh lookup. (Note: Playwright context.route does not
+          // fire on server-side HTTP 3xx hops; those remain guarded by
+          // Browserless's built-in blocklist and post-load preDest/finalDest/
+          // frameDest checks.)
+          const dest = CACHEABLE_SUBRESOURCE_TYPES.has(resourceType)
+            ? await assessSubresource(requestUrl)
+            : await assessPublicDestination(requestUrl, options.resolveHost);
+          if (!dest.allowed) { await route.abort().catch(() => { /* settled */ }); return; }
           if (resourceType === 'document' && options.robotsAllowed) {
-            const verdict = await options.robotsAllowed(request.url());
+            const verdict = await options.robotsAllowed(requestUrl);
             if (verdict !== 'allow') { await route.abort().catch(() => { /* settled */ }); return; }
           }
           await route.continue().catch(() => { /* settled */ });
@@ -296,6 +476,11 @@ export async function attemptRemoteBrowserTier(
           await route.abort().catch(() => { /* settled */ });
         }
       }));
+      if (typeof context.routeWebSocket === 'function') {
+        await bounded(context.routeWebSocket(/.*/, async (ws) => {
+          await ws.close().catch(() => { /* settled */ });
+        }));
+      }
     } catch (error) {
       if (isTierTimeout(error)) return { kind: 'incomplete', reason: 'budget-exhausted' };
       const capacity = capacityFromError(error);
@@ -310,6 +495,38 @@ export async function attemptRemoteBrowserTier(
       const capacity = capacityFromError(error);
       if (capacity) return capacity;
       return { kind: 'incomplete', reason: 'setup-failed' };
+    }
+    // Block heavy binary asset URLs inside remote Chromium via CDP
+    // `urlPatterns` (path-only WHATWG URLPattern matching) before
+    // Fetch.requestPaused crosses the VPS tunnel. Best-effort only:
+    // context.route still aborts extensionless image/media/font requests and
+    // older Chromium builds that ignore or reject `urlPatterns` fall back
+    // cleanly to context.route.
+    let cdpSession: RemoteCdpSession | null = null;
+    const detachCdpSession = async (): Promise<void> => {
+      const session = cdpSession;
+      cdpSession = null;
+      if (!session?.detach) return;
+      let detachTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          Promise.resolve().then(() => session.detach!()).catch(() => { /* best-effort detach */ }),
+          new Promise<void>((resolve) => { detachTimer = setTimeout(resolve, 2000); }),
+        ]);
+      } finally {
+        if (detachTimer) clearTimeout(detachTimer);
+      }
+    };
+    if (typeof context.newCDPSession === 'function') {
+      try {
+        cdpSession = await bounded(context.newCDPSession(page));
+        await bounded(cdpSession.send('Network.enable'));
+        await bounded(cdpSession.send('Network.setBlockedURLs', {
+          urlPatterns: BLOCKED_ASSET_URL_PATTERNS.map(urlPattern => ({ urlPattern, block: true })),
+        }));
+      } catch {
+        await detachCdpSession();
+      }
     }
     let interactionFailure: string | null = null;
     const noteInteractionFailure = (reason: string): void => {
@@ -586,6 +803,7 @@ export async function attemptRemoteBrowserTier(
         interactiveEvidence: interactiveEvidence || snapshotCommunityLinks,
       };
     } finally {
+      await detachCdpSession();
       let pageCloseTimer: ReturnType<typeof setTimeout> | undefined;
       try {
         await Promise.race([
