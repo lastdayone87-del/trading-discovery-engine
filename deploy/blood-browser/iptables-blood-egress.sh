@@ -260,13 +260,9 @@ remove_v6() {
 }
 
 # L2 bridge guard (br_netfilter is not loaded on Ubuntu 24.04).
-apply_l2_nft() {
-  if [ "$MODE" = "--dry-run" ]; then
-    printf '[dry-run] nft table bridge blood_l2 forward guard on %s for %s:%s\n' "$IFACE" "$BLOOD_IP_V4" "$BLOOD_PORT"
-    return 0
-  fi
-  command -v nft >/dev/null 2>&1 || { echo "WARN: nft not found; L2 bridge isolation not applied" >&2; return 1; }
-  nft -f - <<EOF
+# Requires `nftables` CLI and kernel `nf_conntrack_bridge` (present on 6.8+).
+build_l2_nft() {
+  cat <<EOF
 table bridge blood_l2
 flush table bridge blood_l2
 table bridge blood_l2 {
@@ -274,19 +270,49 @@ table bridge blood_l2 {
     type filter hook forward priority -200; policy accept;
     meta ibrname != "${IFACE}" accept
     ether type arp accept
+    ip saddr ${BLOOD_IP_V4} ip daddr ${SUBNET_V4} tcp sport ${BLOOD_PORT} ct state established,related accept
     ip saddr ${SUBNET_V4} ip daddr ${BLOOD_IP_V4} tcp dport ${BLOOD_PORT} accept
-    ip saddr ${BLOOD_IP_V4} ip daddr ${SUBNET_V4} tcp sport ${BLOOD_PORT} tcp flags & (syn | ack) != syn accept
     ip saddr ${BLOOD_IP_V4} counter drop
-    ether type ip6 counter drop
+    ip daddr ${BLOOD_IP_V4} counter drop
+EOF
+  if [ -n "$BLOOD_IP_V6" ]; then
+    cat <<EOF
+    meta l4proto ipv6-icmp icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert } accept
+    ip6 saddr ${BLOOD_IP_V6} tcp sport ${BLOOD_PORT} ct state established,related accept
+    ip6 daddr ${BLOOD_IP_V6} tcp dport ${BLOOD_PORT} accept
+    ip6 saddr ${BLOOD_IP_V6} counter drop
+    ip6 daddr ${BLOOD_IP_V6} counter drop
+EOF
+  else
+    printf '    ether type ip6 counter drop\n'
+  fi
+  cat <<EOF
   }
 }
 EOF
+}
+
+apply_l2_nft() {
+  if [ "$MODE" = "--dry-run" ]; then
+    printf '[dry-run] nft -f - <<'\''EOF'\''\n'
+    build_l2_nft
+    printf 'EOF\n'
+    return 0
+  fi
+  if ! command -v nft >/dev/null 2>&1; then
+    echo "ERROR: nft CLI not found; install nftables (e.g. apt-get install -y nftables) before applying Blood firewall." >&2
+    return 1
+  fi
+  build_l2_nft | nft -f -
   echo "Applied nftables bridge blood_l2 L2 isolation for Blood=${BLOOD_IP_V4} on ${IFACE}."
 }
 
 remove_l2_nft() {
   command -v nft >/dev/null 2>&1 || return 0
-  nft delete table bridge blood_l2 2>/dev/null || true
+  if nft list table bridge blood_l2 >/dev/null 2>&1; then
+    nft delete table bridge blood_l2
+    echo "Removed nftables bridge blood_l2 table."
+  fi
 }
 
 case "$MODE" in
