@@ -7,7 +7,9 @@ services:
   blood-browser:
     image: ghcr.io/context-dot-dev/blood-browser@sha256:bb87b4988bb9b401605ebaa33114ca1c26c02b321ef3805c8f7cca2148653306
     container_name: blood-browser-isolated
-    restart: unless-stopped
+    # Managed by deploy/blood-browser/blood-browser.service so iptables rules
+    # are always applied before the container starts on boot.
+    restart: "no"
     user: "65534:65534"
     read_only: true
     tmpfs:

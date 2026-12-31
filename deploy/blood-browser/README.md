@@ -10,11 +10,12 @@ This directory contains the draft isolation config for running `blood-browser se
 - **Auth:** `--token-file /run/secrets/blood_browser_token` (read-only secret file; app sends `BLOOD_BROWSER_TOKEN` as Bearer token).
 - **Hardening:** non-root (`65534:65534`), `read_only: true`, `tmpfs` `/tmp` (`noexec,nosuid,nodev`), `cap_drop: [ALL]`, `no-new-privileges:true`, `pids_limit: 128`.
 - **Resource caps:** `cpus: "1.5"`, `mem_limit: 1024m`, `memswap_limit: 1024m`, `--workers 2 --in-flight 2 --queue 16 --memory-mb 512 --max-pages 100 --timeout-ms 25000 --io-timeout 8000`.
-- **Network isolation:** Never attach `blood-browser` to the `coolify` network. Only the app container joins `blood-net` as a client. `iptables-blood-egress.sh` drops new inbound packets to the host (`INPUT`) and outbound traffic (`DOCKER-USER`) to RFC1918, loopback, link-local, CGNAT, multicast, reserved ranges, and the VPS public IP.
+- **Network isolation:** Never attach `blood-browser` to the `coolify` network. Only the app container joins `blood-net` as a client. `iptables-blood-egress.sh` installs a dedicated `BLOOD-EGRESS` chain at position 1 of `DOCKER-USER` (ahead of any terminal `RETURN`), allows only `ESTABLISHED,RELATED` and same-bridge TCP `9222` (app -> Blood), and drops new inbound (`INPUT`) and outbound traffic to RFC1918, loopback, link-local, CGNAT, multicast, reserved ranges, and the VPS public IP.
+- **Reboot safety:** `restart: "no"` in Compose; enable `blood-browser.service` (`After=docker.service`) so firewall rules are applied before the container starts on every boot.
 - **Scope:** Public GET pages only — no logins, cookies, or credentials.
 
 ## Pre-launch Checklist (when approved)
-1. Confirm the `coolify` app container's outbound path to `blood-net` won't be blocked by `DOCKER-USER` (run `./iptables-blood-egress.sh --dry-run` first; note `DOCKER-USER` ordering matters if another rule already calls `RETURN`).
+1. Preview firewall rules (`./iptables-blood-egress.sh --dry-run`; works without root and prints both IPv4 and IPv6).
 2. Create the token file outside the repo:
    ```bash
    sudo mkdir -p /etc/blood-browser
@@ -22,7 +23,7 @@ This directory contains the draft isolation config for running `blood-browser se
    sudo chown 65534:65534 /etc/blood-browser/token && sudo chmod 0400 /etc/blood-browser/token
    ```
 3. Verify the container's image UID and `read_only` compatibility on pull before starting.
-4. Apply firewall rules (`sudo ./iptables-blood-egress.sh --apply`), then start `docker compose -f docker-compose.blood.yml up -d`.
+4. Install and enable the systemd unit (`sudo cp blood-browser.service /etc/systemd/system/ && sudo systemctl enable --now blood-browser.service`), which runs `iptables-blood-egress.sh --apply` before `docker compose up -d`.
 5. Attach the app container to `blood-net` (Coolify custom Docker network / additional network config) and set:
    - `BLOOD_BASE_URL=http://blood-browser:9222`
    - `BLOOD_BROWSER_TOKEN=<matching token>`
@@ -32,9 +33,14 @@ This directory contains the draft isolation config for running `blood-browser se
 6. Smoke-test isolation from inside `blood-browser-isolated`: confirm prod PG (`4anodpyfvgjn9ybl2jqs9eoa:5432`), `coolify-db:5432`, and `45.94.58.135` are **unreachable**, while `https://example.com` succeeds via authenticated `/v1/html`.
 7. Only then flip `BLOOD_ENABLED=true`.
 
+## Known Architectural Tradeoffs
+- **Single-host HTTP bearer token:** `blood-net` is an internal single-host Linux bridge with zero published ports; if Blood is ever moved off-host, require HTTPS/mTLS.
+- **Redirect-hop robots check:** Blood's `/v1/html` does not expose a per-hop robots callback; `server/bloodTier.ts` enforces `robotsAllowed` on both `seedUrl` (pre-request) and `finalUrl` (before accepting HTML).
+- **DNS-rebinding defense:** Final destination checks cannot bind the worker's socket IP directly; protection relies on `BLOOD-EGRESS` / `INPUT` firewall rules, Blood's built-in private-IP blocklist, and optional `BLOOD_EGRESS_PROXY_URL`.
+
 ## Instant Rollback
 - Set `BLOOD_ENABLED=false` in Coolify and restart/redeploy — traffic routes immediately back to `Moli -> Browserless` (with `LIGHTPANDA_ENABLED=false`).
-- To tear down firewall rules: `sudo ./iptables-blood-egress.sh --remove`.
+- To disable and remove firewall rules: `sudo systemctl disable --now blood-browser.service && sudo ./iptables-blood-egress.sh --remove`.
 
 ## Note on PR #826 (JS JIT)
 PR #826 (merged 2026-12-30 on upstream `main`) is **not** in `v0.1.12`. Wait for a tagged release (`v0.1.13+`), verify `W->RX` `mprotect(PROT_EXEC)` compatibility under Docker's default seccomp profile and peak RSS under `--memory-mb 512` in the isolated sandbox before updating the pinned digest.

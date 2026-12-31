@@ -36,11 +36,11 @@ test('does not report ordinary duplicates or distinct codes', () => {
   assert.deepEqual(detectDiscordInviteCaseCollisions([candidate('alpha'), candidate('beta')]), []);
 });
 
-test('merge preserves distinct case-variant invite codes (no silent collision)', () => {
-  // Exact-case canonicalInviteId/candidateId keep AbC123 and abc123 distinct
-  // during extraction, merge, and validation. The DB registry table still uses
-  // lowercase canonical_code (Migration 138) until a case-preserving migration runs.
+test('current merge remains canonical-case-insensitive (documented limitation)', () => {
+  // The registry and discord_candidates.normalized_locator are still keyed by
+  // lowercase canonical codes. Detection is wired before admission; a
+  // schema-level case-preserving claim/persistence migration is required to
+  // retain both variants end-to-end without split-brain IDs.
   const merged = mergeDiscordCandidates([candidate('AbC123'), candidate('abc123')]);
-  assert.equal(merged.length, 2);
-  assert.deepEqual(merged.map(c => c.nativeInviteCode).sort(), ['AbC123', 'abc123']);
+  assert.equal(merged.length, 1);
 });

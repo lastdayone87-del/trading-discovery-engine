@@ -105,12 +105,53 @@ function looksLikeBotWall(title: string, html: string): boolean {
     && /cloudflare|just a moment|attention required|verify you are|enable javascript and cookies|challenge-platform/i.test(html.slice(0, 8000));
 }
 
+const MAX_ANCHOR_HREFS = 500;
+const MAX_TAG_SCAN_LEN = 2048;
+const COMMUNITY_CONTROL_RE = /discord|community|join|sign up|register/i;
+
+function readHtmlAttr(tag: string, name: string): string | null {
+  const lower = tag.toLowerCase();
+  const target = name.toLowerCase();
+  let pos = 0;
+  while (pos < lower.length) {
+    const idx = lower.indexOf(target, pos);
+    if (idx < 0) return null;
+    const prev = idx > 0 ? lower[idx - 1] : ' ';
+    const afterIdx = idx + target.length;
+    if (!/[\s]/.test(prev)) { pos = afterIdx; continue; }
+    let cursor = afterIdx;
+    while (cursor < lower.length && /\s/.test(lower[cursor])) cursor++;
+    if (lower[cursor] !== '=') { pos = afterIdx; continue; }
+    cursor++;
+    while (cursor < lower.length && /\s/.test(lower[cursor])) cursor++;
+    if (cursor >= tag.length) return null;
+    const quote = tag[cursor];
+    if (quote === '"' || quote === "'") {
+      const end = tag.indexOf(quote, cursor + 1);
+      return end < 0 ? null : tag.slice(cursor + 1, end);
+    }
+    let end = cursor;
+    while (end < tag.length && !/[\s>]/.test(tag[end])) end++;
+    return tag.slice(cursor, end);
+  }
+  return null;
+}
+
+/** O(n) single-pass anchor href extractor (no backtracking regex / ReDoS). */
 function extractAnchorHrefs(html: string, baseUrl: string): string[] {
   const out: string[] = [];
-  const re = /<a\b[^>]*\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(html)) !== null && out.length < 500) {
-    const raw = (match[1] ?? match[2] ?? match[3] ?? '').trim();
+  const lower = html.toLowerCase();
+  let pos = 0;
+  while (pos < lower.length && out.length < MAX_ANCHOR_HREFS) {
+    const start = lower.indexOf('<a', pos);
+    if (start < 0) break;
+    const nextChar = lower[start + 2];
+    if (!nextChar || !/[\s>\/]/.test(nextChar)) { pos = start + 2; continue; }
+    const end = html.indexOf('>', start + 2);
+    if (end < 0) break;
+    pos = end + 1;
+    if (end - start > MAX_TAG_SCAN_LEN) continue;
+    const raw = (readHtmlAttr(html.slice(start, end + 1), 'href') || '').trim();
     if (!raw || /^(?:javascript:|mailto:|tel:|#)/i.test(raw)) continue;
     try {
       out.push(new URL(raw, baseUrl).href);
@@ -119,6 +160,45 @@ function extractAnchorHrefs(html: string, baseUrl: string): string[] {
     }
   }
   return out;
+}
+
+/**
+ * O(n) linear scan mirroring Moli's button / role="button" / anchor text &
+ * aria-label probe so pages with e.g. a "Join Discord" button escalate instead
+ * of being certified as a clean miss.
+ */
+function hasInteractiveCommunityControl(html: string): boolean {
+  const lower = html.toLowerCase();
+  let pos = 0;
+  let inspected = 0;
+  while (pos < lower.length && inspected < 500) {
+    const lt = lower.indexOf('<', pos);
+    if (lt < 0) break;
+    let tagEnd = lt + 1;
+    while (tagEnd < lower.length && /[a-z0-9-]/.test(lower[tagEnd])) tagEnd++;
+    const tagName = lower.slice(lt + 1, tagEnd);
+    if (tagName !== 'a' && tagName !== 'button' && tagName !== 'div' && tagName !== 'span') {
+      pos = tagEnd + 1;
+      continue;
+    }
+    const gt = html.indexOf('>', tagEnd);
+    if (gt < 0) break;
+    pos = gt + 1;
+    if (gt - lt > MAX_TAG_SCAN_LEN) continue;
+    const openTag = html.slice(lt, gt + 1);
+    const isButtonRole = (tagName === 'div' || tagName === 'span')
+      && (readHtmlAttr(openTag, 'role') || '').trim().toLowerCase() === 'button';
+    if (tagName !== 'a' && tagName !== 'button' && !isButtonRole) continue;
+    inspected++;
+    const ariaLabel = readHtmlAttr(openTag, 'aria-label') || '';
+    if (COMMUNITY_CONTROL_RE.test(ariaLabel)) return true;
+    const closeIdx = lower.indexOf(`</${tagName}`, gt + 1);
+    if (closeIdx > gt && closeIdx - gt <= 512) {
+      const inner = html.slice(gt + 1, closeIdx);
+      if (COMMUNITY_CONTROL_RE.test(inner)) return true;
+    }
+  }
+  return false;
 }
 
 function safeOriginPath(rawUrl: string): string {
@@ -217,7 +297,7 @@ export async function attemptBloodTier(
 
     const seedRemaining = deadlineAt - Date.now();
     if (seedRemaining <= 0) return { kind: 'incomplete', reason: 'budget-exhausted' };
-    const seedDest = await assessPublicDestination(seedUrl, options.resolveHost, Math.max(1, seedRemaining));
+    const seedDest = await assessPublicDestination(seedUrl, options.resolveHost, seedRemaining);
     if (!seedDest.allowed) {
       logAttempt({ durationMs: Date.now() - startedAt, outcome: 'incomplete', reason: 'private-seed-url', seedUrl });
       return { kind: 'incomplete', reason: 'private-seed-url' };
@@ -234,16 +314,21 @@ export async function attemptBloodTier(
       }
     }
 
-    const reqRemaining = Math.max(1000, Math.min(
-      options.navigationTimeoutMs && options.navigationTimeoutMs > 0 ? options.navigationTimeoutMs : config.pageTimeoutMs,
-      deadlineAt - Date.now(),
-    ));
-    const timeoutMs = Math.max(1000, Math.min(config.pageTimeoutMs, reqRemaining));
+    // Strict deadline check after DNS + robots: never extend an exhausted budget.
+    const remainingBeforeFetch = deadlineAt - Date.now();
+    if (remainingBeforeFetch <= 0) {
+      logAttempt({ durationMs: Date.now() - startedAt, outcome: 'incomplete', reason: 'budget-exhausted', seedUrl });
+      return { kind: 'incomplete', reason: 'budget-exhausted' };
+    }
+    const navCap = options.navigationTimeoutMs && options.navigationTimeoutMs > 0
+      ? options.navigationTimeoutMs
+      : config.pageTimeoutMs;
+    const reqRemaining = Math.min(navCap, config.pageTimeoutMs, remainingBeforeFetch);
     const bodyPayload: Record<string, unknown> = {
       url: seedUrl,
       json: true,
       wait_until: 'settled',
-      timeout_ms: timeoutMs,
+      timeout_ms: Math.max(1, reqRemaining),
       settle_ms: config.settleMs,
     };
     if (config.egressProxyUrl) bodyPayload.proxy = config.egressProxyUrl;
@@ -251,6 +336,11 @@ export async function attemptBloodTier(
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (config.token) headers.Authorization = `Bearer ${config.token}`;
 
+    // Note: POST /v1/html holds the HTTP response until page rendering completes,
+    // so BLOOD_CONNECT_TIMEOUT_MS is reserved as setup slack in totalBudgetMs
+    // rather than aborting slow-rendering SPA response headers prematurely.
+    // Also note: Blood's /v1/html follows redirects internally without exposing
+    // a per-hop robots callback; finalUrl is checked below before accepting HTML.
     const fetchImpl = options.fetchImpl || fetch;
     let resp: Response;
     try {
@@ -258,7 +348,7 @@ export async function attemptBloodTier(
         method: 'POST',
         headers,
         body: JSON.stringify(bodyPayload),
-        signal: AbortSignal.timeout(reqRemaining + 1000),
+        signal: AbortSignal.timeout(Math.max(1, reqRemaining)),
       });
     } catch (error) {
       const msg = String((error as { name?: string; message?: string } | null)?.name || '') + ' '
@@ -287,7 +377,12 @@ export async function attemptBloodTier(
     const errorCode = parsed?.error?.code ? String(parsed.error.code).toLowerCase() : undefined;
 
     if (!resp.ok || errorCode) {
-      if (resp.status === 429 || resp.status === 503 || resp.status === 504) {
+      if (resp.status === 503) {
+        bloodBlockedUntil = Date.now() + BLOOD_COOLDOWN_MS;
+        logAttempt({ requestId, durationMs: Date.now() - startedAt, httpStatus: resp.status, errorCode, outcome: 'transient-failure', reason: 'service-503', seedUrl });
+        return { kind: 'transient-failure', reason: 'service-503' };
+      }
+      if (resp.status === 429 || resp.status === 504) {
         logAttempt({ requestId, durationMs: Date.now() - startedAt, httpStatus: resp.status, errorCode, outcome: 'incomplete', reason: `service-${resp.status}`, seedUrl });
         return { kind: 'incomplete', reason: `service-${resp.status}` };
       }
@@ -320,12 +415,27 @@ export async function attemptBloodTier(
     const contentType = String(parsed.content_type || '').toLowerCase();
     const html = String(parsed.content || '');
 
-    // Validate final redirect destination against private networks (defense-in-depth).
-    const finalRemaining = Math.max(1, deadlineAt - Date.now());
+    // Reject expired deadline instead of clamping to 1 ms.
+    const finalRemaining = deadlineAt - Date.now();
+    if (finalRemaining <= 0) {
+      logAttempt({ requestId, durationMs: Date.now() - startedAt, httpStatus: targetStatus, htmlBytes: html.length, outcome: 'incomplete', reason: 'budget-exhausted', seedUrl });
+      return { kind: 'incomplete', reason: 'budget-exhausted', finalUrl };
+    }
     const finalDest = await assessPublicDestination(finalUrl, options.resolveHost, finalRemaining);
     if (!finalDest.allowed) {
       logAttempt({ requestId, durationMs: Date.now() - startedAt, httpStatus: targetStatus, htmlBytes: html.length, outcome: 'incomplete', reason: 'private-final-url', seedUrl });
       return { kind: 'incomplete', reason: 'private-final-url', finalUrl };
+    }
+    // Check robots policy on redirected finalUrl before accepting/extracting HTML.
+    if (options.robotsAllowed && finalUrl !== seedUrl) {
+      const finalRobots = await options.robotsAllowed(finalUrl).catch(() => 'allow' as const);
+      if (finalRobots === 'disallow') {
+        logAttempt({ requestId, durationMs: Date.now() - startedAt, httpStatus: targetStatus, htmlBytes: html.length, outcome: 'incomplete', reason: 'robots-disallowed', seedUrl });
+        return { kind: 'incomplete', reason: 'robots-disallowed', finalUrl };
+      }
+      if (finalRobots === 'budget') {
+        return { kind: 'incomplete', reason: 'robots-budget', finalUrl };
+      }
     }
 
     if (targetStatus === 403 || targetStatus === 429) {
@@ -359,8 +469,8 @@ export async function attemptBloodTier(
       return { kind: 'hit', candidates, finalUrl, truncated: false };
     }
 
-    // Missing expected links or thin SPA shell (< 3 anchors) escalates to Moli/Browserless.
-    const interactiveEvidence = hasCommunityLinkEvidence(hrefs) || hrefs.length < 3;
+    // Missing expected links, community buttons/aria-labels, or thin SPA shell (< 3 anchors) escalates.
+    const interactiveEvidence = hasCommunityLinkEvidence(hrefs) || hasInteractiveCommunityControl(html) || hrefs.length < 3;
     logAttempt({
       requestId,
       durationMs: Date.now() - startedAt,
