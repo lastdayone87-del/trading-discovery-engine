@@ -802,6 +802,7 @@ export async function acquireGeminiCapacity(context:ProviderCallContext,signal?:
               geminiOrg: orgId,
               retryAt,
               providerCapacityExhausted: true,
+              localCapacityDeferral: true,
             },
           );
         }

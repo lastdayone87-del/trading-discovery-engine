@@ -372,10 +372,11 @@ export async function callDecision2(input: {
           setCooldown(slot.routeId, untilMs);
           exhaustedOrgs.add(slot.orgId);
           try {
+            const targetOp = isDaily ? '*' : DECISION_2_OPERATION;
             await capacity.recordExhausted({
               provider: 'gemini',
               scopeKey: slot.orgId,
-              operation: isDaily ? '*' : DECISION_2_OPERATION,
+              operation: targetOp,
               state: 'EXHAUSTED',
               reasonCode: isDaily ? 'PROVIDER_QUOTA_DAILY' : `DECISION2_HTTP_${response.status}`,
               resumeAt: untilMs,
@@ -390,8 +391,10 @@ export async function callDecision2(input: {
                 operation: '*',
                 observedAt: startedAt,
               });
+              probeSettled = true;
+            } else if (!heldProbe || heldProbe.operation === targetOp) {
+              probeSettled = true;
             }
-            probeSettled = true;
           } catch {
             // Leave probeSettled=false so finally releases the lease.
           }

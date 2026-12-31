@@ -272,7 +272,7 @@ export async function getSemanticCapacityStatus(
         // commits and finds no eligible row, so exactly one caller receives
         // the reset probe even across processes. Only the effective blocker
         // for each account is eligible: an expired minute row must never
-        // bypass a future daily ('*') failure or a BLOCKED account.
+        // bypass a future daily ('*') failure or a non-expired BLOCKED account.
         const blockerJson = JSON.stringify(
           blockers.map(row => ({ provider: row.provider, scope_key: row.scope_key, operation: row.operation })),
         );
@@ -286,8 +286,10 @@ export async function getSemanticCapacityStatus(
                JOIN eligible_blocks a
                  ON a.provider=s.provider AND a.scope_key=s.scope_key AND a.operation=s.operation
               WHERE s.operation IN ('*','multilingual-semantic-classification')
-                AND s.state IN ('EXHAUSTED','PROBING')
-                AND (s.resume_at IS NULL OR s.resume_at <= now())
+                AND (
+                  (s.state IN ('EXHAUSTED','PROBING') AND (s.resume_at IS NULL OR s.resume_at <= now()))
+                  OR (s.state = 'BLOCKED' AND s.resume_at IS NOT NULL AND s.resume_at <= now())
+                )
                 AND (s.probe_lease_until IS NULL OR s.probe_lease_until <= now())
               ORDER BY COALESCE(s.resume_at, to_timestamp(0)), s.provider, s.scope_key
               LIMIT 1

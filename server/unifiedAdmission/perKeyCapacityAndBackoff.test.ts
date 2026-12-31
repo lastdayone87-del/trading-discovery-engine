@@ -402,6 +402,7 @@ test('callDecision2 fails closed on scope lookup error, appends reset-eligible o
   ]);
   const acquired: string[] = [];
   const settledSuccess: string[] = [];
+  const sentKeys: string[] = [];
   const fbRes = await callDecision2({
     text: 'x', channelId: 'UCfb-probe', checksum: 'chk-fbp', env, now: () => nowMs,
     capacity: {
@@ -416,12 +417,14 @@ test('callDecision2 fails closed on scope lookup error, appends reset-eligible o
     },
     logger: { reserve: async () => 'id-fbp', complete: async () => undefined },
     fetchImpl: async (_url, init) => {
-      const k = (init?.headers as Record<string, string>)?.['x-goog-api-key'];
+      const k = String((init?.headers as Record<string, string>)?.['x-goog-api-key'] || '');
+      sentKeys.push(k);
       if (k === 'k1') return new Response('{}', { status: 500 });
       return new Response(JSON.stringify({ answers: { is_trading_activity: { noul: 0.85 }, has_substantive_trading_evidence: { noul: 0.8 } } }), { status: 200 });
     },
   });
   assert.equal(fbRes.ok, true);
+  assert.deepEqual(sentKeys, ['k1', 'k2']);
   assert.deepEqual(acquired, ['slot-2:unified-admission-decision2']);
   assert.deepEqual(settledSuccess, ['slot-2:*']);
 

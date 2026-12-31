@@ -118,6 +118,13 @@ export function dailyCap(env: NodeJS.ProcessEnv): number | null {
  * Failed Glyph calls (403/errors) never count against the budget.
  * Read errors propagate so the caller can fail closed when a cap IS set.
  */
+const DAILY_BUDGET_COUNT_SQL = `SELECT COUNT(*)::int AS used FROM semantic_admission_model_calls
+  WHERE created_at >= date_trunc('day', now())
+    AND (
+      ((request_metadata->>'budgetCharged') IS DISTINCT FROM 'false' AND (provider <> 'freeai' OR outcome = 'SUCCESS'))
+      OR (provider = 'freeai' AND outcome = 'IN_PROGRESS' AND created_at >= now() - interval '5 minutes')
+    )`;
+
 export async function unifiedDailyBudgetExhausted(
   env: NodeJS.ProcessEnv = process.env,
   countUsed?: () => Promise<number>,
@@ -129,12 +136,7 @@ export async function unifiedDailyBudgetExhausted(
     used = await countUsed();
   } else {
     const db = await getDb();
-    const result = await db.query(
-      `SELECT COUNT(*)::int AS used FROM semantic_admission_model_calls
-        WHERE created_at >= date_trunc('day', now())
-          AND (request_metadata->>'budgetCharged') IS DISTINCT FROM 'false'
-          AND (provider <> 'freeai' OR outcome = 'SUCCESS')`,
-    );
+    const result = await db.query(DAILY_BUDGET_COUNT_SQL);
     used = Number(result.rows[0]?.used || 0);
   }
   return used >= cap;
@@ -159,14 +161,7 @@ async function reserveModelCall(input: {
     const budgetCharged = input.requestMetadata?.budgetCharged !== false;
     if (cap !== null && (budgetCharged || input.provider === 'freeai')) {
       await client.query(`SELECT pg_advisory_xact_lock(hashtext('semantic_admission_model_budget'))`);
-      const count = await client.query(
-        `SELECT COUNT(*)::int AS used FROM semantic_admission_model_calls
-          WHERE created_at >= date_trunc('day', now())
-            AND (
-              ((request_metadata->>'budgetCharged') IS DISTINCT FROM 'false' AND (provider <> 'freeai' OR outcome = 'SUCCESS'))
-              OR (provider = 'freeai' AND outcome = 'IN_PROGRESS')
-            )`,
-      );
+      const count = await client.query(DAILY_BUDGET_COUNT_SQL);
       if (Number(count.rows[0]?.used || 0) >= cap) {
         await client.query('ROLLBACK');
         return null;

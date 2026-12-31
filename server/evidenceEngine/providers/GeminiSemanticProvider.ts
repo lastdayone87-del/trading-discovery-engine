@@ -176,7 +176,7 @@ const LOCAL_DEFERRAL_REASONS = new Set([
 /** Errors raised before any upstream HTTP call (local cooldown/capacity deferral). */
 export function isLocalProviderDeferral(error: unknown): boolean {
   const record = error as Record<string, unknown> | null;
-  if (record && (record.groqCooldownDeferred === true || record.geminiFreeCooldownDeferred === true || record.groqRouteCachedUnauthorized === true || record.providerCapacityExhausted === true)) return true;
+  if (record && (record.groqCooldownDeferred === true || record.geminiFreeCooldownDeferred === true || record.groqRouteCachedUnauthorized === true || record.localCapacityDeferral === true)) return true;
   const reasons = (error as { providerReasons?: unknown })?.providerReasons;
   return Array.isArray(reasons) && reasons.map(String).some(reason => LOCAL_DEFERRAL_REASONS.has(reason));
 }
@@ -415,7 +415,7 @@ export async function withGeminiProbeLease<T>(
   fn: (probe: { provider: 'gemini'; scopeKey: string; operation: string; leaseUntil: string } | null) => Promise<T>,
 ): Promise<T> {
   if (!isProbeEligible) return fn(null);
-  const { tryAcquireGeminiScopeProbe, releaseProviderCapacityProbe, recordProviderCapacitySuccess } = await import('../../providerCapacityState');
+  const { tryAcquireGeminiScopeProbe, releaseProviderCapacityProbe, recordProviderCapacitySuccess, recordProviderCapacityExhausted } = await import('../../providerCapacityState');
   const probe = await tryAcquireGeminiScopeProbe(orgId, operation).catch(() => null);
   if (!probe) {
     throw Object.assign(
@@ -423,7 +423,7 @@ export async function withGeminiProbeLease<T>(
         providerReasons: ['GEMINI_PROBE_LEASE_HELD'],
         retryAfterMs: 90_000,
       }),
-      { geminiOrg: orgId, retryAt: Date.now() + 90_000, providerCapacityExhausted: true },
+      { geminiOrg: orgId, retryAt: Date.now() + 90_000, providerCapacityExhausted: true, localCapacityDeferral: true },
     );
   }
   const startedAt = Date.now();
@@ -437,6 +437,27 @@ export async function withGeminiProbeLease<T>(
       // Leave settled=false so finally releases the probe lease.
     }
     return result;
+  } catch (error) {
+    // Advance retry time on non-local probe failure so the expired row is not
+    // immediately re-probed by the very next job.
+    if (!(error as { localCapacityDeferral?: boolean })?.localCapacityDeferral) {
+      const reasons = (error as { providerReasons?: unknown })?.providerReasons;
+      const isAuthFailure = Array.isArray(reasons) && reasons.map(String).includes('PROVIDER_ROUTE_UNAUTHORIZED');
+      try {
+        await recordProviderCapacityExhausted({
+          provider: 'gemini',
+          scopeKey: orgId,
+          operation: probe.operation,
+          state: isAuthFailure ? 'BLOCKED' : 'EXHAUSTED',
+          reasonCode: isAuthFailure ? 'PROVIDER_ROUTE_UNAUTHORIZED' : 'GEMINI_PROBE_FAILED',
+          resumeAt: Date.now() + 90_000,
+        });
+        settled = true;
+      } catch {
+        // Leave settled=false so finally releases the probe lease.
+      }
+    }
+    throw error;
   } finally {
     if (!settled) await releaseProviderCapacityProbe(probe).catch(() => undefined);
   }

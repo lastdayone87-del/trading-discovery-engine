@@ -1678,6 +1678,12 @@ async function processChannelThroughPipelineInContext(
           return null;
         });
       } else if (capacityDenied) {
+        const { getGeminiCapacityScopeBlocks } = await import('./providerCapacityState');
+        const blocks = await getGeminiCapacityScopeBlocks(accounts.map(a => a.scopeKey), DECISION_2_OPERATION).catch(() => new Map());
+        const allAuthBlocked = accounts.length > 0 && accounts.every(a => {
+          const block = blocks.get(a.scopeKey);
+          return block?.state === 'BLOCKED' && !block.probeEligible && block.reasonCode === 'PROVIDER_ROUTE_UNAUTHORIZED';
+        });
         unifiedReevaluation = {
           evaluationKey: `${candidate.channelId}:${liveUnifiedChecksum}:${UNIFIED_ADMISSION_POLICY_VERSION}:${UNIFIED_ADMISSION_PROMPT_VERSION}`,
           channelId: candidate.channelId,
@@ -1691,7 +1697,12 @@ async function processChannelThroughPipelineInContext(
           probability: 0,
           activityProbability: 0,
           citations: [],
-          reasonCodes: ['DECISION2_UNAVAILABLE', 'DECISION2_CAPACITY_EXHAUSTED', 'SEMANTIC_HOLD'],
+          reasonCodes: [
+            'DECISION2_UNAVAILABLE',
+            'DECISION2_CAPACITY_EXHAUSTED',
+            ...(allAuthBlocked ? ['PROVIDER_ROUTE_UNAUTHORIZED'] : []),
+            'SEMANTIC_HOLD',
+          ],
           secondOpinion: null,
           evidenceSnapshot: canonicalEvidenceSnapshot(classifierInput),
           latencyMs: 0,
