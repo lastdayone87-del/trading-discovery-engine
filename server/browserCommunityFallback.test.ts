@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import { chromium } from 'playwright';
 import { crawlRenderedCommunitySurface, DEFAULT_BROWSER_FALLBACK_BUDGET, DECLARATIVE_SHADOW_SCAN_MAX_BYTES, advanceRenderedLifecycleStage, beginRenderedDeclarativeShadowScan, browserCauseSnippet, browserFallbackTelemetrySummary, buildRenderedLinkBaseline, classifyCrawlCatch, classifyRenderedPopupDestination, collectRenderedCrossOriginCandidates, countDeclarativeClosedShadowRoots, createRenderedRouteGuard, disposeRenderedRouteGuards, installRenderedRouteCloseCleanup, isDiscordDestinationUrl, isNativeDiscordInviteUrl, isExpectedRenderedRouteShutdownError, isTelegramPostPermalink, mergeRenderedPageContextCounts, planRevealedSameOriginEnqueues, popupMarkupEvidenceSourceUrl, readRenderedDeclarativeShadowScan, renderedCrawlStarted, renderedPopupWaitTimeoutMs, RenderedFallbackGate, renderedFallbackGate, resolveRenderedZeroPageReason, retainSkippableAnchorEvidence, shouldEnqueueRenderedCommunityLink, shouldEscalateToRenderedFallback, shouldRecordSaturatedBaselineGap, shouldSkipPreexistingSiblingPage, sumRenderedPageContextCounts, type BrowserFallbackTelemetry, type RenderedRouteLike } from './browserCommunityFallback';
+import { resetBloodTierCooldownForTest } from './bloodTier';
 import { RenderedAdmissionGovernor } from './renderedAdmissionGovernor';
 import { inferDiscordOwnership, makeDiscordCandidate } from './discordCandidates';
 import { redactCauseSnippet } from './crawlerTelemetry';
@@ -1556,6 +1558,8 @@ test('a filled cross-origin overflow sample is never treated as fully classified
 });
 
 const TIER_CHAIN_ENV_KEYS = [
+  'BLOOD_ENABLED',
+  'BLOOD_BASE_URL',
   'MOLI_ENABLED',
   'MOLI_CDP_URL',
   'MOLI_EGRESS_PROXY_PORT',
@@ -1647,9 +1651,9 @@ test('tier chain records disabled tiers and local-disabled remote hard gate', as
     assert.equal(result.retryable, true);
     assert.ok(result.retryAt && result.retryAt > Date.now() + 500_000, 'hard gate returns attempt-free deferred retryAt');
     const trail = result.telemetry?.tierTrail || [];
-    assert.deepEqual(trail.map(entry => entry.engine), ['moli', 'lightpanda', 'browserless', 'chromium-local']);
-    assert.deepEqual(trail.map(entry => entry.disposition), ['not-started', 'not-started', 'not-started', 'not-started']);
-    assert.deepEqual(trail.map(entry => entry.reason), ['disabled', 'disabled', 'disabled', 'local-disabled']);
+    assert.deepEqual(trail.map(entry => entry.engine), ['blood', 'moli', 'lightpanda', 'browserless', 'chromium-local']);
+    assert.deepEqual(trail.map(entry => entry.disposition), ['not-started', 'not-started', 'not-started', 'not-started', 'not-started']);
+    assert.deepEqual(trail.map(entry => entry.reason), ['disabled', 'disabled', 'disabled', 'disabled', 'local-disabled']);
     assert.equal(trail.some(entry => entry.disposition === 'inspected'), false);
   });
 });
@@ -1669,6 +1673,7 @@ test('tier chain explicit local opt-out without remote endpoint never launches l
     assert.equal(result.retryable, true);
     const trail = result.telemetry?.tierTrail || [];
     assert.deepEqual(trail.map(entry => [entry.engine, entry.disposition, entry.reason]), [
+      ['blood', 'not-started', 'disabled'],
       ['moli', 'not-started', 'disabled'],
       ['lightpanda', 'not-started', 'disabled'],
       ['browserless', 'not-started', 'disabled'],
@@ -1700,6 +1705,7 @@ test('remote capacity deferral is attempt-free with local fallback disabled', as
       assert.equal(result.telemetry?.clicksStarted, 0);
       const trail = result.telemetry?.tierTrail || [];
       assert.deepEqual(trail.map(entry => [entry.engine, entry.disposition, entry.outcome]), [
+        ['blood', 'not-started', 'incomplete'],
         ['moli', 'not-started', 'incomplete'],
         ['lightpanda', 'not-started', 'incomplete'],
         ['browserless', 'not-started', 'deferred'],
@@ -1732,6 +1738,7 @@ test('Browserless escalation-required miss stays retryable when local fallback i
       assert.match(result.detail, /requires escalation and local Chromium is unavailable/);
       const trail = result.telemetry?.tierTrail || [];
       assert.deepEqual(trail.map(entry => [entry.engine, entry.disposition, entry.outcome]), [
+        ['blood', 'not-started', 'incomplete'],
         ['moli', 'not-started', 'incomplete'],
         ['lightpanda', 'not-started', 'incomplete'],
         ['browserless', 'inspected', 'complete-no-match'],
@@ -1758,6 +1765,7 @@ test('early tier resolution marks later tiers skipped after resolution', async (
       assert.equal(result.complete, false, 'lightweight hit snapshot remains bounded/retryable');
       const trail = result.telemetry?.tierTrail || [];
       assert.deepEqual(trail.map(entry => [entry.engine, entry.disposition, entry.outcome]), [
+        ['blood', 'not-started', 'incomplete'],
         ['moli', 'not-started', 'incomplete'],
         ['lightpanda', 'not-started', 'incomplete'],
         ['browserless', 'inspected', 'hit'],
@@ -1855,6 +1863,7 @@ test('Moli budget exhaustion marks later tiers budget-skipped without inspecting
       assert.equal(result.inspectedPages, 0);
       const trail = result.telemetry?.tierTrail || [];
       assert.deepEqual(trail.map(entry => [entry.engine, entry.disposition, entry.outcome, entry.reason]), [
+        ['blood', 'not-started', 'incomplete', 'disabled'],
         ['moli', 'attempted-failed', 'incomplete', 'route-guard-unavailable'],
         ['lightpanda', 'not-started', 'incomplete', 'budget-exhausted'],
         ['browserless', 'not-started', 'incomplete', 'budget-exhausted'],
@@ -1873,8 +1882,55 @@ test('outer tier-chain catch records tier-error without marking chromium-local',
   assert.ok(start > 0, 'tier-chain outer catch marker exists');
   const end = source.indexOf('// All lightweight tiers bot-walled', start);
   const catchBlock = source.slice(start, end > start ? end : start + 1600);
-  assert.match(catchBlock, /for \(const engine of \['moli', 'lightpanda', 'browserless'\] as const\)/);
+  assert.match(catchBlock, /for \(const engine of \['blood', 'moli', 'lightpanda', 'browserless'\] as const\)/);
   assert.match(catchBlock, /appendNotStartedTier\(engine, 'tier-error', 'incomplete'\)/);
   assert.doesNotMatch(catchBlock, /engine:\s*'chromium-local'/);
   assert.doesNotMatch(catchBlock, /pushTierTrail\(\{[^}]*chromium-local/);
+});
+
+test('Blood bot-wall is preserved when Browserless is unconfigured and local fallback is disabled', async () => {
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      url: 'https://creator.example/community',
+      status: 403,
+      title: 'Just a moment...',
+      content_type: 'text/html',
+      content: `<html><head><title>Just a moment...</title></head><body>Checking your browser${' '.repeat(600)}</body></html>`,
+      request_id: 'bot-wall-regression',
+    }));
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
+  const { port } = server.address() as { port: number };
+  resetBloodTierCooldownForTest();
+  try {
+    await withTierChainEnv({
+      BLOOD_ENABLED: 'true',
+      BLOOD_BASE_URL: `http://127.0.0.1:${port}`,
+      MOLI_ENABLED: 'false',
+      LIGHTPANDA_ENABLED: 'false',
+      BROWSERLESS_WS_URL: undefined,
+      BROWSERLESS_BASE_URL: undefined,
+      BROWSERLESS_ENABLED: undefined,
+      LOCAL_CHROMIUM_FALLBACK: 'false',
+    }, async () => {
+      const result = await crawlRenderedCommunitySurface('https://creator.example/community', {
+        resolveHost: tierPublicResolver,
+      });
+      assert.equal(result.inspectedPages, 1);
+      assert.equal(result.failureClass, 'RENDERED_PARTIAL_COVERAGE');
+      assert.equal(result.complete, false);
+      assert.equal(result.retryable, true);
+      assert.equal(result.retryAt, undefined);
+      assert.equal(result.foundLocation, 'https://creator.example/community');
+      assert.match(result.detail, /Blood encountered a bot-wall\/challenge page/);
+      const trail = result.telemetry?.tierTrail || [];
+      assert.equal(trail.find(entry => entry.engine === 'blood')?.outcome, 'bot-wall');
+      assert.equal(trail.find(entry => entry.engine === 'blood')?.disposition, 'inspected');
+      assert.equal(trail.find(entry => entry.engine === 'chromium-local')?.reason, 'local-disabled');
+    });
+  } finally {
+    resetBloodTierCooldownForTest();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
 });

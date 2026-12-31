@@ -1,0 +1,80 @@
+# Draft only — DO NOT deploy or start on production until explicitly approved.
+# Isolated Blood Browser HTTP worker service (public pages only, no prod DB/secrets).
+# Pinned to verified linux/amd64 v0.1.12 manifest digest (pre-JIT PR #826).
+# Re-verify digest (and seccomp/RSS behavior) before upgrading to v0.1.13+.
+
+services:
+  blood-browser:
+    image: ghcr.io/context-dot-dev/blood-browser@sha256:bb87b4988bb9b401605ebaa33114ca1c26c02b321ef3805c8f7cca2148653306
+    container_name: blood-browser-isolated
+    # Managed by deploy/blood-browser/blood-browser.service so iptables rules
+    # are always applied before the container starts on boot.
+    restart: "no"
+    user: "65534:65534"
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m,noexec,nosuid,nodev
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    cpus: "1.5"
+    mem_limit: 1024m
+    memswap_limit: 1024m
+    # No host ports published — reachable only by app container on blood-net.
+    # No --allow-private-networks flag (keeps Blood's own private-IP blocklist active).
+    command:
+      - serve
+      - --host
+      - 0.0.0.0
+      - --port
+      - "9222"
+      - --workers
+      - "2"
+      - --in-flight
+      - "2"
+      - --queue
+      - "16"
+      - --memory-mb
+      - "512"
+      - --max-pages
+      - "100"
+      - --timeout-ms
+      - "25000"
+      - --io-timeout
+      - "8000"
+      - --max-output
+      - "8388608"
+      - --max-body
+      - "131072"
+      - --token-file
+      - /run/secrets/blood_browser_token
+    secrets:
+      - blood_browser_token
+    networks:
+      blood-net:
+        ipv4_address: 172.30.99.2
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+secrets:
+  # Generate on host outside repo:
+  #   install -m 0400 -o 65534 -g 65534 <(openssl rand -hex 32) /etc/blood-browser/token
+  blood_browser_token:
+    file: /etc/blood-browser/token
+
+networks:
+  # Dedicated bridge — NEVER attach blood-browser to the `coolify` network.
+  # Apply deploy/blood-browser/iptables-blood-egress.sh before starting.
+  blood-net:
+    name: blood-net
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: br-blood
+    ipam:
+      config:
+        - subnet: 172.30.99.0/24

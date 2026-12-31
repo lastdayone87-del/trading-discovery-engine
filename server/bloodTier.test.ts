@@ -1,0 +1,448 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { attemptBloodTier, bloodTierConfigFromEnv, resetBloodTierCooldownForTest } from './bloodTier';
+
+const publicResolver = async () => ['93.184.216.1'];
+const privateResolver = async () => ['10.0.0.5'];
+
+const ENV_KEYS = [
+  'BLOOD_ENABLED',
+  'BLOOD_BASE_URL',
+  'BLOOD_BROWSER_TOKEN',
+  'BLOOD_CONCURRENCY',
+  'BLOOD_PAGE_TIMEOUT_MS',
+  'BLOOD_CONNECT_TIMEOUT_MS',
+  'BLOOD_MIN_HTML_BYTES',
+  'BLOOD_SETTLE_MS',
+  'BLOOD_EGRESS_PROXY_URL',
+];
+
+async function withEnv(overrides: Record<string, string | undefined>, fn: () => Promise<void>): Promise<void> {
+  const saved = new Map(ENV_KEYS.map(k => [k, process.env[k]]));
+  for (const k of ENV_KEYS) {
+    if (overrides[k] === undefined) delete process.env[k];
+    else process.env[k] = overrides[k];
+  }
+  resetBloodTierCooldownForTest();
+  try {
+    await fn();
+  } finally {
+    resetBloodTierCooldownForTest();
+    for (const [k, v] of saved.entries()) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+}
+
+const jsonResponse = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json', ...headers },
+  });
+
+const paddedHtml = (inner: string) =>
+  `<!doctype html><html><head><title>Trader Site</title></head><body>${inner}${'<!-- pad -->'.repeat(80)}</body></html>`;
+
+test('bloodTier defaults disabled when BLOOD_ENABLED is unset, false, or base URL missing', async () => {
+  await withEnv({ BLOOD_ENABLED: undefined, BLOOD_BASE_URL: 'http://blood-browser:9222' }, async () => {
+    assert.equal(bloodTierConfigFromEnv().enabled, false);
+    const out = await attemptBloodTier('https://creator.example/', { resolveHost: publicResolver });
+    assert.deepEqual(out, { kind: 'incomplete', reason: 'disabled' });
+  });
+  await withEnv({ BLOOD_ENABLED: 'false', BLOOD_BASE_URL: 'http://blood-browser:9222' }, async () => {
+    assert.equal(bloodTierConfigFromEnv().enabled, false);
+    const out = await attemptBloodTier('https://creator.example/', { resolveHost: publicResolver });
+    assert.deepEqual(out, { kind: 'incomplete', reason: 'disabled' });
+  });
+  await withEnv({ BLOOD_ENABLED: 'true', BLOOD_BASE_URL: '' }, async () => {
+    assert.equal(bloodTierConfigFromEnv().enabled, false);
+  });
+});
+
+test('bloodTier returns hit with exact-case Discord invite preserved and sends Bearer token', async () => {
+  let seenAuth = '';
+  let seenProxy = '';
+  const fetchImpl = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+    const hdrs = init?.headers as Record<string, string>;
+    seenAuth = hdrs?.Authorization || '';
+    const reqBody = JSON.parse(String(init?.body || '{}'));
+    seenProxy = reqBody.proxy || '';
+    return jsonResponse({
+      url: 'https://creator.example/community',
+      status: 200,
+      title: 'Trader Community',
+      content_type: 'text/html; charset=utf-8',
+      content: paddedHtml('<a href="https://discord.gg/s4hmH4BWWD">Join Discord</a><a href="/a">A</a><a href="/b">B</a>'),
+      notes: [],
+      request_id: 'req-42',
+    });
+  }) as typeof fetch;
+
+  await withEnv({
+    BLOOD_ENABLED: 'true',
+    BLOOD_BASE_URL: 'http://blood-browser:9222',
+    BLOOD_BROWSER_TOKEN: 'test-token',
+    BLOOD_EGRESS_PROXY_URL: 'http://127.0.0.1:18080',
+  }, async () => {
+    const out = await attemptBloodTier('https://creator.example/', { resolveHost: publicResolver, fetchImpl });
+    assert.equal(out.kind, 'hit');
+    if (out.kind === 'hit') {
+      assert.equal(out.candidates[0]?.nativeInviteCode, 's4hmH4BWWD');
+      assert.equal(out.finalUrl, 'https://creator.example/community');
+    }
+    assert.equal(seenAuth, 'Bearer test-token');
+    assert.equal(seenProxy, 'http://127.0.0.1:18080');
+  });
+});
+
+test('bloodTier falls back on short HTML, challenge/bot-wall, and target HTTP 403/429/500', async () => {
+  await withEnv({ BLOOD_ENABLED: 'true', BLOOD_BASE_URL: 'http://blood-browser:9222' }, async () => {
+    const shortRes = await attemptBloodTier('https://creator.example/', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://creator.example/',
+        status: 200,
+        title: 'OK',
+        content_type: 'text/html',
+        content: '<html><body>hi</body></html>',
+      })) as typeof fetch,
+    });
+    assert.deepEqual(shortRes, { kind: 'incomplete', reason: 'short-html', finalUrl: 'https://creator.example/' });
+
+    const wallRes = await attemptBloodTier('https://creator.example/', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://creator.example/',
+        status: 200,
+        title: 'Just a moment...',
+        content_type: 'text/html',
+        content: paddedHtml('<p>Checking your browser</p>'),
+      })) as typeof fetch,
+    });
+    assert.deepEqual(wallRes, { kind: 'bot-wall', finalUrl: 'https://creator.example/' });
+
+    const http403 = await attemptBloodTier('https://creator.example/', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://creator.example/',
+        status: 403,
+        title: 'Forbidden',
+        content_type: 'text/html',
+        content: paddedHtml('forbidden'),
+      })) as typeof fetch,
+    });
+    assert.deepEqual(http403, { kind: 'bot-wall', finalUrl: 'https://creator.example/' });
+
+    const http429 = await attemptBloodTier('https://creator.example/', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://creator.example/',
+        status: 429,
+        title: 'Too Many Requests',
+        content_type: 'text/html',
+        content: paddedHtml('rate limited'),
+      })) as typeof fetch,
+    });
+    assert.deepEqual(http429, { kind: 'bot-wall', finalUrl: 'https://creator.example/' });
+
+    const http500 = await attemptBloodTier('https://creator.example/', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://creator.example/',
+        status: 500,
+        title: 'Error',
+        content_type: 'text/html',
+        content: paddedHtml('server error'),
+      })) as typeof fetch,
+    });
+    assert.deepEqual(http500, { kind: 'incomplete', reason: 'http-500', finalUrl: 'https://creator.example/' });
+  });
+});
+
+test('bloodTier handles SSRF block, service-504, timeout error.code, 503 cooldown, and worker crash cooldown', async () => {
+  await withEnv({ BLOOD_ENABLED: 'true', BLOOD_BASE_URL: 'http://blood-browser:9222' }, async () => {
+    const privateOut = await attemptBloodTier('https://internal.example/', {
+      resolveHost: privateResolver,
+      fetchImpl: (async () => { throw new Error('must not be called'); }) as typeof fetch,
+    });
+    assert.deepEqual(privateOut, { kind: 'incomplete', reason: 'private-seed-url' });
+
+    const svc504Out = await attemptBloodTier('https://creator.example/', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({ error: { code: 'timeout', message: 'deadline' } }, 504)) as typeof fetch,
+    });
+    assert.deepEqual(svc504Out, { kind: 'incomplete', reason: 'service-504' });
+
+    const timeoutCodeOut = await attemptBloodTier('https://creator.example/', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({ error: { code: 'timeout', message: 'deadline' } }, 502)) as typeof fetch,
+    });
+    assert.deepEqual(timeoutCodeOut, { kind: 'incomplete', reason: 'timeout' });
+
+    const svc503Out = await attemptBloodTier('https://creator.example/', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({ error: { code: 'unavailable', message: 'down' } }, 503)) as typeof fetch,
+    });
+    assert.deepEqual(svc503Out, { kind: 'transient-failure', reason: 'service-503' });
+
+    const cooldown503 = await attemptBloodTier('https://creator.example/', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => { throw new Error('must skip during cooldown'); }) as typeof fetch,
+    });
+    assert.deepEqual(cooldown503, { kind: 'transient-failure', reason: 'cooldown' });
+
+    resetBloodTierCooldownForTest();
+    const crashOut = await attemptBloodTier('https://creator.example/', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({ error: { code: 'worker_crashed', message: 'boom' } }, 502)) as typeof fetch,
+    });
+    assert.deepEqual(crashOut, { kind: 'transient-failure', reason: 'worker_crashed' });
+
+    const cooldownOut = await attemptBloodTier('https://creator.example/', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => { throw new Error('must skip during cooldown'); }) as typeof fetch,
+    });
+    assert.deepEqual(cooldownOut, { kind: 'transient-failure', reason: 'cooldown' });
+  });
+});
+
+test('bloodTier enforces strict deadline after robots and checks robots on redirected finalUrl', async () => {
+  await withEnv({ BLOOD_ENABLED: 'true', BLOOD_BASE_URL: 'http://blood-browser:9222' }, async () => {
+    let fetched = false;
+    const exhaustedOut = await attemptBloodTier('https://creator.example/', {
+      totalTimeoutMs: 50,
+      resolveHost: publicResolver,
+      robotsAllowed: async () => {
+        await new Promise(resolve => setTimeout(resolve, 80));
+        return 'allow';
+      },
+      fetchImpl: (async () => {
+        fetched = true;
+        throw new Error('must not fetch after deadline');
+      }) as typeof fetch,
+    });
+    assert.equal(fetched, false);
+    assert.deepEqual(exhaustedOut, { kind: 'incomplete', reason: 'budget-exhausted' });
+
+    const disallowedRedirect = await attemptBloodTier('https://creator.example/', {
+      resolveHost: publicResolver,
+      robotsAllowed: async (url) => (url.includes('/private') ? 'disallow' : 'allow'),
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://creator.example/private',
+        status: 200,
+        title: 'Private',
+        content_type: 'text/html',
+        content: paddedHtml('<a href="https://discord.gg/shouldnotaccept">Discord</a><a href="/a">A</a><a href="/b">B</a>'),
+      })) as typeof fetch,
+    });
+    assert.deepEqual(disallowedRedirect, { kind: 'incomplete', reason: 'robots-disallowed', finalUrl: 'https://creator.example/private' });
+  });
+});
+
+test('bloodTier escalates complete-no-match on thin SPA, community links, and interactive controls', async () => {
+  await withEnv({ BLOOD_ENABLED: 'true', BLOOD_BASE_URL: 'http://blood-browser:9222' }, async () => {
+    const spaShell = await attemptBloodTier('https://creator.example/', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://creator.example/',
+        status: 200,
+        title: 'SPA',
+        content_type: 'text/html',
+        content: paddedHtml('<div id="root"></div>'),
+      })) as typeof fetch,
+    });
+    assert.equal(spaShell.kind, 'complete-no-match');
+    if (spaShell.kind === 'complete-no-match') assert.equal(spaShell.interactiveEvidence, true);
+
+    const communityLink = await attemptBloodTier('https://creator.example/', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://creator.example/',
+        status: 200,
+        title: 'Trader Site',
+        content_type: 'text/html',
+        content: paddedHtml('<a href="/p1">P1</a><a href="/p2">P2</a><a href="/p3">P3</a><a href="/community">Community</a>'),
+      })) as typeof fetch,
+    });
+    assert.equal(communityLink.kind, 'complete-no-match');
+    if (communityLink.kind === 'complete-no-match') assert.equal(communityLink.interactiveEvidence, true);
+
+    const buttonControl = await attemptBloodTier('https://creator.example/', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://creator.example/',
+        status: 200,
+        title: 'Trader Site',
+        content_type: 'text/html',
+        content: paddedHtml('<a href="/p1">P1</a><a href="/p2">P2</a><a href="/p3">P3</a><a href="/p4">P4</a><button>Join Discord</button>'),
+      })) as typeof fetch,
+    });
+    assert.equal(buttonControl.kind, 'complete-no-match');
+    if (buttonControl.kind === 'complete-no-match') assert.equal(buttonControl.interactiveEvidence, true);
+
+    const cleanMiss = await attemptBloodTier('https://creator.example/', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://creator.example/',
+        status: 200,
+        title: 'Static Blog',
+        content_type: 'text/html',
+        content: paddedHtml('<a href="/p1">Post 1</a><a href="/p2">Post 2</a><a href="/p3">Post 3</a><a href="/p4">Post 4</a>'),
+      })) as typeof fetch,
+    });
+    assert.equal(cleanMiss.kind, 'complete-no-match');
+    if (cleanMiss.kind === 'complete-no-match') assert.equal(cleanMiss.interactiveEvidence, false);
+  });
+});
+
+test('bloodTier anchor scanner stays linear on pathological unclosed anchor tags', async () => {
+  await withEnv({ BLOOD_ENABLED: 'true', BLOOD_BASE_URL: 'http://blood-browser:9222' }, async () => {
+    const t0 = Date.now();
+    const evil = '<a href="x" '.repeat(3000) + '<!-- pad -->'.repeat(20);
+    const out = await attemptBloodTier('https://creator.example/', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://creator.example/',
+        status: 200,
+        title: 'Pathological',
+        content_type: 'text/html',
+        content: evil,
+      })) as typeof fetch,
+    });
+    assert.ok(Date.now() - t0 < 500, 'scanner must complete quickly without ReDoS');
+    assert.equal(out.kind, 'complete-no-match');
+  });
+});
+
+test('bloodTier rejects credentialed URLs, logs origin only, caps HTML size, escalates truncated controls, counts UTF-8 bytes, and preserves DNS block reasons', async () => {
+  await withEnv({ BLOOD_ENABLED: 'true', BLOOD_BASE_URL: 'http://blood-browser:9222', BLOOD_MIN_HTML_BYTES: '512' }, async () => {
+    // 1. Embedded credentials in seedUrl must be rejected before fetching.
+    let fetched = false;
+    const credOut = await attemptBloodTier('https://user:secret@creator.example/private/path', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => {
+        fetched = true;
+        throw new Error('must not fetch credentialed URL');
+      }) as typeof fetch,
+    });
+    assert.equal(fetched, false);
+    assert.deepEqual(credOut, { kind: 'incomplete', reason: 'credentialed-url' });
+
+    // 1b. Embedded credentials in finalUrl must omit finalUrl so userinfo never leaks to telemetry.
+    const credFinalOut = await attemptBloodTier('https://creator.example/', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://user:secret@creator.example/after-redirect',
+        status: 200,
+        title: 'Redirected',
+        content_type: 'text/html',
+        content: paddedHtml('<p>ok</p>'),
+      })) as typeof fetch,
+    });
+    assert.deepEqual(credFinalOut, { kind: 'incomplete', reason: 'credentialed-url' });
+
+    // 2. Log sanitizer must emit origin only (no pathname).
+    const logs: string[] = [];
+    const origLog = console.log;
+    console.log = (...args: unknown[]) => { logs.push(args.map(String).join(' ')); };
+    try {
+      await attemptBloodTier('https://creator.example/secret/account/id-123', {
+        resolveHost: privateResolver,
+      });
+    } finally {
+      console.log = origLog;
+    }
+    const logged = logs.find(line => line.includes('blood_tier_attempt')) || '';
+    assert.match(logged, /"target":"https:\/\/creator\.example"/);
+    assert.doesNotMatch(logged, /secret\/account/);
+
+    // 3. Non-private destination assessment errors keep their reason instead of private-seed-url.
+    const dnsOut = await attemptBloodTier('https://creator.example/', {
+      resolveHost: async () => { throw new Error('EAI_AGAIN'); },
+    });
+    assert.equal(dnsOut.kind, 'incomplete');
+    if (dnsOut.kind === 'incomplete') assert.notEqual(dnsOut.reason, 'private-seed-url');
+
+    // 4. Oversized rendered HTML (> 8 MiB) returns incomplete oversized-html.
+    const oversized = 'x'.repeat(8 * 1024 * 1024 + 1);
+    const oversizedOut = await attemptBloodTier('https://creator.example/', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://creator.example/',
+        status: 200,
+        title: 'Huge',
+        content_type: 'text/html',
+        content: oversized,
+      })) as typeof fetch,
+    });
+    assert.deepEqual(oversizedOut, { kind: 'incomplete', reason: 'oversized-html', finalUrl: 'https://creator.example/' });
+
+    // 5. Over 500 controls without community keywords escalates instead of certifying a clean miss.
+    const manyButtons = '<a href="/p1">1</a><a href="/p2">2</a><a href="/p3">3</a>' + '<button>Ok</button>'.repeat(502);
+    const truncOut = await attemptBloodTier('https://creator.example/', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://creator.example/',
+        status: 200,
+        title: 'Many Controls',
+        content_type: 'text/html',
+        content: paddedHtml(manyButtons),
+      })) as typeof fetch,
+    });
+    assert.equal(truncOut.kind, 'complete-no-match');
+    if (truncOut.kind === 'complete-no-match') assert.equal(truncOut.interactiveEvidence, true);
+
+    // 6. UTF-8 byte length: 300 2-byte chars = 600 bytes (>= 512), though html.length is only 300.
+    const utf8Body = `<html><body><a href="/1">1</a><a href="/2">2</a><a href="/3">3</a><a href="/4">4</a>${'é'.repeat(250)}</body></html>`;
+    assert.ok(utf8Body.length < 512 && Buffer.byteLength(utf8Body, 'utf8') >= 512);
+    const utf8Out = await attemptBloodTier('https://creator.example/', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://creator.example/',
+        status: 200,
+        title: 'UTF8',
+        content_type: 'text/html',
+        content: utf8Body,
+      })) as typeof fetch,
+    });
+    assert.equal(utf8Out.kind, 'complete-no-match');
+
+    // 7. Exhausted deadline after redirected finalUrl robots check must not return a hit.
+    let finalRobotsCalled = false;
+    const finalRobotsExhausted = await attemptBloodTier('https://creator.example/', {
+      totalTimeoutMs: 250,
+      resolveHost: publicResolver,
+      robotsAllowed: async (url) => {
+        if (url.includes('/redirected')) {
+          finalRobotsCalled = true;
+          await new Promise(r => setTimeout(r, 320));
+        }
+        return 'allow';
+      },
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://creator.example/redirected',
+        status: 200,
+        title: 'Redirected',
+        content_type: 'text/html',
+        content: paddedHtml('<a href="https://discord.gg/lateHit">Join</a>'),
+      })) as typeof fetch,
+    });
+    assert.equal(finalRobotsCalled, true, 'test must reach the redirected finalUrl robots check');
+    assert.deepEqual(finalRobotsExhausted, { kind: 'incomplete', reason: 'budget-exhausted', finalUrl: 'https://creator.example/redirected' });
+  });
+});
+
+test('bloodTier withEnv isolates BLOOD_SETTLE_MS', async () => {
+  const prev = process.env.BLOOD_SETTLE_MS;
+  process.env.BLOOD_SETTLE_MS = '9999';
+  try {
+    await withEnv({ BLOOD_ENABLED: 'true', BLOOD_BASE_URL: 'http://blood-browser:9222' }, async () => {
+      assert.equal(bloodTierConfigFromEnv().settleMs, 1500);
+    });
+    assert.equal(process.env.BLOOD_SETTLE_MS, '9999');
+  } finally {
+    if (prev === undefined) delete process.env.BLOOD_SETTLE_MS;
+    else process.env.BLOOD_SETTLE_MS = prev;
+  }
+});

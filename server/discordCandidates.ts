@@ -168,6 +168,12 @@ export function extractDiscordInviteCodeRaw(value:string|null|undefined):string|
  * lowercase form of the extracted code, or null when unparseable (callers
  * fail open and preserve legacy behavior for such inputs). */
 export function discordInviteCodeOf(value:string|null|undefined):string|null{
+  // Kept lowercase alongside canonicalDiscordInviteId and candidateId so
+  // in-memory identity stays consistent with discord_invite_registry.canonical_code
+  // (Migration 138), discord_candidates.normalized_locator (dbCore.ts), orphan
+  // recovery, and projection matching until a schema-level case-preserving
+  // migration lands. Exact-case codes remain preserved in nativeInviteCode and
+  // normalizedLocator during extraction and live Discord API validation.
   const raw=extractDiscordInviteCodeRaw(value);
   return raw?raw.toLowerCase():null;
 }

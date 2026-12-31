@@ -37,10 +37,10 @@ test('does not report ordinary duplicates or distinct codes', () => {
 });
 
 test('current merge remains canonical-case-insensitive (documented limitation)', () => {
-  // The registry is still keyed by the lowercase canonical code. Detection is
-  // wired before admission; a schema-level case-preserving claim is required
-  // to retain both variants end-to-end. This test pins the existing behavior
-  // so the limitation cannot silently drift.
+  // The registry and discord_candidates.normalized_locator are still keyed by
+  // lowercase canonical codes. Detection is wired before admission; a
+  // schema-level case-preserving claim/persistence migration is required to
+  // retain both variants end-to-end without split-brain IDs.
   const merged = mergeDiscordCandidates([candidate('AbC123'), candidate('abc123')]);
   assert.equal(merged.length, 1);
 });

@@ -16,6 +16,7 @@ export interface DiscordValidationResult {
   status: DiscordStatus;
   confidence: number;
   inviteUrl: string | null;
+  guildId?: string;
   guildName?: string;
   approximateMemberCount?: number;
   approximatePresenceCount?: number;
@@ -234,6 +235,7 @@ export async function validateDiscordInvite(inviteCode:string, options?:DiscordV
       attempts.push({attemptNumber,operationalOutcome:'SUCCEEDED',retryable:false,httpStatus:res.status,responseContentType:res.headers.get('content-type')||undefined,reason:'Discord invite metadata retrieved',checkedAt:new Date().toISOString()});
       const memberCount=data.approximate_member_count||0;
       const presenceCount=data.approximate_presence_count||0;
+      const guildId=data.guild?.id?String(data.guild.id):undefined;
       const guildName=data.guild?.name||'';
       const guildDescription=data.guild?.description||'';
       const inviteChannelName=data.channel?.name||'';
@@ -251,7 +253,7 @@ export async function validateDiscordInvite(inviteCode:string, options?:DiscordV
       // Explicit unrelated Discord-native evidence is authoritative. Do not spend
       // more public requests trying to overturn a clear unrelated server.
       if(!(matchedNegative.length>0&&matchedTrading.length===0)&&matchedTrading.length===0){
-        const enrichment=await fetchPublicEvidence({guildId:String(data.guild?.id||''),inviteCode:actualCode,existingWelcome:inviteWelcome,fetchImpl,emit,maxRequests:Math.min(3,Math.max(0,options?.publicEvidenceMaxRequests??3))});
+        const enrichment=await fetchPublicEvidence({guildId:guildId||'',inviteCode:actualCode,existingWelcome:inviteWelcome,fetchImpl,emit,maxRequests:Math.min(3,Math.max(0,options?.publicEvidenceMaxRequests??3))});
         coverage.publicWelcomeScreen=enrichment.coverage.publicWelcomeScreen;
         coverage.publicWidget=enrichment.coverage.publicWidget;
         coverage.publicInvitePage=enrichment.coverage.publicInvitePage;
@@ -274,11 +276,11 @@ export async function validateDiscordInvite(inviteCode:string, options?:DiscordV
       confidence=Math.max(0,Math.min(99,confidence));
 
       if(matchedNegative.length>0&&matchedTrading.length>0){
-        return result({status:'UNCERTAIN',confidence,inviteUrl:null,guildName:guildName||'Discord Server',approximateMemberCount:memberCount,approximatePresenceCount:presenceCount,evidenceCoverage:coverage,nativeRelevanceConflict:true,relevanceReason:`Conflicting Discord-native/public relevance evidence remained unresolved (trading matches: ${matchedTrading.slice(0,4).join(', ')}; non-trading matches: ${matchedNegative.slice(0,4).join(', ')}; ${coverageSummary(coverage)})`,operationalOutcome:'SUCCEEDED',retryable:false,livenessStatus:'ACTIVE',relevanceStatus:'UNCERTAIN',resolutionStatus:'RESOLVED',validationStatus:'SUCCEEDED'});
+        return result({status:'UNCERTAIN',confidence,inviteUrl:null,guildId,guildName:guildName||'Discord Server',approximateMemberCount:memberCount,approximatePresenceCount:presenceCount,evidenceCoverage:coverage,nativeRelevanceConflict:true,relevanceReason:`Conflicting Discord-native/public relevance evidence remained unresolved (trading matches: ${matchedTrading.slice(0,4).join(', ')}; non-trading matches: ${matchedNegative.slice(0,4).join(', ')}; ${coverageSummary(coverage)})`,operationalOutcome:'SUCCEEDED',retryable:false,livenessStatus:'ACTIVE',relevanceStatus:'UNCERTAIN',resolutionStatus:'RESOLVED',validationStatus:'SUCCEEDED'});
       }
 
       if(matchedNegative.length>0&&matchedTrading.length===0){
-        return result({status:'NON_TRADING',confidence,inviteUrl:null,guildName:guildName||'Discord Server',approximateMemberCount:memberCount,approximatePresenceCount:presenceCount,evidenceCoverage:coverage,relevanceReason:`Non-trading server detected from Discord-native/public metadata (matched: ${matchedNegative.join(', ')}; ${coverageSummary(coverage)})`,operationalOutcome:'SUCCEEDED',retryable:false,livenessStatus:'ACTIVE',relevanceStatus:'NON_TRADING',resolutionStatus:'RESOLVED',validationStatus:'SUCCEEDED'});
+        return result({status:'NON_TRADING',confidence,inviteUrl:null,guildId,guildName:guildName||'Discord Server',approximateMemberCount:memberCount,approximatePresenceCount:presenceCount,evidenceCoverage:coverage,relevanceReason:`Non-trading server detected from Discord-native/public metadata (matched: ${matchedNegative.join(', ')}; ${coverageSummary(coverage)})`,operationalOutcome:'SUCCEEDED',retryable:false,livenessStatus:'ACTIVE',relevanceStatus:'NON_TRADING',resolutionStatus:'RESOLVED',validationStatus:'SUCCEEDED'});
       }
 
       const strongCreatorAssociation=association.strongParent&&association.creatorOwned&&matchedNegative.length===0;
@@ -288,10 +290,10 @@ export async function validateDiscordInvite(inviteCode:string, options?:DiscordV
         const reason=discordNativeConfirmation
           ?`Confirmed trading community from Discord-native/public evidence (Confidence: ${confidence}%, Matched: ${matchedTrading.slice(0,4).join(', ')}; ${coverageSummary(coverage)})`
           :`Live community strongly associated with a ${association.tradingConfidence}% trading-confirmed creator via creator-owned source; public Discord evidence remained sparse and contained no contradictory signal; ${coverageSummary(coverage)}`;
-        return result({status,confidence:Math.max(70,confidence),inviteUrl:canonicalInviteUrl,guildName:guildName||'Trading Discord',approximateMemberCount:memberCount,approximatePresenceCount:presenceCount,evidenceCoverage:coverage,relevanceReason:reason,operationalOutcome:'SUCCEEDED',retryable:false,livenessStatus:'ACTIVE',relevanceStatus:'TRADING_RELEVANT',resolutionStatus:'RESOLVED',validationStatus:'SUCCEEDED'});
+        return result({status,confidence:Math.max(70,confidence),inviteUrl:canonicalInviteUrl,guildId,guildName:guildName||'Trading Discord',approximateMemberCount:memberCount,approximatePresenceCount:presenceCount,evidenceCoverage:coverage,relevanceReason:reason,operationalOutcome:'SUCCEEDED',retryable:false,livenessStatus:'ACTIVE',relevanceStatus:'TRADING_RELEVANT',resolutionStatus:'RESOLVED',validationStatus:'SUCCEEDED'});
       }
 
-      return result({status:'UNCERTAIN',confidence,inviteUrl:null,guildName:guildName||'Discord Server',approximateMemberCount:memberCount,approximatePresenceCount:presenceCount,evidenceCoverage:coverage,relevanceReason:`Active community; relevance evidence remains insufficient (Confidence: ${confidence}%, ownership=${association.ownershipStatus||'unknown'}, Discord trading matches=${matchedTrading.length}; ${coverageSummary(coverage)})`,operationalOutcome:'SUCCEEDED',retryable:false,livenessStatus:'ACTIVE',relevanceStatus:'UNCERTAIN',resolutionStatus:'RESOLVED',validationStatus:'SUCCEEDED'});
+      return result({status:'UNCERTAIN',confidence,inviteUrl:null,guildId,guildName:guildName||'Discord Server',approximateMemberCount:memberCount,approximatePresenceCount:presenceCount,evidenceCoverage:coverage,relevanceReason:`Active community; relevance evidence remains insufficient (Confidence: ${confidence}%, ownership=${association.ownershipStatus||'unknown'}, Discord trading matches=${matchedTrading.length}; ${coverageSummary(coverage)})`,operationalOutcome:'SUCCEEDED',retryable:false,livenessStatus:'ACTIVE',relevanceStatus:'UNCERTAIN',resolutionStatus:'RESOLVED',validationStatus:'SUCCEEDED'});
     }
 
     const reason='Discord returned malformed guild data';attempts.push({attemptNumber,operationalOutcome:'MALFORMED_RESPONSE',retryable:true,reason,checkedAt:new Date().toISOString()});
