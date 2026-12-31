@@ -1,20 +1,62 @@
 import type { UnifiedProviderFailure, UnifiedProviderOutcome, UnifiedProviderResult } from './types';
 import { extractGoogleQuotaFailure, nextPacificMidnightMs } from '../providerResilience';
+import { geminiOrgIdForSlot, geminiRouteRotationStart } from '../evidenceEngine/providers/GeminiSemanticProvider';
+import {
+  getGeminiCapacityScopeBlocks,
+  recordProviderCapacityExhausted,
+  recordProviderCapacitySuccess,
+  releaseProviderCapacityProbe,
+  tryAcquireGeminiScopeProbe,
+  type GeminiCapacityScopeBlock,
+  type ProviderCapacityProbe,
+} from '../providerCapacityState';
 
 export { nextPacificMidnightMs };
 
 const DEFAULT_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/decisions';
 const DEFAULT_MODEL = 'gemini-decision-2';
 const REQUEST_TIMEOUT_MS = 20_000;
+export const DECISION_2_OPERATION = 'unified-admission-decision2';
 
 export interface UnifiedCallLogger {
   reserve: (input: { role: 'PRIMARY' | 'SECOND'; provider: string; model: string; channelId: string; evidenceChecksum: string; requestMetadata: Record<string, unknown> }) => Promise<string | null>;
   complete: (input: { id: string; outcome: 'SUCCESS' | 'ERROR' | 'RATE_LIMITED' | 'SKIPPED'; latencyMs: number; inputTokens?: number | null; outputTokens?: number | null; errorCode?: string | null }) => Promise<void>;
 }
 
+export interface Decision2CapacityHooks {
+  getScopeBlocks: (scopeKeys: string[], operation: string, nowMs: number) => Promise<Map<string, GeminiCapacityScopeBlock>>;
+  tryAcquireProbe: (scopeKey: string, operation: string) => Promise<ProviderCapacityProbe | null>;
+  releaseProbe: (probe: ProviderCapacityProbe) => Promise<void>;
+  recordExhausted: (input: {
+    provider: 'gemini';
+    scopeKey: string;
+    operation: string;
+    state: 'EXHAUSTED' | 'BLOCKED';
+    reasonCode: string;
+    resumeAt: number;
+  }) => Promise<number>;
+  recordSuccess: (input: {
+    provider: 'gemini';
+    scopeKey: string;
+    operation: string;
+    observedAt: number;
+    probeLeaseUntil?: string | null;
+    probeOperation?: string | null;
+  }) => Promise<void>;
+}
+
+const DEFAULT_CAPACITY_HOOKS: Decision2CapacityHooks = {
+  getScopeBlocks: (scopeKeys, operation, nowMs) => getGeminiCapacityScopeBlocks(scopeKeys, operation, nowMs),
+  tryAcquireProbe: (scopeKey, operation) => tryAcquireGeminiScopeProbe(scopeKey, operation),
+  releaseProbe: probe => releaseProviderCapacityProbe(probe),
+  recordExhausted: input => recordProviderCapacityExhausted(input),
+  recordSuccess: input => recordProviderCapacitySuccess(input),
+};
+
 interface GeminiKeySlot {
   routeId: string;
   key: string;
+  orgId: string;
 }
 
 const cooldowns = new Map<string, number>();
@@ -33,7 +75,7 @@ export function geminiKeySlots(env: NodeJS.ProcessEnv = process.env): GeminiKeyS
     if (!key || seen.has(key)) continue;
     seen.add(key);
     const slot = name === 'GEMINI_API_KEY' ? 1 : Number(name.slice('GEMINI_API_KEY_'.length));
-    slots.push({ routeId: `gemini-${slot}`, key });
+    slots.push({ routeId: `gemini-${slot}`, key, orgId: geminiOrgIdForSlot(env, slot) });
   }
   return slots;
 }
@@ -89,24 +131,24 @@ function failure(input: {
  * provider's retryDelay/Retry-After and otherwise use a short 60s cooldown,
  * so a transient RPM burst can never bench a key for the rest of the day.
  */
-function rateLimitCooldownUntilMs(response: Response, bodyText: string, nowMs: number): number {
+function rateLimitCooldownInfo(response: Response, bodyText: string, nowMs: number): { untilMs: number; isDaily: boolean } {
   const quota = extractGoogleQuotaFailure({ message: bodyText });
   if (quota.quotaScope === 'DAILY' || /per[\s_-]*day|\bRPD\b/i.test(bodyText)) {
-    return nextPacificMidnightMs(nowMs);
+    return { untilMs: nextPacificMidnightMs(nowMs), isDaily: true };
   }
-  if (quota.retryAfterMs != null) return nowMs + quota.retryAfterMs;
+  if (quota.retryAfterMs != null) return { untilMs: nowMs + quota.retryAfterMs, isDaily: false };
   const retryAfter = String(response.headers?.get?.('retry-after') || '').trim();
   const retryAfterSeconds = Number(retryAfter);
   if (Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0) {
-    return nowMs + Math.round(retryAfterSeconds * 1000);
+    return { untilMs: nowMs + Math.round(retryAfterSeconds * 1000), isDaily: false };
   }
   // Retry-After also permits an HTTP-date; Number(...) is NaN for that form
   // and must not silently degrade the cooldown to the 60s fallback.
   const retryAfterDateMs = Date.parse(retryAfter);
   if (Number.isFinite(retryAfterDateMs) && retryAfterDateMs > nowMs) {
-    return retryAfterDateMs;
+    return { untilMs: retryAfterDateMs, isDaily: false };
   }
-  return nowMs + 60_000;
+  return { untilMs: nowMs + 60_000, isDaily: false };
 }
 
 export const DECISION_2_QUESTIONS = {
@@ -191,36 +233,72 @@ export async function callDecision2(input: {
   env?: NodeJS.ProcessEnv;
   now?: () => number;
   fetchImpl?: typeof fetch;
+  capacity?: Partial<Decision2CapacityHooks>;
 }): Promise<UnifiedProviderOutcome> {
   const env = input.env || process.env;
   const now = input.now || Date.now;
   const fetchImpl = input.fetchImpl || fetch;
+  const capacity: Decision2CapacityHooks = { ...DEFAULT_CAPACITY_HOOKS, ...(input.capacity || {}) };
   const model = String(env.DECISION_2_MODEL || DEFAULT_MODEL).trim() || DEFAULT_MODEL;
   const endpoint = String(env.DECISION_2_ENDPOINT || DEFAULT_ENDPOINT).trim() || DEFAULT_ENDPOINT;
   const slots = geminiKeySlots(env);
   if (!slots.length) {
     return failure({ errorCode: 'DECISION2_NO_KEY_CONFIGURED', retryable: false, latencyMs: 0 });
   }
-  const ready = slots.filter(slot => cooldownRemaining(slot.routeId, now()) === 0);
-  if (!ready.length) {
-    const nextReady = Math.min(...slots.map(slot => Number(cooldowns.get(slot.routeId) || 0)));
-    return failure({ errorCode: `DECISION2_ALL_KEYS_COOLING:${Math.max(0, nextReady - now())}`, retryable: true, latencyMs: 0 });
+  const nowMs = now();
+  const orgIds = [...new Set(slots.map(slot => slot.orgId))];
+  let scopeBlocks: Map<string, GeminiCapacityScopeBlock>;
+  try {
+    scopeBlocks = await capacity.getScopeBlocks(orgIds, DECISION_2_OPERATION, nowMs);
+  } catch (error) {
+    return failure({
+      errorCode: `DECISION2_CAPACITY_UNAVAILABLE:${error instanceof Error ? error.name : 'UNKNOWN'}`,
+      retryable: true,
+      latencyMs: 0,
+    });
   }
+
+  const inMemoryReady = slots.filter(slot => cooldownRemaining(slot.routeId, nowMs) === 0);
+  const healthySlots = inMemoryReady.filter(slot => !scopeBlocks.has(slot.orgId));
+  const probeEligibleSlots = inMemoryReady.filter(slot => scopeBlocks.get(slot.orgId)?.probeEligible === true);
+
+  // Never call BLOCKED orgs before resume_at, orgs before resume_at, or orgs
+  // with an active PROBING lease held by another worker. Rotate by org and
+  // append reset-eligible orgs after healthy orgs so they remain available as
+  // fallback routes (acquiring an atomic probe lease only if actually tried).
+  const rotateByOrg = (list: GeminiKeySlot[]): GeminiKeySlot[] => {
+    if (!list.length) return [];
+    const byOrg = new Map<string, GeminiKeySlot[]>();
+    for (const slot of list) {
+      byOrg.set(slot.orgId, [...(byOrg.get(slot.orgId) || []), slot]);
+    }
+    const orgs = [...byOrg.keys()];
+    const start = geminiRouteRotationStart(input.channelId || input.checksum, orgs.length);
+    return [...orgs.slice(start), ...orgs.slice(0, start)].flatMap(org => byOrg.get(org) || []);
+  };
+  const ordered: GeminiKeySlot[] = [...rotateByOrg(healthySlots), ...rotateByOrg(probeEligibleSlots)];
+
+  if (!ordered.length) {
+    const resumeTimes: number[] = [];
+    for (const slot of slots) {
+      const local = Number(cooldowns.get(slot.routeId) || 0);
+      if (local > nowMs) resumeTimes.push(local);
+      const block = scopeBlocks.get(slot.orgId);
+      if (block?.resumeAt && block.resumeAt > nowMs) resumeTimes.push(block.resumeAt);
+    }
+    const nextReady = resumeTimes.length ? Math.min(...resumeTimes) : nowMs + 60_000;
+    return failure({ errorCode: `DECISION2_ALL_KEYS_COOLING:${Math.max(0, nextReady - nowMs)}`, retryable: true, latencyMs: 0 });
+  }
+
   let last: UnifiedProviderFailure | null = null;
-  // Aggregate failure semantics across keys, tracked by attempted status:
-  // - any retryable failure (503/429/transport) outranks permanent errors:
-  //   the lane may recover, so hold-and-retry, never legacy fallthrough;
-  // - 401/403 (auth/permission) aggregates ONLY when every attempted key
-  //   failed with auth/permission — a mixed permanent set (e.g. 401 + 400)
-  //   surfaces the non-auth permanent failure as a plain hold instead of
-  //   misproving an unprovisioned lane;
-  // - otherwise the first permanent failure stands.
   let retryableFailure: UnifiedProviderFailure | null = null;
   let permanentFailure: UnifiedProviderFailure | null = null;
   let authFailure: UnifiedProviderFailure | null = null;
   let nonAuthPermanentFailure: UnifiedProviderFailure | null = null;
   let attemptedCount = 0;
   let authCount = 0;
+  const attemptedOrgs = new Set<string>();
+  const exhaustedOrgs = new Set<string>();
   const recordFailure = (candidate: UnifiedProviderFailure) => {
     last = candidate;
     attemptedCount += 1;
@@ -237,10 +315,19 @@ export async function callDecision2(input: {
     }
   };
   let attemptIndex = 0;
-  for (const slot of ready) {
+  for (const slot of ordered) {
+    // Skip sibling keys whose org already hit 429/503 during this evaluation.
+    if (exhaustedOrgs.has(slot.orgId)) continue;
+    const isProbeOrg = scopeBlocks.get(slot.orgId)?.probeEligible === true;
+    let heldProbe: ProviderCapacityProbe | null = null;
+    if (isProbeOrg) {
+      heldProbe = await capacity.tryAcquireProbe(slot.orgId, DECISION_2_OPERATION).catch(() => null);
+      if (!heldProbe) continue;
+    }
     attemptIndex += 1;
     let callId: string | null = null;
     const startedAt = now();
+    let probeSettled = false;
     try {
       callId = await input.logger.reserve({
         role: 'PRIMARY',
@@ -248,16 +335,15 @@ export async function callDecision2(input: {
         model,
         channelId: input.channelId,
         evidenceChecksum: input.checksum,
-        // Every actual HTTP attempt is logged, but only the first attempt of
-        // one channel evaluation consumes a daily budget slot; failover across
-        // keys must not charge the budget once per key.
         requestMetadata: {
           route: slot.routeId,
+          org: slot.orgId,
           promptVersion: 'unified-admission-v1',
           budgetCharged: attemptIndex === 1,
         },
       });
     } catch (error) {
+      if (heldProbe) await capacity.releaseProbe(heldProbe).catch(() => undefined);
       return failure({
         errorCode: `DECISION2_BUDGET_UNAVAILABLE:${error instanceof Error ? error.name : 'UNKNOWN'}`,
         retryable: true,
@@ -265,9 +351,11 @@ export async function callDecision2(input: {
       });
     }
     if (!callId) {
+      if (heldProbe) await capacity.releaseProbe(heldProbe).catch(() => undefined);
       return failure({ errorCode: 'ADMISSION_SEMANTIC_BUDGET_EXHAUSTED', retryable: true, latencyMs: 0 });
     }
     try {
+      attemptedOrgs.add(slot.orgId);
       const response = await fetchImpl(endpoint, {
         method: 'POST',
         headers: { 'x-goog-api-key': slot.key, 'Content-Type': 'application/json' },
@@ -280,12 +368,40 @@ export async function callDecision2(input: {
       const outputTokens = Number(body?.usage?.total_output_tokens);
       if (!response.ok) {
         const errorText = `${response.status} ${JSON.stringify(body).slice(0, 500)}`;
-        // 403 PERMISSION_DENIED is not a transient quota window (Google uses
-        // 429 for quota): coercing it into a long cooldown would poison the
-        // key while Admission still classified it as retryable.
         const rateLimited = response.status === 429 || response.status === 503;
         if (rateLimited) {
-          setCooldown(slot.routeId, rateLimitCooldownUntilMs(response, errorText, now()));
+          const { untilMs, isDaily } = rateLimitCooldownInfo(response, errorText, now());
+          setCooldown(slot.routeId, untilMs);
+          exhaustedOrgs.add(slot.orgId);
+          try {
+            const targetOp = isDaily ? '*' : DECISION_2_OPERATION;
+            await capacity.recordExhausted({
+              provider: 'gemini',
+              scopeKey: slot.orgId,
+              operation: targetOp,
+              state: 'EXHAUSTED',
+              reasonCode: isDaily ? 'PROVIDER_QUOTA_DAILY' : `DECISION2_HTTP_${response.status}`,
+              resumeAt: untilMs,
+            });
+            // If this probe held the wildcard ('*') row and received a non-daily
+            // 429, settle the wildcard row healthy so it does not linger PROBING
+            // and mask the newly recorded operation-specific cooldown.
+            if (heldProbe && heldProbe.operation === '*' && !isDaily) {
+              await capacity.recordSuccess({
+                provider: 'gemini',
+                scopeKey: slot.orgId,
+                operation: '*',
+                observedAt: startedAt,
+                probeLeaseUntil: heldProbe.leaseUntil,
+                probeOperation: heldProbe.operation,
+              });
+              probeSettled = true;
+            } else if (!heldProbe || heldProbe.operation === targetOp) {
+              probeSettled = true;
+            }
+          } catch {
+            // Leave probeSettled=false so finally releases the lease.
+          }
         }
         const errorCode = `DECISION2_HTTP_${response.status}`;
         await input.logger.complete({
@@ -319,6 +435,19 @@ export async function callDecision2(input: {
         recordFailure(failure({ errorCode: 'DECISION2_INVALID_RESPONSE', retryable: true, latencyMs }));
         continue;
       }
+      try {
+        await capacity.recordSuccess({
+          provider: 'gemini',
+          scopeKey: slot.orgId,
+          operation: heldProbe?.operation || DECISION_2_OPERATION,
+          observedAt: startedAt,
+          probeLeaseUntil: heldProbe?.leaseUntil || null,
+          probeOperation: heldProbe?.operation || null,
+        });
+        probeSettled = true;
+      } catch {
+        // Leave probeSettled=false so finally releases the lease.
+      }
       await input.logger.complete({
         id: callId,
         outcome: 'SUCCESS',
@@ -335,7 +464,7 @@ export async function callDecision2(input: {
         latencyMs,
         inputTokens: Number.isFinite(inputTokens) ? inputTokens : null,
         outputTokens: Number.isFinite(outputTokens) ? outputTokens : null,
-        raw: { usage: body?.usage, route: slot.routeId },
+        raw: { usage: body?.usage, route: slot.routeId, org: slot.orgId },
       };
     } catch (error) {
       const latencyMs = Math.max(0, now() - startedAt);
@@ -344,14 +473,33 @@ export async function callDecision2(input: {
         : `DECISION2_TRANSPORT:${error instanceof Error ? error.name : 'UNKNOWN'}`;
       await input.logger.complete({ id: callId, outcome: 'ERROR', latencyMs, errorCode }).catch(error => console.warn('[UnifiedAdmission] Decision 2 ledger complete failed:', error instanceof Error ? error.message : String(error)));
       recordFailure(failure({ errorCode, retryable: true, latencyMs }));
+    } finally {
+      if (heldProbe && !probeSettled) {
+        await capacity.releaseProbe(heldProbe).catch(() => undefined);
+      }
     }
   }
-  // Retryable wins. Among permanents, auth aggregates only when unanimous;
-  // a mixed permanent set surfaces its non-auth failure (plain hold).
   if (retryableFailure) return retryableFailure;
-  if (authFailure && attemptedCount > 0 && authCount === attemptedCount) return authFailure;
+  if (authFailure && attemptedCount > 0 && authCount === attemptedCount) {
+    const resumeAt = now() + 24 * 60 * 60_000;
+    for (const org of attemptedOrgs) {
+      await capacity.recordExhausted({
+        provider: 'gemini',
+        scopeKey: org,
+        operation: '*',
+        state: 'BLOCKED',
+        reasonCode: 'PROVIDER_ROUTE_UNAUTHORIZED',
+        resumeAt,
+      }).catch(() => undefined);
+    }
+    return authFailure;
+  }
   return nonAuthPermanentFailure
     || permanentFailure
     || last
-    || failure({ errorCode: 'DECISION2_UNAVAILABLE', retryable: true, latencyMs: 0 });
+    || failure({
+      errorCode: probeEligibleSlots.length > 0 && healthySlots.length === 0 ? `DECISION2_ALL_KEYS_COOLING:${60_000}` : 'DECISION2_UNAVAILABLE',
+      retryable: true,
+      latencyMs: 0,
+    });
 }

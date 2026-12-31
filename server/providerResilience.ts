@@ -714,6 +714,69 @@ export async function acquireGeminiCapacity(context:ProviderCallContext,signal?:
     client=await acquireGeminiAccountLock(db,orgId,signal,deadlineAtMs);
     lockHeld=true;
     if(signal?.aborted)throw abortError();
+    try {
+      const capRes = await queryWithDeadline(
+        client,
+        `SELECT operation, state, resume_at, probe_lease_until, reason_code
+           FROM provider_capacity_state
+          WHERE provider = 'gemini'
+            AND scope_key = $1
+            AND operation IN ('*', $2)`,
+        [orgId, context.operation],
+        signal,
+        deadlineAtMs,
+      );
+      const capRows = (capRes?.rows || []) as Array<{ operation: string; state: string; resume_at: unknown; probe_lease_until: unknown; reason_code: string | null }>;
+      const dailyRow = capRows.find(r => r.operation === '*');
+      const exactRow = capRows.find(r => r.operation === context.operation);
+      const effectiveRow = dailyRow && dailyRow.state !== 'HEALTHY' ? dailyRow : exactRow || dailyRow;
+      if (effectiveRow && effectiveRow.state !== 'HEALTHY') {
+        const nowMs = Date.now();
+        const resumeAtMs = effectiveRow.resume_at ? new Date(String(effectiveRow.resume_at)).getTime() : NaN;
+        const leaseMs = effectiveRow.probe_lease_until ? new Date(String(effectiveRow.probe_lease_until)).getTime() : NaN;
+        const validResume = Number.isFinite(resumeAtMs) ? resumeAtMs : null;
+        const validLease = Number.isFinite(leaseMs) ? leaseMs : null;
+        const meta = context.requestMetadata;
+        const ownsActiveLease = Boolean(
+          meta?.capacityProbeOperation === effectiveRow.operation
+          && meta?.capacityProbeLease
+          && validLease !== null
+          && Date.parse(meta.capacityProbeLease) === validLease
+          && validLease > nowMs,
+        );
+        const resumeExpired = effectiveRow.state === 'BLOCKED'
+          ? validResume !== null && validResume <= nowMs
+          : validResume === null || validResume <= nowMs;
+        const probeEligible = ownsActiveLease || ((validLease === null || validLease <= nowMs) && resumeExpired);
+        if (!probeEligible) {
+          const retryAt = Math.max(nowMs + 90_000, validResume ?? 0, validLease ?? 0);
+          const reasonCode = effectiveRow.reason_code || (effectiveRow.state === 'BLOCKED' ? 'PROVIDER_CREDENTIALS_EXHAUSTED' : 'GEMINI_CAPACITY_EXHAUSTED');
+          await unlockAndRelease();
+          throw Object.assign(
+            new ProviderCallError(
+              `Gemini account ${orgId} is ${effectiveRow.state.toLowerCase()} in provider_capacity_state (${reasonCode}).`,
+              effectiveRow.state === 'BLOCKED' ? 'CREDENTIALS_EXHAUSTED' : 'RATE_LIMIT',
+              true,
+              {
+                providerReasons: [reasonCode],
+                retryAfterMs: Math.max(1, retryAt - nowMs),
+                cooldownUntilMs: validResume ?? undefined,
+              },
+            ),
+            {
+              geminiRoute: routeId,
+              geminiOrg: orgId,
+              retryAt,
+              providerCapacityExhausted: true,
+              localCapacityDeferral: true,
+            },
+          );
+        }
+      }
+    } catch (error) {
+      if (error instanceof ProviderCallError) throw error;
+      // Fail open if provider_capacity_state is absent in an unmigrated/mock DB.
+    }
     const capacityConfig = geminiCapacityConfig();
     const [lastAny,lastRate,lastSemantic,lastVocabulary,orgWindowCalls]=await Promise.all([
       // Pacing is per account. Strict org match: an untagged legacy row is
@@ -987,6 +1050,7 @@ export async function executeProviderCall<T>(args:{context:ProviderCallContext; 
       const org = String((args.context.requestMetadata as any)?.geminiOrg || 'pool');
       try {
         const { recordProviderCapacitySuccess } = await import('./providerCapacityState');
+        const meta = args.context.requestMetadata as Record<string, string> | undefined;
         await recordProviderCapacitySuccess({
           provider: args.context.provider,
           scopeKey: org,
@@ -994,6 +1058,8 @@ export async function executeProviderCall<T>(args:{context:ProviderCallContext; 
           // The success only closes a circuit that was observed before this
           // call started; a failure recorded during the call must survive.
           observedAt: started,
+          probeLeaseUntil: meta?.capacityProbeLease || null,
+          probeOperation: meta?.capacityProbeOperation || null,
         });
       } catch (capacitySuccessError) {
         console.warn('[ProviderCapacity] Failed to persist successful state:', String((capacitySuccessError as any)?.message || capacitySuccessError));

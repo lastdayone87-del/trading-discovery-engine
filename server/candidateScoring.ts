@@ -1,13 +1,32 @@
 import { createHash } from 'node:crypto';
 import { GoogleGenAI } from '@google/genai';
 import { appendProviderCallEvent, completeJob, enqueueJob, getDb, rescheduleJob } from './db';
-import { executeProviderCall, resolveGeminiRouteId } from './providerResilience';
-import { geminiOrgIdForSlot } from './evidenceEngine/providers/GeminiSemanticProvider';
+import { executeProviderCall, getGeminiOrgSemanticCooldownExpiry } from './providerResilience';
+import {
+  attachGeminiRouteErrorSidecar,
+  configuredGeminiRoutes,
+  geminiRouteOrg,
+  persistAllRoutesUnauthorized,
+  resolveBlockedGeminiOrgs,
+  resolveCoolingGeminiOrgs,
+  runGeminiRouteFailover,
+  withGeminiProbeLease,
+  type GeminiRoute,
+} from './evidenceEngine/providers/GeminiSemanticProvider';
 
 export const FEATURE_SET_VERSION='candidate-features-v1';
 export const CLASSIFIER_VERSION='bounded-semantic-v1';
 export const PROMPT_VERSION='candidate-adjudication-prompt-v1';
 export const ASSERTION_SCHEMA_VERSION='candidate-assertion-schema-v1';
+
+const candidateScoringGeminiClients = new Map<string, GoogleGenAI>();
+function candidateScoringGeminiClientFor(route: GeminiRoute): GoogleGenAI {
+  const existing = candidateScoringGeminiClients.get(route.id);
+  if (existing) return existing;
+  const created = new GoogleGenAI({ apiKey: route.key });
+  candidateScoringGeminiClients.set(route.id, created);
+  return created;
+}
 export const ASSERTION_LABELS=['TRADING','NON_TRADING','AMBIGUOUS','SPAM','BRAND','PERSON','GENERIC','OTHER'] as const;
 /**
  * One document can yield hundreds of distinct normalized spans. Processing
@@ -255,10 +274,75 @@ export async function processAiAdjudicationJob(job:{id:string;payload:any;attemp
     await rescheduleJob(job.id,retryAt.toISOString(),'AI_BUDGET_EXHAUSTED',{attemptNumber:job.attempts});
     return;
   }
-  const key=process.env.GEMINI_API_KEY;if(!key)throw new Error('GEMINI_API_KEY is not configured.');const ai=new GoogleGenAI({apiKey:key});const prompt=`Classify only the literal source span below. Never rewrite or add a term. Abstain when uncertain. Return exactly JSON keys literalSpan,label,confidence,abstained,reasonCodes. Closed labels: ${ASSERTION_LABELS.join(',')}. literalSpan=${JSON.stringify(p.literalSpan)}`;
-  const resultKey=`ai:${p.featureSnapshotId}:${CLASSIFIER_VERSION}:attempt-${job.attempts||1}`;let responseText='';try{const response=await executeProviderCall({context:{provider:'gemini',operation:'candidate-adjudication',jobId:job.id,requestMetadata:{geminiRoute:resolveGeminiRouteId('gemini-1'),geminiOrg:geminiOrgIdForSlot(process.env,1)}},timeoutMs:Number(process.env.GEMINI_PROVIDER_TIMEOUT_MS||'45000'),enabled:true,emit:appendProviderCallEvent,call:(signal)=>ai.models.generateContent({model:process.env.CANDIDATE_AI_MODEL||'gemini-3.6-flash',contents:prompt,config:{responseMimeType:'application/json',abortSignal:signal}})});responseText=response.text||'';const parsed=validateBoundedAssertion(JSON.parse(responseText),p.literalSpan);const assertionKey=`ai:${p.featureSnapshotId}:${CLASSIFIER_VERSION}`;
-    const usageMeta=(response as any).usageMetadata||{};await db.query(`INSERT INTO classification_assertions(candidate_key,feature_snapshot_id,assertion_source,label,confidence,abstained,reason_codes,literal_span,classifier_version,model_version,prompt_version,schema_version,raw_response_hash,assertion_key) VALUES($1,$2,'AI',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT(assertion_key) DO NOTHING`,[p.candidateKey,p.featureSnapshotId,parsed.label,parsed.confidence,parsed.abstained,JSON.stringify(parsed.reasonCodes),p.literalSpan,CLASSIFIER_VERSION,process.env.CANDIDATE_AI_MODEL||'gemini-3.6-flash',PROMPT_VERSION,ASSERTION_SCHEMA_VERSION,sha(responseText),assertionKey]);await db.query(`INSERT INTO candidate_adjudication_results(candidate_key,feature_snapshot_id,classifier_version,status,input_tokens,output_tokens,cost_microunits,result_key) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(result_key) DO NOTHING`,[p.candidateKey,p.featureSnapshotId,CLASSIFIER_VERSION,parsed.abstained?'ABSTAINED':'COMPLETED',Number(usageMeta.promptTokenCount||0),Number(usageMeta.candidatesTokenCount||0),reservedCost,resultKey]);await completeJob(job.id);
-  }catch(error){const code=error instanceof Error?error.message:'AI_FAILED';await db.query(`INSERT INTO candidate_adjudication_results(candidate_key,feature_snapshot_id,classifier_version,status,error_code,result_key) VALUES($1,$2,$3,'FAILED_CLOSED',$4,$5) ON CONFLICT(result_key) DO NOTHING`,[p.candidateKey,p.featureSnapshotId,CLASSIFIER_VERSION,code.slice(0,120),resultKey]);throw error;}
+  const routes = configuredGeminiRoutes();
+  if (!routes.length) throw new Error('GEMINI_API_KEY is not configured.');
+  const model = process.env.CANDIDATE_AI_MODEL || 'gemini-3.6-flash';
+  const prompt = `Classify only the literal source span below. Never rewrite or add a term. Abstain when uncertain. Return exactly JSON keys literalSpan,label,confidence,abstained,reasonCodes. Closed labels: ${ASSERTION_LABELS.join(',')}. literalSpan=${JSON.stringify(p.literalSpan)}`;
+  const resultKey = `ai:${p.featureSnapshotId}:${CLASSIFIER_VERSION}:attempt-${job.attempts||1}`;
+  let responseText = '';
+  try {
+    const orgIds = [...new Set(routes.map(route => geminiRouteOrg(route)))];
+    const [coolingOrgs, blockedOrgs] = await Promise.all([
+      orgIds.length > 1
+        ? resolveCoolingGeminiOrgs(orgIds, orgId => getGeminiOrgSemanticCooldownExpiry(orgId))
+        : Promise.resolve(new Set<string>()),
+      resolveBlockedGeminiOrgs(routes, 'candidate-adjudication'),
+    ]);
+    const response = await runGeminiRouteFailover(routes, async route => {
+      const ai = candidateScoringGeminiClientFor(route);
+      const orgId = geminiRouteOrg(route);
+      const isProbeEligible = blockedOrgs.get(orgId)?.probeEligible === true;
+      try {
+        return await withGeminiProbeLease(orgId, 'candidate-adjudication', isProbeEligible, probe =>
+          executeProviderCall({
+            context: {
+              provider: 'gemini',
+              operation: 'candidate-adjudication',
+              jobId: job.id,
+              requestMetadata: {
+                geminiRoute: route.id,
+                geminiOrg: orgId,
+                ...(probe ? { capacityProbeOperation: probe.operation, capacityProbeLease: probe.leaseUntil } : {}),
+              },
+            },
+            timeoutMs: Number(process.env.GEMINI_PROVIDER_TIMEOUT_MS || '45000'),
+            enabled: true,
+            emit: appendProviderCallEvent,
+            call: (signal) => ai.models.generateContent({ model, contents: prompt, config: { responseMimeType: 'application/json', abortSignal: signal } }),
+          }),
+        );
+      } catch (error) {
+        attachGeminiRouteErrorSidecar(error, route);
+        throw error;
+      }
+    }, {
+      isOrgCooling: orgId => coolingOrgs.has(orgId),
+      isOrgBlocked: orgId => {
+        const block = blockedOrgs.get(orgId);
+        return Boolean(block && !block.probeEligible);
+      },
+      blockedOrgInfo: orgId => {
+        const block = blockedOrgs.get(orgId);
+        return block ? { retryAt: block.resumeAt, reasonCode: block.reasonCode } : undefined;
+      },
+      rotationKey: String(job.id || p.featureSnapshotId || ''),
+      maxAttempts: routes.length,
+    }).catch(async error => {
+      await persistAllRoutesUnauthorized(error, routes.filter(route => blockedOrgs.get(geminiRouteOrg(route))?.probeEligible !== false));
+      throw error;
+    });
+    responseText = response.text || '';
+    const parsed = validateBoundedAssertion(JSON.parse(responseText), p.literalSpan);
+    const assertionKey = `ai:${p.featureSnapshotId}:${CLASSIFIER_VERSION}`;
+    const usageMeta = (response as any).usageMetadata || {};
+    await db.query(`INSERT INTO classification_assertions(candidate_key,feature_snapshot_id,assertion_source,label,confidence,abstained,reason_codes,literal_span,classifier_version,model_version,prompt_version,schema_version,raw_response_hash,assertion_key) VALUES($1,$2,'AI',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT(assertion_key) DO NOTHING`, [p.candidateKey, p.featureSnapshotId, parsed.label, parsed.confidence, parsed.abstained, JSON.stringify(parsed.reasonCodes), p.literalSpan, CLASSIFIER_VERSION, model, PROMPT_VERSION, ASSERTION_SCHEMA_VERSION, sha(responseText), assertionKey]);
+    await db.query(`INSERT INTO candidate_adjudication_results(candidate_key,feature_snapshot_id,classifier_version,status,input_tokens,output_tokens,cost_microunits,result_key) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(result_key) DO NOTHING`, [p.candidateKey, p.featureSnapshotId, CLASSIFIER_VERSION, parsed.abstained ? 'ABSTAINED' : 'COMPLETED', Number(usageMeta.promptTokenCount || 0), Number(usageMeta.candidatesTokenCount || 0), reservedCost, resultKey]);
+    await completeJob(job.id);
+  } catch (error) {
+    const code = error instanceof Error ? error.message : 'AI_FAILED';
+    await db.query(`INSERT INTO candidate_adjudication_results(candidate_key,feature_snapshot_id,classifier_version,status,error_code,result_key) VALUES($1,$2,$3,'FAILED_CLOSED',$4,$5) ON CONFLICT(result_key) DO NOTHING`, [p.candidateKey, p.featureSnapshotId, CLASSIFIER_VERSION, code.slice(0, 120), resultKey]);
+    throw error;
+  }
 }
 
 export async function inspectCandidateAssertions(limit=100):Promise<unknown>{const db=await getDb();const rows=await db.query(`SELECT f.candidate_key,f.normalized_span,f.feature_set_version,f.features,f.decision,f.reason_codes,f.evidence_checksum,f.computed_at,jsonb_agg(jsonb_build_object('source',a.assertion_source,'label',a.label,'confidence',a.confidence,'abstained',a.abstained,'classifierVersion',a.classifier_version,'modelVersion',a.model_version,'createdAt',a.created_at) ORDER BY a.created_at) assertions FROM candidate_feature_snapshots f JOIN classification_assertions a ON a.feature_snapshot_id=f.id GROUP BY f.id ORDER BY f.computed_at DESC LIMIT $1`,[Math.min(500,Math.max(1,limit))]);const costs=await db.query(`SELECT status,count(*)::int count,COALESCE(sum(cost_microunits),0)::bigint cost_microunits FROM candidate_adjudication_results GROUP BY status`);return {mode:'SHADOW',publicationEnabled:false,featureSetVersion:FEATURE_SET_VERSION,classifierVersion:CLASSIFIER_VERSION,items:rows.rows,ai:costs.rows};}

@@ -81,8 +81,18 @@ import { selectExplicitTerminologyLanguageContext } from './terminologyLanguageC
 import { isExtractedStandaloneQuery, isNuisanceVocabularySurface, isSearchableTradingTerm, reviewedNativePhraseLanguages } from './terminologySearchability';
 import { assessLlmQueryCandidates, deriveDeterministicQueryCandidates, type ExtractedQueryCandidate, type ExtractedQuerySource } from './extractedQueryDiscovery';
 import { countrySearchLanguageCandidates, normalizeLanguageCode } from './countrySearchHints';
-import { executeProviderCall, resolveGeminiRouteId } from './providerResilience';
-import { geminiOrgIdForSlot } from './evidenceEngine/providers/GeminiSemanticProvider';
+import { executeProviderCall, getGeminiOrgSemanticCooldownExpiry } from './providerResilience';
+import {
+  attachGeminiRouteErrorSidecar,
+  configuredGeminiRoutes,
+  geminiRouteOrg,
+  persistAllRoutesUnauthorized,
+  resolveBlockedGeminiOrgs,
+  resolveCoolingGeminiOrgs,
+  runGeminiRouteFailover,
+  withGeminiProbeLease,
+  type GeminiRoute,
+} from './evidenceEngine/providers/GeminiSemanticProvider';
 import { appendProviderCallEvent } from './db';
 import { getPublishedOrganicQueryCandidates } from './organicQueryExpansion';
 import { type DiscoveryNeighborhoodDimensions, createNeighborhoodKey } from './discoveryNeighborhood';
@@ -128,16 +138,17 @@ export function filterPausedExtractedQueryRows<T extends { generation_metadata?:
   return enabled ? rows : rows.filter(row => !isExtractedStandaloneQueryRow(row));
 }
 
-// AI Client lazy initialization
-let aiClient: GoogleGenAI | null = null;
-function getAIClient(): GoogleGenAI | null {
-  if (!aiClient && process.env.GEMINI_API_KEY) {
-    aiClient = new GoogleGenAI({
-      apiKey: process.env.GEMINI_API_KEY,
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
-    });
-  }
-  return aiClient;
+// AI Client lazy initialization (per-route cache so failover rotates across all GEMINI_API_KEY slots)
+const queryIntelligenceGeminiClients = new Map<string, GoogleGenAI>();
+function getGeminiClientForRoute(route: GeminiRoute): GoogleGenAI {
+  const existing = queryIntelligenceGeminiClients.get(route.id);
+  if (existing) return existing;
+  const created = new GoogleGenAI({
+    apiKey: route.key,
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+  queryIntelligenceGeminiClients.set(route.id, created);
+  return created;
 }
 
 async function callGeminiSafe<T>(promptFn: () => Promise<T>, retries = 2, delayMs = 1500): Promise<T> {
@@ -145,9 +156,13 @@ async function callGeminiSafe<T>(promptFn: () => Promise<T>, retries = 2, delayM
     try {
       return await promptFn();
     } catch (e: any) {
+      if (e?.providerCapacityExhausted === true || e?.errorClass === 'RATE_LIMIT' || e?.errorClass === 'CREDENTIALS_EXHAUSTED') {
+        throw e;
+      }
       const errStr = String(e?.message || e || '');
-      const isTransient = e?.status === 503 || e?.code === 503 || errStr.includes('503') || errStr.includes('high demand') ||
-                          e?.status === 429 || e?.code === 429 || errStr.includes('429') || errStr.includes('RESOURCE_EXHAUSTED') || errStr.includes('quota');
+      const isQuotaError = e?.status === 429 || e?.code === 429 || errStr.includes('429') || errStr.includes('RESOURCE_EXHAUSTED') || /\bquota\b/i.test(errStr);
+      if (isQuotaError) throw e;
+      const isTransient = e?.status === 503 || e?.code === 503 || errStr.includes('503') || errStr.includes('high demand');
       if (isTransient && attempt < retries) {
         const backoff = delayMs * Math.pow(2, attempt);
         await new Promise(r => setTimeout(r, backoff));
@@ -976,7 +991,7 @@ export async function extractVocabularyFromCreator(
     return [];
   }
 
-  const ai = getAIClient();
+  const geminiRoutes = configuredGeminiRoutes();
 
   if (!channel.country || channel.country === 'Unknown' || channel.trading_status !== 'TRADING_CONFIRMED') return [];
 
@@ -1217,18 +1232,68 @@ Return ONLY a valid JSON object with format:
       });
     };
     if (!replayRun && aiRun) {
-      if (!parsed && ai) {
+      if (!parsed && geminiRoutes.length > 0) {
         try {
-          // callGeminiSafe retries transient failures; count each real request
-          // at the call site so the ledger reflects provider attempts.
-          const response = await callGeminiSafe(() => {
-            attemptedProvider = 'GEMINI';
-            if (aiRun) aiRun.attempts += 1;
-            return executeProviderCall({context:{provider:'gemini',operation:'vocabulary-extraction',requestMetadata:{geminiRoute:resolveGeminiRouteId('gemini-1'),geminiOrg:geminiOrgIdForSlot(process.env,1)}},timeoutMs:Number(process.env.GEMINI_PROVIDER_TIMEOUT_MS||'45000'),enabled:process.env.PROVIDER_DEADLINES_ENABLED==='true',emit:appendProviderCallEvent,call:(signal) => ai.models.generateContent({
-              model: 'gemini-3.6-flash',
-              contents: prompt,
-              config: { abortSignal: signal }
-            })});
+          const orgIds = [...new Set(geminiRoutes.map(route => geminiRouteOrg(route)))];
+          // callGeminiSafe only retries transient non-quota 503s; re-resolve
+          // blocked/cooling orgs on each attempt so a fresh lockout is honored.
+          const response = await callGeminiSafe(async () => {
+            const [coolingOrgs, blockedOrgs] = await Promise.all([
+              orgIds.length > 1
+                ? resolveCoolingGeminiOrgs(orgIds, orgId => getGeminiOrgSemanticCooldownExpiry(orgId))
+                : Promise.resolve(new Set<string>()),
+              resolveBlockedGeminiOrgs(geminiRoutes, 'vocabulary-extraction'),
+            ]);
+            return runGeminiRouteFailover(geminiRoutes, async route => {
+              attemptedProvider = 'GEMINI';
+              if (aiRun) aiRun.attempts += 1;
+              const orgId = geminiRouteOrg(route);
+              const isProbeEligible = blockedOrgs.get(orgId)?.probeEligible === true;
+              try {
+                return await withGeminiProbeLease(orgId, 'vocabulary-extraction', isProbeEligible, probe =>
+                  executeProviderCall({
+                    context: {
+                      provider: 'gemini',
+                      operation: 'vocabulary-extraction',
+                      requestMetadata: {
+                        geminiRoute: route.id,
+                        geminiOrg: orgId,
+                        ...(probe ? { capacityProbeOperation: probe.operation, capacityProbeLease: probe.leaseUntil } : {}),
+                      },
+                    },
+                    timeoutMs: Number(process.env.GEMINI_PROVIDER_TIMEOUT_MS || '45000'),
+                    enabled: process.env.PROVIDER_DEADLINES_ENABLED === 'true',
+                    emit: appendProviderCallEvent,
+                    call: (signal) => getGeminiClientForRoute(route).models.generateContent({
+                      model: 'gemini-3.6-flash',
+                      contents: prompt,
+                      config: { abortSignal: signal },
+                    }),
+                  }),
+                );
+              } catch (error) {
+                attachGeminiRouteErrorSidecar(error, route);
+                if (aiRun && (error as { providerCapacityExhausted?: unknown })?.providerCapacityExhausted === true) {
+                  aiRun.attempts = Math.max(0, aiRun.attempts - 1);
+                }
+                throw error;
+              }
+            }, {
+              isOrgCooling: orgId => coolingOrgs.has(orgId),
+              isOrgBlocked: orgId => {
+                const block = blockedOrgs.get(orgId);
+                return Boolean(block && !block.probeEligible);
+              },
+              blockedOrgInfo: orgId => {
+                const block = blockedOrgs.get(orgId);
+                return block ? { retryAt: block.resumeAt, reasonCode: block.reasonCode } : undefined;
+              },
+              rotationKey: channel.channel_id,
+              maxAttempts: geminiRoutes.length,
+            }).catch(async error => {
+              await persistAllRoutesUnauthorized(error, geminiRoutes.filter(route => blockedOrgs.get(geminiRouteOrg(route))?.probeEligible !== false));
+              throw error;
+            });
           });
 
           const resText = response.text || '';

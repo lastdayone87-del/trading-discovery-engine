@@ -1,4 +1,29 @@
 import { createHash } from 'node:crypto';
+
+/** Replace unpaired UTF-16 surrogates so JSON.stringify never emits invalid Postgres JSONB escapes. */
+export function sanitizeLoneSurrogates(value: string): string {
+  return String(value ?? '').replace(
+    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g,
+    '\uFFFD',
+  );
+}
+
+/** Truncate text safely without splitting UTF-16 surrogate pairs. */
+export function safeSliceText(value: unknown, max: number): string {
+  const clean = sanitizeLoneSurrogates(String(value ?? ''));
+  if (clean.length <= max) return clean;
+  let end = Math.max(0, max);
+  if (end > 0) {
+    const code = clean.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  }
+  return clean.slice(0, end);
+}
+
+/** JSON.stringify that strips/replaces lone UTF-16 surrogates in nested string values. */
+export function safeJsonStringify(value: unknown): string {
+  return JSON.stringify(value, (_key, v) => (typeof v === 'string' ? sanitizeLoneSurrogates(v) : v));
+}
 import { enqueueJob, getAppSetting, getDb } from '../db';
 import type {
   AdmissionCandidateInput,
@@ -164,7 +189,7 @@ export async function upsertAdmissionCandidate(input: AdmissionCandidateInput): 
       admissionCandidateKey(input.candidate.channelId), input.candidate.channelId, input.candidate.channelName,
       input.candidate.youtubeUrl, input.source, input.queryId || null, input.queryRunId || null,
       input.discoveryJobId || null, input.pageNumber || null, input.resultRank || null,
-      input.targetCountry, JSON.stringify(matchedDocument), JSON.stringify(rawObservation),
+      input.targetCountry, safeJsonStringify(matchedDocument), safeJsonStringify(rawObservation),
       input.candidate.detectedLanguages?.[0]?.language || null,
     ],
   );
@@ -176,7 +201,7 @@ export async function upsertAdmissionCandidate(input: AdmissionCandidateInput): 
     await db.query(
       `INSERT INTO semantic_admission_sightings(candidate_id,query_run_id,page_number,result_rank,matched_document)
        VALUES($1,$2,$3,$4,$5::jsonb)`,
-      [mapped.id, input.queryRunId, input.pageNumber || null, input.resultRank || null, JSON.stringify(matchedDocument)],
+      [mapped.id, input.queryRunId, input.pageNumber || null, input.resultRank || null, safeJsonStringify(matchedDocument)],
     );
   }
   return mapped;
@@ -257,11 +282,11 @@ export async function enqueueAdmissionRediscoveryVerification(input: {
   if (!queued?.reopen_blocked) return queued;
   const observed = candidate.candidate;
   const evidenceDigest = createHash('sha256')
-    .update(JSON.stringify({
-      channelName: observed.channelName || '',
-      description: String(observed.description || '').slice(0, 2000),
-      videoTitles: (observed.videoTitles || []).slice(0, 20),
-      videoDescriptions: (observed.videoDescriptions || []).map(value => String(value || '').slice(0, 500)).slice(0, 20),
+    .update(safeJsonStringify({
+      channelName: sanitizeLoneSurrogates(observed.channelName || ''),
+      description: safeSliceText(observed.description || '', 2000),
+      videoTitles: (observed.videoTitles || []).slice(0, 20).map(value => sanitizeLoneSurrogates(String(value || ''))),
+      videoDescriptions: (observed.videoDescriptions || []).map(value => safeSliceText(value || '', 500)).slice(0, 20),
     }))
     .digest('hex')
     .slice(0, 16);
@@ -407,7 +432,7 @@ export async function reconcileAdmissionSightings(input: {
     [
       input.candidateId, input.channelId, disposition.persisted,
       disposition.funnelOutcome, disposition.countryOutcome, disposition.tradingOutcome,
-      JSON.stringify(metadata),
+      safeJsonStringify(metadata),
     ],
   );
   return result.rowCount || 0;
@@ -551,9 +576,9 @@ export async function updateAdmissionCandidate(input: {
        AND ($13::int IS NULL OR attempts=$13)
      RETURNING *`,
     [
-      input.id, input.status, input.decision || null, JSON.stringify(input.reasonCodes || []),
-      input.evidence ? JSON.stringify(input.evidence) : null, input.evidenceHash || null,
-      input.judgment ? JSON.stringify(input.judgment) : null, input.model || null,
+      input.id, input.status, input.decision || null, safeJsonStringify(input.reasonCodes || []),
+      input.evidence ? safeJsonStringify(input.evidence) : null, input.evidenceHash || null,
+      input.judgment ? safeJsonStringify(input.judgment) : null, input.model || null,
       input.attempts ?? null, input.nextCheckAt ?? null, input.expiresAt ?? null,
       input.expectedStatus ?? null, input.expectedAttempts ?? null,
     ],
@@ -587,8 +612,8 @@ export async function recordAdmissionDecision(input: {
      ON CONFLICT (decision_key) DO UPDATE SET decision=EXCLUDED.decision,reason_codes=EXCLUDED.reason_codes,semantic_output=EXCLUDED.semantic_output
      RETURNING id`,
     [
-      input.candidateId, input.decisionKey, input.channelId, input.decision, JSON.stringify(input.reasonCodes || []),
-      input.evidenceHash || null, input.judgment ? JSON.stringify(input.judgment) : null,
+      input.candidateId, input.decisionKey, input.channelId, input.decision, safeJsonStringify(input.reasonCodes || []),
+      input.evidenceHash || null, input.judgment ? safeJsonStringify(input.judgment) : null,
       ADMISSION_POLICY_VERSION,
     ],
   );
@@ -751,6 +776,6 @@ export async function quarantineQuery(queryId: number, reasonCodes: string[]): P
             status='REJECTED',
             generation_metadata=COALESCE(generation_metadata,'{}'::jsonb) || jsonb_build_object('queryHold',$2::jsonb)
       WHERE id=$1`,
-    [queryId, JSON.stringify({ reasonCodes, source: 'semantic-admission', at: new Date().toISOString() })],
+    [queryId, safeJsonStringify({ reasonCodes, source: 'semantic-admission', at: new Date().toISOString() })],
   );
 }

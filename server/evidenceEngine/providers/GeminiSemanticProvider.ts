@@ -169,12 +169,13 @@ const LOCAL_DEFERRAL_REASONS = new Set([
   'GEMINI_CAPACITY_DEFERRED',
   'GEMINI_ORG_TOKEN_BUCKET_EMPTY',
   'GEMINI_OPERATION_DEFERRED_RATE_PRESSURE',
+  'GEMINI_PROBE_LEASE_HELD',
 ]);
 
 /** Errors raised before any upstream HTTP call (local cooldown/capacity deferral). */
 export function isLocalProviderDeferral(error: unknown): boolean {
   const record = error as Record<string, unknown> | null;
-  if (record && record.geminiFreeCooldownDeferred === true) return true;
+  if (record && (record.geminiFreeCooldownDeferred === true || record.localCapacityDeferral === true)) return true;
   const reasons = (error as { providerReasons?: unknown })?.providerReasons;
   return Array.isArray(reasons) && reasons.map(String).some(reason => LOCAL_DEFERRAL_REASONS.has(reason));
 }
@@ -312,6 +313,13 @@ export interface GeminiRouteFailoverOptions {
    * Same-account 429s never spill regardless of this predicate.
    */
   isOrgCooling?: (orgId: string) => boolean;
+  /**
+   * Hard lockout predicate backed by provider_capacity_state. Blocked orgs are
+   * NEVER appended after healthy routes — zero HTTP calls until reset.
+   */
+  isOrgBlocked?: (orgId: string) => boolean;
+  /** Optional metadata lookup for blocked orgs (used when all routes are blocked). */
+  blockedOrgInfo?: (orgId: string) => { retryAt?: number | null; reasonCode?: string | null } | undefined;
   /** Caller cancellation: no route may start after this signal aborts. */
   signal?: AbortSignal;
   /**
@@ -333,6 +341,134 @@ export function geminiRouteRotationStart(key: string | undefined, length: number
   return hash % length;
 }
 
+/** Attach failing route and org metadata so failover/retry scheduling targets the exact account. */
+export function attachGeminiRouteErrorSidecar(error: unknown, route: GeminiRoute): void {
+  if (error instanceof ProviderCallError && (error.errorClass === 'RATE_LIMIT' || error.routeScoped)) {
+    (error as { geminiRoute?: string }).geminiRoute ??= route.id;
+    (error as { geminiOrg?: string }).geminiOrg ??= geminiRouteOrg(route);
+  }
+}
+
+/**
+ * When every configured Gemini key returns 401/403, durably mark each unique
+ * org BLOCKED (operation='*') in provider_capacity_state so no caller retries
+ * dead credentials until reset or operator action.
+ */
+export async function persistAllRoutesUnauthorized(error: unknown, routes: GeminiRoute[]): Promise<void> {
+  if ((error as { allRoutesUnauthorized?: unknown })?.allRoutesUnauthorized !== true) return;
+  const carriedOrgs = (error as { unauthorizedOrgs?: unknown })?.unauthorizedOrgs;
+  const allowedOrgs = Array.isArray(carriedOrgs)
+    ? new Set(carriedOrgs.map(org => String(org || '').trim()).filter(Boolean))
+    : null;
+  const orgs = [...new Set(routes.map(geminiRouteOrg))].filter(org => !allowedOrgs || allowedOrgs.has(org));
+  if (!orgs.length) return;
+  const resumeAt = Date.now() + 24 * 60 * 60_000;
+  let persistedResumeAt = resumeAt;
+  for (const org of orgs) {
+    try {
+      persistedResumeAt = Math.max(persistedResumeAt, await recordProviderCapacityExhausted({
+        provider: 'gemini',
+        scopeKey: org,
+        operation: '*',
+        state: 'BLOCKED',
+        reasonCode: 'PROVIDER_ROUTE_UNAUTHORIZED',
+        resumeAt,
+      }));
+    } catch {
+      // The error marker below still parks the job if persistence fails.
+    }
+  }
+  Object.assign(error as object, { retryAt: persistedResumeAt, providerCapacityExhausted: true });
+}
+
+/**
+ * Read provider_capacity_state for the given routes and return the set of orgs
+ * that are hard-blocked (BLOCKED, EXHAUSTED before resume_at, or PROBING with
+ * an active lease held by another worker). Fails open only if the DB read fails.
+ */
+export async function resolveBlockedGeminiOrgs(
+  routes: GeminiRoute[],
+  operation: string,
+  lookup?: (orgIds: string[], operation: string) => Promise<Map<string, { resumeAt: number | null; reasonCode: string | null; probeEligible: boolean }>>,
+): Promise<Map<string, { resumeAt: number | null; reasonCode: string | null; probeEligible: boolean }>> {
+  const orgIds = [...new Set(routes.map(geminiRouteOrg))];
+  if (!orgIds.length) return new Map();
+  try {
+    if (lookup) return await lookup(orgIds, operation);
+    const { getGeminiCapacityScopeBlocks } = await import('../../providerCapacityState');
+    return await getGeminiCapacityScopeBlocks(orgIds, operation);
+  } catch {
+    return new Map();
+  }
+}
+
+/**
+ * Acquire and carry an atomic probe lease when invoking a reset-eligible
+ * EXHAUSTED/PROBING/BLOCKED Gemini organization, settling it on success and
+ * releasing it in finally if unsettled. Non-probe calls run directly.
+ */
+export async function withGeminiProbeLease<T>(
+  orgId: string,
+  operation: string,
+  isProbeEligible: boolean,
+  fn: (probe: { provider: 'gemini'; scopeKey: string; operation: string; leaseUntil: string } | null) => Promise<T>,
+): Promise<T> {
+  if (!isProbeEligible) return fn(null);
+  const { tryAcquireGeminiScopeProbe, releaseProviderCapacityProbe, recordProviderCapacitySuccess, recordProviderCapacityExhausted } = await import('../../providerCapacityState');
+  const probe = await tryAcquireGeminiScopeProbe(orgId, operation).catch(() => null);
+  if (!probe) {
+    throw Object.assign(
+      new ProviderCallError(`Gemini account ${orgId} probe lease is already held.`, 'RATE_LIMIT', true, {
+        providerReasons: ['GEMINI_PROBE_LEASE_HELD'],
+        retryAfterMs: 90_000,
+      }),
+      { geminiOrg: orgId, retryAt: Date.now() + 90_000, providerCapacityExhausted: true, localCapacityDeferral: true },
+    );
+  }
+  const startedAt = Date.now();
+  let settled = false;
+  try {
+    const result = await fn(probe);
+    try {
+      await recordProviderCapacitySuccess({
+        provider: 'gemini',
+        scopeKey: orgId,
+        operation: probe.operation,
+        observedAt: startedAt,
+        probeLeaseUntil: probe.leaseUntil,
+        probeOperation: probe.operation,
+      });
+      settled = true;
+    } catch {
+      // Leave settled=false so finally releases the probe lease.
+    }
+    return result;
+  } catch (error) {
+    // Advance retry time on non-local probe failure so the expired row is not
+    // immediately re-probed by the very next job.
+    if (!(error as { localCapacityDeferral?: boolean })?.localCapacityDeferral) {
+      const reasons = (error as { providerReasons?: unknown })?.providerReasons;
+      const isAuthFailure = Array.isArray(reasons) && reasons.map(String).includes('PROVIDER_ROUTE_UNAUTHORIZED');
+      try {
+        await recordProviderCapacityExhausted({
+          provider: 'gemini',
+          scopeKey: orgId,
+          operation: probe.operation,
+          state: isAuthFailure ? 'BLOCKED' : 'EXHAUSTED',
+          reasonCode: isAuthFailure ? 'PROVIDER_ROUTE_UNAUTHORIZED' : 'GEMINI_PROBE_FAILED',
+          resumeAt: Date.now() + 90_000,
+        });
+        settled = true;
+      } catch {
+        // Leave settled=false so finally releases the probe lease.
+      }
+    }
+    throw error;
+  } finally {
+    if (!settled) await releaseProviderCapacityProbe(probe).catch(() => undefined);
+  }
+}
+
 function failoverCancelled(signal?: AbortSignal): ProviderCallError {
   return new ProviderCallError('Provider failover cancelled by caller.', 'CANCELLED', true, { cause: signal?.reason });
 }
@@ -349,8 +485,34 @@ export async function runGeminiRouteFailover<T>(
   opts?: GeminiRouteFailoverOptions,
 ): Promise<T> {
   const isCooling = opts?.isOrgCooling ?? (() => false);
+  const isBlocked = opts?.isOrgBlocked ?? (() => false);
+  const eligible = routes.filter(route => !isBlocked(geminiRouteOrg(route)));
+  if (routes.length > 0 && eligible.length === 0) {
+    const blockedInfos = [...new Set(routes.map(geminiRouteOrg))]
+      .map(orgId => opts?.blockedOrgInfo?.(orgId))
+      .filter((info): info is { retryAt?: number | null; reasonCode?: string | null } => Boolean(info));
+    const futureTimes = blockedInfos
+      .map(info => Number(info.retryAt))
+      .filter(ms => Number.isFinite(ms) && ms > Date.now());
+    const retryAt = futureTimes.length ? Math.min(...futureTimes) : Date.now() + 90_000;
+    const reasonCode = blockedInfos.find(info => info.reasonCode)?.reasonCode || 'GEMINI_CAPACITY_EXHAUSTED';
+    throw Object.assign(
+      new ProviderCallError(
+        `All configured Gemini routes are blocked in provider_capacity_state (${reasonCode}).`,
+        'RATE_LIMIT',
+        true,
+        {
+          providerReasons: [reasonCode],
+          retryAfterMs: Math.max(1, retryAt - Date.now()),
+          cooldownUntilMs: futureTimes.length ? retryAt : undefined,
+        },
+      ),
+      { retryAt, providerCapacityExhausted: true },
+    );
+  }
   let lastError: unknown;
   let unauthorizedFailures = 0;
+  const unauthorizedOrgs = new Set<string>();
   // Count tried routes by outcome instead of comparing cumulative credential
   // failures to the refunded attempt counter: a pool with dead keys plus
   // transient/timeout failures must not look "all unauthorized" just because
@@ -362,8 +524,8 @@ export async function runGeminiRouteFailover<T>(
   // semantic attempt deadline before failover reaches its siblings. Keys that
   // share an organization share one quota pool, so rotation counts orgs, not
   // configured key slots.
-  const healthy = routes.filter(route => !isCooling(geminiRouteOrg(route)));
-  const cooling = routes.filter(route => isCooling(geminiRouteOrg(route)));
+  const healthy = eligible.filter(route => !isCooling(geminiRouteOrg(route)));
+  const cooling = eligible.filter(route => isCooling(geminiRouteOrg(route)));
   const healthyByOrg = new Map<string, GeminiRoute[]>();
   for (const route of healthy) {
     const org = geminiRouteOrg(route);
@@ -420,8 +582,12 @@ export async function runGeminiRouteFailover<T>(
       const routeUnauthorized = error instanceof ProviderCallError
         && error.routeScoped === true
         && routeScopedReasons.includes('PROVIDER_ROUTE_UNAUTHORIZED');
-      if (routeUnauthorized) unauthorizedFailures += 1;
-      else nonUnauthorizedFailures += 1;
+      if (routeUnauthorized) {
+        unauthorizedFailures += 1;
+        unauthorizedOrgs.add(failedGeminiOrg(error, route));
+      } else {
+        nonUnauthorizedFailures += 1;
+      }
       // Local deferrals never reached upstream: refund the attempt slot.
       if (isLocalProviderDeferral(error)) {
         attemptsMade -= 1;
@@ -460,7 +626,10 @@ export async function runGeminiRouteFailover<T>(
           // every configured route rejected its credential cannot recover
           // without rotation. Mark it so the provider can open a pool block.
           if (unauthorizedFailures >= ordered.length) {
-            Object.assign(error, { allRoutesUnauthorized: true });
+            Object.assign(error, {
+              allRoutesUnauthorized: true,
+              unauthorizedOrgs: [...unauthorizedOrgs],
+            });
           }
           throw error;
         }
@@ -522,56 +691,47 @@ export function defaultClient(): SemanticModelClient | undefined {
     // deployments skip the extra reads; ledger errors fail open (the
     // per-route capacity check inside each attempt still guards).
     const orgIds = [...new Set(routes.map(route => geminiRouteOrg(route)))];
-    let coolingOrgs = new Set<string>();
-    if (orgIds.length > 1) {
-      coolingOrgs = await resolveCoolingGeminiOrgs(orgIds, orgId => getGeminiOrgSemanticCooldownExpiry(orgId));
-    }
+    const [coolingOrgs, blockedOrgs] = await Promise.all([
+      orgIds.length > 1
+        ? resolveCoolingGeminiOrgs(orgIds, orgId => getGeminiOrgSemanticCooldownExpiry(orgId))
+        : Promise.resolve(new Set<string>()),
+      resolveBlockedGeminiOrgs(routes, 'multilingual-semantic-classification'),
+    ]);
     const response = await runGeminiRouteFailover(routes, async route => {
+      const orgId = geminiRouteOrg(route);
+      const isProbeEligible = blockedOrgs.get(orgId)?.probeEligible === true;
       try {
-        return await executeProviderCall({
-          context: geminiSemanticProviderContext(observability, { geminiRoute: route.id, geminiOrg: geminiRouteOrg(route) }),
-          timeoutMs: Number(process.env.GEMINI_PROVIDER_TIMEOUT_MS || '135000'),
-          enabled: process.env.PROVIDER_DEADLINES_ENABLED !== 'false', emit: appendProviderCallEvent, signal,
-          call: (signal) => sdkFor(route).models.generateContent({ model, contents: prompt, config: { responseMimeType: 'application/json', temperature: 0, abortSignal: signal, ...geminiBatchOutputConfig(options?.batchSize) } })
-        });
+        return await withGeminiProbeLease(orgId, 'multilingual-semantic-classification', isProbeEligible, probe =>
+          executeProviderCall({
+            context: geminiSemanticProviderContext(observability, {
+              geminiRoute: route.id,
+              geminiOrg: orgId,
+              ...(probe ? { capacityProbeOperation: probe.operation, capacityProbeLease: probe.leaseUntil } : {}),
+            }),
+            timeoutMs: Number(process.env.GEMINI_PROVIDER_TIMEOUT_MS || '135000'),
+            enabled: process.env.PROVIDER_DEADLINES_ENABLED !== 'false', emit: appendProviderCallEvent, signal,
+            call: (signal) => sdkFor(route).models.generateContent({ model, contents: prompt, config: { responseMimeType: 'application/json', temperature: 0, abortSignal: signal, ...geminiBatchOutputConfig(options?.batchSize) } })
+          }),
+        );
       } catch (error) {
-        // Carry the failing route AND its account for per-account failover
-        // and retry scheduling. The ledger tags rows with both; these
-        // sidecars cover errors that never reach persistence.
-        if (error instanceof ProviderCallError && (error.errorClass === 'RATE_LIMIT' || error.routeScoped)) {
-          (error as { geminiRoute?: string }).geminiRoute ??= route.id;
-          (error as { geminiOrg?: string }).geminiOrg ??= geminiRouteOrg(route);
-        }
+        attachGeminiRouteErrorSidecar(error, route);
         throw error;
       }
     }, {
       isOrgCooling: orgId => coolingOrgs.has(orgId),
+      isOrgBlocked: orgId => {
+        const block = blockedOrgs.get(orgId);
+        return Boolean(block && !block.probeEligible);
+      },
+      blockedOrgInfo: orgId => {
+        const block = blockedOrgs.get(orgId);
+        return block ? { retryAt: block.resumeAt, reasonCode: block.reasonCode } : undefined;
+      },
       signal,
       rotationKey: geminiRotationKey(observability),
       budget: observability?.attemptBudget,
     }).catch(async (error: unknown) => {
-      // Single-key rejection is route-scoped and handled by failover. When
-      // every configured key is rejected, block each configured account so
-      // semantic jobs park instead of consuming retry attempts.
-      if ((error as { allRoutesUnauthorized?: unknown })?.allRoutesUnauthorized === true) {
-        const resumeAt = Date.now() + 24 * 60 * 60_000;
-        let persistedResumeAt = resumeAt;
-        for (const org of [...new Set(configuredGeminiRoutes().map(geminiRouteOrg))]) {
-          try {
-            persistedResumeAt = Math.max(persistedResumeAt, await recordProviderCapacityExhausted({
-              provider: 'gemini',
-              scopeKey: org,
-              operation: '*',
-              state: 'BLOCKED',
-              reasonCode: 'PROVIDER_ROUTE_UNAUTHORIZED',
-              resumeAt,
-            }));
-          } catch {
-            // The error marker below still parks the job if persistence fails.
-          }
-        }
-        Object.assign(error, { retryAt: persistedResumeAt, providerCapacityExhausted: true });
-      }
+      await persistAllRoutesUnauthorized(error, configuredGeminiRoutes());
       throw error;
     });
     return JSON.parse(response.text || '{}');

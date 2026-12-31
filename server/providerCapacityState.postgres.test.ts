@@ -73,13 +73,26 @@ maybe('capacity state parks until reset, allows exactly one probe, and closes on
   assert.equal(noSecondProbe.available, false, 'only one worker may hold the probe lease');
   await releaseProviderCapacityProbe(probe.probeAccount!, db);
   resetProviderCapacityCacheForTests();
+  const reacquired = await getSemanticCapacityStatus([gemini('gemini-project-1')], Date.now(), db);
+  assert.equal(reacquired.probe, true, 'an unused probe lease must be released for the next worker');
+
+  // An unleased/late success must not clear another worker's active PROBING lease.
+  await recordProviderCapacitySuccess({ provider: 'gemini', scopeKey: 'gemini-project-1', operation: 'multilingual-semantic-classification', observedAt: Date.now() }, db);
+  resetProviderCapacityCacheForTests();
   assert.equal(
-    (await getSemanticCapacityStatus([gemini('gemini-project-1')], Date.now(), db)).probe,
-    true,
-    'an unused probe lease must be released for the next worker',
+    (await getSemanticCapacityStatus([gemini('gemini-project-1')], Date.now(), db)).available,
+    false,
+    'an unleased success must not clear an active probe lease',
   );
 
-  await recordProviderCapacitySuccess({ provider: 'gemini', scopeKey: 'gemini-project-1', operation: 'multilingual-semantic-classification', observedAt: Date.now() }, db);
+  await recordProviderCapacitySuccess({
+    provider: 'gemini',
+    scopeKey: 'gemini-project-1',
+    operation: 'multilingual-semantic-classification',
+    observedAt: Date.now(),
+    probeLeaseUntil: reacquired.probeAccount?.leaseUntil,
+    probeOperation: reacquired.probeAccount?.operation,
+  }, db);
   resetProviderCapacityCacheForTests();
   const healthy = await getSemanticCapacityStatus([gemini('gemini-project-1')], Date.now(), db);
   assert.equal(healthy.available, true);

@@ -218,6 +218,8 @@ export interface GlmEnqueueContext {
   candidate?: Record<string, unknown> | null;
   /** Admission-parked job: batch handoff targets VERIFY, not CLASSIFY. */
   admissionHandoff?: boolean;
+  /** Optional bounded retry suffix for transient GLM failures after a terminal same-day job. */
+  retryAttempt?: number;
 }
 
 export function glmMaxPending(env: NodeJS.ProcessEnv = process.env): number {
@@ -306,7 +308,10 @@ export async function enqueueGlmClassification(
       return null;
     }
     const day = new Date().toISOString().slice(0, 10);
-    const idempotencyKey = `glm-classify:${channelId}:${day}`;
+    const retrySuffix = context.retryAttempt && Number.isFinite(context.retryAttempt) && context.retryAttempt > 0
+      ? `:retry:${Math.min(10, Math.floor(context.retryAttempt))}`
+      : '';
+    const idempotencyKey = `glm-classify:${channelId}:${day}${retrySuffix}`;
     const existingRes = await lockedDb.query(
       `SELECT id, status FROM jobs WHERE idempotency_key=$1 LIMIT 1`,
       [idempotencyKey],
