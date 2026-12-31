@@ -13,6 +13,7 @@ import { getCandidateMemory, markQueryCandidatesFrontierPersisted, type Candidat
 import { dedupeCandidateBatch, type CandidateHistoryItem } from './queryDuplicateGuard';
 import { normalizeRotationCursor } from './rotationCursor';
 import { queryGenerationIntervalDue, resolveQueryGenerationIntervalMs } from './queryGenerationPacing';
+import { configuredGeminiRoutes } from './evidenceEngine/providers/GeminiSemanticProvider';
 
 export const NATIVE_QUERY_GENERATION_INTERVAL_SETTING = 'native_query_generation_interval_minutes';
 
@@ -796,7 +797,7 @@ export async function generateLlmNativeProposals(country: string, limit = 10): P
     await assertCountryAllowed(country, 'native_query_generation');
     const enabled = await getAppSetting(
       'native_query_generation_enabled',
-      process.env.NODE_ENV === 'production' && process.env.GEMINI_API_KEY ? 'true' : 'false',
+      process.env.NODE_ENV === 'production' && configuredGeminiRoutes().length > 0 ? 'true' : 'false',
     );
     if (String(enabled).trim().toLowerCase() !== 'true') return { proposals: [], nextSelectionCursors: null };
     const canonicalC = canonicalCountry(country);
