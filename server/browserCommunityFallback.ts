@@ -5413,10 +5413,12 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
     const completeNoMatchReturn = (tierName: string, finalUrl: string, startedAt: number): BrowserFallbackResult => {
       stampTier(startedAt);
       const merged = mergeDiscordCandidates([...discovered]);
+      const visited = Array.from(new Set([finalUrl, seedUrl].filter((u): u is string => typeof u === 'string' && u.length > 0)));
       return {
         foundInvite: merged[0]?.nativeInviteCode || null,
         foundLocation: finalUrl,
         candidates: merged,
+        visitedUrls: visited,
         inspectedPages: 1,
         scrolls: 0,
         clicks: 0,
@@ -5514,6 +5516,11 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
     const noteTierOutcome = (oc: LightweightTierOutcome | null) => {
       if (oc && oc.kind !== 'bot-wall') lastBotWall = null;
     };
+    // When a lightweight non-interactive tier completes HTML extraction without
+    // an invite but flags interactive/creator/audit escalation, skip remaining
+    // non-interactive fetchers (Moli/Lightpanda) and escalate directly to
+    // Browserless instead of redundantly re-fetching the same static DOM.
+    let escalationSource: { tier: string; finalUrl: string; startedAt: number } | null = null;
     if (bloodTierEnabled) {
       const startedAt = Date.now();
       const oc = await attemptBloodTier(seedUrl, makeTierOpts()).catch(() => null);
@@ -5522,15 +5529,21 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
       deductTierTime(startedAt);
       if (oc?.kind === 'hit') { finishTierTrail('skipped-after-resolution'); return hitReturn('Blood', oc, startedAt); }
       if (oc?.kind === 'bot-wall') lastBotWall = { tier: 'Blood', finalUrl: oc.finalUrl, startedAt };
-      if (oc?.kind === 'complete-no-match' && !shouldEscalateCompleteMiss(oc)) {
-        finishTierTrail('skipped-after-resolution');
-        return completeNoMatchReturn('Blood', oc.finalUrl, startedAt);
+      if (oc?.kind === 'complete-no-match') {
+        if (!shouldEscalateCompleteMiss(oc)) {
+          finishTierTrail('skipped-after-resolution');
+          return completeNoMatchReturn('Blood', oc.finalUrl, startedAt);
+        }
+        escalationSource = { tier: 'Blood', finalUrl: oc.finalUrl, startedAt };
       }
       if (limits.totalTimeoutMs <= 0) { finishTierTrail('budget-exhausted'); return budgetExhaustedReturn(); }
     } else {
       appendNotStartedTier('blood', 'disabled', 'incomplete');
     }
-    if (moliTierEnabled) {
+    if (escalationSource) {
+      if (moliTierEnabled) appendNotStartedTier('moli', 'escalated-to-browserless', 'incomplete');
+      else appendNotStartedTier('moli', 'disabled', 'incomplete');
+    } else if (moliTierEnabled) {
       const startedAt = Date.now();
       const oc = await attemptMoliTier(seedUrl, makeTierOpts()).catch(() => null);
       noteTierOutcome(oc);
@@ -5538,15 +5551,21 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
       deductTierTime(startedAt);
       if (oc?.kind === 'hit') { finishTierTrail('skipped-after-resolution'); return hitReturn('Moli', oc, startedAt); }
       if (oc?.kind === 'bot-wall') lastBotWall = { tier: 'Moli', finalUrl: oc.finalUrl, startedAt };
-      if (oc?.kind === 'complete-no-match' && !shouldEscalateCompleteMiss(oc)) {
-        finishTierTrail('skipped-after-resolution');
-        return completeNoMatchReturn('Moli', oc.finalUrl, startedAt);
+      if (oc?.kind === 'complete-no-match') {
+        if (!shouldEscalateCompleteMiss(oc)) {
+          finishTierTrail('skipped-after-resolution');
+          return completeNoMatchReturn('Moli', oc.finalUrl, startedAt);
+        }
+        escalationSource = { tier: 'Moli', finalUrl: oc.finalUrl, startedAt };
       }
       if (limits.totalTimeoutMs <= 0) { finishTierTrail('budget-exhausted'); return budgetExhaustedReturn(); }
     } else {
       appendNotStartedTier('moli', 'disabled', 'incomplete');
     }
-    if (lightpandaTierEnabled) {
+    if (escalationSource) {
+      if (lightpandaTierEnabled) appendNotStartedTier('lightpanda', 'escalated-to-browserless', 'incomplete');
+      else appendNotStartedTier('lightpanda', 'disabled', 'incomplete');
+    } else if (lightpandaTierEnabled) {
       const startedAt = Date.now();
       const oc = await attemptLightpandaTier(seedUrl, makeTierOpts()).catch(() => null);
       noteTierOutcome(oc);
@@ -5554,9 +5573,12 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
       deductTierTime(startedAt);
       if (oc?.kind === 'hit') { finishTierTrail('skipped-after-resolution'); return hitReturn('Lightpanda', oc, startedAt); }
       if (oc?.kind === 'bot-wall') lastBotWall = { tier: 'Lightpanda', finalUrl: oc.finalUrl, startedAt };
-      if (oc?.kind === 'complete-no-match' && !shouldEscalateCompleteMiss(oc)) {
-        finishTierTrail('skipped-after-resolution');
-        return completeNoMatchReturn('Lightpanda', oc.finalUrl, startedAt);
+      if (oc?.kind === 'complete-no-match') {
+        if (!shouldEscalateCompleteMiss(oc)) {
+          finishTierTrail('skipped-after-resolution');
+          return completeNoMatchReturn('Lightpanda', oc.finalUrl, startedAt);
+        }
+        escalationSource = { tier: 'Lightpanda', finalUrl: oc.finalUrl, startedAt };
       }
       if (limits.totalTimeoutMs <= 0) { finishTierTrail('budget-exhausted'); return budgetExhaustedReturn(); }
     } else {
@@ -5597,6 +5619,10 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
       // through to the governed local Chromium path below.
     } else {
       appendNotStartedTier('browserless', 'disabled', 'incomplete');
+      if (escalationSource && !localFallback) {
+        finishTierTrail('skipped-after-resolution');
+        return escalationRequiredReturn(escalationSource.tier, escalationSource.finalUrl, escalationSource.startedAt);
+      }
     }
   } catch {
     // Tiers are opportunistic; Chromium path below remains authoritative when

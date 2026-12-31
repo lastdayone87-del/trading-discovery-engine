@@ -457,25 +457,39 @@ export function redirectBindingFor(
   return null;
 }
 
+/** True for incomplete coverage rows that retry-owned reacquisitions must
+ * bypass: retryable failures, PARTIALLY_INSPECTED rows, and non-retryable
+ * ACQUISITION_FAILED rows caused by REDIRECT_LIMIT. */
+export function isIncompleteSiteInspection(
+  row: Pick<CachedSiteInspection, 'outcome' | 'retryable' | 'failureClass'>,
+): boolean {
+  return Boolean(
+    row.retryable === true
+    || row.outcome === 'PARTIALLY_INSPECTED'
+    || (row.outcome === 'ACQUISITION_FAILED' && row.failureClass === 'REDIRECT_LIMIT'),
+  );
+}
+
 /** Exact-page cover check for terminal-barrier rows (LOGIN_WALL,
  * PAYWALL_WALL, PERMANENT_ACCESS_BLOCK): the borrower's URL matches the
  * row's canonical/final URL or a previously requested/root URL on the row
  * (same page, e.g. after a login redirect) — never another path on the same
- * host. Pure and fail-closed (any error → false → recrawl). */
+ * host. Uses RFC-3986-aware normalizeCoverageKey so default ports, host casing,
+ * dot segments, and fragments normalize consistently. Pure and fail-closed. */
 export function isExactBarrierPageCover(
   row: Pick<CachedSiteInspection, 'canonicalUrl' | 'finalUrl' | 'observations'>,
   coverageUrl: string,
 ): boolean {
   try {
-    const norm = (u: unknown): string => String(u || '').trim().toLowerCase().replace(/\/+$/, '');
-    const want = norm(coverageUrl);
+    const want = normalizeCoverageKey(String(coverageUrl || ''));
     if (!want) return false;
-    const finals = [row.canonicalUrl, row.finalUrl].filter(Boolean).map(norm);
-    if (finals.includes(want)) return true;
+    for (const url of [row.canonicalUrl, row.finalUrl]) {
+      if (typeof url === 'string' && url && normalizeCoverageKey(url) === want) return true;
+    }
     for (const item of row.observations || []) {
       const source = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
       for (const field of ['requestedUrl', 'rootUrl'] as const) {
-        if (typeof source[field] === 'string' && norm(source[field] as string) === want) return true;
+        if (typeof source[field] === 'string' && normalizeCoverageKey(source[field] as string) === want) return true;
       }
     }
     return false;

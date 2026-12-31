@@ -37,7 +37,16 @@ export interface UrlFailureRow {
 export function normalizeSkipUrl(rawUrl: string): string {
   const url = String(rawUrl || '').trim();
   if (!url) return '';
-  return url.startsWith('http://') || url.startsWith('https://') ? url : `https://${url}`;
+  const withScheme = /^https?:\/\//i.test(url) ? url : `https://${url}`;
+  try {
+    const parsed = new URL(withScheme);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return withScheme;
+    parsed.hash = '';
+    parsed.hostname = parsed.hostname.toLowerCase();
+    return parsed.toString();
+  } catch {
+    return withScheme;
+  }
 }
 
 /**

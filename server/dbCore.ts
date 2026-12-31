@@ -4294,14 +4294,82 @@ export async function upsertSiteInspection(row: {
   const initialPendingClaims = (row.claimStatus || 'NONE') === 'PENDING' && claimChannel && Array.isArray(row.candidates) && row.candidates.length
     ? { [claimChannel]: row.candidates }
     : {};
+  // Rank existing vs incoming facts so a weaker failure (e.g., RENDERED_TIMEOUT
+  // or a REDIRECTED alias write) can never erase a fresh FOUND or clean
+  // rendered INSPECTED_NO_MATCH row. Stale rows past their trust TTL (30d for
+  // complete facts, 24h for incomplete/retryable) may always be replaced.
+  const existingFresh = `(
+    CASE
+      WHEN site_inspections.retryable OR site_inspections.outcome IN ('PARTIALLY_INSPECTED','ACQUISITION_FAILED','REDIRECTED')
+        THEN site_inspections.last_observed_at >= now() - interval '24 hours'
+      ELSE site_inspections.last_observed_at >= now() - interval '30 days'
+    END
+  )`;
+  const rankExpr = (prefix: string) => `(
+    CASE
+      WHEN ${prefix}.outcome = 'FOUND' THEN 4
+      WHEN ${prefix}.outcome = 'INSPECTED_NO_MATCH' AND ${prefix}.rendered_covered AND NOT ${prefix}.retryable THEN 3
+      WHEN ${prefix}.outcome IN ('INSPECTED_NO_MATCH','PARTIALLY_INSPECTED') THEN 2
+      ELSE 1
+    END
+  )`;
+  const keepExistingFacts = `(
+    (${existingFresh} AND ${rankExpr('excluded')} < ${rankExpr('site_inspections')})
+    OR (${existingFresh} AND excluded.outcome = 'REDIRECTED' AND site_inspections.outcome <> 'REDIRECTED')
+  )`;
+  const mergeRedirectBindings = `(
+    excluded.outcome = 'REDIRECTED' AND site_inspections.outcome = 'REDIRECTED'
+  )`;
+  const mergeSameRankClean = `(
+    excluded.outcome = 'INSPECTED_NO_MATCH' AND excluded.rendered_covered AND NOT excluded.retryable
+    AND site_inspections.outcome = 'INSPECTED_NO_MATCH' AND site_inspections.rendered_covered AND NOT site_inspections.retryable
+    AND ${existingFresh}
+  )`;
   await db.query(`INSERT INTO site_inspections(site_identity,identity_tier,identity_basis,canonical_url,final_url,outcome,retryable,http_status,failure_class,detail,payload_checksum,candidates,observations,rendered_covered,source_channel_id,claim_status,community_intents,provenance,pending_claims,first_observed_at,last_observed_at,observed_count)
     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,now(),now(),1)
-    ON CONFLICT(site_identity) DO UPDATE SET identity_tier=excluded.identity_tier,identity_basis=excluded.identity_basis,canonical_url=excluded.canonical_url,final_url=excluded.final_url,outcome=excluded.outcome,retryable=excluded.retryable,http_status=excluded.http_status,failure_class=excluded.failure_class,detail=excluded.detail,payload_checksum=excluded.payload_checksum,
-      candidates=CASE WHEN site_inspections.claim_status='PENDING' AND jsonb_array_length(site_inspections.candidates)>0 AND jsonb_array_length(excluded.candidates)=0 THEN site_inspections.candidates ELSE excluded.candidates END,
-      observations=excluded.observations,rendered_covered=excluded.rendered_covered,
-      source_channel_id=CASE WHEN site_inspections.claim_status='PENDING' AND jsonb_array_length(site_inspections.candidates)>0 AND jsonb_array_length(excluded.candidates)=0 THEN site_inspections.source_channel_id ELSE excluded.source_channel_id END,
+    ON CONFLICT(site_identity) DO UPDATE SET
+      identity_tier=CASE WHEN ${keepExistingFacts} THEN site_inspections.identity_tier ELSE excluded.identity_tier END,
+      identity_basis=CASE WHEN ${keepExistingFacts} THEN site_inspections.identity_basis ELSE excluded.identity_basis END,
+      canonical_url=CASE WHEN ${keepExistingFacts} THEN site_inspections.canonical_url ELSE excluded.canonical_url END,
+      final_url=CASE WHEN ${keepExistingFacts} THEN site_inspections.final_url ELSE excluded.final_url END,
+      outcome=CASE WHEN ${keepExistingFacts} THEN site_inspections.outcome ELSE excluded.outcome END,
+      retryable=CASE WHEN ${keepExistingFacts} THEN site_inspections.retryable ELSE excluded.retryable END,
+      http_status=CASE WHEN ${keepExistingFacts} THEN site_inspections.http_status ELSE excluded.http_status END,
+      failure_class=CASE WHEN ${keepExistingFacts} THEN site_inspections.failure_class ELSE excluded.failure_class END,
+      detail=CASE WHEN ${keepExistingFacts} THEN site_inspections.detail ELSE excluded.detail END,
+      payload_checksum=CASE WHEN ${keepExistingFacts} THEN site_inspections.payload_checksum ELSE excluded.payload_checksum END,
+      candidates=CASE
+        WHEN site_inspections.claim_status='PENDING' AND jsonb_array_length(site_inspections.candidates)>0 AND jsonb_array_length(excluded.candidates)=0 THEN site_inspections.candidates
+        WHEN ${keepExistingFacts} THEN site_inspections.candidates
+        ELSE excluded.candidates END,
+      observations=CASE
+        WHEN ${mergeRedirectBindings} THEN COALESCE((
+          SELECT jsonb_agg(obs ORDER BY ord DESC)
+            FROM (
+              SELECT DISTINCT ON (COALESCE(NULLIF(obs->>'requestedUrl',''), 'ord:'||ord)) obs, ord
+                FROM jsonb_array_elements(COALESCE(site_inspections.observations,'[]'::jsonb) || COALESCE(excluded.observations,'[]'::jsonb)) WITH ORDINALITY AS t(obs, ord)
+               ORDER BY COALESCE(NULLIF(obs->>'requestedUrl',''), 'ord:'||ord), ord DESC
+            ) deduped
+           LIMIT 50
+        ), excluded.observations)
+        WHEN ${mergeSameRankClean} THEN COALESCE((
+          SELECT jsonb_agg(obs ORDER BY ord DESC)
+            FROM (
+              SELECT DISTINCT ON (COALESCE(NULLIF(obs->>'requestedUrl',''), NULLIF(obs->>'finalUrl',''), 'ord:'||ord)) obs, ord
+                FROM jsonb_array_elements(COALESCE(site_inspections.observations,'[]'::jsonb) || COALESCE(excluded.observations,'[]'::jsonb)) WITH ORDINALITY AS t(obs, ord)
+               ORDER BY COALESCE(NULLIF(obs->>'requestedUrl',''), NULLIF(obs->>'finalUrl',''), 'ord:'||ord), ord DESC
+            ) deduped
+           LIMIT 50
+        ), excluded.observations)
+        WHEN ${keepExistingFacts} THEN site_inspections.observations
+        ELSE excluded.observations END,
+      rendered_covered=CASE WHEN ${keepExistingFacts} THEN site_inspections.rendered_covered ELSE excluded.rendered_covered END,
+      source_channel_id=CASE
+        WHEN site_inspections.claim_status='PENDING' AND jsonb_array_length(site_inspections.candidates)>0 AND jsonb_array_length(excluded.candidates)=0 THEN site_inspections.source_channel_id
+        WHEN ${keepExistingFacts} THEN site_inspections.source_channel_id
+        ELSE excluded.source_channel_id END,
       community_intents=CASE WHEN jsonb_array_length(excluded.community_intents)=0 AND jsonb_array_length(site_inspections.community_intents)>0 THEN site_inspections.community_intents ELSE excluded.community_intents END,
-      provenance=excluded.provenance,
+      provenance=CASE WHEN ${keepExistingFacts} THEN site_inspections.provenance ELSE excluded.provenance END,
       pending_claims=CASE
         WHEN excluded.claim_status='PENDING' AND excluded.source_channel_id IS NOT NULL AND jsonb_array_length(excluded.candidates)>0
         THEN (
@@ -4331,6 +4399,7 @@ export async function upsertSiteInspection(row: {
         WHEN excluded.claim_status='PENDING' AND excluded.source_channel_id IS NOT NULL AND jsonb_array_length(excluded.candidates)>0 THEN 'PENDING'
         WHEN COALESCE(site_inspections.pending_claims,'{}'::jsonb) <> '{}'::jsonb THEN 'PENDING'
         WHEN site_inspections.claim_status='PENDING' AND jsonb_array_length(site_inspections.candidates)>0 AND jsonb_array_length(excluded.candidates)=0 THEN 'PENDING'
+        WHEN ${keepExistingFacts} THEN site_inspections.claim_status
         ELSE excluded.claim_status END,
       last_observed_at=now(),observed_count=site_inspections.observed_count+1`,
     [row.siteIdentity, row.identityTier || 'A', row.identityBasis || '', row.canonicalUrl, row.finalUrl || null, row.outcome, row.retryable, row.httpStatus ?? null, row.failureClass || '', row.detail || '', row.payloadChecksum || null, JSON.stringify(row.candidates || []), JSON.stringify(row.observations || []), row.renderedCovered, row.sourceChannelId || null, row.claimStatus || 'NONE', JSON.stringify(row.communityIntents || []), JSON.stringify(row.provenance || {}), JSON.stringify(initialPendingClaims)]);
