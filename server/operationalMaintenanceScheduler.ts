@@ -29,6 +29,7 @@ import { drainSemanticPrefilterOutcomes, requeueSemanticPrefilterOutcomes } from
 export const OPERATIONAL_MAINTENANCE_INTERVAL_MS = 10_000;
 export const CLASSIFICATION_RESOLUTION_SWEEP_INTERVAL_MS = 60_000;
 export const QUERY_SATURATION_SWEEP_INTERVAL_MS = 60 * 60_000;
+export const QUERY_SATURATION_SWEEP_INITIAL_DELAY_MS = 10 * 60_000;
 export const QUERY_ARM_RECONCILE_INTERVAL_MS = 5 * 60_000;
 export const CONFIRMED_REVIEW_DEBT_SWEEP_INTERVAL_MS = 15 * 60_000;
 
@@ -96,6 +97,8 @@ export interface OperationalMaintenanceSchedulerOptions {
   deferredEnrichmentBackfillIntervalMs?: number;
   /** Interval for mature creator-only query saturation evaluation. */
   querySaturationSweepIntervalMs?: number;
+  /** Delay before the first post-startup query saturation sweep runs. */
+  querySaturationSweepInitialDelayMs?: number;
   /** Interval for refreshing delayed query-arm contributions. */
   queryArmReconcileIntervalMs?: number;
   /** Interval for retiring stale review rows on confirmed channels. */
@@ -169,6 +172,10 @@ export function createOperationalMaintenanceScheduler(
   const intervalMs = options.intervalMs ?? OPERATIONAL_MAINTENANCE_INTERVAL_MS;
   const classificationResolutionSweepIntervalMs = options.classificationResolutionSweepIntervalMs ?? CLASSIFICATION_RESOLUTION_SWEEP_INTERVAL_MS;
   const querySaturationSweepIntervalMs = options.querySaturationSweepIntervalMs ?? QUERY_SATURATION_SWEEP_INTERVAL_MS;
+  const rawSaturationInitialDelay = options.querySaturationSweepInitialDelayMs ?? QUERY_SATURATION_SWEEP_INITIAL_DELAY_MS;
+  const querySaturationSweepInitialDelayMs = Number.isFinite(rawSaturationInitialDelay)
+    ? Math.max(0, rawSaturationInitialDelay)
+    : QUERY_SATURATION_SWEEP_INITIAL_DELAY_MS;
   const queryArmReconcileIntervalMs = options.queryArmReconcileIntervalMs ?? QUERY_ARM_RECONCILE_INTERVAL_MS;
   const confirmedReviewDebtSweepIntervalMs = options.confirmedReviewDebtSweepIntervalMs ?? CONFIRMED_REVIEW_DEBT_SWEEP_INTERVAL_MS;
   const classificationSightingSweepIntervalMs = options.classificationSightingSweepIntervalMs ?? 60_000;
@@ -195,6 +202,7 @@ export function createOperationalMaintenanceScheduler(
   let lastStaleChannelLockRecoveryMs: number | null = null;
   let lastClassificationSightingSweepMs: number | null = null;
   let lastClassificationResolutionSweepMs: number | null = null;
+  let querySaturationFirstDueMs: number | null = null;
   let lastQuerySaturationSweepMs: number | null = null;
   let lastQueryArmReconcileMs: number | null = null;
   let lastConfirmedReviewDebtSweepMs: number | null = null;
@@ -323,11 +331,17 @@ export function createOperationalMaintenanceScheduler(
       await isolate('qwen_projector_sweep', () => dependencies.runQwenProjectorSweep!());
 
     }
-    if (dependencies.sweepQuerySaturation
-      && (lastQuerySaturationSweepMs === null
-        || nowMs - lastQuerySaturationSweepMs >= querySaturationSweepIntervalMs)) {
-      lastQuerySaturationSweepMs = nowMs;
-      await isolate('query_saturation_sweep', () => dependencies.sweepQuerySaturation!());
+    if (dependencies.sweepQuerySaturation) {
+      if (querySaturationFirstDueMs === null) {
+        querySaturationFirstDueMs = nowMs + querySaturationSweepInitialDelayMs;
+      }
+      const due = lastQuerySaturationSweepMs === null
+        ? nowMs >= querySaturationFirstDueMs
+        : nowMs - lastQuerySaturationSweepMs >= querySaturationSweepIntervalMs;
+      if (due) {
+        lastQuerySaturationSweepMs = nowMs;
+        await isolate('query_saturation_sweep', () => dependencies.sweepQuerySaturation!());
+      }
     }
     if (dependencies.reconcileQueryArmOutcomes
       && (lastQueryArmReconcileMs === null
