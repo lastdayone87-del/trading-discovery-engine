@@ -329,6 +329,19 @@ test('bloodTier rejects credentialed URLs, logs origin only, caps HTML size, esc
     assert.equal(fetched, false);
     assert.deepEqual(credOut, { kind: 'incomplete', reason: 'credentialed-url' });
 
+    // 1b. Embedded credentials in finalUrl must omit finalUrl so userinfo never leaks to telemetry.
+    const credFinalOut = await attemptBloodTier('https://creator.example/', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://user:secret@creator.example/after-redirect',
+        status: 200,
+        title: 'Redirected',
+        content_type: 'text/html',
+        content: paddedHtml('<p>ok</p>'),
+      })) as typeof fetch,
+    });
+    assert.deepEqual(credFinalOut, { kind: 'incomplete', reason: 'credentialed-url' });
+
     // 2. Log sanitizer must emit origin only (no pathname).
     const logs: string[] = [];
     const origLog = console.log;
@@ -396,11 +409,15 @@ test('bloodTier rejects credentialed URLs, logs origin only, caps HTML size, esc
     assert.equal(utf8Out.kind, 'complete-no-match');
 
     // 7. Exhausted deadline after redirected finalUrl robots check must not return a hit.
+    let finalRobotsCalled = false;
     const finalRobotsExhausted = await attemptBloodTier('https://creator.example/', {
-      totalTimeoutMs: 25,
+      totalTimeoutMs: 250,
       resolveHost: publicResolver,
       robotsAllowed: async (url) => {
-        if (url.includes('/redirected')) await new Promise(r => setTimeout(r, 40));
+        if (url.includes('/redirected')) {
+          finalRobotsCalled = true;
+          await new Promise(r => setTimeout(r, 320));
+        }
         return 'allow';
       },
       fetchImpl: (async () => jsonResponse({
@@ -411,6 +428,7 @@ test('bloodTier rejects credentialed URLs, logs origin only, caps HTML size, esc
         content: paddedHtml('<a href="https://discord.gg/lateHit">Join</a>'),
       })) as typeof fetch,
     });
+    assert.equal(finalRobotsCalled, true, 'test must reach the redirected finalUrl robots check');
     assert.deepEqual(finalRobotsExhausted, { kind: 'incomplete', reason: 'budget-exhausted', finalUrl: 'https://creator.example/redirected' });
   });
 });

@@ -5328,7 +5328,7 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
     telemetry.tierTrail = tierTrail;
   };
   telemetry.tierTrail = tierTrail;
-  // Phase 3 tier chain: Moli -> Lightpanda -> remote Browserless -> local
+  // Phase 3 tier chain: Blood -> Moli -> Lightpanda -> remote Browserless -> local
   // Chromium (emergency fallback only, env-gated). Each lightweight tier
   // completes clean inspections independently; escalation happens only on
   // load failure, truncation, bot-wall, interactive evidence, creator-

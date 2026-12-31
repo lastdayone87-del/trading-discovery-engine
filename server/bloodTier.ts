@@ -449,7 +449,7 @@ export async function attemptBloodTier(
 
     if (hasEmbeddedUrlCredentials(finalUrl)) {
       logAttempt({ requestId, durationMs: Date.now() - startedAt, httpStatus: targetStatus, htmlBytes, outcome: 'incomplete', reason: 'credentialed-url', seedUrl });
-      return { kind: 'incomplete', reason: 'credentialed-url', finalUrl };
+      return { kind: 'incomplete', reason: 'credentialed-url' };
     }
 
     if (htmlBytes > MAX_HTML_BYTES) {
