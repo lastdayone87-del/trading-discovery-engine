@@ -208,7 +208,7 @@ async function readCapacityRows(client: CapacityDb, operation: string = DEFAULT_
   return (await client.query(
     `SELECT provider, scope_key, operation, state, resume_at, probe_lease_until, reason_code
        FROM provider_capacity_state
-      WHERE provider IN ('gemini','groq') AND operation IN ('*',$1)`,
+      WHERE provider = 'gemini' AND operation IN ('*',$1)`,
     [operation],
   )).rows as CapacityRow[];
 }
