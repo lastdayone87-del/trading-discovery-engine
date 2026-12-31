@@ -431,7 +431,14 @@ export async function withGeminiProbeLease<T>(
   try {
     const result = await fn(probe);
     try {
-      await recordProviderCapacitySuccess({ provider: 'gemini', scopeKey: orgId, operation: probe.operation, observedAt: startedAt });
+      await recordProviderCapacitySuccess({
+        provider: 'gemini',
+        scopeKey: orgId,
+        operation: probe.operation,
+        observedAt: startedAt,
+        probeLeaseUntil: probe.leaseUntil,
+        probeOperation: probe.operation,
+      });
       settled = true;
     } catch {
       // Leave settled=false so finally releases the probe lease.

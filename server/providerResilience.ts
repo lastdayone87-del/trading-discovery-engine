@@ -1088,6 +1088,7 @@ export async function executeProviderCall<T>(args:{context:ProviderCallContext; 
       );
       try {
         const { recordProviderCapacitySuccess } = await import('./providerCapacityState');
+        const meta = args.context.requestMetadata as Record<string, string> | undefined;
         await recordProviderCapacitySuccess({
           provider: args.context.provider,
           scopeKey: org,
@@ -1095,6 +1096,8 @@ export async function executeProviderCall<T>(args:{context:ProviderCallContext; 
           // The success only closes a circuit that was observed before this
           // call started; a failure recorded during the call must survive.
           observedAt: started,
+          probeLeaseUntil: meta?.capacityProbeLease || null,
+          probeOperation: meta?.capacityProbeOperation || null,
         });
       } catch (capacitySuccessError) {
         console.warn('[ProviderCapacity] Failed to persist successful state:', String((capacitySuccessError as any)?.message || capacitySuccessError));

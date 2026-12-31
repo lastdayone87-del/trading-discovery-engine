@@ -40,6 +40,8 @@ export interface Decision2CapacityHooks {
     scopeKey: string;
     operation: string;
     observedAt: number;
+    probeLeaseUntil?: string | null;
+    probeOperation?: string | null;
   }) => Promise<void>;
 }
 
@@ -390,6 +392,8 @@ export async function callDecision2(input: {
                 scopeKey: slot.orgId,
                 operation: '*',
                 observedAt: startedAt,
+                probeLeaseUntil: heldProbe.leaseUntil,
+                probeOperation: heldProbe.operation,
               });
               probeSettled = true;
             } else if (!heldProbe || heldProbe.operation === targetOp) {
@@ -437,6 +441,8 @@ export async function callDecision2(input: {
           scopeKey: slot.orgId,
           operation: heldProbe?.operation || DECISION_2_OPERATION,
           observedAt: startedAt,
+          probeLeaseUntil: heldProbe?.leaseUntil || null,
+          probeOperation: heldProbe?.operation || null,
         });
         probeSettled = true;
       } catch {

@@ -120,14 +120,21 @@ export async function recordProviderCapacitySuccess(input: {
   operation: string;
   /** When the successful call started. A later failure must not be cleared. */
   observedAt: number | string;
+  /** Exact lease timestamp when settling an acquired probe; protects active replacement probes. */
+  probeLeaseUntil?: string | null;
+  /** Exact operation leased by the probe so a wildcard/op lease only clears its own active row. */
+  probeOperation?: string | null;
 }, dbOverride?: CapacityDb): Promise<void> {
   const observedAtMs = new Date(input.observedAt).getTime();
   const observedAt = Number.isFinite(observedAtMs) ? new Date(observedAtMs).toISOString() : null;
+  const leaseMs = input.probeLeaseUntil ? new Date(input.probeLeaseUntil).getTime() : NaN;
+  const probeLeaseUntil = Number.isFinite(leaseMs) ? new Date(leaseMs).toISOString() : null;
+  const probeOperation = input.probeOperation ? String(input.probeOperation) : null;
   const client = await db(dbOverride);
-  // A reset that has passed is authoritative on the database clock. Before
-  // that, a success may still close the row only when its call started well
-  // after the failure was recorded; the 30-second band absorbs application/
-  // database clock skew for calls that were in flight during the failure.
+  // Active PROBING leases may only be closed by the holder of that exact lease
+  // so a slow probe whose lease expired cannot clear a replacement worker's
+  // active probe. Expired/non-PROBING rows fall back to the resume_at and
+  // observed_at ordering guards.
   const result = await client.query(
     `UPDATE provider_capacity_state
         SET state='HEALTHY', resume_at=NULL, probe_lease_until=NULL,
@@ -135,10 +142,23 @@ export async function recordProviderCapacitySuccess(input: {
       WHERE provider=$1 AND scope_key=$2 AND (operation=$3 OR operation='*')
         AND state <> 'HEALTHY'
         AND (
-          resume_at IS NULL OR resume_at <= now()
-          OR ($4::timestamptz IS NOT NULL AND observed_at <= $4::timestamptz - interval '30 seconds')
+          (
+            state = 'PROBING'
+            AND probe_lease_until IS NOT NULL
+            AND probe_lease_until > now()
+            AND $5::timestamptz IS NOT NULL
+            AND probe_lease_until = $5::timestamptz
+            AND ($6::text IS NULL OR operation = $6)
+          )
+          OR (
+            NOT (state = 'PROBING' AND probe_lease_until IS NOT NULL AND probe_lease_until > now())
+            AND (
+              resume_at IS NULL OR resume_at <= now()
+              OR ($4::timestamptz IS NOT NULL AND observed_at <= $4::timestamptz - interval '30 seconds')
+            )
+          )
         )`,
-    [input.provider, input.scopeKey, input.operation, observedAt],
+    [input.provider, input.scopeKey, input.operation, observedAt, probeLeaseUntil, probeOperation],
   );
   // A no-op update (already healthy, or an older success racing a newer
   // failure) must not churn the shared capacity cache.

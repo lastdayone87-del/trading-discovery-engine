@@ -7,7 +7,7 @@ import { formatPgErrorDiagnostics, glmDeferAttemptCount, isTransientGlmFailureRe
 import { safeJsonStringify, safeSliceText, sanitizeLoneSurrogates } from '../channelAdmission/store';
 
 import { runGeminiRouteFailover } from '../evidenceEngine/providers/GeminiSemanticProvider';
-import type { GeminiCapacityScopeBlock } from '../providerCapacityState';
+import { recordProviderCapacitySuccess, type GeminiCapacityScopeBlock } from '../providerCapacityState';
 
 test('dailyCap returns null when no override env var is set and blank primary does not shadow legacy var', async () => {
   assert.equal(dailyCap({}), null);
@@ -32,7 +32,7 @@ test('dailyCap returns null when no override env var is set and blank primary do
   assert.equal(overrideExhausted, true);
 });
 
-test('callGlyph reserves with budgetCharged: false so failed calls never charge any budget', async () => {
+test('callGlyph reserves provisional budgetCharged: true slot and retries failed success completion before failing closed', async () => {
   resetGlyphCooldown();
   const reserved: Array<Record<string, unknown>> = [];
   const completed: Array<Record<string, unknown>> = [];
@@ -54,8 +54,29 @@ test('callGlyph reserves with budgetCharged: false so failed calls never charge 
   });
   assert.equal('errorCode' in outcome && outcome.errorCode, 'GLYPH_HTTP_403');
   assert.equal(reserved.length, 1);
-  assert.equal(reserved[0].budgetCharged, false);
+  assert.equal(reserved[0].budgetCharged, true);
   assert.equal(completed[0].outcome, 'ERROR');
+
+  let completeAttempts = 0;
+  const unrecorded = await callGlyph({
+    text: 'sample channel',
+    channelId: 'UCtest2',
+    checksum: 'chk2',
+    env: { FREEAI_API_KEY: 'test-key' },
+    logger: {
+      reserve: async () => 'call-2',
+      complete: async () => {
+        completeAttempts += 1;
+        throw new Error('db unavailable');
+      },
+    },
+    fetchImpl: async () => new Response(JSON.stringify({
+      choices: [{ message: { content: '{"label":"trading","p_trading":0.9}' } }],
+    }), { status: 200 }),
+  });
+  assert.equal(completeAttempts, 2);
+  assert.equal('errorCode' in unrecorded && unrecorded.errorCode, 'GLYPH_LEDGER_COMPLETE_FAILED');
+  assert.equal('errorCode' in unrecorded && unrecorded.retryable, true);
 });
 
 test('callDecision2 rotates evenly across all configured keys (1..N) instead of always starting at slot 1', async () => {
@@ -518,3 +539,29 @@ test('formatPgErrorDiagnostics extracts Postgres code, detail, where, column, po
   assert.equal(typeof diag.stack, 'string');
   assert.ok(String(diag.stack).split('\n').length <= 8, 'stack must be bounded to <= 8 lines');
 });
+
+test('recordProviderCapacitySuccess requires matching lease ownership to clear an active PROBING row', async () => {
+  const captured: Array<{ sql: string; values: unknown[] }> = [];
+  const fakeDb = {
+    query: async (sql: string, values?: unknown[]) => {
+      captured.push({ sql, values: values || [] });
+      return { rows: [], rowCount: 0 };
+    },
+  };
+  await recordProviderCapacitySuccess({
+    provider: 'gemini',
+    scopeKey: 'proj-1',
+    operation: '*',
+    observedAt: Date.parse('2026-12-31T17:00:00Z'),
+    probeLeaseUntil: '2026-12-31T17:02:00.000Z',
+    probeOperation: '*',
+  }, fakeDb);
+  assert.equal(captured.length, 1);
+  assert.match(captured[0].sql, /state = 'PROBING'/);
+  assert.match(captured[0].sql, /probe_lease_until > now\(\)/);
+  assert.match(captured[0].sql, /probe_lease_until = \$5::timestamptz/);
+  assert.match(captured[0].sql, /\$6::text IS NULL OR operation = \$6/);
+  assert.equal(captured[0].values[4], '2026-12-31T17:02:00.000Z');
+  assert.equal(captured[0].values[5], '*');
+});
+

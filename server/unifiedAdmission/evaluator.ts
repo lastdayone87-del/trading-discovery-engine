@@ -200,9 +200,9 @@ async function completeModelCall(input: {
   errorCode?: string | null;
 }): Promise<void> {
   const db = await getDb();
-  // Glyph reserves with budgetCharged=false so 403s, rate limits, timeouts,
-  // and malformed replies never charge any budget; only a succeeded Glyph
-  // call promotes budgetCharged=true when an explicit override cap is used.
+  // Glyph reserves a provisional budgetCharged=true slot under the advisory
+  // lock so concurrent calls cannot exceed an explicit cap; any non-SUCCESS
+  // outcome releases the slot by setting budgetCharged=false.
   await db.query(
     `UPDATE semantic_admission_model_calls
         SET outcome=$2,
@@ -213,6 +213,8 @@ async function completeModelCall(input: {
             request_metadata=CASE
               WHEN provider='freeai' AND $2='SUCCESS'
                 THEN COALESCE(request_metadata,'{}'::jsonb) || '{"budgetCharged":true}'::jsonb
+              WHEN provider='freeai' AND $2<>'SUCCESS'
+                THEN COALESCE(request_metadata,'{}'::jsonb) || '{"budgetCharged":false}'::jsonb
               ELSE request_metadata
             END
       WHERE id=$1`,
