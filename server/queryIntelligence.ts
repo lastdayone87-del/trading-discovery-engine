@@ -86,7 +86,9 @@ import {
   attachGeminiRouteErrorSidecar,
   configuredGeminiRoutes,
   geminiRouteOrg,
+  isGeminiRouteUnauthorizedBlocked,
   persistAllRoutesUnauthorized,
+  persistUnauthorizedGeminiRoute,
   resolveBlockedGeminiOrgs,
   resolveCoolingGeminiOrgs,
   runGeminiRouteFailover,
@@ -1284,6 +1286,8 @@ Return ONLY a valid JSON object with format:
                 const block = blockedOrgs.get(orgId);
                 return Boolean(block && !block.probeEligible);
               },
+              isRouteBlocked: route => isGeminiRouteUnauthorizedBlocked(route),
+              onRouteUnauthorized: route => persistUnauthorizedGeminiRoute(route, geminiRoutes),
               blockedOrgInfo: orgId => {
                 const block = blockedOrgs.get(orgId);
                 return block ? { retryAt: block.resumeAt, reasonCode: block.reasonCode } : undefined;

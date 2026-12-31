@@ -32,7 +32,9 @@ import {
   attachGeminiRouteErrorSidecar,
   configuredGeminiRoutes,
   geminiRouteOrg,
+  isGeminiRouteUnauthorizedBlocked,
   persistAllRoutesUnauthorized,
+  persistUnauthorizedGeminiRoute,
   resolveBlockedGeminiOrgs,
   resolveCoolingGeminiOrgs,
   runGeminiRouteFailover,
@@ -404,6 +406,8 @@ async function callGemini(prompt: string): Promise<{ text: string; provider: str
         const block = blockedOrgs.get(orgId);
         return Boolean(block && !block.probeEligible);
       },
+      isRouteBlocked: route => isGeminiRouteUnauthorizedBlocked(route),
+      onRouteUnauthorized: route => persistUnauthorizedGeminiRoute(route, routes),
       blockedOrgInfo: orgId => {
         const block = blockedOrgs.get(orgId);
         return block ? { retryAt: block.resumeAt, reasonCode: block.reasonCode } : undefined;

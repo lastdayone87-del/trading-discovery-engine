@@ -215,6 +215,8 @@ async function completeModelCall(input: {
                 THEN COALESCE(request_metadata,'{}'::jsonb) || '{"budgetCharged":true}'::jsonb
               WHEN provider='freeai' AND $2<>'SUCCESS'
                 THEN COALESCE(request_metadata,'{}'::jsonb) || '{"budgetCharged":false}'::jsonb
+              WHEN provider='gemini' AND $6='DECISION2_HTTP_401'
+                THEN COALESCE(request_metadata,'{}'::jsonb) || '{"budgetCharged":false}'::jsonb
               ELSE request_metadata
             END
       WHERE id=$1`,

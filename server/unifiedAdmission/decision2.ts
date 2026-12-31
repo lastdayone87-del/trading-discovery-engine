@@ -299,6 +299,7 @@ export async function callDecision2(input: {
   let authCount = 0;
   const attemptedOrgs = new Set<string>();
   const exhaustedOrgs = new Set<string>();
+  const persistedAuthOrgs = new Set<string>();
   const recordFailure = (candidate: UnifiedProviderFailure) => {
     last = candidate;
     attemptedCount += 1;
@@ -369,6 +370,7 @@ export async function callDecision2(input: {
       if (!response.ok) {
         const errorText = `${response.status} ${JSON.stringify(body).slice(0, 500)}`;
         const rateLimited = response.status === 429 || response.status === 503;
+        const unauthorized = response.status === 401;
         if (rateLimited) {
           const { untilMs, isDaily } = rateLimitCooldownInfo(response, errorText, now());
           setCooldown(slot.routeId, untilMs);
@@ -402,6 +404,30 @@ export async function callDecision2(input: {
           } catch {
             // Leave probeSettled=false so finally releases the lease.
           }
+        } else if (unauthorized) {
+          const authUntilMs = now() + 24 * 60 * 60_000;
+          setCooldown(slot.routeId, authUntilMs);
+          // Persist an org-wide BLOCKED row immediately when this key is the
+          // sole configured route in its org, even if sibling orgs stay healthy.
+          // Shared-org pools keep sibling keys alive unless all fail below.
+          if (slots.filter(candidate => candidate.orgId === slot.orgId).length === 1) {
+            try {
+              await capacity.recordExhausted({
+                provider: 'gemini',
+                scopeKey: slot.orgId,
+                operation: '*',
+                state: 'BLOCKED',
+                reasonCode: 'PROVIDER_ROUTE_UNAUTHORIZED',
+                resumeAt: authUntilMs,
+              });
+              persistedAuthOrgs.add(slot.orgId);
+              probeSettled = true;
+            } catch {
+              // Leave probeSettled=false so finally releases the lease.
+            }
+          }
+          // Do not consume the attempt-1 budgetCharged slot on an unauthorized key.
+          attemptIndex = Math.max(0, attemptIndex - 1);
         }
         const errorCode = `DECISION2_HTTP_${response.status}`;
         await input.logger.complete({
@@ -483,6 +509,7 @@ export async function callDecision2(input: {
   if (authFailure && attemptedCount > 0 && authCount === attemptedCount) {
     const resumeAt = now() + 24 * 60 * 60_000;
     for (const org of attemptedOrgs) {
+      if (persistedAuthOrgs.has(org)) continue;
       await capacity.recordExhausted({
         provider: 'gemini',
         scopeKey: org,

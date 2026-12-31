@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { GoogleGenAI } from '@google/genai';
 import { appendProviderCallEvent } from '../../db';
 import { executeProviderCall, getGeminiOrgSemanticCooldownExpiry, ProviderCallError, resolveGeminiRouteId } from '../../providerResilience';
@@ -318,8 +319,18 @@ export interface GeminiRouteFailoverOptions {
    * NEVER appended after healthy routes — zero HTTP calls until reset.
    */
   isOrgBlocked?: (orgId: string) => boolean;
+  /**
+   * Optional per-route block predicate (e.g. a single dead key sharing a
+   * quota-pool org label with healthy sibling keys).
+   */
+  isRouteBlocked?: (route: GeminiRoute) => boolean;
   /** Optional metadata lookup for blocked orgs (used when all routes are blocked). */
   blockedOrgInfo?: (orgId: string) => { retryAt?: number | null; reasonCode?: string | null } | undefined;
+  /**
+   * Called immediately whenever a single route returns a confirmed permanent
+   * PROVIDER_ROUTE_UNAUTHORIZED (401), even when other keys remain healthy.
+   */
+  onRouteUnauthorized?: (route: GeminiRoute, error: unknown) => Promise<void> | void;
   /** Caller cancellation: no route may start after this signal aborts. */
   signal?: AbortSignal;
   /**
@@ -349,6 +360,73 @@ export function attachGeminiRouteErrorSidecar(error: unknown, route: GeminiRoute
   }
 }
 
+export const GEMINI_UNAUTHORIZED_ROUTE_BLOCK_MS = 24 * 60 * 60_000;
+const unauthorizedRouteUntilMs = new Map<string, number>();
+
+function unauthorizedRouteCacheKey(route: GeminiRoute): string {
+  const fingerprint = createHash('sha256').update(route.key).digest('hex').slice(0, 16);
+  return `${route.id}\u0000${fingerprint}`;
+}
+
+export function isGeminiRouteUnauthorizedBlocked(route: GeminiRoute, nowMs: number = Date.now()): boolean {
+  const key = unauthorizedRouteCacheKey(route);
+  const until = unauthorizedRouteUntilMs.get(key);
+  if (until === undefined) return false;
+  if (until <= nowMs) {
+    unauthorizedRouteUntilMs.delete(key);
+    return false;
+  }
+  return true;
+}
+
+export function markGeminiRouteUnauthorized(route: GeminiRoute, nowMs: number = Date.now()): number {
+  const until = nowMs + GEMINI_UNAUTHORIZED_ROUTE_BLOCK_MS;
+  unauthorizedRouteUntilMs.set(unauthorizedRouteCacheKey(route), until);
+  return until;
+}
+
+export function clearGeminiRouteUnauthorized(route: GeminiRoute): void {
+  unauthorizedRouteUntilMs.delete(unauthorizedRouteCacheKey(route));
+}
+
+export function resetGeminiUnauthorizedRouteCacheForTests(): void {
+  unauthorizedRouteUntilMs.clear();
+}
+
+/**
+ * Block a single unauthorized Gemini route immediately: marks its fingerprinted
+ * entry blocked in-memory for 24h, and persists a `BLOCKED` row in
+ * `provider_capacity_state` whenever it is the sole configured route in its
+ * quota org (so sibling keys sharing an org label are never collateral damage).
+ */
+export async function persistUnauthorizedGeminiRoute(
+  route: GeminiRoute,
+  routes: GeminiRoute[],
+  deps: {
+    nowMs?: number;
+    recordExhausted?: typeof recordProviderCapacityExhausted;
+  } = {},
+): Promise<void> {
+  const nowMs = deps.nowMs ?? Date.now();
+  const resumeAt = markGeminiRouteUnauthorized(route, nowMs);
+  const org = geminiRouteOrg(route);
+  const sameOrgCount = routes.filter(candidate => geminiRouteOrg(candidate) === org).length;
+  if (sameOrgCount !== 1) return;
+  const record = deps.recordExhausted ?? recordProviderCapacityExhausted;
+  try {
+    await record({
+      provider: 'gemini',
+      scopeKey: org,
+      operation: '*',
+      state: 'BLOCKED',
+      reasonCode: 'PROVIDER_ROUTE_UNAUTHORIZED',
+      resumeAt,
+    });
+  } catch {
+    // In-memory block still protects this process until restart.
+  }
+}
+
 /**
  * When every configured Gemini key returns 401/403, durably mark each unique
  * org BLOCKED (operation='*') in provider_capacity_state so no caller retries
@@ -362,7 +440,7 @@ export async function persistAllRoutesUnauthorized(error: unknown, routes: Gemin
     : null;
   const orgs = [...new Set(routes.map(geminiRouteOrg))].filter(org => !allowedOrgs || allowedOrgs.has(org));
   if (!orgs.length) return;
-  const resumeAt = Date.now() + 24 * 60 * 60_000;
+  const resumeAt = Date.now() + GEMINI_UNAUTHORIZED_ROUTE_BLOCK_MS;
   let persistedResumeAt = resumeAt;
   for (const org of orgs) {
     try {
@@ -456,7 +534,7 @@ export async function withGeminiProbeLease<T>(
           operation: probe.operation,
           state: isAuthFailure ? 'BLOCKED' : 'EXHAUSTED',
           reasonCode: isAuthFailure ? 'PROVIDER_ROUTE_UNAUTHORIZED' : 'GEMINI_PROBE_FAILED',
-          resumeAt: Date.now() + 90_000,
+          resumeAt: Date.now() + (isAuthFailure ? GEMINI_UNAUTHORIZED_ROUTE_BLOCK_MS : 90_000),
         });
         settled = true;
       } catch {
@@ -486,7 +564,8 @@ export async function runGeminiRouteFailover<T>(
 ): Promise<T> {
   const isCooling = opts?.isOrgCooling ?? (() => false);
   const isBlocked = opts?.isOrgBlocked ?? (() => false);
-  const eligible = routes.filter(route => !isBlocked(geminiRouteOrg(route)));
+  const isRouteBlocked = opts?.isRouteBlocked ?? (() => false);
+  const eligible = routes.filter(route => !isBlocked(geminiRouteOrg(route)) && !isRouteBlocked(route));
   if (routes.length > 0 && eligible.length === 0) {
     const blockedInfos = [...new Set(routes.map(geminiRouteOrg))]
       .map(orgId => opts?.blockedOrgInfo?.(orgId))
@@ -573,7 +652,9 @@ export async function runGeminiRouteFailover<T>(
     recordProviderAttempt(opts?.budget, 'gemini');
     if (opts?.budget) opts.budget.remaining -= 1;
     try {
-      return await call(route);
+      const value = await call(route);
+      clearGeminiRouteUnauthorized(route);
+      return value;
     } catch (error) {
       lastError = error;
       const routeScopedReasons = error instanceof ProviderCallError && Array.isArray(error.providerReasons)
@@ -585,6 +666,9 @@ export async function runGeminiRouteFailover<T>(
       if (routeUnauthorized) {
         unauthorizedFailures += 1;
         unauthorizedOrgs.add(failedGeminiOrg(error, route));
+        if (opts?.onRouteUnauthorized) {
+          await Promise.resolve(opts.onRouteUnauthorized(route, error)).catch(() => undefined);
+        }
       } else {
         nonUnauthorizedFailures += 1;
       }
@@ -723,6 +807,8 @@ export function defaultClient(): SemanticModelClient | undefined {
         const block = blockedOrgs.get(orgId);
         return Boolean(block && !block.probeEligible);
       },
+      isRouteBlocked: route => isGeminiRouteUnauthorizedBlocked(route),
+      onRouteUnauthorized: route => persistUnauthorizedGeminiRoute(route, routes),
       blockedOrgInfo: orgId => {
         const block = blockedOrgs.get(orgId);
         return block ? { retryAt: block.resumeAt, reasonCode: block.reasonCode } : undefined;

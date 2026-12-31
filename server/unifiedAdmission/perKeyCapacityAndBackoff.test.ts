@@ -6,7 +6,16 @@ import { callGlyph, resetGlyphCooldown } from './glyph';
 import { formatPgErrorDiagnostics, glmDeferAttemptCount, isTransientGlmFailureReason } from '../channelAdmission/index';
 import { safeJsonStringify, safeSliceText, sanitizeLoneSurrogates } from '../channelAdmission/store';
 
-import { runGeminiRouteFailover } from '../evidenceEngine/providers/GeminiSemanticProvider';
+import { readFileSync } from 'node:fs';
+import {
+  clearGeminiRouteUnauthorized,
+  GEMINI_UNAUTHORIZED_ROUTE_BLOCK_MS,
+  isGeminiRouteUnauthorizedBlocked,
+  persistUnauthorizedGeminiRoute,
+  resetGeminiUnauthorizedRouteCacheForTests,
+  runGeminiRouteFailover,
+} from '../evidenceEngine/providers/GeminiSemanticProvider';
+import { ProviderCallError } from '../providerResilience';
 import { recordProviderCapacitySuccess, type GeminiCapacityScopeBlock } from '../providerCapacityState';
 
 test('dailyCap returns null when no override env var is set and blank primary does not shadow legacy var', async () => {
@@ -564,4 +573,264 @@ test('recordProviderCapacitySuccess requires matching lease ownership to clear a
   assert.equal(captured[0].values[4], '2026-12-31 17:02:00.123456+00');
   assert.equal(captured[0].values[5], '*');
 });
+
+test('callDecision2 immediately blocks a single 401 key without blocking healthy siblings, refunds budgetCharged, and excludes dead key on subsequent calls', async () => {
+  resetDecision2Cooldowns();
+  const nowMs = Date.parse('2026-12-31T22:00:00Z');
+  const env: NodeJS.ProcessEnv = { GEMINI_API_KEY: 'dead-key', GEMINI_API_KEY_2: 'live-key' };
+  const recorded: Array<{ scopeKey: string; operation: string; state: string; reasonCode: string; resumeAt: number }> = [];
+  const reservations: Array<{ route: string; budgetCharged: boolean }> = [];
+  const completions: Array<{ id: string; outcome: string; errorCode?: string | null }> = [];
+  const fetchedRoutes: string[] = [];
+
+  const capacity = {
+    getScopeBlocks: async () => {
+      const map = new Map<string, GeminiCapacityScopeBlock>();
+      for (const r of recorded) {
+        if (r.state === 'BLOCKED' && r.resumeAt > nowMs) {
+          map.set(r.scopeKey, { state: 'BLOCKED', operation: r.operation, resumeAt: r.resumeAt, reasonCode: r.reasonCode, probeEligible: false });
+        }
+      }
+      return map;
+    },
+    tryAcquireProbe: async () => null,
+    releaseProbe: async () => undefined,
+    recordExhausted: async (inp: { scopeKey: string; operation: string; state: 'EXHAUSTED' | 'BLOCKED'; reasonCode: string; resumeAt: number }) => {
+      recorded.push({ scopeKey: inp.scopeKey, operation: inp.operation, state: inp.state, reasonCode: inp.reasonCode, resumeAt: inp.resumeAt });
+      return inp.resumeAt;
+    },
+    recordSuccess: async () => undefined,
+  };
+  const logger = {
+    reserve: async (inp: { requestMetadata: Record<string, unknown> }) => {
+      const route = String(inp.requestMetadata.route);
+      reservations.push({ route, budgetCharged: inp.requestMetadata.budgetCharged === true });
+      return `call-${reservations.length}`;
+    },
+    complete: async (inp: { id: string; outcome: string; errorCode?: string | null }) => {
+      completions.push({ id: inp.id, outcome: inp.outcome, errorCode: inp.errorCode });
+    },
+  };
+  const fetchImpl = async (_url: unknown, init?: RequestInit) => {
+    const key = new Headers(init?.headers).get('x-goog-api-key');
+    fetchedRoutes.push(key || '');
+    if (key === 'dead-key') return new Response(JSON.stringify({ error: 'disabled' }), { status: 401 });
+    return new Response(JSON.stringify({
+      answers: {
+        is_trading_activity: { noul: 0.9 },
+        has_substantive_trading_evidence: { noul: 0.9 },
+      },
+    }), { status: 200 });
+  };
+
+  // Pick a channelId whose deterministic start hits slot-1 (dead-key) first.
+  const firstChannelId = Array.from({ length: 20 }, (_, i) => `UCdeadfirst-${i}`).find(id => {
+    let h = 0;
+    for (let i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) >>> 0;
+    return h % 2 === 0;
+  })!;
+  const first = await callDecision2({ text: 'x', channelId: firstChannelId, checksum: 'chk-d2', env, now: () => nowMs, capacity, logger, fetchImpl });
+  assert.equal(first.ok, true);
+  assert.deepEqual(fetchedRoutes, ['dead-key', 'live-key']);
+  assert.equal(recorded.length, 1, 'dead sole-key org must be BLOCKED immediately even though sibling succeeded');
+  assert.deepEqual(recorded[0], {
+    scopeKey: 'slot-1',
+    operation: '*',
+    state: 'BLOCKED',
+    reasonCode: 'PROVIDER_ROUTE_UNAUTHORIZED',
+    resumeAt: nowMs + GEMINI_UNAUTHORIZED_ROUTE_BLOCK_MS,
+  });
+  assert.equal(reservations[0].budgetCharged, true);
+  assert.equal(reservations[1].budgetCharged, true, 'attemptIndex must refund on 401 so healthy winner carries budgetCharged=true');
+  assert.equal(completions[0].errorCode, 'DECISION2_HTTP_401');
+  assert.equal(completions[1].outcome, 'SUCCESS');
+
+  // Verify evaluator.ts releases budgetCharged on Gemini DECISION2_HTTP_401.
+  const evaluatorSrc = readFileSync(new URL('./evaluator.ts', import.meta.url), 'utf8');
+  assert.match(evaluatorSrc, /WHEN provider='gemini' AND \$6='DECISION2_HTTP_401'\s+THEN COALESCE\(request_metadata,'\{\}'::jsonb\) \|\| '\{"budgetCharged":false\}'::jsonb/);
+
+  // Subsequent call MUST skip slot-1 completely (0 HTTP calls to dead-key).
+  fetchedRoutes.length = 0;
+  const second = await callDecision2({ text: 'x', channelId: firstChannelId, checksum: 'chk-d2', env, now: () => nowMs, capacity, logger, fetchImpl });
+  assert.equal(second.ok, true);
+  assert.deepEqual(fetchedRoutes, ['live-key']);
+});
+
+test('callDecision2 shared-org 401 blocks only the failing key in-memory without blocking healthy sibling org row', async () => {
+  resetDecision2Cooldowns();
+  const nowMs = Date.parse('2026-12-31T22:00:00Z');
+  const env: NodeJS.ProcessEnv = {
+    GEMINI_API_KEY: 'dead-shared',
+    GEMINI_ORG_ID: 'shared-org',
+    GEMINI_API_KEY_2: 'live-shared',
+    GEMINI_ORG_ID_2: 'shared-org',
+  };
+  const recorded: string[] = [];
+  const fetchedKeys: string[] = [];
+  const res = await callDecision2({
+    text: 'x',
+    channelId: 'UCshared',
+    checksum: 'chk-shared',
+    env,
+    now: () => nowMs,
+    capacity: {
+      getScopeBlocks: async () => new Map(),
+      tryAcquireProbe: async () => null,
+      releaseProbe: async () => undefined,
+      recordExhausted: async (inp) => { recorded.push(`${inp.scopeKey}:${inp.state}`); return inp.resumeAt; },
+      recordSuccess: async () => undefined,
+    },
+    logger: { reserve: async () => 'id-s', complete: async () => undefined },
+    fetchImpl: async (_url, init) => {
+      const key = new Headers(init?.headers).get('x-goog-api-key') || '';
+      fetchedKeys.push(key);
+      if (key === 'dead-shared') return new Response('{}', { status: 401 });
+      return new Response(JSON.stringify({ answers: { is_trading_activity: { noul: 0.9 }, has_substantive_trading_evidence: { noul: 0.9 } } }), { status: 200 });
+    },
+  });
+  assert.equal(res.ok, true);
+  assert.deepEqual(fetchedKeys, ['dead-shared', 'live-shared']);
+  assert.deepEqual(recorded, [], 'shared-org DB row must NOT be blocked when a sibling key succeeds');
+
+  // Next call skips dead-shared in-memory and calls live-shared directly.
+  fetchedKeys.length = 0;
+  const next = await callDecision2({
+    text: 'x',
+    channelId: 'UCshared2',
+    checksum: 'chk-shared2',
+    env,
+    now: () => nowMs + 1_000,
+    capacity: {
+      getScopeBlocks: async () => new Map(),
+      tryAcquireProbe: async () => null,
+      releaseProbe: async () => undefined,
+      recordExhausted: async (inp) => inp.resumeAt,
+      recordSuccess: async () => undefined,
+    },
+    logger: { reserve: async () => 'id-s2', complete: async () => undefined },
+    fetchImpl: async (_url, init) => {
+      const key = new Headers(init?.headers).get('x-goog-api-key') || '';
+      fetchedKeys.push(key);
+      return new Response(JSON.stringify({ answers: { is_trading_activity: { noul: 0.9 }, has_substantive_trading_evidence: { noul: 0.9 } } }), { status: 200 });
+    },
+  });
+  assert.equal(next.ok, true);
+  assert.deepEqual(fetchedKeys, ['live-shared']);
+});
+
+test('callDecision2 recovery probe after 24h restores HEALTHY on 200 and re-blocks for 24h on 401', async () => {
+  resetDecision2Cooldowns();
+  const baseMs = Date.parse('2026-12-31T22:00:00Z');
+  const after24h = baseMs + GEMINI_UNAUTHORIZED_ROUTE_BLOCK_MS + 1;
+  const env: NodeJS.ProcessEnv = { GEMINI_API_KEY: 'recover-key' };
+  const probeBlocks = new Map<string, GeminiCapacityScopeBlock>([
+    ['slot-1', { state: 'BLOCKED', operation: '*', resumeAt: after24h - 1, reasonCode: 'PROVIDER_ROUTE_UNAUTHORIZED', probeEligible: true }],
+  ]);
+
+  let successes = 0;
+  const recovered = await callDecision2({
+    text: 'x',
+    channelId: 'UCrec',
+    checksum: 'chk-rec',
+    env,
+    now: () => after24h,
+    capacity: {
+      getScopeBlocks: async () => probeBlocks,
+      tryAcquireProbe: async (scopeKey, operation) => ({ provider: 'gemini', scopeKey, operation, leaseUntil: new Date(after24h + 120_000).toISOString() }),
+      releaseProbe: async () => undefined,
+      recordExhausted: async (inp) => inp.resumeAt,
+      recordSuccess: async () => { successes++; },
+    },
+    logger: { reserve: async () => 'id-r', complete: async () => undefined },
+    fetchImpl: async () => new Response(JSON.stringify({ answers: { is_trading_activity: { noul: 0.9 }, has_substantive_trading_evidence: { noul: 0.9 } } }), { status: 200 }),
+  });
+  assert.equal(recovered.ok, true);
+  assert.equal(successes, 1);
+
+  const reblocked: Array<{ state: string; resumeAt: number; reasonCode: string }> = [];
+  const stillDead = await callDecision2({
+    text: 'x',
+    channelId: 'UCstilldead',
+    checksum: 'chk-sd',
+    env,
+    now: () => after24h + 10_000,
+    capacity: {
+      getScopeBlocks: async () => probeBlocks,
+      tryAcquireProbe: async (scopeKey, operation) => ({ provider: 'gemini', scopeKey, operation, leaseUntil: new Date(after24h + 130_000).toISOString() }),
+      releaseProbe: async () => undefined,
+      recordExhausted: async (inp) => { reblocked.push({ state: inp.state, resumeAt: inp.resumeAt, reasonCode: inp.reasonCode }); return inp.resumeAt; },
+      recordSuccess: async () => undefined,
+    },
+    logger: { reserve: async () => 'id-sd', complete: async () => undefined },
+    fetchImpl: async () => new Response('{}', { status: 401 }),
+  });
+  assert.equal(stillDead.ok, false);
+  assert.equal(reblocked.length, 1);
+  assert.equal(reblocked[0].state, 'BLOCKED');
+  assert.equal(reblocked[0].reasonCode, 'PROVIDER_ROUTE_UNAUTHORIZED');
+  assert.equal(reblocked[0].resumeAt, after24h + 10_000 + GEMINI_UNAUTHORIZED_ROUTE_BLOCK_MS);
+});
+
+test('GeminiSemanticProvider per-route 401 blocking excludes dead keys across calls, spares shared-org siblings, and recovers cleanly', async () => {
+  resetGeminiUnauthorizedRouteCacheForTests();
+  const routes = [
+    { id: 'gemini-6', key: 'k-dead-6', orgId: 'slot-6' },
+    { id: 'gemini-10', key: 'k-live-10', orgId: 'slot-10' },
+  ];
+  const persisted: Array<{ scopeKey: string; state: string; reasonCode: string }> = [];
+  const calls: string[] = [];
+
+  const first = await runGeminiRouteFailover(routes, async route => {
+    calls.push(route.id);
+    if (route.id === 'gemini-6') {
+      throw new ProviderCallError('401', 'CREDENTIALS_EXHAUSTED', true, {
+        status: 401,
+        providerReasons: ['PROVIDER_ROUTE_UNAUTHORIZED'],
+        routeScoped: true,
+      });
+    }
+    return route.id;
+  }, {
+    isRouteBlocked: route => isGeminiRouteUnauthorizedBlocked(route),
+    onRouteUnauthorized: route => persistUnauthorizedGeminiRoute(route, routes, {
+      recordExhausted: async inp => {
+        persisted.push({ scopeKey: inp.scopeKey, state: inp.state, reasonCode: inp.reasonCode });
+        return inp.resumeAt;
+      },
+    }),
+  });
+  assert.equal(first, 'gemini-10');
+  assert.deepEqual(calls, ['gemini-6', 'gemini-10']);
+  assert.deepEqual(persisted, [{ scopeKey: 'slot-6', state: 'BLOCKED', reasonCode: 'PROVIDER_ROUTE_UNAUTHORIZED' }]);
+
+  // Subsequent call skips gemini-6 immediately without invoking it.
+  calls.length = 0;
+  const second = await runGeminiRouteFailover(routes, async route => {
+    calls.push(route.id);
+    return route.id;
+  }, {
+    isRouteBlocked: route => isGeminiRouteUnauthorizedBlocked(route),
+  });
+  assert.equal(second, 'gemini-10');
+  assert.deepEqual(calls, ['gemini-10']);
+
+  // Recovery clears the in-memory block.
+  clearGeminiRouteUnauthorized(routes[0]);
+  assert.equal(isGeminiRouteUnauthorizedBlocked(routes[0]), false);
+
+  // Shared-org sibling key is NOT persisted as org BLOCKED when only one sibling fails 401.
+  resetGeminiUnauthorizedRouteCacheForTests();
+  const shared = [
+    { id: 'gemini-a1', key: 'shared-dead', orgId: 'shared-org' },
+    { id: 'gemini-a2', key: 'shared-live', orgId: 'shared-org' },
+  ];
+  const sharedPersisted: string[] = [];
+  await persistUnauthorizedGeminiRoute(shared[0], shared, {
+    recordExhausted: async inp => { sharedPersisted.push(inp.scopeKey); return inp.resumeAt; },
+  });
+  assert.equal(isGeminiRouteUnauthorizedBlocked(shared[0]), true);
+  assert.equal(isGeminiRouteUnauthorizedBlocked(shared[1]), false);
+  assert.deepEqual(sharedPersisted, []);
+});
+
 
