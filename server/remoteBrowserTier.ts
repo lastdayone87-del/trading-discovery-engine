@@ -47,9 +47,20 @@ export const BLOCKED_SUBRESOURCE_TYPES = new Set([
   'font',
   'texttrack',
   'eventsource',
-  'websocket',
   'manifest',
 ]);
+
+/**
+ * Heavy binary asset URL patterns blocked directly inside Chromium via CDP
+ * `Network.setBlockedURLs` BEFORE `Fetch.requestPaused` crosses the remote
+ * tunnel to the VPS. Uses `*.ext` + `*.ext?*` so JS/CSS/API paths are never
+ * matched; `*.svg` is omitted to avoid collapsing icon-only buttons.
+ */
+export const BLOCKED_ASSET_URL_PATTERNS = [
+  'png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'bmp', 'ico',
+  'mp4', 'webm', 'mov', 'avi', 'mp3', 'wav', 'ogg', 'm4a',
+  'woff', 'woff2', 'ttf', 'otf', 'eot',
+].flatMap(ext => [`*.${ext}`, `*.${ext}?*`]);
 
 /**
  * Only these non-navigation subresource types may use the short-lived
@@ -292,9 +303,15 @@ type RemotePopupPage = {
   waitForLoadState: (state: string, opts?: { timeout?: number }) => Promise<void>;
   close: () => Promise<void>;
 };
+type RemoteCdpSession = {
+  send: (method: string, params?: Record<string, unknown>) => Promise<unknown>;
+  detach?: () => Promise<unknown>;
+};
 type RemoteContext = {
   newPage: () => Promise<RemotePage>;
   route: (pattern: string, handler: (route: RemoteRoute) => Promise<void>) => Promise<void>;
+  routeWebSocket?: (pattern: RegExp, handler: (ws: { close: () => Promise<unknown> }) => Promise<void> | void) => Promise<void>;
+  newCDPSession?: (page: RemotePage) => Promise<RemoteCdpSession>;
 };
 type RemoteBrowser = {
   contexts: () => RemoteContext[];
@@ -452,6 +469,11 @@ export async function attemptRemoteBrowserTier(
           await route.abort().catch(() => { /* settled */ });
         }
       }));
+      if (typeof context.routeWebSocket === 'function') {
+        await bounded(context.routeWebSocket(/.*/, async (ws) => {
+          await ws.close().catch(() => { /* settled */ });
+        }));
+      }
     } catch (error) {
       if (isTierTimeout(error)) return { kind: 'incomplete', reason: 'budget-exhausted' };
       const capacity = capacityFromError(error);
@@ -466,6 +488,22 @@ export async function attemptRemoteBrowserTier(
       const capacity = capacityFromError(error);
       if (capacity) return capacity;
       return { kind: 'incomplete', reason: 'setup-failed' };
+    }
+    // Block heavy binary asset extensions directly inside remote Chromium
+    // before Fetch.requestPaused crosses the VPS tunnel. Best-effort only:
+    // context.route still aborts extensionless image/media/font requests.
+    let cdpSession: RemoteCdpSession | null = null;
+    if (typeof context.newCDPSession === 'function') {
+      try {
+        cdpSession = await bounded(context.newCDPSession(page));
+        await bounded(cdpSession.send('Network.enable'));
+        await bounded(cdpSession.send('Network.setBlockedURLs', { urls: BLOCKED_ASSET_URL_PATTERNS }));
+      } catch {
+        if (cdpSession?.detach) {
+          await cdpSession.detach().catch(() => { /* best-effort detach */ });
+        }
+        cdpSession = null;
+      }
     }
     let interactionFailure: string | null = null;
     const noteInteractionFailure = (reason: string): void => {
@@ -742,6 +780,17 @@ export async function attemptRemoteBrowserTier(
         interactiveEvidence: interactiveEvidence || snapshotCommunityLinks,
       };
     } finally {
+      if (cdpSession?.detach) {
+        let detachTimer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            Promise.resolve().then(() => cdpSession!.detach!()).catch(() => { /* best-effort detach */ }),
+            new Promise<void>((resolve) => { detachTimer = setTimeout(resolve, 2000); }),
+          ]);
+        } finally {
+          if (detachTimer) clearTimeout(detachTimer);
+        }
+      }
       let pageCloseTimer: ReturnType<typeof setTimeout> | undefined;
       try {
         await Promise.race([

@@ -2,6 +2,7 @@ import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   attemptRemoteBrowserTier,
+  BLOCKED_ASSET_URL_PATTERNS,
   BLOCKED_SUBRESOURCE_TYPES,
   createSessionSubresourceAssessor,
   MAX_SUBRESOURCE_DNS_CACHE_TTL_MS,
@@ -739,5 +740,93 @@ test('subresource cache normalizes denied hostnames, anchors TTL to query start,
   assert.equal((await assessPlain('https://plain.example/1.js')).allowed, true);
   assert.equal((await assessPlain('https://plain.example/2.js')).allowed, true);
   assert.equal(plainCalls, 2);
+});
+
+test('routeWebSocket is registered before page creation and closes sockets without connecting to origin', async () => {
+  setRemoteEnv();
+  const order: string[] = [];
+  let wsHandler: ((ws: { close: () => Promise<unknown>; connectToServer?: () => void }) => Promise<void> | void) | undefined;
+  const page = createFakePage().page;
+  const context = {
+    route: async () => { order.push('route'); },
+    routeWebSocket: async (pattern: RegExp, handler: typeof wsHandler) => {
+      assert.ok(pattern.test('wss://stream.example/ws'));
+      order.push('routeWebSocket');
+      wsHandler = handler;
+    },
+    newPage: async () => { order.push('newPage'); return page; },
+  };
+  const browser = {
+    contexts: () => [context],
+    newContext: async () => context,
+    close: async () => {},
+  };
+  const outcome = await attemptRemoteBrowserTier('https://creator.example/community', {
+    connectOverCDP: async () => browser,
+    resolveHost: PUBLIC_RESOLVER,
+  });
+  assert.equal(outcome.kind, 'complete-no-match');
+  assert.deepEqual(order, ['route', 'routeWebSocket', 'newPage']);
+  assert.ok(wsHandler);
+
+  let closed = 0;
+  let connected = 0;
+  await wsHandler!({
+    close: async () => { closed++; },
+    connectToServer: () => { connected++; },
+  });
+  assert.equal(closed, 1);
+  assert.equal(connected, 0);
+});
+
+test('CDP Network.setBlockedURLs runs before goto, excludes svg/js/css, detaches cleanly, and fails open to route guard', async () => {
+  setRemoteEnv();
+  assert.ok(BLOCKED_ASSET_URL_PATTERNS.includes('*.png'));
+  assert.ok(BLOCKED_ASSET_URL_PATTERNS.includes('*.png?*'));
+  assert.ok(BLOCKED_ASSET_URL_PATTERNS.includes('*.woff2'));
+  assert.ok(BLOCKED_ASSET_URL_PATTERNS.includes('*.mp4'));
+  assert.ok(BLOCKED_ASSET_URL_PATTERNS.every(p => !/\.(svg|js|css|html|json)\b/i.test(p)), 'must not block svg/js/css/html/json');
+
+  const events: string[] = [];
+  const page = createFakePage({ goto: async () => { events.push('goto'); return { status: () => 200 }; } }).page;
+  const context = {
+    route: async () => { events.push('route'); },
+    newPage: async () => { events.push('newPage'); return page; },
+    newCDPSession: async () => {
+      events.push('newCDPSession');
+      return {
+        send: async (method: string, params?: Record<string, unknown>) => {
+          events.push(`send:${method}`);
+          if (method === 'Network.setBlockedURLs') {
+            assert.deepEqual(params?.urls, BLOCKED_ASSET_URL_PATTERNS);
+          }
+        },
+        detach: async () => { events.push('detach'); },
+      };
+    },
+  };
+  const browser = {
+    contexts: () => [context],
+    newContext: async () => context,
+    close: async () => {},
+  };
+  const ok = await attemptRemoteBrowserTier('https://creator.example/community', {
+    connectOverCDP: async () => browser,
+    resolveHost: PUBLIC_RESOLVER,
+  });
+  assert.equal(ok.kind, 'complete-no-match');
+  assert.deepEqual(events, ['route', 'newPage', 'newCDPSession', 'send:Network.enable', 'send:Network.setBlockedURLs', 'goto', 'detach']);
+
+  // Graceful fallback when CDP session creation fails.
+  const fallbackContext = {
+    route: async () => {},
+    newPage: async () => page,
+    newCDPSession: async () => { throw new Error('cdp unsupported'); },
+  };
+  const fallbackOutcome = await attemptRemoteBrowserTier('https://creator.example/community', {
+    connectOverCDP: async () => ({ contexts: () => [fallbackContext], newContext: async () => fallbackContext, close: async () => {} }),
+    resolveHost: PUBLIC_RESOLVER,
+  });
+  assert.equal(fallbackOutcome.kind, 'complete-no-match');
 });
 
