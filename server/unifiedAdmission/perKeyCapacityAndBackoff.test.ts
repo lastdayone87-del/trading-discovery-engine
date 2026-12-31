@@ -1037,6 +1037,33 @@ test('stale in-flight 200 cannot clear a newer 401 block and failover rechecks i
   assert.equal(d2Res.ok, true);
   assert.equal(isGeminiRouteUnauthorizedBlocked(route, nowMs + 20), true, 'stale decision2 200 must preserve newer 401 block');
 
+  // 1b. Same when another request marks 401 during logger.reserve() (before fetch starts).
+  resetDecision2Cooldowns();
+  const d2ReserveRace = await callDecision2({
+    text: 'x',
+    channelId: 'UCrace-res',
+    checksum: 'chk-race-res',
+    env: { GEMINI_API_KEY: 'race-key' },
+    now: () => nowMs,
+    capacity: {
+      getScopeBlocks: async () => new Map(),
+      tryAcquireProbe: async () => null,
+      releaseProbe: async () => undefined,
+      recordExhausted: async (inp) => inp.resumeAt,
+      recordSuccess: async () => undefined,
+    },
+    logger: {
+      reserve: async () => {
+        markGeminiRouteUnauthorized(route, nowMs + 5);
+        return 'id-race-res';
+      },
+      complete: async () => undefined,
+    },
+    fetchImpl: async () => new Response(JSON.stringify({ answers: { is_trading_activity: { noul: 0.9 }, has_substantive_trading_evidence: { noul: 0.9 } } }), { status: 200 }),
+  });
+  assert.equal(d2ReserveRace.ok, true);
+  assert.equal(isGeminiRouteUnauthorizedBlocked(route, nowMs + 20), true, '401 marked during reserve() must survive 200');
+
   // 2. runGeminiRouteFailover: same generation guard on success + loop-level isRouteBlocked recheck.
   resetGeminiUnauthorizedRouteCacheForTests();
   const r1 = { id: 'gemini-1', key: 'r1-key', orgId: 'org-1' };

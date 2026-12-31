@@ -338,6 +338,9 @@ export async function callDecision2(input: {
   for (const slot of ordered) {
     // Skip sibling keys whose org already hit 429/503 during this evaluation.
     if (exhaustedOrgs.has(slot.orgId)) continue;
+    const slotRoute = { id: slot.routeId, key: slot.key, orgId: slot.orgId };
+    if (isGeminiRouteUnauthorizedBlocked(slotRoute, now())) continue;
+    const authBlockGenBeforeCall = getGeminiRouteUnauthorizedGeneration(slotRoute);
     const isProbeOrg = scopeBlocks.get(slot.orgId)?.probeEligible === true;
     let heldProbe: ProviderCapacityProbe | null = null;
     if (isProbeOrg) {
@@ -374,7 +377,6 @@ export async function callDecision2(input: {
       if (heldProbe) await capacity.releaseProbe(heldProbe).catch(() => undefined);
       return failure({ errorCode: 'ADMISSION_SEMANTIC_BUDGET_EXHAUSTED', retryable: true, latencyMs: 0 });
     }
-    const authBlockGenBeforeCall = getGeminiRouteUnauthorizedGeneration({ id: slot.routeId, key: slot.key, orgId: slot.orgId });
     try {
       attemptedOrgs.add(slot.orgId);
       attemptedRouteIds.add(slot.routeId);
