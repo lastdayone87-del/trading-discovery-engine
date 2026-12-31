@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import { chromium } from 'playwright';
 import { crawlRenderedCommunitySurface, DEFAULT_BROWSER_FALLBACK_BUDGET, DECLARATIVE_SHADOW_SCAN_MAX_BYTES, advanceRenderedLifecycleStage, beginRenderedDeclarativeShadowScan, browserCauseSnippet, browserFallbackTelemetrySummary, buildRenderedLinkBaseline, classifyCrawlCatch, classifyRenderedPopupDestination, collectRenderedCrossOriginCandidates, countDeclarativeClosedShadowRoots, createRenderedRouteGuard, disposeRenderedRouteGuards, installRenderedRouteCloseCleanup, isDiscordDestinationUrl, isNativeDiscordInviteUrl, isExpectedRenderedRouteShutdownError, isTelegramPostPermalink, mergeRenderedPageContextCounts, planRevealedSameOriginEnqueues, popupMarkupEvidenceSourceUrl, readRenderedDeclarativeShadowScan, renderedCrawlStarted, renderedPopupWaitTimeoutMs, RenderedFallbackGate, renderedFallbackGate, resolveRenderedZeroPageReason, retainSkippableAnchorEvidence, shouldEnqueueRenderedCommunityLink, shouldEscalateToRenderedFallback, shouldRecordSaturatedBaselineGap, shouldSkipPreexistingSiblingPage, sumRenderedPageContextCounts, type BrowserFallbackTelemetry, type RenderedRouteLike } from './browserCommunityFallback';
+import { resetBloodTierCooldownForTest } from './bloodTier';
 import { RenderedAdmissionGovernor } from './renderedAdmissionGovernor';
 import { inferDiscordOwnership, makeDiscordCandidate } from './discordCandidates';
 import { redactCauseSnippet } from './crawlerTelemetry';
@@ -1884,4 +1886,51 @@ test('outer tier-chain catch records tier-error without marking chromium-local',
   assert.match(catchBlock, /appendNotStartedTier\(engine, 'tier-error', 'incomplete'\)/);
   assert.doesNotMatch(catchBlock, /engine:\s*'chromium-local'/);
   assert.doesNotMatch(catchBlock, /pushTierTrail\(\{[^}]*chromium-local/);
+});
+
+test('Blood bot-wall is preserved when Browserless is unconfigured and local fallback is disabled', async () => {
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      url: 'https://creator.example/community',
+      status: 403,
+      title: 'Just a moment...',
+      content_type: 'text/html',
+      content: `<html><head><title>Just a moment...</title></head><body>Checking your browser${' '.repeat(600)}</body></html>`,
+      request_id: 'bot-wall-regression',
+    }));
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
+  const { port } = server.address() as { port: number };
+  resetBloodTierCooldownForTest();
+  try {
+    await withTierChainEnv({
+      BLOOD_ENABLED: 'true',
+      BLOOD_BASE_URL: `http://127.0.0.1:${port}`,
+      MOLI_ENABLED: 'false',
+      LIGHTPANDA_ENABLED: 'false',
+      BROWSERLESS_WS_URL: undefined,
+      BROWSERLESS_BASE_URL: undefined,
+      BROWSERLESS_ENABLED: undefined,
+      LOCAL_CHROMIUM_FALLBACK: 'false',
+    }, async () => {
+      const result = await crawlRenderedCommunitySurface('https://creator.example/community', {
+        resolveHost: tierPublicResolver,
+      });
+      assert.equal(result.inspectedPages, 1);
+      assert.equal(result.failureClass, 'RENDERED_PARTIAL_COVERAGE');
+      assert.equal(result.complete, false);
+      assert.equal(result.retryable, true);
+      assert.equal(result.retryAt, undefined);
+      assert.equal(result.foundLocation, 'https://creator.example/community');
+      assert.match(result.detail, /Blood encountered a bot-wall\/challenge page/);
+      const trail = result.telemetry?.tierTrail || [];
+      assert.equal(trail.find(entry => entry.engine === 'blood')?.outcome, 'bot-wall');
+      assert.equal(trail.find(entry => entry.engine === 'blood')?.disposition, 'inspected');
+      assert.equal(trail.find(entry => entry.engine === 'chromium-local')?.reason, 'local-disabled');
+    });
+  } finally {
+    resetBloodTierCooldownForTest();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
 });

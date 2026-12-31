@@ -5614,10 +5614,12 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
     }
     telemetry.tierTrail = tierTrail;
   }
-  // All lightweight tiers bot-walled: return the bot-wall outcome when local
-  // fallback is disabled (remote terminal semantics); legacy local path may
-  // still attempt when fallback is enabled.
-  if (lastBotWall && remoteConfigured && !localFallback) {
+  // All lightweight tiers bot-walled: preserve the bot-wall outcome when local
+  // fallback is disabled (regardless of whether remote Browserless is configured)
+  // so inspected pages and challenge detail are never replaced with an
+  // attempt-free runtime-unavailable deferral. Legacy local path may still
+  // attempt when fallback is enabled.
+  if (lastBotWall && !localFallback) {
     finishTierTrail('skipped-after-resolution');
     telemetry.requestsStarted = 1;
     telemetry.requestsFinished = 1;
