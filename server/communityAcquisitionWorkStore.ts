@@ -1411,6 +1411,24 @@ export async function retireUnusableCommunityWork(
       // Batched optimistic state guard ensures concurrent slice updates,
       // terminal_evidence swaps, priority/execution changes, or concurrent
       // site_inspections mutations cannot be silently overwritten.
+      const hasCacheGuard = toResolve.some(item => item.cache_site_identity !== null);
+      const cacheGuardSql = hasCacheGuard
+        ? `
+            AND (
+              x.cache_site_identity IS NULL
+              OR EXISTS (
+                SELECT 1
+                  FROM site_inspections si
+                 WHERE si.site_identity = x.cache_site_identity
+                   AND si.outcome = x.cache_outcome
+                   AND si.last_observed_at IS NOT DISTINCT FROM x.cache_observed_at::timestamptz
+                   AND si.claim_status IS DISTINCT FROM 'PENDING'
+                   AND COALESCE(si.provenance->>'coverageBorrowable','') <> 'false'
+                   AND (x.cache_outcome <> 'INSPECTED_NO_MATCH' OR si.retryable IS NOT TRUE)
+                   AND (x.cache_failure_class IS NULL OR UPPER(COALESCE(si.failure_class,'')) = x.cache_failure_class)
+              )
+            )`
+        : '';
       const updated = await databaseClient.query(
         `UPDATE community_acquisition_url_state AS t
             SET state='RESOLVED',
@@ -1441,21 +1459,7 @@ export async function retireUnusableCommunityWork(
             AND t.attempts=x.attempts
             AND t.priority IS NOT DISTINCT FROM x.priority
             AND t.never_executed IS NOT DISTINCT FROM x.never_executed
-            AND t.terminal_evidence IS NOT DISTINCT FROM x.expected_terminal_evidence
-            AND (
-              x.cache_site_identity IS NULL
-              OR EXISTS (
-                SELECT 1
-                  FROM site_inspections si
-                 WHERE si.site_identity = x.cache_site_identity
-                   AND si.outcome = x.cache_outcome
-                   AND si.last_observed_at IS NOT DISTINCT FROM x.cache_observed_at::timestamptz
-                   AND si.claim_status IS DISTINCT FROM 'PENDING'
-                   AND COALESCE(si.provenance->>'coverageBorrowable','') <> 'false'
-                   AND (x.cache_outcome <> 'INSPECTED_NO_MATCH' OR si.retryable IS NOT TRUE)
-                   AND (x.cache_failure_class IS NULL OR UPPER(COALESCE(si.failure_class,'')) = x.cache_failure_class)
-              )
-            )`,
+            AND t.terminal_evidence IS NOT DISTINCT FROM x.expected_terminal_evidence${cacheGuardSql}`,
         [JSON.stringify(toResolve)],
       );
       retired += updated.rowCount || 0;

@@ -1139,5 +1139,44 @@ test('42P01 missing site_inspections table is handled gracefully in both retire 
   });
   assert.equal(dry.scanned, 1);
   assert.equal(dry.wouldResolve, 0);
+
+  const mkRejectDb = () => ({
+    async query(sql: string) {
+      if (sql.includes("terminal_reason='UNUSABLE_URL'")) return { rows: [], rowCount: 0 };
+      if (sql.includes('SELECT work_key') && sql.includes('FROM community_acquisition_url_state')) {
+        return {
+          rows: [{
+            work_key: 'm2',
+            channel_id: 'UC-m',
+            url: 'https://github.com/org/repo',
+            state: 'PENDING',
+            priority: 100,
+            never_executed: true,
+            attempts: 0,
+            last_outcome: null,
+            last_failure_class: null,
+            terminal_evidence: {},
+          }],
+        };
+      }
+      if (sql.includes('FROM site_inspections')) {
+        const err = new Error('relation "site_inspections" does not exist') as Error & { code: string };
+        err.code = '42P01';
+        throw err;
+      }
+      if (sql.includes('UPDATE community_acquisition_url_state AS t')) {
+        assert.equal(sql.includes('site_inspections'), false, 'non-cache UPDATE must not reference site_inspections');
+        return { rows: [{ work_key: 'm2' }], rowCount: 1 };
+      }
+      throw new Error(`unexpected SQL: ${sql.slice(0, 80)}`);
+    },
+  });
+  assert.equal(await retireUnusableCommunityWork('UC-m', mkRejectDb(), { relevanceEnforcementEnabled: true }), 1);
+  const applied = await runLedgerAdmissionRoutingReconciliation({
+    apply: true,
+    db: mkRejectDb(),
+    relevanceEnforcementEnabled: true,
+  });
+  assert.equal(applied.resolved, 1);
 });
 

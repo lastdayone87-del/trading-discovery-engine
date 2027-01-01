@@ -292,6 +292,24 @@ export async function runLedgerAdmissionRoutingReconciliation(options: {
         // terminal_evidence swaps, priority/execution changes, and concurrent
         // site_inspections mutations (including microsecond-accurate timestamp
         // equality) cannot discard fresh work.
+        const hasCacheGuard = toResolve.some(item => item.cache_site_identity !== null);
+        const cacheGuardSql = hasCacheGuard
+          ? `
+              AND (
+                x.cache_site_identity IS NULL
+                OR EXISTS (
+                  SELECT 1
+                    FROM site_inspections si
+                   WHERE si.site_identity = x.cache_site_identity
+                     AND si.outcome = x.cache_outcome
+                     AND si.last_observed_at IS NOT DISTINCT FROM x.cache_observed_at::timestamptz
+                     AND si.claim_status IS DISTINCT FROM 'PENDING'
+                     AND COALESCE(si.provenance->>'coverageBorrowable','') <> 'false'
+                     AND (x.cache_outcome <> 'INSPECTED_NO_MATCH' OR si.retryable IS NOT TRUE)
+                     AND (x.cache_failure_class IS NULL OR UPPER(COALESCE(si.failure_class,'')) = x.cache_failure_class)
+                )
+              )`
+          : '';
         const updated = await db.query(
           `UPDATE community_acquisition_url_state AS t
               SET state='RESOLVED',
@@ -322,21 +340,7 @@ export async function runLedgerAdmissionRoutingReconciliation(options: {
               AND t.attempts=x.attempts
               AND t.priority IS NOT DISTINCT FROM x.priority
               AND t.never_executed IS NOT DISTINCT FROM x.never_executed
-              AND t.terminal_evidence IS NOT DISTINCT FROM x.expected_terminal_evidence
-              AND (
-                x.cache_site_identity IS NULL
-                OR EXISTS (
-                  SELECT 1
-                    FROM site_inspections si
-                   WHERE si.site_identity = x.cache_site_identity
-                     AND si.outcome = x.cache_outcome
-                     AND si.last_observed_at IS NOT DISTINCT FROM x.cache_observed_at::timestamptz
-                     AND si.claim_status IS DISTINCT FROM 'PENDING'
-                     AND COALESCE(si.provenance->>'coverageBorrowable','') <> 'false'
-                     AND (x.cache_outcome <> 'INSPECTED_NO_MATCH' OR si.retryable IS NOT TRUE)
-                     AND (x.cache_failure_class IS NULL OR UPPER(COALESCE(si.failure_class,'')) = x.cache_failure_class)
-                )
-              )
+              AND t.terminal_evidence IS NOT DISTINCT FROM x.expected_terminal_evidence${cacheGuardSql}
             RETURNING t.work_key`,
           [JSON.stringify(toResolve.map(({ channelId: _c, url: _u, admissionReason: _r, ...dbRow }) => dbRow))],
         );
