@@ -1484,17 +1484,34 @@ export async function resolveAdmissionReview(input: {
           || evaluateLowAudienceGate(candidate.subscriberCount || undefined).shouldSkipDeepEnrichment
         )
       ) {
+        const country = await validateChannelCountry({
+          channelName: evidence.channelName,
+          description: evidence.description,
+          videoTitles: evidence.videos.map(video => video.title),
+          videoDescriptions: evidence.videos.map(video => video.description),
+          locationTag: evidence.country,
+          externalLinks: evidence.links,
+        }, targetCountry);
+        const skippedForRejectedCountry = country.status === 'REJECTED';
+        const effectiveCountryStatus = skippedForRejectedCountry
+          ? 'REJECTED'
+          : channelForDirectConfirm.country_status;
         await reconcileDeferredAdmissionSightings({ channelId: row.channel_id, status: 'ADMITTED' });
         await reconcileClassificationSighting({
           channelId: row.channel_id,
           funnelOutcome: mapClassificationOutcomeToFunnelOutcome({
-            countryStatus: channelForDirectConfirm.country_status,
+            countryStatus: effectiveCountryStatus,
             tradingStatus: channelForDirectConfirm.trading_status,
           }),
-          countryOutcome: channelForDirectConfirm.country_status,
+          countryOutcome: effectiveCountryStatus,
           tradingOutcome: channelForDirectConfirm.trading_status,
-          persisted: true,
-          metadata: { directAdmissionConfirm: true, lowAudienceSkipped: true },
+          persisted: !skippedForRejectedCountry,
+          metadata: {
+            directAdmissionConfirm: true,
+            lowAudienceSkipped: true,
+            ...(skippedForRejectedCountry ? { skippedForRejectedCountry: true } : {}),
+          },
+          includeAdmissionUncertain: skippedForRejectedCountry,
         });
         return { status };
       }

@@ -150,9 +150,11 @@ test('HUMAN approval path, Gate 3 vocab extraction, and queue SQL preserve AI in
   const humanBefore = admissionSrc.slice(Math.max(0, humanStart - 2500), humanStart);
   assert.match(humanBefore, /assertCountryAllowed\(targetCountry,/);
   assert.match(humanBefore, /deferSightingReconciliation:\s*true/);
-  const humanAfter = admissionSrc.slice(humanStart, humanStart + 4200);
+  const humanAfter = admissionSrc.slice(humanStart, humanStart + 5000);
   assert.match(humanAfter, /reconcileClassificationSighting\(/);
   assert.match(humanAfter, /evaluateLowAudienceGate\(/);
+  assert.match(humanAfter, /validateChannelCountry\(/);
+  assert.match(humanAfter, /persisted:\s*!skippedForRejectedCountry/);
   assert.match(humanAfter, /upsertChannelWithResult\(reopened,/);
   assert.match(humanAfter, /requireStatusSnapshot:/);
   assert.match(humanAfter, /existingWasRejectedOrSkipped/);
