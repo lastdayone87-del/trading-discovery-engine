@@ -99,7 +99,6 @@ test('fetchLiveYouTubeChannelData skips root/about fetch once deadlineAt has ela
 test('scrapeRecentVideoDescriptionsWithCoverage stops cleanly at deadlineAt without throwing', async () => {
   let watchCalls = 0;
   const html = Array.from({ length: 5 }, (_, idx) => `"videoId":"vid0000000${idx}"`).join(',');
-  const deadlineAt = Date.now() + 200;
 
   const scraped = await scrapeRecentVideoDescriptionsWithCoverage(
     'https://www.youtube.com/@stage2scrapedl',
@@ -108,7 +107,6 @@ test('scrapeRecentVideoDescriptionsWithCoverage stops cleanly at deadlineAt with
         return { html, finalUrl: url, status: 200 };
       }
       watchCalls++;
-      // Advance past deadline on the first watch page call so subsequent pages are skipped.
       return {
         html: '<html><head><meta name="description" content="Trading guide video"></head></html>',
         finalUrl: url,
@@ -145,5 +143,104 @@ test('scrapeRecentVideoDescriptionsWithCoverage stops cleanly at deadlineAt with
   assert.ok(midLoopCalls <= 1, `expected at most 1 watch fetch before deadline, got ${midLoopCalls}`);
   assert.ok(partial.attempted > 0);
   assert.ok(partial.acquired <= 1);
-  assert.ok(deadlineAt > 0);
+});
+
+test('fetchLiveYouTubeChannelData returns null instead of aboutDefinitiveNotFound when root fetch is skipped by deadline', async () => {
+  const realNow = Date.now;
+  let nowValue = 1_000_000;
+  Date.now = () => nowValue;
+  let calls = 0;
+  try {
+    const result = await fetchLiveYouTubeChannelData(
+      'https://www.youtube.com/@stage2rootdl',
+      false,
+      (async () => {
+        calls++;
+        // Simulate aboutFetch returning 404 after consuming the deadline.
+        nowValue = 1_005_000;
+        return new Response('Not Found', { status: 404 });
+      }) as typeof fetch,
+      { deadlineAt: 1_002_000 },
+    );
+    assert.equal(calls, 1);
+    assert.equal(result, null);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('runChannelInspection preserves retryable failure outcomes when youtubeDeadlineAt has already elapsed', async () => {
+  let aboutCalls = 0;
+  let videoApiCalls = 0;
+
+  const result = await runChannelInspection({
+    channelId: 'UC_stage2_expired',
+    channelBio: '',
+    channelLinks: [],
+    videoDescriptions: [],
+    youtubeUrl: 'https://www.youtube.com/@stage2expired',
+    creatorLikelyTrading: true,
+    youtubeDeadlineAt: Date.now() - 50,
+    liveChannelDataLoader: async () => {
+      aboutCalls++;
+      return null;
+    },
+    recentVideoDescriptionsLoader: async () => {
+      videoApiCalls++;
+      return [];
+    },
+    externalFetchImpl: async () => {
+      throw new Error('unexpected external fetch');
+    },
+  });
+
+  assert.equal(aboutCalls, 0);
+  assert.equal(videoApiCalls, 0);
+  const outcomes = result.acquisitionOutcomes || [];
+  assert.ok(
+    outcomes.some(o => o.surface === 'YOUTUBE_ABOUT' && o.outcome === 'ACQUISITION_FAILED' && o.retryable === true),
+    'expected retryable YOUTUBE_ABOUT failure when skipped by deadline',
+  );
+  assert.ok(
+    outcomes.some(o => o.surface === 'RECENT_VIDEO_DESCRIPTIONS' && o.outcome === 'ACQUISITION_FAILED' && o.retryable === true && o.failureClass === 'RECENT_VIDEO_DESCRIPTION_DEADLINE_EXCEEDED'),
+    'expected retryable RECENT_VIDEO_DESCRIPTION_DEADLINE_EXCEEDED when skipped by deadline',
+  );
+  assert.equal(
+    outcomes.some(o => o.surface === 'RECENT_VIDEO_DESCRIPTIONS' && o.outcome === 'INSPECTED_NO_MATCH'),
+    false,
+    'deadline-skipped video surfaces must never emit terminal INSPECTED_NO_MATCH',
+  );
+});
+
+test('urlOnlyRetry with forceLiveFetch still refreshes YouTube About and videos', async () => {
+  let aboutCalls = 0;
+  let videoApiCalls = 0;
+
+  await runChannelInspection({
+    channelId: 'UC_stage2_forcelive',
+    channelBio: 'Stored bio text long enough to exceed twenty characters.',
+    channelLinks: ['https://example.com/community'],
+    videoDescriptions: ['Stored snippet description.'],
+    youtubeUrl: 'https://www.youtube.com/@stage2forcelive',
+    creatorLikelyTrading: true,
+    urlOnlyRetry: true,
+    forceLiveFetch: true,
+    liveChannelDataLoader: async () => {
+      aboutCalls++;
+      return { bio: 'Refreshed bio', channelLinks: [], rawHtml: '', fetchLog: '' };
+    },
+    recentVideoDescriptionsLoader: async () => {
+      videoApiCalls++;
+      return Array.from({ length: 8 }, (_, idx) => ({
+        videoId: `fl_${idx}`,
+        description: `Trading episode ${idx}`,
+      }));
+    },
+    externalFetchImpl: async () => {
+      throw new Error('unexpected external fetch');
+    },
+  });
+
+  assert.equal(aboutCalls, 1);
+  assert.equal(videoApiCalls, 1);
 });

@@ -484,7 +484,8 @@ export async function fetchLiveYouTubeChannelData(
     // from transient failures (retryable), which the null-returning wrapper
     // cannot express.
     const aboutFetch = await fetchPublicYouTubePageDetailed(aboutUrl, 0, fetchImpl, remainingTimeoutMs());
-    const rootFetch = aboutUrl === youtubeUrl || (deadlineAt !== undefined && Date.now() >= deadlineAt)
+    const rootSkippedByDeadline = aboutUrl !== youtubeUrl && deadlineAt !== undefined && Date.now() >= deadlineAt;
+    const rootFetch = aboutUrl === youtubeUrl || rootSkippedByDeadline
       ? null
       : await fetchPublicYouTubePageDetailed(youtubeUrl, 0, fetchImpl, remainingTimeoutMs());
     const aboutPage = aboutFetch.status === 'AVAILABLE' && aboutFetch.html
@@ -494,7 +495,8 @@ export async function fetchLiveYouTubeChannelData(
       ? { html: rootFetch.html, finalUrl: rootFetch.finalUrl || youtubeUrl, truncated: Boolean(rootFetch.truncated) }
       : null;
     if (!aboutPage && !rootPage) {
-      const bothNotFound = aboutFetch.status === 'NOT_FOUND'
+      const bothNotFound = !rootSkippedByDeadline
+        && aboutFetch.status === 'NOT_FOUND'
         && (rootFetch === null || rootFetch.status === 'NOT_FOUND');
       return bothNotFound ? { aboutDefinitiveNotFound: true } : null;
     }
