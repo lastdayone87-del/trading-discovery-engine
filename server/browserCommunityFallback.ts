@@ -4703,6 +4703,10 @@ export function looksLikeBotWall(title: string, html: string): boolean {
     && /cloudflare|just a moment|attention required|verify you are|enable javascript and cookies|challenge-platform/i.test(html.slice(0, 8000));
 }
 
+export function isMoliTierCoolingDown(nowMs: number = Date.now()): boolean {
+  return nowMs < moliConnectBlockedUntil;
+}
+
 /**
  * Attempt the Moli tier for one seed. Returns a classified outcome (see
  * LightweightTierOutcome). Transient failures (connect/goto timeout) get

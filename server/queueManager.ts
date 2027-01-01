@@ -250,12 +250,16 @@ import {
   completeCommunityWorkSlice,
   hasCommunityWorkRows,
   materializeCommunityWorkForChannel,
-  promoteDueCommunityWork,
+  promoteDueCommunityWorkForChannel,
   releaseCommunityWorkSlice,
-  resetStaleCommunityWork,
+  resolveSkippedCommunityParkReasons,
   retireTerminalChannelCommunityWork,
   retireUnusableCommunityWork,
 } from './communityAcquisitionWorkStore';
+import { bloodTierConfigFromEnv, isBloodTierCoolingDown } from './bloodTier';
+import { isMoliTierCoolingDown, moliTierConfigFromEnv } from './browserCommunityFallback';
+import { isLightpandaTierCoolingDown, lightpandaTierConfigFromEnv } from './lightpandaTier';
+import { localChromiumFallbackEnabled, remoteBrowserTierConfigFromEnv } from './remoteBrowserTier';
 
 const WORKER_ID = `worker_${process.pid}`;
 
@@ -2115,10 +2119,8 @@ async function runCommunityLedgerRetrySlice(
     return true;
   }
   const runLedgerPrep = async () => {
-    await resetStaleCommunityWork(db);
     await materializeCommunityWorkForChannel(channel.channel_id, { db });
     await retireUnusableCommunityWork(channel.channel_id, db);
-    await promoteDueCommunityWork(db, 200);
   };
   if (stageTimer) {
     await stageTimer.measure('ledgerPrepMs', runLedgerPrep);
@@ -2128,17 +2130,39 @@ async function runCommunityLedgerRetrySlice(
   if (!(await hasCommunityWorkRows(channel.channel_id, db))) return false;
   stageTimer?.setMode('ledger');
 
+  // Channel-scoped indexed promotion (`channel_id, state, next_eligible_at`) so
+  // a woken job immediately claims its own due parked URLs without waiting for
+  // the 60s global sweep, while preserving browser-unavailable exclusions.
+  const skipParkReasons = resolveSkippedCommunityParkReasons({
+    localBrowserUnavailable: browserCapabilityIsUnavailable(),
+    localChromiumEnabled: localChromiumFallbackEnabled(),
+    remoteBrowserEnabled: remoteBrowserTierConfigFromEnv().enabled,
+    bloodEnabled: bloodTierConfigFromEnv().enabled,
+    bloodCoolingDown: isBloodTierCoolingDown(),
+    moliEnabled: moliTierConfigFromEnv().enabled,
+    moliCoolingDown: isMoliTierCoolingDown(),
+    lightpandaEnabled: lightpandaTierConfigFromEnv().enabled,
+    lightpandaCoolingDown: isLightpandaTierCoolingDown(),
+  });
+  await promoteDueCommunityWorkForChannel(channel.channel_id, db, 8, { skipParkReasons });
+
   const slice = await claimCommunityWorkSlice(channel.channel_id, db, 8);
-  const deferred = (summary: Awaited<ReturnType<typeof communityWorkSummary>>) => Object.assign(
-    new Error('Community acquisition ledger slice is waiting for capacity'),
-    {
-      code: COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE,
-      retryable: true,
-      retryAt: summary.minNextEligibleAt
-        ? Date.parse(summary.minNextEligibleAt)
-        : Date.now() + 5 * 60_000,
-    },
-  );
+  const deferred = (summary: Awaited<ReturnType<typeof communityWorkSummary>>) => {
+    const nowMs = Date.now();
+    const parsedMin = summary.minNextEligibleAt ? Date.parse(summary.minNextEligibleAt) : NaN;
+    const rawRetryAt = Number.isFinite(parsedMin) ? parsedMin : nowMs + 5 * 60_000;
+    const retryAt = skipParkReasons.length > 0 && rawRetryAt <= nowMs
+      ? nowMs + 60_000
+      : rawRetryAt;
+    return Object.assign(
+      new Error('Community acquisition ledger slice is waiting for capacity'),
+      {
+        code: COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE,
+        retryable: true,
+        retryAt,
+      },
+    );
+  };
 
   if (slice.length === 0) {
     const summary = await communityWorkSummary(channel.channel_id, db);
