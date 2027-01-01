@@ -5537,7 +5537,7 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
         ? 'escalated-to-local-chromium'
         : 'escalation-required';
     let escalationSource: { tier: string; finalUrl: string; startedAt: number } | null = null;
-    const recordTierRender = async <T extends { kind: string } | null>(
+    const recordTierRender = async <T extends { kind: string; reason?: string } | null>(
       tierName: string,
       run: () => Promise<T>,
     ): Promise<T> => {
@@ -5545,12 +5545,15 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
       try {
         const result = await run();
         const kind = result?.kind || 'error';
-        const ok = kind === 'hit' || kind === 'complete-no-match';
+        const reason = String(result?.reason || '');
+        const isDeferred = kind === 'deferred';
+        const ok = kind === 'hit' || kind === 'complete-no-match' || isDeferred;
+        const timedOut = /timeout/i.test(kind) || /timeout/i.test(reason);
         recordBrowserRenderFinish({
           startedAtMs: renderStart,
           ok,
-          timedOut: /timeout/i.test(kind),
-          failureClass: ok ? undefined : `${tierName.toUpperCase()}_${kind.toUpperCase().replace(/[^A-Z0-9_]/g, '_')}`,
+          timedOut: !isDeferred && timedOut,
+          failureClass: ok ? undefined : `${tierName.toUpperCase()}_${(reason || kind).toUpperCase().replace(/[^A-Z0-9_]/g, '_')}`,
         });
         return result;
       } catch (err) {

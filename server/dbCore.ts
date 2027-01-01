@@ -4996,12 +4996,13 @@ function rowToJob(r:any):DurableJob{return {id:r.id,type:r.type,status:r.status,
 const CLOCK_V2_CLAIM_ORDER = 'priority DESC,first_enqueued_at ASC';
 
 const COMMUNITY_RETRY_FRESH_AGE_CACHE_TTL_MS = 30_000;
+const COMMUNITY_RETRY_FRESH_AGE_CACHE_MAX_KEYS = 16;
 const communityRetryLaneScheduler = createCommunityRetryLaneScheduler();
-let communityRetryOldestFreshCache: { cachedAtMs: number; oldestEnqueuedAtMs: number | null } | null = null;
+const communityRetryOldestFreshCache = new Map<string, { cachedAtMs: number; oldestEnqueuedAtMs: number }>();
 
 export function resetCommunityRetryLaneStateForTests(): void {
   communityRetryLaneScheduler.reset();
-  communityRetryOldestFreshCache = null;
+  communityRetryOldestFreshCache.clear();
 }
 
 /**
@@ -5009,8 +5010,9 @@ export function resetCommunityRetryLaneStateForTests(): void {
  * - `fresh`: uses `first_enqueued_at >= now() - 24h` as an index-backed
  *   superset bound on `idx_jobs_pending_type_priority_clock` alongside the
  *   authoritative `channels.admitted_at >= now() - 24h` EXISTS predicate.
- * - `backlog`: uses `idx_jobs_retry_fair_claim` (`updated_at ASC`) with
- *   `NOT EXISTS` for channels admitted in the last 24h.
+ * - `backlog`: exact mathematical complement of `fresh`, using
+ *   `idx_jobs_retry_fair_claim` (`updated_at ASC`) so reopened/NULL rows are
+ *   never orphaned between lanes.
  */
 export function buildCommunityRetryLaneSelectSql(lane: CommunityRetryLane, nonAiSql: string): string {
   const eligibility = claimJobEligibilityPredicatesSql(nonAiSql);
@@ -5019,27 +5021,33 @@ export function buildCommunityRetryLaneSelectSql(lane: CommunityRetryLane, nonAi
   if (lane === 'fresh') {
     return `SELECT * FROM jobs WHERE status='PENDING' AND run_after<=now() AND type=$1::text AND ${freshWindowPredicate} AND ${eligibility} AND NOT (id = ANY($4::uuid[])) ORDER BY priority DESC,first_enqueued_at ASC,id ASC LIMIT 1 FOR UPDATE SKIP LOCKED`;
   }
-  // Exact complement of fresh so reopened/NULL-first_enqueued_at fresh-channel
-  // jobs are never orphaned between lanes.
   return `SELECT * FROM jobs WHERE status='PENDING' AND run_after<=now() AND type=$1::text AND NOT (COALESCE(first_enqueued_at, '-infinity'::timestamptz) >= now() - interval '${COMMUNITY_RETRY_FRESH_WINDOW_HOURS} hours' AND ${freshPredicate}) AND ${eligibility} AND NOT (id = ANY($4::uuid[])) ORDER BY priority DESC,updated_at ASC,id ASC LIMIT 1 FOR UPDATE SKIP LOCKED`;
 }
 
 async function resolveCachedOldestFreshAgeMs(client: any, nonAiSql: string, params: unknown[]): Promise<number | null> {
   const nowMs = Date.now();
-  if (!communityRetryOldestFreshCache || (nowMs - communityRetryOldestFreshCache.cachedAtMs) >= COMMUNITY_RETRY_FRESH_AGE_CACHE_TTL_MS) {
-    const eligibility = claimJobEligibilityPredicatesSql(nonAiSql);
-    const freshPredicate = communityRetryFreshExistsSql('jobs');
-    const ageSql = `SELECT min(COALESCE(first_enqueued_at, created_at)) AS oldest_fresh_at FROM jobs WHERE type=$1::text AND status='PENDING' AND run_after<=now() AND first_enqueued_at >= now() - interval '${COMMUNITY_RETRY_FRESH_WINDOW_HOURS} hours' AND ${freshPredicate} AND ${eligibility} AND NOT (id = ANY($4::uuid[]))`;
-    const ageRes = await client.query(ageSql, params);
-    const raw = ageRes.rows?.[0]?.oldest_fresh_at;
-    const parsedMs = raw ? Date.parse(String(raw)) : NaN;
-    communityRetryOldestFreshCache = {
-      cachedAtMs: nowMs,
-      oldestEnqueuedAtMs: Number.isFinite(parsedMs) ? parsedMs : null,
-    };
+  const cacheKey = JSON.stringify([params[1] ?? null, params[2] ?? null]);
+  const cached = communityRetryOldestFreshCache.get(cacheKey);
+  if (cached && (nowMs - cached.cachedAtMs) < COMMUNITY_RETRY_FRESH_AGE_CACHE_TTL_MS) {
+    return Math.max(0, nowMs - cached.oldestEnqueuedAtMs);
   }
-  if (communityRetryOldestFreshCache.oldestEnqueuedAtMs === null) return null;
-  return Math.max(0, nowMs - communityRetryOldestFreshCache.oldestEnqueuedAtMs);
+  const eligibility = claimJobEligibilityPredicatesSql(nonAiSql);
+  const freshPredicate = communityRetryFreshExistsSql('jobs');
+  const ageSql = `SELECT min(first_enqueued_at) AS oldest_fresh_at FROM jobs WHERE type=$1::text AND status='PENDING' AND run_after<=now() AND first_enqueued_at >= now() - interval '${COMMUNITY_RETRY_FRESH_WINDOW_HOURS} hours' AND ${freshPredicate} AND ${eligibility} AND NOT (id = ANY($4::uuid[]))`;
+  const ageRes = await client.query(ageSql, params);
+  const raw = ageRes.rows?.[0]?.oldest_fresh_at;
+  const parsedMs = raw ? Date.parse(String(raw)) : NaN;
+  if (!Number.isFinite(parsedMs)) {
+    // Never cache negative results: newly enqueued fresh jobs or looser-filter
+    // callers must see fresh work immediately on the next poll.
+    communityRetryOldestFreshCache.delete(cacheKey);
+    return null;
+  }
+  if (communityRetryOldestFreshCache.size >= COMMUNITY_RETRY_FRESH_AGE_CACHE_MAX_KEYS) {
+    communityRetryOldestFreshCache.clear();
+  }
+  communityRetryOldestFreshCache.set(cacheKey, { cachedAtMs: nowMs, oldestEnqueuedAtMs: parsedMs });
+  return Math.max(0, nowMs - parsedMs);
 }
 
 function claimJobEligibilityPredicatesSql(nonAiSql: string): string {

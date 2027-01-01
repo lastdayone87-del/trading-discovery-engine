@@ -494,7 +494,7 @@ export async function revalidateConfirmedCountryForPreservedRow(
     // decision; only trading classification is skipped.
     const hydrate = deps.hydrate
       || ((input: IngestionCandidate, row: ChannelRecord, country: string, at: string) =>
-        validateCountryWithHydration(input, row, country, at, { includeAudience: false }));
+        validateCountryWithHydration(input, row, country, at, { includeAudience: false, aboutCallerClass: 'enrichment' }));
     const countryCheck = await hydrate(candidate, existing, targetCountry, now);
     applyCandidateObservability(existing, candidate);
     if (countryCheck.status === 'REJECTED' && countryCheck.detectedCreatorCountry) {
