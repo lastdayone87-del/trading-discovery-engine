@@ -98,8 +98,11 @@ export async function recordProviderCapacityExhausted(input: {
          ELSE excluded.state
        END,
        reason_code=CASE
-         WHEN provider_capacity_state.reason_code='PROVIDER_ROUTE_UNAUTHORIZED'
-          AND provider_capacity_state.state IN ('BLOCKED','PROBING')
+         WHEN provider_capacity_state.state='BLOCKED'
+          AND excluded.state<>'BLOCKED'
+         THEN provider_capacity_state.reason_code
+         WHEN provider_capacity_state.state='PROBING'
+          AND provider_capacity_state.reason_code='PROVIDER_ROUTE_UNAUTHORIZED'
           AND excluded.state<>'BLOCKED'
          THEN provider_capacity_state.reason_code
          ELSE excluded.reason_code
@@ -107,8 +110,8 @@ export async function recordProviderCapacityExhausted(input: {
        resume_at=CASE
          WHEN provider_capacity_state.state='BLOCKED'
           AND excluded.state<>'BLOCKED'
-          AND provider_capacity_state.resume_at IS NULL
-         THEN NULL
+          AND (provider_capacity_state.resume_at IS NULL OR excluded.resume_at IS NULL)
+         THEN provider_capacity_state.resume_at
          WHEN provider_capacity_state.state IN ('EXHAUSTED','BLOCKED')
           AND provider_capacity_state.resume_at IS NOT NULL
           AND excluded.resume_at IS NOT NULL

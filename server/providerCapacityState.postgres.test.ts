@@ -397,6 +397,26 @@ maybe('recordProviderCapacityExhausted preserves BLOCKED, PROVIDER_ROUTE_UNAUTHO
   assert.equal(afterNullBlock.state, 'BLOCKED');
   assert.equal(afterNullBlock.reason_code, 'PROVIDER_ROUTE_UNAUTHORIZED');
   assert.equal(afterNullBlock.resume_at, null);
+
+  // Timed BLOCKED must never be turned permanent (NULL) by a non-BLOCKED write with past/null resume_at.
+  await db.query(
+    `UPDATE provider_capacity_state SET state='BLOCKED', resume_at=to_timestamp($1 / 1000.0) WHERE scope_key='slot-6' AND operation='*'`,
+    [longResume],
+  );
+  await recordProviderCapacityExhausted({
+    provider: 'gemini',
+    scopeKey: 'slot-6',
+    operation: '*',
+    state: 'EXHAUSTED',
+    reasonCode: 'DECISION2_HTTP_500',
+    resumeAt: Date.now() - 10_000,
+  }, db);
+  const afterPastWrite = (await db.query(
+    `SELECT state, reason_code, resume_at FROM provider_capacity_state WHERE scope_key='slot-6' AND operation='*'`,
+  )).rows[0];
+  assert.equal(afterPastWrite.state, 'BLOCKED');
+  assert.equal(afterPastWrite.reason_code, 'PROVIDER_ROUTE_UNAUTHORIZED');
+  assert.ok(afterPastWrite.resume_at !== null && Date.parse(afterPastWrite.resume_at) > shortResume + 60 * 60_000, 'timed BLOCKED must keep its future resume_at');
 });
 
 after(async () => {

@@ -397,6 +397,121 @@ test('callDecision2 applies 90-second backoff on non-429/non-401 probe failures 
   assert.equal(fallbackReleased, 1, 'finally must release the lease when backoff write fails');
 });
 
+test('callDecision2 skips 90s backoff and releases probe on shared-org 401, and backs off 90s (not 24h) on non-unanimous 403', async () => {
+  const nowMs = Date.parse('2027-01-01T11:30:00Z');
+
+  // Shared-org 401: must skip backoffHeldProbe and release lease in finally so sibling can run.
+  resetDecision2Cooldowns();
+  const sharedEnv: NodeJS.ProcessEnv = {
+    GEMINI_API_KEY: 'dead-shared-key',
+    GEMINI_ORG_ID: 'shared-org',
+    GEMINI_API_KEY_2: 'live-shared-key',
+    GEMINI_ORG_ID_2: 'shared-org',
+  };
+  const sharedExhausted: unknown[] = [];
+  let sharedReleased = 0;
+  let sharedFetchCount = 0;
+  const sharedRes = await callDecision2({
+    text: 'trading channel',
+    channelId: 'UCshared-401',
+    checksum: 'chk-shared-401',
+    env: sharedEnv,
+    now: () => nowMs,
+    capacity: {
+      getScopeBlocks: async () => new Map([
+        ['shared-org', {
+          state: 'EXHAUSTED',
+          operation: '*',
+          resumeAt: nowMs - 60_000,
+          reasonCode: 'PROVIDER_QUOTA_DAILY',
+          probeEligible: true,
+        }],
+      ]),
+      tryAcquireProbe: async (scopeKey) => ({
+        provider: 'gemini',
+        scopeKey,
+        operation: '*',
+        leaseUntil: new Date(nowMs + 120_000).toISOString(),
+      }),
+      releaseProbe: async () => { sharedReleased += 1; },
+      recordExhausted: async (inp) => { sharedExhausted.push(inp); return inp.resumeAt; },
+      recordSuccess: async () => undefined,
+    },
+    logger: { reserve: async () => `call-shared-${sharedFetchCount}`, complete: async () => undefined },
+    fetchImpl: async () => {
+      sharedFetchCount += 1;
+      return new Response('{}', { status: 401 });
+    },
+  });
+  assert.equal(sharedRes.ok, false);
+  assert.equal(sharedReleased, 2, 'each shared-org 401 attempt must release the probe in finally without calling 90s backoff');
+  // Unanimous 401 across both keys in shared-org still persists 24h BLOCKED at end of loop (not 90s EXHAUSTED).
+  assert.equal(sharedExhausted.length, 1);
+  assert.equal((sharedExhausted[0] as any).state, 'BLOCKED');
+  assert.equal((sharedExhausted[0] as any).reasonCode, 'PROVIDER_ROUTE_UNAUTHORIZED');
+
+  // Non-unanimous 403 alongside healthy sibling returning 200: 90s EXHAUSTED backoff only, no 24h BLOCKED.
+  resetDecision2Cooldowns();
+  const mixedEnv: NodeJS.ProcessEnv = {
+    GEMINI_API_KEY: 'key-a',
+    GEMINI_ORG_ID: 'org-a',
+    GEMINI_API_KEY_2: 'key-b',
+    GEMINI_ORG_ID_2: 'org-b',
+  };
+  const mixedExhausted: Array<{ scopeKey: string; state: string; reasonCode: string; resumeAt: number }> = [];
+  let mixedAttempt = 0;
+  let mixedReleased = 0;
+  const mixedRes = await callDecision2({
+    text: 'trading channel',
+    channelId: 'UCmixed-403-200',
+    checksum: 'chk-mixed-403',
+    env: mixedEnv,
+    now: () => nowMs,
+    capacity: {
+      getScopeBlocks: async () => new Map([
+        ['org-a', {
+          state: 'EXHAUSTED',
+          operation: '*',
+          resumeAt: nowMs - 60_000,
+          reasonCode: 'PROVIDER_QUOTA_DAILY',
+          probeEligible: true,
+        }],
+        ['org-b', {
+          state: 'EXHAUSTED',
+          operation: '*',
+          resumeAt: nowMs - 60_000,
+          reasonCode: 'PROVIDER_QUOTA_DAILY',
+          probeEligible: true,
+        }],
+      ]),
+      tryAcquireProbe: async (scopeKey) => ({
+        provider: 'gemini',
+        scopeKey,
+        operation: '*',
+        leaseUntil: new Date(nowMs + 120_000).toISOString(),
+      }),
+      releaseProbe: async () => { mixedReleased += 1; },
+      recordExhausted: async (inp) => {
+        mixedExhausted.push({ scopeKey: inp.scopeKey, state: inp.state, reasonCode: inp.reasonCode, resumeAt: inp.resumeAt });
+        return inp.resumeAt;
+      },
+      recordSuccess: async () => undefined,
+    },
+    logger: { reserve: async () => `call-mixed-${mixedAttempt}`, complete: async () => undefined },
+    fetchImpl: async () => {
+      mixedAttempt += 1;
+      if (mixedAttempt === 1) return new Response('forbidden', { status: 403 });
+      return new Response(JSON.stringify(VALID_DECISION2_BODY), { status: 200 });
+    },
+  });
+  assert.equal(mixedRes.ok, true);
+  assert.equal(mixedReleased, 0);
+  assert.equal(mixedExhausted.length, 1);
+  assert.equal(mixedExhausted[0].state, 'EXHAUSTED');
+  assert.equal(mixedExhausted[0].reasonCode, 'DECISION2_HTTP_403');
+  assert.equal(mixedExhausted[0].resumeAt, nowMs + 90_000);
+});
+
 test('recordProviderCapacityExhausted SQL preserves BLOCKED, PROVIDER_ROUTE_UNAUTHORIZED, and longer or null resume_at', async () => {
   resetProviderCapacityCacheForTests();
   const captured: Array<{ sql: string; params: unknown[] }> = [];
@@ -420,6 +535,6 @@ test('recordProviderCapacityExhausted SQL preserves BLOCKED, PROVIDER_ROUTE_UNAU
   assert.equal(captured.length, 1);
   const { sql } = captured[0];
   assert.match(sql, /provider_capacity_state\.state='BLOCKED'[\s\S]*provider_capacity_state\.state='PROBING' AND provider_capacity_state\.reason_code='PROVIDER_ROUTE_UNAUTHORIZED'[\s\S]*THEN 'BLOCKED'/);
-  assert.match(sql, /reason_code=CASE[\s\S]*provider_capacity_state\.reason_code='PROVIDER_ROUTE_UNAUTHORIZED'[\s\S]*provider_capacity_state\.state IN \('BLOCKED','PROBING'\)[\s\S]*excluded\.state<>'BLOCKED'[\s\S]*THEN provider_capacity_state\.reason_code[\s\S]*ELSE excluded\.reason_code/);
-  assert.match(sql, /resume_at=CASE[\s\S]*provider_capacity_state\.state='BLOCKED'[\s\S]*excluded\.state<>'BLOCKED'[\s\S]*provider_capacity_state\.resume_at IS NULL[\s\S]*THEN NULL[\s\S]*provider_capacity_state\.state IN \('EXHAUSTED','BLOCKED'\)[\s\S]*provider_capacity_state\.resume_at > excluded\.resume_at[\s\S]*THEN provider_capacity_state\.resume_at/);
+  assert.match(sql, /reason_code=CASE[\s\S]*provider_capacity_state\.state='BLOCKED'[\s\S]*excluded\.state<>'BLOCKED'[\s\S]*THEN provider_capacity_state\.reason_code[\s\S]*provider_capacity_state\.state='PROBING'[\s\S]*provider_capacity_state\.reason_code='PROVIDER_ROUTE_UNAUTHORIZED'[\s\S]*ELSE excluded\.reason_code/);
+  assert.match(sql, /resume_at=CASE[\s\S]*provider_capacity_state\.state='BLOCKED'[\s\S]*excluded\.state<>'BLOCKED'[\s\S]*provider_capacity_state\.resume_at IS NULL OR excluded\.resume_at IS NULL[\s\S]*THEN provider_capacity_state\.resume_at[\s\S]*provider_capacity_state\.state IN \('EXHAUSTED','BLOCKED'\)[\s\S]*provider_capacity_state\.resume_at > excluded\.resume_at[\s\S]*THEN provider_capacity_state\.resume_at/);
 });

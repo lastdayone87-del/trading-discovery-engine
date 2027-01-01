@@ -475,6 +475,8 @@ export async function callDecision2(input: {
         }
         const errorCode = `DECISION2_HTTP_${response.status}`;
         if (!rateLimited && !unauthorized) {
+          // Includes HTTP 400 intentionally: avoids a tight re-probe loop on a
+          // malformed payload while limiting the pause to 90s.
           await backoffHeldProbe(errorCode);
         }
         let completeSucceeded = false;
