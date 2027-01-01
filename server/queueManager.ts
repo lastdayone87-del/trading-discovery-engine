@@ -2570,23 +2570,17 @@ export async function processNextSearchJob(
         });
         const nextState = mergeLegacyRetryState(legacyRetryState, legacyProgress.completedUrls, legacyProgress.deferredUrls, true);
         if (shouldDeferLegacyRetrySlice(legacyRetryBudget, legacyProgress, nextState)) {
-          // Persist legacyRetryState atomically inside rescheduleJob's transaction
-          // so a write failure can never refund the attempt with a stale sliceCount.
-          const updatedClickOffsets = inspectionResult && typeof inspectionResult === 'object'
-            ? inspectionResult.inspection?.nextClickOffsets
-            : undefined;
+          // Merge legacyRetryState atomically onto the live payload inside
+          // rescheduleJob's transaction so concurrent channelAdmission updates
+          // (postAdmissionSettle, quotaOrigin, cachedMetadata, clickOffsets)
+          // are never overwritten by the claim-time snapshot.
           const rescheduled = await rescheduleJob(
             job.id,
             new Date(Date.now() + 5_000).toISOString(),
             `Legacy retry slice completed ${legacyProgress.completedUrls.length} URL(s); rescheduled with ${nextState.deferredUrls.length} deferred URL(s)`,
             legacyClaim,
-            {
-              ...(job.payload || {}),
-              ...(updatedClickOffsets && Object.keys(updatedClickOffsets).length
-                ? { clickOffsets: { ...(job.payload?.clickOffsets || {}), ...updatedClickOffsets } }
-                : {}),
-              legacyRetryState: nextState,
-            },
+            undefined,
+            { legacyRetryState: nextState },
           );
           if (!rescheduled) {
             console.warn('[CommunityAcquisition] legacy retry slice reschedule lost its claim; leaving recovery to the stale-claim sweep');

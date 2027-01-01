@@ -14,7 +14,7 @@ export const DEFAULT_LEGACY_RETRY_MAX_URLS = 6;
 export const DEFAULT_LEGACY_RETRY_MAX_PAGES = 18;
 export const DEFAULT_LEGACY_RETRY_WALL_CLOCK_MS = 60_000;
 export const DEFAULT_LEGACY_RETRY_MAX_SLICES = 20;
-export const MAX_LEGACY_RETRY_TRACKED_URLS = 200;
+export const MAX_LEGACY_RETRY_TRACKED_URLS = 1000;
 
 export interface LegacyRetryState {
   completedUrls: string[];

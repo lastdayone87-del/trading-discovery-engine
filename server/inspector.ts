@@ -1308,12 +1308,14 @@ export async function crawlExternalLinks(links:string[],logDetails:string[]=[],d
     }
     }catch(error:any){logDetails.push(`Isolated acquisition error for ${String(rawUrl)}: ${error instanceof Error?error.message:String(error)}; continuing to next candidate.`);observations.push({requestedUrl:String(rawUrl||'unknown'),wrapperUrl,surface,required,rootUrl:String(rawUrl||'unknown'),outcome:'ACQUISITION_FAILED',retryable:true,failureClass:'ISOLATED_ACQUISITION_ERROR',detail:`Per-URL failure isolated; remaining candidates continue: ${error instanceof Error?error.message:String(error)}`,observedAt:new Date().toISOString(),telemetry:staticCrawlerTelemetry({redirectsFollowed:0,pagesInspected:0})});continue;}
   }
+  let iframePagesConsumed=0;
   for(const {surface:ref,parentUrls} of discordIframeSurfaces.values()){
-    if(sliceBudget&&Date.now()>=sliceBudget.deadlineAt){
+    if(sliceBudget&&(Date.now()>=sliceBudget.deadlineAt||iframePagesConsumed>=sliceBudget.maxPages)){
       anyBudgetCut=true;
       break;
     }
     const acquired=await acquireDiscordPublicSurface({surface:ref,sourceSurface:surface,fetchImpl,resolveHost});
+    iframePagesConsumed+=Math.max(1,Number(acquired.pagesInspected)||0);
     const parents=Array.from(parentUrls);
     for(const parentUrl of parents){
       for(const candidate of acquired.candidates){
