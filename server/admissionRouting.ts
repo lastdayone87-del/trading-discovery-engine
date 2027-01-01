@@ -25,12 +25,16 @@
  *      than text extraction, and measured rendering yields zero links.
  *   2. Measured-zero-yield social hosts are STATIC_ONLY even when
  *      creator-linked.
- *   3. Positive signals (creator-canonical host, community path/host hint,
- *      trusted context match, redirect wrapper, link-hub / community-
- *      platform / broker families) force BROWSER_ELIGIBLE and override
- *      REJECT/STATIC_ONLY below. A creator site linking TO an unrelated
- *      destination never taints the creator site itself: routing is
- *      strictly per-URL.
+ *   3. Explicit caller positive signals (creator-canonical host, community
+ *      path/host hint, trusted context match, redirect wrapper) force
+ *      BROWSER_ELIGIBLE and override auth/payment, REJECT, and STATIC_ONLY
+ *      below. A creator site linking TO an unrelated destination never
+ *      taints the creator site itself: routing is strictly per-URL.
+ *   3b. Structural auth/SSO and payment/checkout surfaces are STATIC_ONLY
+ *      even on community/broker host families (e.g. whop.com/checkout/* vs
+ *      whop.com/<group>, sso.ftmo.com/auth/...).
+ *   3c. Host-family guards (link-hub / community-platform / broker families)
+ *      force BROWSER_ELIGIBLE and override REJECT/STATIC_ONLY below.
  *   4. REJECT only for the deterministic unrelated families with no
  *      positive signal. Generic shopping/gaming/unknown domains are never
  *      rejected on URL shape alone (cannot be determined pre-fetch).
@@ -41,11 +45,11 @@
  * This module performs no I/O. Callers wire REJECT behind the existing
  * relevance-enforcement flag until production enablement is approved.
  */
-import { isNonTradingReferenceOrApplicationUrl } from './acquisitionRelevance';
+import { FORM_HOSTS, isNonTradingReferenceOrApplicationUrl } from './acquisitionRelevance';
 
 export type AdmissionRoute = 'REJECT_CLEARLY_UNRELATED' | 'STATIC_ONLY' | 'BROWSER_ELIGIBLE';
 
-export const ADMISSION_ROUTING_POLICY_VERSION = 'admission-routing-v1';
+export const ADMISSION_ROUTING_POLICY_VERSION = 'admission-routing-v2';
 
 export interface AdmissionRouteInput {
   url: string;
@@ -103,6 +107,16 @@ const BROKER_LABELS = new Set([
   'ftmo', 'tradingview', 'ctrader', 'metatrader',
 ]);
 
+/** Structural auth/SSO and payment/checkout signals (subdomain prefix or path
+ * segment). Scoped to static-only (never blanket-reject): community hosts like
+ * whop.com/<group> remain BROWSER_ELIGIBLE while whop.com/checkout/plan_* and
+ * sso.ftmo.com/auth/... stop entering browser retry loops. */
+const AUTH_HOST_PREFIX_RE = /^(?:sso|login|auth|signin|accounts?)\./i;
+const AUTH_PATH_RE = /(?:^|\/)(?:login|signin|sign-in|sso|oauth2?|auth|ap\/signin)(?:\/|\?|$)/i;
+const PAYMENT_HOST_PREFIX_RE = /^(?:checkout|pay|billing)\./i;
+const PAYMENT_PLATFORM_HOSTS = new Set(['paypal.com', 'checkout.stripe.com', 'buy.stripe.com']);
+const PAYMENT_PATH_RE = /(?:^|\/)(?:checkout|check-out|pay|payment|billing|invoice|webscr)(?:\/|\?|$)/i;
+
 /** Deterministic unrelated app/content destinations. Spotify app pages
  * carry no embeddable invite surface; play/app stores likewise. Matched
  * only after positive-signal guards have had their chance to override. */
@@ -158,6 +172,11 @@ function isBrokerHost(host: string): boolean {
   return labels.length >= 2 && BROKER_LABELS.has(labels[labels.length - 2]);
 }
 
+function isFormSurface(host: string, pathname: string): boolean {
+  if (host === 'docs.google.com') return pathname === '/forms' || pathname.startsWith('/forms/');
+  return FORM_HOSTS.has(host) || hostMatchesFamily(host, new Set(['forms.gle', 'typeform.com']));
+}
+
 export function classifyAdmissionRoute(input: AdmissionRouteInput): AdmissionRouteDecision {
   const decision = (route: AdmissionRoute, reason: string): AdmissionRouteDecision => (
     { route, reason, policyVersion: ADMISSION_ROUTING_POLICY_VERSION }
@@ -170,6 +189,10 @@ export function classifyAdmissionRoute(input: AdmissionRouteInput): AdmissionRou
     const host = parsed.hostname.toLowerCase().replace(/^www\./, '').replace(/\.+$/, '');
     if (!host) return decision('BROWSER_ELIGIBLE', 'missing-host:fail-open-eligible');
     const fullHost = parsed.hostname.toLowerCase();
+    // Decode pathname once (fail-soft) so percent-encoded auth/payment/news
+    // segments (e.g. /%6c%6fgin, /%70ay) cannot bypass structural guards.
+    let decodedPath = parsed.pathname;
+    try { decodedPath = decodeURIComponent(parsed.pathname); } catch { /* keep raw path */ }
 
     // 1. Binary/document payloads never enter a browser tier.
     if (isBinaryOrDocumentUrl(raw)) {
@@ -179,11 +202,24 @@ export function classifyAdmissionRoute(input: AdmissionRouteInput): AdmissionRou
     if (STATIC_ONLY_SOCIAL_HOSTS.has(fullHost) || STATIC_ONLY_SOCIAL_HOSTS.has(host)) {
       return decision('STATIC_ONLY', 'social-profile-host:static-only-measured-zero-yield');
     }
-    // 3. Positive signals force eligibility (guard precedence).
+    // 3. Explicit caller positive signals force eligibility and override
+    // auth/payment, REJECT, and STATIC_ONLY below.
     if (input.creatorCanonical) return decision('BROWSER_ELIGIBLE', 'creator-canonical:guard');
     if (input.communityHint) return decision('BROWSER_ELIGIBLE', 'community-hint:guard');
     if (input.contextMatches) return decision('BROWSER_ELIGIBLE', 'context-match:guard');
     if (input.wrapperPresent) return decision('BROWSER_ELIGIBLE', 'redirect-wrapper:needs-acquisition');
+    // 3b. Structural auth/SSO and payment/checkout surfaces: static-only even on
+    // broker/community host families (e.g. whop.com/checkout/plan_* vs whop.com/<group>,
+    // sso.ftmo.com/auth/...). Non-auth/non-checkout community paths stay eligible.
+    if (AUTH_HOST_PREFIX_RE.test(host) || AUTH_PATH_RE.test(decodedPath)) {
+      return decision('STATIC_ONLY', 'auth-sso:static-only');
+    }
+    if (PAYMENT_HOST_PREFIX_RE.test(host)
+      || hostMatchesFamily(host, PAYMENT_PLATFORM_HOSTS)
+      || PAYMENT_PATH_RE.test(decodedPath)) {
+      return decision('STATIC_ONLY', 'payment-checkout:static-only');
+    }
+    // 3c. Host-family guards override REJECT/STATIC_ONLY below.
     if (hostMatchesFamily(host, LINK_HUB_HOSTS) || hostMatchesFamily(fullHost, LINK_HUB_HOSTS)) {
       return decision('BROWSER_ELIGIBLE', 'link-hub-family:guard');
     }
@@ -198,11 +234,14 @@ export function classifyAdmissionRoute(input: AdmissionRouteInput): AdmissionRou
       || isNonTradingReferenceOrApplicationUrl(parsed.toString())) {
       return decision('REJECT_CLEARLY_UNRELATED', 'deterministic-unrelated-destination:no-positive-signal');
     }
-    // 5. Static-only demotions.
+    // 5. Static-only demotions (reusing FORM_HOSTS from acquisitionRelevance.ts).
+    if (isFormSurface(host, decodedPath)) {
+      return decision('STATIC_ONLY', 'form-surface:static-only');
+    }
     if (SHORTENER_HOST_RE.test(host)) {
       return decision('STATIC_ONLY', 'shortener:static-redirect-resolution-only');
     }
-    if (NEWS_ARTICLE_PATH.test(parsed.pathname)) {
+    if (NEWS_ARTICLE_PATH.test(decodedPath) && !/\/hc\/[^/]+\/articles(?:\/|$)/i.test(decodedPath)) {
       return decision('STATIC_ONLY', 'news-article-path:static-only');
     }
     if (typeof input.priority === 'number' && Number.isFinite(input.priority)

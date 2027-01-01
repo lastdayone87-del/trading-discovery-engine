@@ -58,7 +58,7 @@ export function isNonTradingReferenceOrApplicationUrl(raw: string): boolean {
   const host = parsed.hostname.toLowerCase().replace(/^www\./, '').replace(/\.+$/, '');
   if (!host) return false;
   // Google Forms are creator/business evidence, unlike Google Docs.
-  if (host === 'docs.google.com') return !parsed.pathname.startsWith('/forms/');
+  if (host === 'docs.google.com') return !(parsed.pathname === '/forms' || parsed.pathname.startsWith('/forms/'));
   if (REFERENCE_OR_APPLICATION_HOSTS.has(host)) return true;
   if (REFERENCE_SUFFIX_HOSTS.some(suffix => host === suffix || host.endsWith(`.${suffix}`))) return true;
   const firstLabel = host.split('.')[0];
@@ -136,7 +136,7 @@ const APP_STORE_HOSTS = new Set([
   'apps.apple.com', 'itunes.apple.com', 'play.google.com', 'apps.microsoft.com',
 ]);
 const UTILITY_SCHEDULING_HOSTS = new Set(['calendly.com', 'cal.com']);
-const FORM_HOSTS = new Set(['forms.gle', 'typeform.com', 'docs.google.com']);
+export const FORM_HOSTS: ReadonlySet<string> = new Set(['forms.gle', 'typeform.com', 'docs.google.com']);
 const SHORTENER_SINGLE_PURPOSE = new Set(['amzn.to', 'sjv.io']);
 
 function hostOf(raw: string): string {
