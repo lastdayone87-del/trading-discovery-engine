@@ -206,7 +206,7 @@ function hasInteractiveCommunityControl(html: string): boolean {
 }
 
 const MAX_HEAD_SCAN_CHARS = 256 * 1024;
-const CANONICAL_TV_SNAPSHOT_IMG_RE = /^https:\/\/s3\.tradingview\.com\/snapshots\/([A-Za-z0-9])\/([A-Za-z0-9_-]+)\.(?:png|jpe?g|webp)$/;
+const CANONICAL_TV_SNAPSHOT_IMG_RE = /^https:\/\/s3\.tradingview\.com\/snapshots\/([a-z0-9])\/([A-Za-z0-9_-]+)\.(?:png|jpe?g|webp)$/;
 
 /**
  * Recognizes legitimate static TradingView chart-image share pages (`/x/<id>`),
@@ -214,9 +214,9 @@ const CANONICAL_TV_SNAPSHOT_IMG_RE = /^https:\/\/s3\.tradingview\.com\/snapshots
  * Requires HTTP 200, HTTPS TradingView host and `/x/<id>` path, `TradingView`
  * in both envelope and DOM `<head> > <title>`, explicit non-self-closing `<head>`
  * boundaries within a bounded prefix, and a direct `<head> > <meta property="og:image">`
- * element strictly within those offsets matching the exact canonical
- * `https://s3.tradingview.com/snapshots/<c>/<id>.<ext>` URL (exact directory char
- * case, lowercase extension, no query/hash/dot-segments/userinfo/port).
+ * element strictly within those offsets matching the canonical
+ * `https://s3.tradingview.com/snapshots/<c>/<id>.<ext>` URL (lowercase directory char
+ * matching `id[0].toLowerCase()`, lowercase extension, no query/hash/dot-segments/userinfo/port).
  */
 function isStaticTradingViewChartSnapshot(
   finalUrl: string,
@@ -278,7 +278,7 @@ function isStaticTradingViewChartSnapshot(
     if (prop !== 'og:image') continue;
     const content = (el.attribs?.content || '').trim();
     const imgMatch = CANONICAL_TV_SNAPSHOT_IMG_RE.exec(content);
-    if (imgMatch && imgMatch[1] === snapshotId[0] && imgMatch[2] === snapshotId) {
+    if (imgMatch && imgMatch[1] === snapshotId[0].toLowerCase() && imgMatch[2] === snapshotId) {
       return true;
     }
   }
