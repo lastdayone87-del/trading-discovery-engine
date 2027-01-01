@@ -106,6 +106,16 @@ export function toCachedInspection(row: any): CachedSiteInspection {
   };
 }
 
+function rawTimestampKey(row: any): string | null {
+  if (typeof row.last_observed_at_raw === 'string' && row.last_observed_at_raw.trim()) {
+    return row.last_observed_at_raw.trim();
+  }
+  if (typeof row.last_observed_at === 'string' && row.last_observed_at.trim()) {
+    return row.last_observed_at.trim();
+  }
+  return parseIsoDate(row.last_observed_at);
+}
+
 export async function runLedgerAdmissionRoutingReconciliation(options: {
   apply?: boolean;
   limit?: number;
@@ -135,10 +145,10 @@ export async function runLedgerAdmissionRoutingReconciliation(options: {
   while (summary.scanned < maxRows) {
     const batchLimit = Math.min(BATCH_SIZE, maxRows - summary.scanned);
     const res = await db.query(
-      `SELECT work_key, channel_id, url, priority, never_executed, attempts,
+      `SELECT work_key, state, channel_id, url, priority, never_executed, attempts,
               last_outcome, last_failure_class, terminal_evidence
          FROM community_acquisition_url_state
-        WHERE state = 'PENDING'
+        WHERE state IN ('PENDING', 'PARKED_INFRA')
           AND work_key > $1
         ORDER BY work_key ASC
         LIMIT $2`,
@@ -149,17 +159,20 @@ export async function runLedgerAdmissionRoutingReconciliation(options: {
     cursor = String(rows[rows.length - 1].work_key);
 
     // Load matching site_inspections once per batch for conservative cross-channel reuse.
+    // Select last_observed_at::text to preserve Postgres microsecond precision in the
+    // EXISTS race guard (JS Date.toISOString truncates to milliseconds).
     const identities = Array.from(new Set(
       rows
         .map(row => canonicalSiteIdentity(String(row.url || ''))?.siteIdentity)
         .filter((id): id is string => Boolean(id)),
     ));
-    const inspectionByIdentity = new Map<string, CachedSiteInspection>();
+    const inspectionByIdentity = new Map<string, { cached: CachedSiteInspection; rawObservedAt: string | null }>();
     if (identities.length > 0) {
       const cachedRes = await db.query(
         `SELECT site_identity, identity_tier, canonical_url, final_url, outcome,
                 retryable, http_status, failure_class, detail, payload_checksum,
                 candidates, observations, rendered_covered, last_observed_at,
+                last_observed_at::text AS last_observed_at_raw,
                 source_channel_id, claim_status, pending_claims, provenance
            FROM site_inspections
           WHERE site_identity = ANY($1::text[])`,
@@ -167,7 +180,10 @@ export async function runLedgerAdmissionRoutingReconciliation(options: {
       );
       for (const cachedRow of Array.isArray(cachedRes.rows) ? cachedRes.rows : []) {
         const mapped = toCachedInspection(cachedRow);
-        inspectionByIdentity.set(mapped.siteIdentity, mapped);
+        inspectionByIdentity.set(mapped.siteIdentity, {
+          cached: mapped,
+          rawObservedAt: rawTimestampKey(cachedRow),
+        });
       }
     }
 
@@ -184,6 +200,7 @@ export async function runLedgerAdmissionRoutingReconciliation(options: {
       cache_site_identity: string | null;
       cache_outcome: string | null;
       cache_observed_at: string | null;
+      cache_failure_class: string | null;
       channelId: string;
       url: string;
       admissionReason: string;
@@ -193,7 +210,8 @@ export async function runLedgerAdmissionRoutingReconciliation(options: {
       summary.scanned += 1;
       const url = String(row.url || '');
       const identity = canonicalSiteIdentity(url)?.siteIdentity;
-      const cached = identity ? inspectionByIdentity.get(identity) ?? null : null;
+      const cacheEntry = identity ? inspectionByIdentity.get(identity) ?? null : null;
+      const cached = cacheEntry ? cacheEntry.cached : null;
       const decision = classifyLedgerRowPolicy({
         url,
         priority: Number(row.priority ?? 100),
@@ -213,17 +231,16 @@ export async function runLedgerAdmissionRoutingReconciliation(options: {
         continue;
       }
 
+      const isBarrier = decision.terminalReason === 'LOGIN_WALL'
+        || decision.terminalReason === 'PAYWALL_WALL'
+        || decision.terminalReason === 'PERMANENT_ACCESS_BLOCK';
       const usedCache = Boolean(
-        cached
-        && (decision.terminalReason === 'CROSS_CHANNEL_NO_MATCH'
-          || decision.terminalReason === 'LOGIN_WALL'
-          || decision.terminalReason === 'PAYWALL_WALL'
-          || decision.terminalReason === 'PERMANENT_ACCESS_BLOCK'),
+        cacheEntry && (decision.terminalReason === 'CROSS_CHANNEL_NO_MATCH' || isBarrier),
       );
 
       toResolve.push({
         work_key: String(row.work_key),
-        state: 'PENDING',
+        state: String(row.state || 'PENDING'),
         terminal_reason: decision.terminalReason,
         patch: {
           admissionRoute: decision.admissionRoute,
@@ -236,9 +253,10 @@ export async function runLedgerAdmissionRoutingReconciliation(options: {
         attempts: Number(row.attempts ?? 0),
         priority: Number(row.priority ?? 100),
         never_executed: row.never_executed === true,
-        cache_site_identity: usedCache && cached ? cached.siteIdentity : null,
-        cache_outcome: usedCache && cached ? cached.outcome : null,
-        cache_observed_at: usedCache && cached ? cached.lastObservedAt : null,
+        cache_site_identity: usedCache && cacheEntry ? cacheEntry.cached.siteIdentity : null,
+        cache_outcome: usedCache && cacheEntry ? cacheEntry.cached.outcome : null,
+        cache_observed_at: usedCache && cacheEntry ? cacheEntry.rawObservedAt : null,
+        cache_failure_class: usedCache && isBarrier && cacheEntry ? String(cacheEntry.cached.failureClass || '').toUpperCase() : null,
         channelId: String(row.channel_id || ''),
         url,
         admissionReason: decision.admissionReason,
@@ -248,7 +266,7 @@ export async function runLedgerAdmissionRoutingReconciliation(options: {
     if (apply && toResolve.length > 0) {
       // Batched optimistic guard ensures reruns, concurrent slice updates,
       // priority/execution changes, and concurrent site_inspections mutations
-      // (e.g. a no-match replaced with FOUND) cannot discard fresh work.
+      // (including microsecond-accurate timestamp equality) cannot discard fresh work.
       const updated = await db.query(
         `UPDATE community_acquisition_url_state AS t
             SET state='RESOLVED',
@@ -268,7 +286,8 @@ export async function runLedgerAdmissionRoutingReconciliation(options: {
              never_executed boolean,
              cache_site_identity text,
              cache_outcome text,
-             cache_observed_at text
+             cache_observed_at text,
+             cache_failure_class text
            )
           WHERE t.work_key=x.work_key
             AND t.state=x.state
@@ -285,7 +304,10 @@ export async function runLedgerAdmissionRoutingReconciliation(options: {
                  WHERE si.site_identity = x.cache_site_identity
                    AND si.outcome = x.cache_outcome
                    AND si.last_observed_at IS NOT DISTINCT FROM x.cache_observed_at::timestamptz
+                   AND si.claim_status IS DISTINCT FROM 'PENDING'
+                   AND COALESCE(si.provenance->>'coverageBorrowable','') <> 'false'
                    AND (x.cache_outcome <> 'INSPECTED_NO_MATCH' OR si.retryable IS NOT TRUE)
+                   AND (x.cache_failure_class IS NULL OR UPPER(COALESCE(si.failure_class,'')) = x.cache_failure_class)
               )
             )
           RETURNING t.work_key`,

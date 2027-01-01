@@ -668,8 +668,16 @@ test('reconcile apply mode handles optimistic guard mismatch across limit bounda
 });
 
 test('retireUnusableCommunityWork retires PARKED_INFRA rows and auto-loads site_inspections with race guard', async () => {
-  const nowIso = '2026-12-30T12:00:00.000Z';
+  const nowIso = '2026-12-30T12:00:00.123456Z';
   const nowMs = Date.parse('2026-12-31T00:00:00.000Z');
+  const legacyBrowserOnly = classifyLedgerRowPolicy({
+    url: 'https://www.instagram.com/legacy_browser',
+    neverExecuted: false,
+    lastOutcome: 'ACQUISITION_FAILED',
+    lastFailureClass: 'RENDERED_FALLBACK_SATURATED',
+    terminalEvidence: { directProcessed: true, browserExecuted: true },
+  });
+  assert.equal(legacyBrowserOnly.action, 'KEEP_PENDING', 'pre-PR browser-only row must not count as static-inspected');
   const rows = [
     {
       work_key: 'p1',
@@ -712,6 +720,7 @@ test('retireUnusableCommunityWork retires PARKED_INFRA rows and auto-loads site_
       observations: [{ requestedUrl: 'https://cached-desk.example/community', observedAt: nowIso }],
       rendered_covered: true,
       last_observed_at: nowIso,
+      last_observed_at_raw: nowIso,
       source_channel_id: 'UC-other',
       claim_status: 'DISCARDED',
       pending_claims: null,
@@ -739,7 +748,7 @@ test('retireUnusableCommunityWork retires PARKED_INFRA rows and auto-loads site_
             const liveCache = siteRows.find(s =>
               s.site_identity === item.cache_site_identity
               && s.outcome === item.cache_outcome
-              && s.last_observed_at === item.cache_observed_at);
+              && s.last_observed_at_raw === item.cache_observed_at);
             if (!liveCache) continue;
           }
           target.state = 'RESOLVED';

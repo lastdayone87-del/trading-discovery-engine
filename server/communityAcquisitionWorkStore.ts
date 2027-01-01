@@ -229,10 +229,12 @@ export function classifyLedgerRowPolicy(input: LedgerRowPolicyInput): LedgerRowP
       return resolve('UNUSABLE_URL');
     }
     const evidence = asRecord(input.terminalEvidence);
-    // Require explicit direct static evidence; never credit borrowed `processed`
-    // evidence or `neverExecuted === false` (which may come from a failed attempt).
+    // Require explicit direct static evidence; never credit borrowed `processed`,
+    // `neverExecuted === false`, or pre-PR browser-only rows.
     const hasStaticEvidence = evidence.staticPageInspected === true
-      || (evidence.directProcessed === true && evidence.staticPageInspected !== false);
+      || (evidence.directProcessed === true
+        && evidence.staticPageInspected !== false
+        && evidence.browserExecuted !== true);
     const outcome = String(input.lastOutcome || '').toUpperCase();
     const failureClass = String(input.lastFailureClass || '').toUpperCase();
 
@@ -1151,18 +1153,23 @@ function parseCacheJsonArray(value: unknown): any[] {
 async function loadSiteInspectionsByIdentity(
   databaseClient: CommunityWorkDb,
   urls: string[],
-): Promise<Map<string, CachedSiteInspection>> {
+): Promise<{
+  byIdentity: Map<string, CachedSiteInspection>;
+  rawObservedAtByIdentity: Map<string, string | null>;
+}> {
   const identities = Array.from(new Set(
     urls
       .map(url => canonicalSiteIdentity(url)?.siteIdentity)
       .filter((id): id is string => Boolean(id)),
   ));
-  const map = new Map<string, CachedSiteInspection>();
-  if (identities.length === 0) return map;
+  const byIdentity = new Map<string, CachedSiteInspection>();
+  const rawObservedAtByIdentity = new Map<string, string | null>();
+  if (identities.length === 0) return { byIdentity, rawObservedAtByIdentity };
   const cachedRes = await databaseClient.query(
     `SELECT site_identity, identity_tier, canonical_url, final_url, outcome,
             retryable, http_status, failure_class, detail, payload_checksum,
             candidates, observations, rendered_covered, last_observed_at,
+            last_observed_at::text AS last_observed_at_raw,
             source_channel_id, claim_status, pending_claims, provenance
        FROM site_inspections
       WHERE site_identity = ANY($1::text[])`,
@@ -1189,9 +1196,15 @@ async function loadSiteInspectionsByIdentity(
       pendingClaims: parseCacheJsonObject(row.pending_claims) as CachedSiteInspection['pendingClaims'],
       provenance: parseCacheJsonObject(row.provenance),
     };
-    map.set(mapped.siteIdentity, mapped);
+    byIdentity.set(mapped.siteIdentity, mapped);
+    const rawObserved = typeof row.last_observed_at_raw === 'string' && row.last_observed_at_raw.trim()
+      ? row.last_observed_at_raw.trim()
+      : (typeof row.last_observed_at === 'string' && row.last_observed_at.trim()
+        ? row.last_observed_at.trim()
+        : mapped.lastObservedAt);
+    rawObservedAtByIdentity.set(mapped.siteIdentity, rawObserved);
   }
-  return map;
+  return { byIdentity, rawObservedAtByIdentity };
 }
 
 export async function retireUnusableCommunityWork(
@@ -1231,8 +1244,11 @@ export async function retireUnusableCommunityWork(
   const pendingRows = Array.isArray(pendingResult.rows) ? pendingResult.rows : [];
   if (pendingRows.length === 0) return retired;
 
-  const inspectionMap = options.siteInspectionsByIdentity
-    ?? await loadSiteInspectionsByIdentity(databaseClient, pendingRows.map(row => String(row.url || '')));
+  const loaded = options.siteInspectionsByIdentity
+    ? null
+    : await loadSiteInspectionsByIdentity(databaseClient, pendingRows.map(row => String(row.url || '')));
+  const inspectionMap = options.siteInspectionsByIdentity ?? loaded!.byIdentity;
+  const rawObservedMap = loaded?.rawObservedAtByIdentity;
 
   const toResolve: Array<{
     work_key: string;
@@ -1247,6 +1263,7 @@ export async function retireUnusableCommunityWork(
     cache_site_identity: string | null;
     cache_outcome: string | null;
     cache_observed_at: string | null;
+    cache_failure_class: string | null;
   }> = [];
   for (const row of pendingRows) {
     const url = String(row.url || '');
@@ -1263,11 +1280,13 @@ export async function retireUnusableCommunityWork(
       nowMs: options.nowMs,
     });
     if (decision.action !== 'RESOLVE' || !decision.terminalReason) continue;
+    const isBarrier = BARRIER_FAILURE_CLASSES.has(decision.terminalReason);
     const usedCache = Boolean(
-      cached
-      && (decision.terminalReason === 'CROSS_CHANNEL_NO_MATCH'
-        || BARRIER_FAILURE_CLASSES.has(decision.terminalReason)),
+      cached && (decision.terminalReason === 'CROSS_CHANNEL_NO_MATCH' || isBarrier),
     );
+    const rawObservedAt = cached
+      ? (rawObservedMap?.has(cached.siteIdentity) ? rawObservedMap.get(cached.siteIdentity) ?? null : cached.lastObservedAt)
+      : null;
     toResolve.push({
       work_key: String(row.work_key),
       state: String(row.state || 'PENDING'),
@@ -1285,13 +1304,14 @@ export async function retireUnusableCommunityWork(
       never_executed: row.never_executed === true,
       cache_site_identity: usedCache && cached ? cached.siteIdentity : null,
       cache_outcome: usedCache && cached ? cached.outcome : null,
-      cache_observed_at: usedCache && cached ? cached.lastObservedAt : null,
+      cache_observed_at: usedCache ? rawObservedAt : null,
+      cache_failure_class: usedCache && isBarrier && cached ? String(cached.failureClass || '').toUpperCase() : null,
     });
   }
   if (toResolve.length > 0) {
     // Batched optimistic state guard ensures concurrent slice updates,
     // priority/execution changes, or concurrent site_inspections mutations
-    // cannot be silently overwritten.
+    // (preserving Postgres microsecond precision) cannot be silently overwritten.
     const updated = await databaseClient.query(
       `UPDATE community_acquisition_url_state AS t
           SET state='RESOLVED',
@@ -1311,7 +1331,8 @@ export async function retireUnusableCommunityWork(
            never_executed boolean,
            cache_site_identity text,
            cache_outcome text,
-           cache_observed_at text
+           cache_observed_at text,
+           cache_failure_class text
          )
         WHERE t.work_key=x.work_key
           AND t.state=x.state
@@ -1328,7 +1349,10 @@ export async function retireUnusableCommunityWork(
                WHERE si.site_identity = x.cache_site_identity
                  AND si.outcome = x.cache_outcome
                  AND si.last_observed_at IS NOT DISTINCT FROM x.cache_observed_at::timestamptz
+                 AND si.claim_status IS DISTINCT FROM 'PENDING'
+                 AND COALESCE(si.provenance->>'coverageBorrowable','') <> 'false'
                  AND (x.cache_outcome <> 'INSPECTED_NO_MATCH' OR si.retryable IS NOT TRUE)
+                 AND (x.cache_failure_class IS NULL OR UPPER(COALESCE(si.failure_class,'')) = x.cache_failure_class)
             )
           )`,
       [JSON.stringify(toResolve)],
