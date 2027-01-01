@@ -635,6 +635,7 @@ test('createRetryStageTimer preserves thrown error and finishes cleanly', async 
 });
 
 test('crawlExternalLinks emits retryable PARTIALLY_INSPECTED when Discord iframe budget is exhausted', async () => {
+  const discordFetches: string[] = [];
   const fetchImpl: typeof fetch = async (input) => {
     const url = String(input);
     if (url.endsWith('/robots.txt')) return htmlResponse('', 404);
@@ -644,6 +645,7 @@ test('crawlExternalLinks emits retryable PARTIALLY_INSPECTED when Discord iframe
       );
     }
     if (url.includes('discord.com/api/guilds/')) {
+      discordFetches.push(url);
       return new Response(JSON.stringify({ id: '111111111111111111', name: 'Test Guild', instant_invite: null }), {
         status: 200,
         headers: { 'content-type': 'application/json' },
@@ -668,12 +670,70 @@ test('crawlExternalLinks emits retryable PARTIALLY_INSPECTED when Discord iframe
     PUBLIC_RESOLVER,
     { maxPages: 1, deadlineAt: Date.now() + 60_000 },
   );
+  assert.equal(discordFetches.length, 0, 'maxPages: 1 consumed by root must prevent fetching Discord iframe surfaces');
   assert.equal(res.budgetCut, true, 'truncated iframe crawl must set budgetCut');
   assert.equal(res.outcome, 'PARTIALLY_INSPECTED', 'truncated iframe crawl must not return clean INSPECTED_NO_MATCH');
-  assert.ok(
-    res.observations.some(o => o.outcome === 'PARTIALLY_INSPECTED' && o.retryable === true && o.failureClass === 'STATIC_BUDGET_GAP' && String(o.detail).includes('from same-page iframe')),
-    'must emit retryable partial observation for deferred iframe surface',
+  const iframePartials = res.observations.filter(o => o.outcome === 'PARTIALLY_INSPECTED' && o.retryable === true && o.failureClass === 'STATIC_BUDGET_GAP' && String(o.detail).includes('from same-page iframe'));
+  assert.equal(iframePartials.length, 2, 'must emit retryable partial observation for every deferred iframe surface');
+});
+
+test('crawlExternalLinks shares sliceFetchAttempts across links and guards same-origin iframe fetches', async () => {
+  const fetched: string[] = [];
+  const fetchImpl: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url.endsWith('/robots.txt')) return htmlResponse('', 404);
+    fetched.push(url);
+    if (url === 'https://fail-seed.example/') {
+      return htmlResponse('error', 500);
+    }
+    if (url === 'https://with-frame.example/') {
+      return htmlResponse('<html><head><title>WithFrame</title></head><body><iframe src="/inner-frame"></iframe></body></html>');
+    }
+    return htmlResponse('<html><body>frame</body></html>');
+  };
+
+  // Multi-link call: failed seed consumes maxPages=1, so second seed must be deferred without fetching.
+  const multi = await crawlExternalLinks(
+    ['https://fail-seed.example/', 'https://second-seed.example/'],
+    [],
+    undefined,
+    fetchImpl,
+    'CREATOR_WEBSITES',
+    false,
+    undefined,
+    false,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    PUBLIC_RESOLVER,
+    { maxPages: 1, deadlineAt: Date.now() + 60_000 },
   );
+  assert.deepEqual(fetched, ['https://fail-seed.example/']);
+  assert.equal(multi.budgetCut, true);
+
+  // Same-origin iframe traversal: maxPages=1 allows root only and skips fetching /inner-frame.
+  fetched.length = 0;
+  const framed = await crawlExternalLinks(
+    ['https://with-frame.example/'],
+    [],
+    undefined,
+    fetchImpl,
+    'CREATOR_WEBSITES',
+    false,
+    undefined,
+    false,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    PUBLIC_RESOLVER,
+    { maxPages: 1, deadlineAt: Date.now() + 60_000 },
+  );
+  assert.deepEqual(fetched, ['https://with-frame.example/']);
+  assert.equal(framed.budgetCut, true);
 });
 
 test('runChannelInspection re-injects absent deferred URLs, retires invalid ones, bounds Discord surfaces, and emits partial obs on rendered skip', async () => {
