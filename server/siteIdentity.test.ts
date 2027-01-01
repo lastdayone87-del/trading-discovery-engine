@@ -119,3 +119,64 @@ test('unsafe inputs fail closed to null (crawl without reuse, never merge)', () 
   assert.equal(canonicalSiteIdentity('not a url at all !@#'), null);
   assert.equal(canonicalSiteIdentity(''), null);
 });
+
+test('multi-segment TradingView paths keep profiles, snapshots, charts, and scripts distinct', () => {
+  // /u/<handle>: distinct across handles, unified across sub-tabs and locales, strips zero-width chars.
+  const alice = canonicalSiteIdentity('https://www.tradingview.com/u/AliceTrader');
+  const bob = canonicalSiteIdentity('https://www.tradingview.com/u/BobTrader');
+  assert.equal(alice?.tier, 'C');
+  assert.equal(alice?.siteIdentity, 'tradingview.com/u/alicetrader');
+  assert.notEqual(alice?.siteIdentity, bob?.siteIdentity);
+  assert.equal(canonicalSiteIdentity('https://www.tradingview.com/u/AliceTrader/ideas')?.siteIdentity, alice?.siteIdentity);
+  assert.equal(canonicalSiteIdentity('https://ar.tradingview.com/u/MohammedQais')?.siteIdentity, 'tradingview.com/u/mohammedqais');
+  assert.equal(canonicalSiteIdentity('https://www.tradingview.com/u/vmanena%E2%80%8B%E2%80%8B')?.siteIdentity, 'tradingview.com/u/vmanena');
+
+  // /x/<id>: exact ID case preserved, trailing slash normalized, distinct across IDs.
+  const snapA = canonicalSiteIdentity('https://www.tradingview.com/x/yKAQBisD');
+  const snapATrail = canonicalSiteIdentity('https://www.tradingview.com/x/yKAQBisD/');
+  const snapB = canonicalSiteIdentity('https://www.tradingview.com/x/KY6iF5N9');
+  assert.equal(snapA?.siteIdentity, 'tradingview.com/x/yKAQBisD');
+  assert.equal(snapATrail?.siteIdentity, snapA?.siteIdentity);
+  assert.equal(snapB?.siteIdentity, 'tradingview.com/x/KY6iF5N9');
+  assert.notEqual(snapA?.siteIdentity, snapB?.siteIdentity);
+
+  // /chart/<symbol>/<id-slug> and /chart/<id>: distinct across charts, stable across slug edits.
+  assert.equal(
+    canonicalSiteIdentity('https://www.tradingview.com/chart/BTC/jPsZrU9S-Bitcoin-Sees-570-000')?.siteIdentity,
+    'tradingview.com/chart/BTC/jPsZrU9S',
+  );
+  assert.equal(
+    canonicalSiteIdentity('https://www.tradingview.com/chart/btc/jPsZrU9S-Updated-Title')?.siteIdentity,
+    'tradingview.com/chart/BTC/jPsZrU9S',
+  );
+  assert.equal(
+    canonicalSiteIdentity('https://www.tradingview.com/chart/AUS200/exs6pA4N-AUS200-Selling')?.siteIdentity,
+    'tradingview.com/chart/AUS200/exs6pA4N',
+  );
+  assert.equal(
+    canonicalSiteIdentity('https://www.tradingview.com/chart/JhlLo63I?aff_id=140344&source=yt')?.siteIdentity,
+    'tradingview.com/chart/JhlLo63I',
+  );
+  // Generic chart viewer / pricing / bare root stay Tier A tradingview.com.
+  assert.equal(canonicalSiteIdentity('https://in.tradingview.com/chart?symbol=OANDA:XAGUSD')?.siteIdentity, 'tradingview.com');
+  assert.equal(canonicalSiteIdentity('https://in.tradingview.com/chart?symbol=OANDA:XAGUSD')?.tier, 'A');
+  assert.equal(canonicalSiteIdentity('https://ar.tradingview.com/pricing')?.siteIdentity, 'tradingview.com');
+  assert.equal(canonicalSiteIdentity('https://de.tradingview.com/u/')?.siteIdentity, 'tradingview.com');
+
+  // /script/<id-slug> keeps creator scripts distinct and stable across slug edits.
+  assert.equal(
+    canonicalSiteIdentity('https://www.tradingview.com/script/SDbqnu5u-Vulcan-Key-Levels')?.siteIdentity,
+    'tradingview.com/script/SDbqnu5u',
+  );
+  assert.equal(
+    canonicalSiteIdentity('https://ar.tradingview.com/script/blJPFeaZ-Andre-s-8EMA/')?.siteIdentity,
+    'tradingview.com/script/blJPFeaZ',
+  );
+
+  // Redirect wrapper resolves to destination tenant identity.
+  assert.equal(
+    canonicalSiteIdentity('https://www.youtube.com/redirect?q=https%3A%2F%2Fwww.tradingview.com%2Fu%2FAliceTrader', 'https://www.tradingview.com/u/AliceTrader')?.siteIdentity,
+    'tradingview.com/u/alicetrader',
+  );
+});
+
