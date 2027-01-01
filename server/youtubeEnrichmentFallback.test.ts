@@ -65,7 +65,7 @@ test('enrichment wires topicDetails, Innertube uploads fallback, and public Abou
   assert.match(source, /fetchChannelVideoDescriptionsViaInnertube\(channelId/);
   assert.match(source, /fetchChannelPlaylistsViaInnertube\(channelId/);
   assert.match(source, /event: 'youtube_innertube_sample_unavailable'/);
-  assert.match(source, /fetchPublicAboutEvidence\(\s*`https:\/\/www\.youtube\.com\/channel\/\$\{channelId\}`,\s*fetch,\s*\{\s*callerClass:\s*aboutCallerClass\s*\}/);
+  assert.match(source, /fetchPublicAboutEvidence\(`https:\/\/www\.youtube\.com\/channel\/\$\{channelId\}`\)/);
   assert.match(source, /fetchChannelAboutViaInnertube\(channelId\)/);
   assert.match(source, /channelTopics: parseChannelTopicDetails\(channel\)/);
   assert.match(source, /publicAboutCheckpoint !== undefined/);

@@ -381,7 +381,7 @@ async function validateCountryWithHydration(
   existing: ChannelRecord | null,
   targetCountry: string,
   now: string,
-  options: { includeAudience?: boolean; aboutCallerClass?: 'search' | 'enrichment' } = {},
+  options: { includeAudience?: boolean } = {},
 ): Promise<ValidationResult> {
   const build = () => validateChannelCountry({
     channelName: candidate.channelName,
@@ -436,12 +436,7 @@ async function validateCountryWithHydration(
     (candidate as any).publicAboutCheckedAt = now;
     candidate.countryMetadataCheckedAt = now;
     try {
-      const liveAbout = await fetchLiveYouTubeChannelData(
-        candidate.youtubeUrl,
-        undefined,
-        fetch,
-        { callerClass: options.aboutCallerClass ?? 'search' },
-      );
+      const liveAbout = await fetchLiveYouTubeChannelData(candidate.youtubeUrl);
       if (applyPublicAboutToCandidate(candidate, liveAbout)) {
         (candidate as any).publicAboutStatus = 'ATTEMPTED_SUCCEEDED';
         const afterLinks = candidate.channelLinks || [];
@@ -1299,13 +1294,7 @@ async function processChannelThroughPipelineInContext(
   // channel-metadata concerns. Hydrate them together with one channels.list
   // request before semantic AI, enrichment, or Discord, then fall back to the
   // keyless public page when country evidence is still sparse.
-  const countryVal = await validateCountryWithHydration(
-    candidate,
-    existing,
-    targetCountry,
-    now,
-    { includeAudience: true, aboutCallerClass: existing ? 'enrichment' : 'search' },
-  );
+  const countryVal = await validateCountryWithHydration(candidate, existing, targetCountry, now, { includeAudience: true });
 
   // ABSOLUTE INVARIANT:
   // creatorCountry represents creator-level evidence ONLY. It is null if no creator evidence exists.

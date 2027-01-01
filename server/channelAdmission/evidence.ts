@@ -214,14 +214,7 @@ async function fetchAdmissionEvidenceUnbounded(input: AdmissionEvidenceInput, de
   const base = admissionEvidenceBase(input);
   if (Date.now() >= deadlineAtMs) return evidenceTimeoutResult(input);
   try {
-    const enriched = await fetchYouTubeChannelEnrichment(
-      input.candidate.channelId,
-      input.candidate,
-      input.stage || 1,
-      undefined,
-      'enrichment',
-      'admission',
-    );
+    const enriched = await fetchYouTubeChannelEnrichment(input.candidate.channelId, input.candidate, input.stage || 1);
     if (Date.now() >= deadlineAtMs) return evidenceTimeoutResult(input);
     const ids = (enriched.videos || []).map(video => String(video.id || '')).filter(Boolean);
     let fullDetails: Awaited<ReturnType<typeof fetchVideoSnippetsByIds>> = [];
@@ -288,11 +281,7 @@ async function fetchAdmissionEvidenceUnbounded(input: AdmissionEvidenceInput, de
       let publicAboutObservedAt: string | undefined;
       let innertubeAboutObservedAt: string | undefined;
       const [about, innertubeAbout] = await Promise.all([
-        fetchPublicAboutEvidence(
-          `https://www.youtube.com/channel/${input.candidate.channelId}`,
-          fetch,
-          { callerClass: 'admission' },
-        )
+        fetchPublicAboutEvidence(`https://www.youtube.com/channel/${input.candidate.channelId}`)
           .then(res => {
             if (
               res?.status === 'AUTHORITATIVE_EMPTY'

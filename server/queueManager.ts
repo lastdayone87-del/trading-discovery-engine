@@ -2984,7 +2984,7 @@ export async function processNextSearchJob(
           const beforePublicDesc = candidate.description;
           const beforePublicLinks = [...(candidate.channelLinks || [])];
           try {
-            const liveAbout = await fetchLiveYouTubeChannelData(channel.youtube_url, undefined, fetch, { callerClass: 'enrichment' });
+            const liveAbout = await fetchLiveYouTubeChannelData(channel.youtube_url);
             (candidate as any).publicAboutCheckedAt = claimHydrationAt;
             (candidate as any).publicAboutAttempts = storedAttempts + 1;
             if (liveAbout && applyPublicAboutToCandidate(candidate, liveAbout)) {
