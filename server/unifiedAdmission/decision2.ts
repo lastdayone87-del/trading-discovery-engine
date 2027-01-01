@@ -1,3 +1,4 @@
+import { summarizeGeminiErrorBody } from './decision2ErrorBody';
 import type { UnifiedProviderFailure, UnifiedProviderOutcome, UnifiedProviderResult } from './types';
 import { extractGoogleQuotaFailure, nextPacificMidnightMs } from '../providerResilience';
 import {
@@ -505,7 +506,14 @@ export async function callDecision2(input: {
             inputTokens: Number.isFinite(inputTokens) ? inputTokens : null,
             outputTokens: Number.isFinite(outputTokens) ? outputTokens : null,
           }));
-          if (response.status === 400) break;
+          if (response.status === 400) {
+          // Diagnostic only: redacted, truncated summary of the provider's
+          // reason. Does not alter routing (still stops trying further routes).
+          console.warn(
+            `[UnifiedAdmission] Decision 2 HTTP 400 route=${slot.routeId} channel=${input.channelId} detail=${summarizeGeminiErrorBody(body, { knownSecrets: [slot.key] })}`,
+          );
+          break;
+        }
           continue;
         }
         const parsed = parseDecision2Response(body);
