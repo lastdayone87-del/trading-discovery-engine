@@ -53,11 +53,15 @@ export function publicAboutCooldownRemainingMs(now: number = Date.now()): number
   return Math.max(0, publicAboutCooldownUntilMs - now);
 }
 
-async function pacePublicAboutRequest(): Promise<void> {
+async function pacePublicAboutRequest(deadlineAt?: number): Promise<boolean> {
   const now = Date.now();
   const scheduled = Math.max(now, nextPublicAboutRequestAtMs);
+  if (typeof deadlineAt === 'number' && Number.isFinite(deadlineAt) && scheduled >= deadlineAt) {
+    return false;
+  }
   nextPublicAboutRequestAtMs = scheduled + PUBLIC_ABOUT_MIN_INTERVAL_MS;
   if (scheduled > now) await new Promise(resolve => setTimeout(resolve, scheduled - now));
+  return true;
 }
 
 /** Match inspection short-bio threshold: treat under 20 chars as insufficient About text. */
@@ -165,7 +169,9 @@ export async function fetchPublicYouTubePageDetailed(
   if (hasDeadline && Date.now() >= deadlineAt) {
     return { status: 'TEMPORARY_FAILURE', reason: 'DEADLINE_EXCEEDED' };
   }
-  await pacePublicAboutRequest();
+  if (!(await pacePublicAboutRequest(deadlineAt))) {
+    return { status: 'TEMPORARY_FAILURE', reason: 'DEADLINE_EXCEEDED' };
+  }
   // Check again after pacing: a companion request may have hit 429/consent
   // while this request was waiting, and legacy callers use this fetcher
   // directly without the outer admission cooldown guard.

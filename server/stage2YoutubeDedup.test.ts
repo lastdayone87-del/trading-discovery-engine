@@ -304,6 +304,7 @@ test('rootSkippedByDeadline preserves partial About metadata while keeping retry
   });
 
   const outcomes = result.acquisitionOutcomes || [];
+  assert.equal(result.observedAboutBio, 'Trading education');
   assert.ok(
     outcomes.some(o => o.surface === 'YOUTUBE_ABOUT' && o.outcome === 'ACQUISITION_FAILED' && o.retryable === true),
     'expected retryable YOUTUBE_ABOUT failure when root surface was skipped at deadline',
