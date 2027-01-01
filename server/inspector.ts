@@ -1432,8 +1432,8 @@ export async function scrapeRecentVideoDescriptions(youtubeUrl:string):Promise<s
  * injectable so snapshot-retention tests can feed large watch pages without
  * network access; production callers keep the real fetchWithTimeout.
  */
-export async function scrapeRecentVideoDescriptionsWithCoverage(youtubeUrl:string,fetchImpl:typeof fetchWithTimeout=fetchWithTimeout,options?:{deadlineAt?:number}):Promise<{descriptions:string[];items:RecentVideoDescription[];attempted:number;acquired:number}>{
-  if(!youtubeUrl||!youtubeUrl.startsWith('http'))return {descriptions:[],items:[],attempted:0,acquired:0};
+export async function scrapeRecentVideoDescriptionsWithCoverage(youtubeUrl:string,fetchImpl:typeof fetchWithTimeout=fetchWithTimeout,options?:{deadlineAt?:number}):Promise<{descriptions:string[];items:RecentVideoDescription[];attempted:number;acquired:number;hitDeadline?:boolean}>{
+  if(!youtubeUrl||!youtubeUrl.startsWith('http'))return {descriptions:[],items:[],attempted:0,acquired:0,hitDeadline:false};
   const deadlineAt=typeof options?.deadlineAt==='number'&&Number.isFinite(options.deadlineAt)?options.deadlineAt:undefined;
   const deadlineExceeded=():boolean=>deadlineAt!==undefined&&Date.now()>=deadlineAt;
   const runWithDeadline=async <T>(promise:Promise<T>):Promise<T|'__DEADLINE__'>=>{
@@ -1448,10 +1448,10 @@ export async function scrapeRecentVideoDescriptionsWithCoverage(youtubeUrl:strin
       ]);
     }finally{if(timer)clearTimeout(timer);}
   };
-  if(deadlineExceeded())return {descriptions:[],items:[],attempted:0,acquired:0};
+  if(deadlineExceeded())return {descriptions:[],items:[],attempted:0,acquired:0,hitDeadline:true};
   const videosPageUrl=youtubeUrl.endsWith('/videos')?youtubeUrl:`${youtubeUrl.replace(/\/+$/,'')}/videos`;
   const page=await runWithDeadline(fetchImpl(videosPageUrl,0));
-  if(page==='__DEADLINE__')return {descriptions:[],items:[],attempted:0,acquired:0};
+  if(page==='__DEADLINE__')return {descriptions:[],items:[],attempted:0,acquired:0,hitDeadline:true};
   if(!page)throw new Error('Recent-video page acquisition failed');
   const html=page.html;const videoIds=extractYouTubeVideoIds(html,10);
   if(videoIds.length===0)throw new Error('Recent-video page schema was not recognized; absence is not confirmed');
@@ -1465,7 +1465,7 @@ export async function scrapeRecentVideoDescriptionsWithCoverage(youtubeUrl:strin
     if(vPage){acquired++;const metaDesc=vPage.html.match(/<meta\s+name="description"\s+content="([^"]+)"/i)||vPage.html.match(/<meta\s+property="og:description"\s+content="([^"]+)"/i);let desc=metaDesc?detachPageSlice(metaDesc[1]):'';const cleanVHtml=decodeEmbeddedMarkup(vPage.html);const extInVid=extractExternalUrlsFromText(cleanVHtml),invs=extractDiscordCandidates(cleanVHtml,'RECENT_VIDEO_DESCRIPTIONS',watchUrl).filter(candidate=>candidate.nativeInviteCode);for(const inv of invs)desc+=` ${inv.normalizedLocator}`;if(extInVid.length>0)desc+=` ${extInVid.join(' ')}`;if(desc.trim()){descriptions.push(desc.trim());items.push({videoId:vId,description:desc.trim()});}}
   }
   if(videoIds.length>0&&acquired===0&&!hitDeadline&&!deadlineExceeded())throw new Error('Recent-video descriptions could not be acquired');
-  return {descriptions,items,attempted,acquired};
+  return {descriptions,items,attempted,acquired,hitDeadline};
 }
 
 // About-page metadata parsing (ytInitialData + og fallbacks, with page-slice
@@ -1999,8 +1999,11 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
     // 100-unit search.list a second time in the very next pipeline stage.
     // Provenance is strict: only a sample marked authoritative may take this
     // path; discovery-selected snippets still fall through to the loader.
-    const suppliedAuthoritative=channelData.videoDescriptionsAuthoritative===true
+    const suppliedRecent=channelData.videoDescriptionsAuthoritative===true
       ? normalizeSampledVideoDescriptions(channelData.recentVideoDescriptions)
+      : [];
+    const suppliedAuthoritative=channelData.videoDescriptionsAuthoritative===true
+      ? (suppliedRecent.length?suppliedRecent:normalizeSampledVideoDescriptions(preloaded))
       : [];
     let recentDescriptionMethod: string = channelData.recentVideoDescriptionsLoader ? 'custom' : 'search';
     if(channelData.videoDescriptionsAuthoritative===true&&suppliedAuthoritative.length>0){
@@ -2058,7 +2061,7 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
       if(ytDeadlineExceeded()){
         acquisitionOutcomes.push({requestedUrl:`${channelData.youtubeUrl.replace(/\/+$/,'')}/videos`,surface:'RECENT_VIDEO_DESCRIPTIONS',required:true,outcome:'ACQUISITION_FAILED',retryable:true,failureClass:'RECENT_VIDEO_DESCRIPTION_DEADLINE_EXCEEDED',detail:'Recent-video /videos scrape skipped because retry deadline elapsed',observedAt:now});
       }else{
-        try{const runScrape=()=>scrapeRecentVideoDescriptionsWithCoverage(channelData.youtubeUrl!,undefined,ytDeadlineAt!==undefined?{deadlineAt:ytDeadlineAt}:undefined);const scraped=stageTimer?await stageTimer.measure('videosScrapeMs',runScrape):await runScrape();const videosUrl=`${channelData.youtubeUrl.replace(/\/+$/,'')}/videos`;if(scraped.acquired===0&&ytDeadlineExceeded()){acquisitionOutcomes.push({requestedUrl:videosUrl,surface:'RECENT_VIDEO_DESCRIPTIONS',required:true,outcome:'ACQUISITION_FAILED',retryable:true,failureClass:'RECENT_VIDEO_DESCRIPTION_DEADLINE_EXCEEDED',detail:'Recent-video /videos scrape stopped with 0 videos acquired because retry deadline elapsed',observedAt:now});}else{acquiredRecentDescriptionSurfaces.push(videosUrl);if(scraped.acquired<scraped.attempted)acquisitionOutcomes.push({requestedUrl:videosUrl,surface:'RECENT_VIDEO_DESCRIPTIONS',required:true,outcome:'ACQUISITION_FAILED',retryable:true,failureClass:'RECENT_VIDEO_DESCRIPTION_PARTIAL',detail:`Acquired ${scraped.acquired} of ${scraped.attempted} sampled recent-video descriptions`,observedAt:now});trackChannelSampled(scraped.items);if(scraped.descriptions.length)videoDescs=Array.from(new Set([...(authoritative?[]:scraped.descriptions),...videoDescs,...(authoritative?scraped.descriptions:[])]));}}catch(e){acquisitionOutcomes.push({requestedUrl:`${channelData.youtubeUrl.replace(/\/+$/,'')}/videos`,surface:'RECENT_VIDEO_DESCRIPTIONS',required:true,outcome:'ACQUISITION_FAILED',retryable:true,failureClass:'RECENT_VIDEO_DESCRIPTION_SCRAPE_FAILED',detail:e instanceof Error?e.message:String(e),observedAt:now});}
+        try{const runScrape=()=>scrapeRecentVideoDescriptionsWithCoverage(channelData.youtubeUrl!,undefined,ytDeadlineAt!==undefined?{deadlineAt:ytDeadlineAt}:undefined);const scraped=stageTimer?await stageTimer.measure('videosScrapeMs',runScrape):await runScrape();const videosUrl=`${channelData.youtubeUrl.replace(/\/+$/,'')}/videos`;if(scraped.acquired===0&&(scraped.hitDeadline||ytDeadlineExceeded())){acquisitionOutcomes.push({requestedUrl:videosUrl,surface:'RECENT_VIDEO_DESCRIPTIONS',required:true,outcome:'ACQUISITION_FAILED',retryable:true,failureClass:'RECENT_VIDEO_DESCRIPTION_DEADLINE_EXCEEDED',detail:'Recent-video /videos scrape stopped with 0 videos acquired because retry deadline elapsed',observedAt:now});}else{acquiredRecentDescriptionSurfaces.push(videosUrl);if(scraped.acquired<scraped.attempted||scraped.hitDeadline)acquisitionOutcomes.push({requestedUrl:videosUrl,surface:'RECENT_VIDEO_DESCRIPTIONS',required:true,outcome:'ACQUISITION_FAILED',retryable:true,failureClass:'RECENT_VIDEO_DESCRIPTION_PARTIAL',detail:scraped.hitDeadline&&scraped.acquired===scraped.attempted?`Acquired ${scraped.acquired} video(s) before retry deadline cut remaining videos short`:`Acquired ${scraped.acquired} of ${scraped.attempted} sampled recent-video descriptions`,observedAt:now});trackChannelSampled(scraped.items);if(scraped.descriptions.length)videoDescs=Array.from(new Set([...(authoritative?[]:scraped.descriptions),...videoDescs,...(authoritative?scraped.descriptions:[])]));}}catch(e){acquisitionOutcomes.push({requestedUrl:`${channelData.youtubeUrl.replace(/\/+$/,'')}/videos`,surface:'RECENT_VIDEO_DESCRIPTIONS',required:true,outcome:'ACQUISITION_FAILED',retryable:true,failureClass:'RECENT_VIDEO_DESCRIPTION_SCRAPE_FAILED',detail:e instanceof Error?e.message:String(e),observedAt:now});}
       }
     }
     }

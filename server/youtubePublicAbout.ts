@@ -505,10 +505,12 @@ export async function fetchLiveYouTubeChannelData(
     // from transient failures (retryable), which the null-returning wrapper
     // cannot express.
     const aboutFetch = await fetchPublicYouTubePageDetailed(aboutUrl, 0, fetchImpl, remainingTimeoutMs(), deadlineAt);
-    const rootSkippedByDeadline = aboutUrl !== youtubeUrl && deadlineAt !== undefined && Date.now() >= deadlineAt;
-    const rootFetch = aboutUrl === youtubeUrl || rootSkippedByDeadline
+    const rootSkippedBeforeFetch = aboutUrl !== youtubeUrl && deadlineAt !== undefined && Date.now() >= deadlineAt;
+    const rootFetch = aboutUrl === youtubeUrl || rootSkippedBeforeFetch
       ? null
       : await fetchPublicYouTubePageDetailed(youtubeUrl, 0, fetchImpl, remainingTimeoutMs(), deadlineAt);
+    const rootSkippedByDeadline = rootSkippedBeforeFetch
+      || (rootFetch?.status === 'TEMPORARY_FAILURE' && rootFetch.reason === 'DEADLINE_EXCEEDED');
     const aboutPage = aboutFetch.status === 'AVAILABLE' && aboutFetch.html
       ? { html: aboutFetch.html, finalUrl: aboutFetch.finalUrl || aboutUrl, truncated: Boolean(aboutFetch.truncated) }
       : null;

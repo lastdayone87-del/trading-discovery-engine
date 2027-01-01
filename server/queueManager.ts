@@ -2104,6 +2104,7 @@ async function runCommunityLedgerRetrySlice(
   job: DurableJob,
   rawDetails?: DiscoveredChannelRaw,
   stageTimer?: RetryStageTimer,
+  youtubeDeadlineAt?: number,
 ): Promise<boolean> {
   const db = await getDb();
   // A terminal channel cannot acquire anything. Retire its active ledger work
@@ -2189,7 +2190,7 @@ async function runCommunityLedgerRetrySlice(
         seedUrls,
         slicePass: Math.max(1, job.attempts || 1),
         urlOnlyRetry: true,
-        youtubeDeadlineAt: Date.now() + 30_000,
+        youtubeDeadlineAt: youtubeDeadlineAt ?? (Date.now() + 30_000),
         stageTimer,
       },
     );
@@ -2540,7 +2541,8 @@ export async function processNextSearchJob(
       // Phase 1: once the URL ledger exists, the channel job is a batch owner
       // and a bounded slice owns the actual crawl/attempt budget. A false
       // return means no ledger rows are available, so legacy behavior runs.
-      if (!hasPendingLegacyDeferred && await runCommunityLedgerRetrySlice(channel, job, rawDetails, stageTimer)) return true;
+      const retryYoutubeDeadlineAt = Date.now() + 30_000;
+      if (!hasPendingLegacyDeferred && await runCommunityLedgerRetrySlice(channel, job, rawDetails, stageTimer, retryYoutubeDeadlineAt)) return true;
       stageTimer.setMode('legacy');
       // job.attempts is the post-claim number matching this attempt's
       // job_attempts row; the marker call throws on a stale/recovered claim so
@@ -2564,6 +2566,7 @@ export async function processNextSearchJob(
         {lane:acquisitionLaneForJobType(job.type),jobType:job.type,jobId:job.id,slicePass:Math.max(1,legacyRetryState.sliceCount+1)},
         {
           legacyRetryBudget,
+          youtubeDeadlineAt: retryYoutubeDeadlineAt,
           stageTimer,
           onLegacySeedProgress: async (progress: LegacyRetryProgress) => {
             // Crash-safe ordering: never durably mark newly completed URLs until

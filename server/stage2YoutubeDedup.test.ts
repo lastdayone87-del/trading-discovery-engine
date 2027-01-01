@@ -330,3 +330,54 @@ test('scrapeRecentVideoDescriptionsWithCoverage counts attempted only for starte
   assert.equal(partial.attempted, 1, 'only the single watch fetch that started before deadline should be counted as attempted');
   assert.equal(partial.acquired, 0);
 });
+
+test('fetchLiveYouTubeChannelData sets rootSkippedByDeadline when root pacing slot exceeds deadline', async () => {
+  const { fetchLiveYouTubeChannelData } = await import('./youtubePublicAbout');
+  const requestedUrls: string[] = [];
+  const startedAt = Date.now();
+  const aboutHtml = `<html><head><title>Trader Channel</title></head><body><script>var ytInitialData = {"metadata":{"channelMetadataRenderer":{"description":"Live forex education"}}};</script></body></html>`;
+  const result = await fetchLiveYouTubeChannelData(
+    'https://www.youtube.com/@stage2rootpace',
+    false,
+    (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      // About finishes well before deadline while advancing the next global pacing slot past deadline.
+      return new Response(aboutHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    }) as typeof fetch,
+    { deadlineAt: startedAt + 50 },
+  );
+
+  assert.equal(requestedUrls.length, 1, 'root HTTP request must not start when pacing slot exceeds deadline');
+  assert.ok(requestedUrls[0].endsWith('/about'));
+  assert.equal(result?.rootSkippedByDeadline, true);
+  assert.equal(result?.externalLinksIncomplete, true);
+  assert.equal(result?.bio, 'Live forex education');
+});
+
+test('scrapeRecentVideoDescriptionsWithCoverage sets hitDeadline=true even when attempted equals acquired', async () => {
+  const html = '"videoId":"cut00000001","videoId":"cut00000002"';
+  const realNow = Date.now;
+  let fakeNow = realNow();
+  Date.now = () => fakeNow;
+  try {
+    const partial = await scrapeRecentVideoDescriptionsWithCoverage(
+      'https://www.youtube.com/@stage2cut',
+      (async (url: string) => {
+        if (url.endsWith('/videos')) return { html, finalUrl: url, status: 200 };
+        return await new Promise(resolve => {
+          setTimeout(() => {
+            fakeNow += 50;
+            resolve({ html: '<html><head><meta name="description" content="first video"></head></html>', finalUrl: url, status: 200 });
+          }, 0);
+        });
+      }) as never,
+      { deadlineAt: fakeNow + 20 },
+    );
+    assert.equal(partial.attempted, 1);
+    assert.equal(partial.acquired, 1);
+    assert.equal(partial.hitDeadline, true);
+  } finally {
+    Date.now = realNow;
+  }
+});
