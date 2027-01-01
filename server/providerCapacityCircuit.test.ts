@@ -9,7 +9,7 @@ test('semantic claim gate and provider circuit are wired', () => {
   assert.doesNotMatch(queue, /getSemanticCapacityStatus/);
   assert.doesNotMatch(queue, /releaseUnusedCapacityProbe/);
   assert.match(queue, /await semanticCapacity\(\)/);
-  assert.match(queue, /peekSemanticCapacityAvailable\(semanticCapacityAccounts\)/);
+  assert.match(queue, /peekSemanticCapacityAvailableCached\(semanticCapacityAccounts\)/);
   // Fix #1: admission claims are NOT gated on semantic health (local
   // stages run regardless; semantic stages precheck capacity inside the
   // admission job). The durable circuit still gates classification/process.

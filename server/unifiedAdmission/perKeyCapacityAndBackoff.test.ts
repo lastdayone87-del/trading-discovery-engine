@@ -312,8 +312,8 @@ test('callDecision2 acquires and releases atomic probe lease on reset-eligible E
   assert.equal(skipped.ok, false);
   assert.equal(fetchCalled, false);
 
-  // Lease acquired, transport error -> applies 90s backoff via recordExhausted (instead of releasing with a past resume_at).
-  const backoffs: Array<{ scopeKey: string; operation: string; state: string; reasonCode: string; resumeAt: number }> = [];
+  // Lease acquired, transport error -> applies 90s backoff via lease-checked settleProbeExhausted.
+  const backoffs: Array<{ leaseUntil: string; scopeKey: string; operation: string; reasonCode: string; resumeAt: number }> = [];
   const failed = await callDecision2({
     text: 'x',
     channelId: 'UCprobe-rel',
@@ -324,10 +324,11 @@ test('callDecision2 acquires and releases atomic probe lease on reset-eligible E
       getScopeBlocks: async () => blocks,
       tryAcquireProbe: async (scopeKey, operation) => ({ provider: 'gemini', scopeKey, operation, leaseUntil: '2026-12-31T15:02:00Z' }),
       releaseProbe: async (probe) => { released.push(`${probe.scopeKey}:${probe.operation}`); },
-      recordExhausted: async (inp) => {
-        backoffs.push({ scopeKey: inp.scopeKey, operation: inp.operation, state: inp.state, reasonCode: inp.reasonCode, resumeAt: inp.resumeAt });
-        return inp.resumeAt;
+      settleProbeExhausted: async (probe, inp) => {
+        backoffs.push({ leaseUntil: probe.leaseUntil, scopeKey: probe.scopeKey, operation: probe.operation, reasonCode: inp.reasonCode, resumeAt: inp.resumeAt });
+        return true;
       },
+      recordExhausted: async (inp) => inp.resumeAt,
       recordSuccess: async () => undefined,
     },
     logger: { reserve: async () => 'id-pr', complete: async () => undefined },
@@ -336,14 +337,14 @@ test('callDecision2 acquires and releases atomic probe lease on reset-eligible E
   assert.equal(failed.ok, false);
   assert.deepEqual(released, []);
   assert.deepEqual(backoffs, [{
+    leaseUntil: '2026-12-31T15:02:00Z',
     scopeKey: 'slot-1',
     operation: 'unified-admission-decision2',
-    state: 'EXHAUSTED',
     reasonCode: 'DECISION2_TRANSPORT:Error',
     resumeAt: nowMs + 90_000,
   }]);
 
-  // If recording the 90s backoff fails, the probe lease MUST still be released in finally.
+  // If recording the 90s backoff fails (or returns false), the probe lease MUST still be released in finally.
   const failedWrite = await callDecision2({
     text: 'x',
     channelId: 'UCprobe-rel-fallback',
@@ -354,6 +355,7 @@ test('callDecision2 acquires and releases atomic probe lease on reset-eligible E
       getScopeBlocks: async () => blocks,
       tryAcquireProbe: async (scopeKey, operation) => ({ provider: 'gemini', scopeKey, operation, leaseUntil: '2026-12-31T15:02:00Z' }),
       releaseProbe: async (probe) => { released.push(`${probe.scopeKey}:${probe.operation}`); },
+      settleProbeExhausted: async () => { throw new Error('db down'); },
       recordExhausted: async () => { throw new Error('db down'); },
       recordSuccess: async () => undefined,
     },

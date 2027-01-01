@@ -198,7 +198,7 @@ test('queueManager uses per-job cooldown filtering, leaves PROCESS untouched, re
 
   assert.doesNotMatch(queueSource, /getSemanticCapacityStatus/);
   assert.doesNotMatch(queueSource, /releaseUnusedCapacityProbe/);
-  assert.match(queueSource, /peekSemanticCapacityAvailable\(semanticCapacityAccounts\)/);
+  assert.match(queueSource, /peekSemanticCapacityAvailableCached\(semanticCapacityAccounts\)/);
   assert.match(queueSource, /const job = await claimNextJob\(/);
 
   assert.match(queueSource, /Country, deterministic, Qwen-row and v13/);

@@ -15,6 +15,7 @@ import {
   recordProviderCapacityExhausted,
   recordProviderCapacitySuccess,
   releaseProviderCapacityProbe,
+  settleProviderCapacityProbeExhausted,
   tryAcquireGeminiScopeProbe,
   type GeminiCapacityScopeBlock,
   type ProviderCapacityProbe,
@@ -36,6 +37,7 @@ export interface Decision2CapacityHooks {
   getScopeBlocks: (scopeKeys: string[], operation: string, nowMs: number) => Promise<Map<string, GeminiCapacityScopeBlock>>;
   tryAcquireProbe: (scopeKey: string, operation: string) => Promise<ProviderCapacityProbe | null>;
   releaseProbe: (probe: ProviderCapacityProbe) => Promise<void>;
+  settleProbeExhausted?: (probe: ProviderCapacityProbe, input: { reasonCode: string; resumeAt: number }) => Promise<boolean>;
   recordExhausted: (input: {
     provider: 'gemini';
     scopeKey: string;
@@ -58,6 +60,7 @@ const DEFAULT_CAPACITY_HOOKS: Decision2CapacityHooks = {
   getScopeBlocks: (scopeKeys, operation, nowMs) => getGeminiCapacityScopeBlocks(scopeKeys, operation, nowMs),
   tryAcquireProbe: (scopeKey, operation) => tryAcquireGeminiScopeProbe(scopeKey, operation),
   releaseProbe: probe => releaseProviderCapacityProbe(probe),
+  settleProbeExhausted: (probe, input) => settleProviderCapacityProbeExhausted(probe, input),
   recordExhausted: input => recordProviderCapacityExhausted(input),
   recordSuccess: input => recordProviderCapacitySuccess(input),
 };
@@ -335,264 +338,281 @@ export async function callDecision2(input: {
     }
   };
   let attemptIndex = 0;
-  for (const slot of ordered) {
-    // Skip sibling keys whose org already hit 429/503 during this evaluation.
-    if (exhaustedOrgs.has(slot.orgId)) continue;
-    const slotRoute = { id: slot.routeId, key: slot.key, orgId: slot.orgId };
-    if (isGeminiRouteUnauthorizedBlocked(slotRoute, now())) continue;
-    const authBlockGenBeforeCall = getGeminiRouteUnauthorizedGeneration(slotRoute);
-    const isProbeOrg = scopeBlocks.get(slot.orgId)?.probeEligible === true;
-    let heldProbe: ProviderCapacityProbe | null = null;
-    if (isProbeOrg) {
-      heldProbe = await capacity.tryAcquireProbe(slot.orgId, DECISION_2_OPERATION).catch(() => null);
-      if (!heldProbe) continue;
-      if (isGeminiRouteUnauthorizedBlocked(slotRoute, now())) {
-        await capacity.releaseProbe(heldProbe).catch(() => undefined);
-        continue;
+  const activeOrgProbes = new Map<string, ProviderCapacityProbe>();
+  const settledProbeOrgs = new Set<string>();
+  const pendingProbeBackoffs = new Map<string, { probe: ProviderCapacityProbe; reasonCode: string }>();
+  const recordDeferredProbeBackoff = (orgId: string, probe: ProviderCapacityProbe | null, reasonCode: string): void => {
+    if (!probe || settledProbeOrgs.has(orgId)) return;
+    pendingProbeBackoffs.set(orgId, { probe, reasonCode });
+  };
+  let loopReturn: UnifiedProviderOutcome | null = null;
+  try {
+    for (const slot of ordered) {
+      // Skip sibling keys whose org already hit 429/503 during this evaluation.
+      if (exhaustedOrgs.has(slot.orgId)) continue;
+      const slotRoute = { id: slot.routeId, key: slot.key, orgId: slot.orgId };
+      if (isGeminiRouteUnauthorizedBlocked(slotRoute, now())) continue;
+      const authBlockGenBeforeCall = getGeminiRouteUnauthorizedGeneration(slotRoute);
+      const isProbeOrg = scopeBlocks.get(slot.orgId)?.probeEligible === true;
+      let heldProbe: ProviderCapacityProbe | null = activeOrgProbes.get(slot.orgId) || null;
+      if (isProbeOrg && !heldProbe) {
+        heldProbe = await capacity.tryAcquireProbe(slot.orgId, DECISION_2_OPERATION).catch(() => null);
+        if (!heldProbe) continue;
+        activeOrgProbes.set(slot.orgId, heldProbe);
+        if (isGeminiRouteUnauthorizedBlocked(slotRoute, now())) {
+          continue;
+        }
       }
-    }
-    attemptIndex += 1;
-    let callId: string | null = null;
-    const startedAt = now();
-    let probeSettled = false;
-    const backoffHeldProbe = async (reasonCode: string): Promise<void> => {
-      if (!heldProbe) return;
+      attemptIndex += 1;
+      let callId: string | null = null;
+      const startedAt = now();
       try {
-        await capacity.recordExhausted({
+        callId = await input.logger.reserve({
+          role: 'PRIMARY',
           provider: 'gemini',
-          scopeKey: heldProbe.scopeKey,
-          operation: heldProbe.operation,
-          state: 'EXHAUSTED',
-          reasonCode,
-          resumeAt: now() + 90_000,
+          model,
+          channelId: input.channelId,
+          evidenceChecksum: input.checksum,
+          requestMetadata: {
+            route: slot.routeId,
+            org: slot.orgId,
+            promptVersion: 'unified-admission-v1',
+            budgetCharged: attemptIndex === 1,
+          },
         });
-        probeSettled = true;
-      } catch {
-        // Leave probeSettled=false so finally releases the lease.
+      } catch (error) {
+        loopReturn = failure({
+          errorCode: `DECISION2_BUDGET_UNAVAILABLE:${error instanceof Error ? error.name : 'UNKNOWN'}`,
+          retryable: true,
+          latencyMs: 0,
+        });
+        break;
       }
-    };
-    try {
-      callId = await input.logger.reserve({
-        role: 'PRIMARY',
-        provider: 'gemini',
-        model,
-        channelId: input.channelId,
-        evidenceChecksum: input.checksum,
-        requestMetadata: {
-          route: slot.routeId,
-          org: slot.orgId,
-          promptVersion: 'unified-admission-v1',
-          budgetCharged: attemptIndex === 1,
-        },
-      });
-    } catch (error) {
-      if (heldProbe) await capacity.releaseProbe(heldProbe).catch(() => undefined);
-      return failure({
-        errorCode: `DECISION2_BUDGET_UNAVAILABLE:${error instanceof Error ? error.name : 'UNKNOWN'}`,
-        retryable: true,
-        latencyMs: 0,
-      });
-    }
-    if (!callId) {
-      if (heldProbe) await capacity.releaseProbe(heldProbe).catch(() => undefined);
-      return failure({ errorCode: 'ADMISSION_SEMANTIC_BUDGET_EXHAUSTED', retryable: true, latencyMs: 0 });
-    }
-    try {
-      attemptedOrgs.add(slot.orgId);
-      attemptedRouteIds.add(slot.routeId);
-      const response = await fetchImpl(endpoint, {
-        method: 'POST',
-        headers: { 'x-goog-api-key': slot.key, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model, input: input.text, questions: DECISION_2_QUESTIONS }),
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      });
-      const latencyMs = Math.max(0, now() - startedAt);
-      const body = await response.json().catch(() => ({}));
-      const inputTokens = Number(body?.usage?.total_input_tokens);
-      const outputTokens = Number(body?.usage?.total_output_tokens);
-      if (!response.ok) {
-        const errorText = `${response.status} ${JSON.stringify(body).slice(0, 500)}`;
-        const rateLimited = response.status === 429 || response.status === 503;
-        const unauthorized = response.status === 401;
-        if (rateLimited) {
-          const { untilMs, isDaily } = rateLimitCooldownInfo(response, errorText, now());
-          setCooldown(slot.routeId, untilMs);
-          exhaustedOrgs.add(slot.orgId);
-          try {
-            const targetOp = isDaily ? '*' : DECISION_2_OPERATION;
-            await capacity.recordExhausted({
-              provider: 'gemini',
-              scopeKey: slot.orgId,
-              operation: targetOp,
-              state: 'EXHAUSTED',
-              reasonCode: isDaily ? 'PROVIDER_QUOTA_DAILY' : `DECISION2_HTTP_${response.status}`,
-              resumeAt: untilMs,
-            });
-            // If this probe held the wildcard ('*') row and received a non-daily
-            // 429, settle the wildcard row healthy so it does not linger PROBING
-            // and mask the newly recorded operation-specific cooldown.
-            if (heldProbe && heldProbe.operation === '*' && !isDaily) {
-              await capacity.recordSuccess({
-                provider: 'gemini',
-                scopeKey: slot.orgId,
-                operation: '*',
-                observedAt: startedAt,
-                probeLeaseUntil: heldProbe.leaseUntil,
-                probeOperation: heldProbe.operation,
-              });
-              probeSettled = true;
-            } else if (!heldProbe || heldProbe.operation === targetOp) {
-              probeSettled = true;
-            }
-          } catch {
-            // Leave probeSettled=false so finally releases the lease.
-          }
-        } else if (unauthorized) {
-          const authUntilMs = markGeminiRouteUnauthorized({ id: slot.routeId, key: slot.key, orgId: slot.orgId }, now());
-          // Persist an org-wide BLOCKED row immediately when this key is the
-          // sole configured route in its org, even if sibling orgs stay healthy.
-          // Shared-org pools keep sibling keys alive unless all fail below.
-          if (slots.filter(candidate => candidate.orgId === slot.orgId).length === 1) {
+      if (!callId) {
+        loopReturn = failure({ errorCode: 'ADMISSION_SEMANTIC_BUDGET_EXHAUSTED', retryable: true, latencyMs: 0 });
+        break;
+      }
+      try {
+        attemptedOrgs.add(slot.orgId);
+        attemptedRouteIds.add(slot.routeId);
+        const response = await fetchImpl(endpoint, {
+          method: 'POST',
+          headers: { 'x-goog-api-key': slot.key, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model, input: input.text, questions: DECISION_2_QUESTIONS }),
+          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        });
+        const latencyMs = Math.max(0, now() - startedAt);
+        const body = await response.json().catch(() => ({}));
+        const inputTokens = Number(body?.usage?.total_input_tokens);
+        const outputTokens = Number(body?.usage?.total_output_tokens);
+        if (!response.ok) {
+          const errorText = `${response.status} ${JSON.stringify(body).slice(0, 500)}`;
+          const rateLimited = response.status === 429 || response.status === 503;
+          const unauthorized = response.status === 401;
+          if (rateLimited) {
+            const { untilMs, isDaily } = rateLimitCooldownInfo(response, errorText, now());
+            setCooldown(slot.routeId, untilMs);
+            exhaustedOrgs.add(slot.orgId);
             try {
+              const targetOp = isDaily ? '*' : DECISION_2_OPERATION;
               await capacity.recordExhausted({
                 provider: 'gemini',
                 scopeKey: slot.orgId,
-                operation: '*',
-                state: 'BLOCKED',
-                reasonCode: 'PROVIDER_ROUTE_UNAUTHORIZED',
-                resumeAt: authUntilMs,
+                operation: targetOp,
+                state: 'EXHAUSTED',
+                reasonCode: isDaily ? 'PROVIDER_QUOTA_DAILY' : `DECISION2_HTTP_${response.status}`,
+                resumeAt: untilMs,
               });
-              persistedAuthOrgs.add(slot.orgId);
-              // Only settle when there is no held probe or it leased '*'.
-              // Leave an op-specific probe unsettled so finally releases it.
-              if (!heldProbe || heldProbe.operation === '*') {
-                probeSettled = true;
+              // If this probe held the wildcard ('*') row and received a non-daily
+              // 429, settle the wildcard row healthy so it does not linger PROBING
+              // and mask the newly recorded operation-specific cooldown.
+              if (heldProbe && heldProbe.operation === '*' && !isDaily) {
+                await capacity.recordSuccess({
+                  provider: 'gemini',
+                  scopeKey: slot.orgId,
+                  operation: '*',
+                  observedAt: startedAt,
+                  probeLeaseUntil: heldProbe.leaseUntil,
+                  probeOperation: heldProbe.operation,
+                });
+                settledProbeOrgs.add(slot.orgId);
+                pendingProbeBackoffs.delete(slot.orgId);
+              } else if (!heldProbe || heldProbe.operation === targetOp) {
+                settledProbeOrgs.add(slot.orgId);
+                pendingProbeBackoffs.delete(slot.orgId);
               }
             } catch {
-              // Leave probeSettled=false so finally releases the lease.
+              // Leave probe unsettled so outer finally releases the lease.
+            }
+          } else if (unauthorized) {
+            const authUntilMs = markGeminiRouteUnauthorized({ id: slot.routeId, key: slot.key, orgId: slot.orgId }, now());
+            // Persist an org-wide BLOCKED row immediately when this key is the
+            // sole configured route in its org, even if sibling orgs stay healthy.
+            // Shared-org pools keep sibling keys alive unless all fail below.
+            if (slots.filter(candidate => candidate.orgId === slot.orgId).length === 1) {
+              try {
+                await capacity.recordExhausted({
+                  provider: 'gemini',
+                  scopeKey: slot.orgId,
+                  operation: '*',
+                  state: 'BLOCKED',
+                  reasonCode: 'PROVIDER_ROUTE_UNAUTHORIZED',
+                  resumeAt: authUntilMs,
+                });
+                persistedAuthOrgs.add(slot.orgId);
+                pendingProbeBackoffs.delete(slot.orgId);
+                // Only settle when there is no held probe or it leased '*'.
+                // Leave an op-specific probe unsettled so outer finally releases it.
+                if (!heldProbe || heldProbe.operation === '*') {
+                  settledProbeOrgs.add(slot.orgId);
+                }
+              } catch {
+                // Leave probe unsettled so outer finally releases the lease.
+              }
             }
           }
-        }
-        const errorCode = `DECISION2_HTTP_${response.status}`;
-        if (!rateLimited && !unauthorized) {
-          // Includes HTTP 400 intentionally: avoids a tight re-probe loop on a
-          // malformed payload while limiting the pause to 90s.
-          await backoffHeldProbe(errorCode);
-        }
-        let completeSucceeded = false;
-        try {
-          await input.logger.complete({
-            id: callId,
-            outcome: rateLimited ? 'RATE_LIMITED' : 'ERROR',
+          const errorCode = `DECISION2_HTTP_${response.status}`;
+          // Only defer 90s org backoff for provider-side 5xx (non-503):
+          // - 401/403 are credential failures handled by sibling failover and unanimous BLOCKED.
+          // - 400 is a candidate/payload defect, not route capacity.
+          if (!rateLimited && !unauthorized && response.status >= 500) {
+            recordDeferredProbeBackoff(slot.orgId, heldProbe, errorCode);
+          }
+          let completeSucceeded = false;
+          try {
+            await input.logger.complete({
+              id: callId,
+              outcome: rateLimited ? 'RATE_LIMITED' : 'ERROR',
+              latencyMs,
+              inputTokens: Number.isFinite(inputTokens) ? inputTokens : null,
+              outputTokens: Number.isFinite(outputTokens) ? outputTokens : null,
+              errorCode,
+            });
+            completeSucceeded = true;
+          } catch (error) {
+            console.warn('[UnifiedAdmission] Decision 2 ledger complete failed:', error instanceof Error ? error.message : String(error));
+          }
+          // Only refund the attempt-1 budgetCharged slot after complete() releases it.
+          if (unauthorized && completeSucceeded) {
+            attemptIndex = Math.max(0, attemptIndex - 1);
+          }
+          recordFailure(failure({
+            errorCode,
+            retryable: rateLimited || response.status >= 500,
             latencyMs,
             inputTokens: Number.isFinite(inputTokens) ? inputTokens : null,
             outputTokens: Number.isFinite(outputTokens) ? outputTokens : null,
-            errorCode,
+          }));
+          if (response.status === 400) break;
+          continue;
+        }
+        const parsed = parseDecision2Response(body);
+        if (!parsed) {
+          // Response-shape defect: do not park the org or unrelated operations.
+          await input.logger.complete({
+            id: callId,
+            outcome: 'ERROR',
+            latencyMs,
+            inputTokens: Number.isFinite(inputTokens) ? inputTokens : null,
+            outputTokens: Number.isFinite(outputTokens) ? outputTokens : null,
+            errorCode: 'DECISION2_INVALID_RESPONSE',
+          }).catch(error => console.warn('[UnifiedAdmission] Decision 2 ledger complete failed:', error instanceof Error ? error.message : String(error)));
+          recordFailure(failure({ errorCode: 'DECISION2_INVALID_RESPONSE', retryable: true, latencyMs }));
+          continue;
+        }
+        cooldowns.delete(slot.routeId);
+        clearGeminiRouteUnauthorized({ id: slot.routeId, key: slot.key, orgId: slot.orgId }, authBlockGenBeforeCall);
+        pendingProbeBackoffs.delete(slot.orgId);
+        try {
+          await capacity.recordSuccess({
+            provider: 'gemini',
+            scopeKey: slot.orgId,
+            operation: heldProbe?.operation || DECISION_2_OPERATION,
+            observedAt: startedAt,
+            probeLeaseUntil: heldProbe?.leaseUntil || null,
+            probeOperation: heldProbe?.operation || null,
           });
-          completeSucceeded = true;
-        } catch (error) {
-          console.warn('[UnifiedAdmission] Decision 2 ledger complete failed:', error instanceof Error ? error.message : String(error));
+          settledProbeOrgs.add(slot.orgId);
+        } catch {
+          // Leave probe unsettled so outer finally releases the lease.
         }
-        // Only refund the attempt-1 budgetCharged slot after complete() releases it.
-        if (unauthorized && completeSucceeded) {
-          attemptIndex = Math.max(0, attemptIndex - 1);
-        }
-        recordFailure(failure({
-          errorCode,
-          retryable: rateLimited || response.status >= 500,
-          latencyMs,
-          inputTokens: Number.isFinite(inputTokens) ? inputTokens : null,
-          outputTokens: Number.isFinite(outputTokens) ? outputTokens : null,
-        }));
-        if (response.status === 400) break;
-        continue;
-      }
-      const parsed = parseDecision2Response(body);
-      if (!parsed) {
-        await backoffHeldProbe('DECISION2_INVALID_RESPONSE');
         await input.logger.complete({
           id: callId,
-          outcome: 'ERROR',
+          outcome: 'SUCCESS',
           latencyMs,
           inputTokens: Number.isFinite(inputTokens) ? inputTokens : null,
           outputTokens: Number.isFinite(outputTokens) ? outputTokens : null,
-          errorCode: 'DECISION2_INVALID_RESPONSE',
         }).catch(error => console.warn('[UnifiedAdmission] Decision 2 ledger complete failed:', error instanceof Error ? error.message : String(error)));
-        recordFailure(failure({ errorCode: 'DECISION2_INVALID_RESPONSE', retryable: true, latencyMs }));
-        continue;
-      }
-      cooldowns.delete(slot.routeId);
-      clearGeminiRouteUnauthorized({ id: slot.routeId, key: slot.key, orgId: slot.orgId }, authBlockGenBeforeCall);
-      try {
-        await capacity.recordSuccess({
+        loopReturn = {
+          ok: true,
+          source: 'GEMINI_DECISION_2',
+          model,
           provider: 'gemini',
-          scopeKey: slot.orgId,
-          operation: heldProbe?.operation || DECISION_2_OPERATION,
-          observedAt: startedAt,
-          probeLeaseUntil: heldProbe?.leaseUntil || null,
-          probeOperation: heldProbe?.operation || null,
-        });
-        probeSettled = true;
-      } catch {
-        // Leave probeSettled=false so finally releases the lease.
-      }
-      await input.logger.complete({
-        id: callId,
-        outcome: 'SUCCESS',
-        latencyMs,
-        inputTokens: Number.isFinite(inputTokens) ? inputTokens : null,
-        outputTokens: Number.isFinite(outputTokens) ? outputTokens : null,
-      }).catch(error => console.warn('[UnifiedAdmission] Decision 2 ledger complete failed:', error instanceof Error ? error.message : String(error)));
-      return {
-        ok: true,
-        source: 'GEMINI_DECISION_2',
-        model,
-        provider: 'gemini',
-        ...parsed,
-        latencyMs,
-        inputTokens: Number.isFinite(inputTokens) ? inputTokens : null,
-        outputTokens: Number.isFinite(outputTokens) ? outputTokens : null,
-        raw: { usage: body?.usage, route: slot.routeId, org: slot.orgId },
-      };
-    } catch (error) {
-      const latencyMs = Math.max(0, now() - startedAt);
-      const errorCode = error instanceof Error && error.name === 'TimeoutError'
-        ? 'DECISION2_TIMEOUT'
-        : `DECISION2_TRANSPORT:${error instanceof Error ? error.name : 'UNKNOWN'}`;
-      await backoffHeldProbe(errorCode);
-      await input.logger.complete({ id: callId, outcome: 'ERROR', latencyMs, errorCode }).catch(error => console.warn('[UnifiedAdmission] Decision 2 ledger complete failed:', error instanceof Error ? error.message : String(error)));
-      recordFailure(failure({ errorCode, retryable: true, latencyMs }));
-    } finally {
-      if (heldProbe && !probeSettled) {
-        await capacity.releaseProbe(heldProbe).catch(() => undefined);
+          ...parsed,
+          latencyMs,
+          inputTokens: Number.isFinite(inputTokens) ? inputTokens : null,
+          outputTokens: Number.isFinite(outputTokens) ? outputTokens : null,
+          raw: { usage: body?.usage, route: slot.routeId, org: slot.orgId },
+        };
+        break;
+      } catch (error) {
+        const latencyMs = Math.max(0, now() - startedAt);
+        const errorCode = error instanceof Error && error.name === 'TimeoutError'
+          ? 'DECISION2_TIMEOUT'
+          : `DECISION2_TRANSPORT:${error instanceof Error ? error.name : 'UNKNOWN'}`;
+        recordDeferredProbeBackoff(slot.orgId, heldProbe, errorCode);
+        await input.logger.complete({ id: callId, outcome: 'ERROR', latencyMs, errorCode }).catch(error => console.warn('[UnifiedAdmission] Decision 2 ledger complete failed:', error instanceof Error ? error.message : String(error)));
+        recordFailure(failure({ errorCode, retryable: true, latencyMs }));
       }
     }
-  }
-  if (retryableFailure) return retryableFailure;
-  if (authFailure && attemptedCount > 0 && authCount === attemptedCount) {
-    const resumeAt = now() + 24 * 60 * 60_000;
-    for (const org of attemptedOrgs) {
-      if (persistedAuthOrgs.has(org)) continue;
-      // Do not block a shared org if a sibling key was skipped due to rate-limit cooldown.
-      const orgSlots = slots.filter(candidate => candidate.orgId === org);
-      if (orgSlots.length > 1 && !orgSlots.every(candidate => attemptedRouteIds.has(candidate.routeId))) continue;
-      await capacity.recordExhausted({
-        provider: 'gemini',
-        scopeKey: org,
-        operation: '*',
-        state: 'BLOCKED',
-        reasonCode: 'PROVIDER_ROUTE_UNAUTHORIZED',
-        resumeAt,
-      }).catch(() => undefined);
+    if (loopReturn) return loopReturn;
+    if (retryableFailure) return retryableFailure;
+    if (authFailure && attemptedCount > 0 && authCount === attemptedCount) {
+      const resumeAt = now() + 24 * 60 * 60_000;
+      for (const org of attemptedOrgs) {
+        if (persistedAuthOrgs.has(org)) continue;
+        // Do not block a shared org if a sibling key was skipped due to rate-limit cooldown.
+        const orgSlots = slots.filter(candidate => candidate.orgId === org);
+        if (orgSlots.length > 1 && !orgSlots.every(candidate => attemptedRouteIds.has(candidate.routeId))) continue;
+        try {
+          await capacity.recordExhausted({
+            provider: 'gemini',
+            scopeKey: org,
+            operation: '*',
+            state: 'BLOCKED',
+            reasonCode: 'PROVIDER_ROUTE_UNAUTHORIZED',
+            resumeAt,
+          });
+          pendingProbeBackoffs.delete(org);
+          if (activeOrgProbes.get(org)?.operation === '*') {
+            settledProbeOrgs.add(org);
+          }
+        } catch {
+          // Leave probe unsettled so outer finally releases the lease.
+        }
+      }
+      return authFailure;
     }
-    return authFailure;
+    return nonAuthPermanentFailure
+      || permanentFailure
+      || last
+      || failure({
+        errorCode: probeEligibleSlots.length > 0 && healthySlots.length === 0 ? `DECISION2_ALL_KEYS_COOLING:${60_000}` : 'DECISION2_UNAVAILABLE',
+        retryable: true,
+        latencyMs: 0,
+      });
+  } finally {
+    for (const [orgId, probe] of activeOrgProbes) {
+      if (settledProbeOrgs.has(orgId)) continue;
+      const pendingBackoff = pendingProbeBackoffs.get(orgId);
+      if (pendingBackoff && capacity.settleProbeExhausted) {
+        const settled = await capacity.settleProbeExhausted(probe, {
+          reasonCode: pendingBackoff.reasonCode,
+          resumeAt: now() + 90_000,
+        }).catch(() => false);
+        if (settled) continue;
+      }
+      await capacity.releaseProbe(probe).catch(() => undefined);
+    }
   }
-  return nonAuthPermanentFailure
-    || permanentFailure
-    || last
-    || failure({
-      errorCode: probeEligibleSlots.length > 0 && healthySlots.length === 0 ? `DECISION2_ALL_KEYS_COOLING:${60_000}` : 'DECISION2_UNAVAILABLE',
-      retryable: true,
-      latencyMs: 0,
-    });
 }

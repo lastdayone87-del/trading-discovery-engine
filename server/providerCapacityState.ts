@@ -27,12 +27,16 @@ const CACHE_TTL_MS = 2_000;
 const PROBE_LEASE_MS = 2 * 60_000;
 let cached: { at: number; signature: string; value: ProviderCapacityStatus } | null = null;
 let inFlight: { signature: string; promise: Promise<ProviderCapacityStatus> } | null = null;
+const peekCached = new Map<string, { at: number; value: boolean }>();
+const peekInFlight = new Map<string, Promise<boolean>>();
 let lastProbeDeliveredAt = 0;
 let lastProbeSignature = '';
 
 export function resetProviderCapacityCacheForTests(): void {
   cached = null;
   inFlight = null;
+  peekCached.clear();
+  peekInFlight.clear();
   lastProbeDeliveredAt = 0;
   lastProbeSignature = '';
 }
@@ -40,6 +44,8 @@ export function resetProviderCapacityCacheForTests(): void {
 function invalidate(): void {
   cached = null;
   inFlight = null;
+  peekCached.clear();
+  peekInFlight.clear();
 }
 
 async function db(override?: CapacityDb): Promise<CapacityDb> {
@@ -109,10 +115,19 @@ export async function recordProviderCapacityExhausted(input: {
        END,
        resume_at=CASE
          WHEN provider_capacity_state.state='BLOCKED'
+          AND provider_capacity_state.resume_at IS NULL
+         THEN NULL
+         WHEN (
+           provider_capacity_state.state='BLOCKED'
+           OR (provider_capacity_state.state='PROBING' AND provider_capacity_state.reason_code='PROVIDER_ROUTE_UNAUTHORIZED')
+         )
           AND excluded.state<>'BLOCKED'
-          AND (provider_capacity_state.resume_at IS NULL OR excluded.resume_at IS NULL)
+          AND (
+            excluded.resume_at IS NULL
+            OR (provider_capacity_state.resume_at IS NOT NULL AND provider_capacity_state.resume_at > excluded.resume_at)
+          )
          THEN provider_capacity_state.resume_at
-         WHEN provider_capacity_state.state IN ('EXHAUSTED','BLOCKED')
+         WHEN provider_capacity_state.state='EXHAUSTED'
           AND provider_capacity_state.resume_at IS NOT NULL
           AND excluded.resume_at IS NOT NULL
           AND provider_capacity_state.resume_at > excluded.resume_at
@@ -205,6 +220,50 @@ export async function releaseProviderCapacityProbe(
     [probe.provider, probe.scopeKey, probe.operation, probe.leaseUntil],
   );
   if (result.rowCount) invalidate();
+}
+
+/**
+ * Lease-ownership-checked failure settlement for an active recovery probe.
+ * Returns true only when this exact lease holder updated the row; expired or
+ * replaced leases are left untouched and never trigger an INSERT.
+ */
+export async function settleProviderCapacityProbeExhausted(
+  probe: ProviderCapacityProbe,
+  input: { reasonCode: string; resumeAt: number },
+  dbOverride?: CapacityDb,
+): Promise<boolean> {
+  const resumeAt = Number.isFinite(input.resumeAt) && input.resumeAt > Date.now()
+    ? new Date(input.resumeAt).toISOString()
+    : null;
+  const client = await db(dbOverride);
+  const result = await client.query(
+    `UPDATE provider_capacity_state
+        SET state=CASE WHEN reason_code='PROVIDER_ROUTE_UNAUTHORIZED' THEN 'BLOCKED' ELSE 'EXHAUSTED' END,
+            reason_code=CASE
+              WHEN reason_code='PROVIDER_ROUTE_UNAUTHORIZED' THEN reason_code
+              ELSE $5
+            END,
+            resume_at=CASE
+              WHEN reason_code='PROVIDER_ROUTE_UNAUTHORIZED'
+               AND ($6::timestamptz IS NULL OR (resume_at IS NOT NULL AND resume_at > $6::timestamptz))
+              THEN resume_at
+              WHEN resume_at IS NOT NULL AND $6::timestamptz IS NOT NULL AND resume_at > $6::timestamptz
+              THEN resume_at
+              ELSE $6::timestamptz
+            END,
+            observed_at=now(),
+            updated_at=now(),
+            generation=generation+1,
+            probe_lease_until=NULL
+      WHERE provider=$1 AND scope_key=$2 AND operation=$3
+        AND state='PROBING'
+        AND probe_lease_until IS NOT NULL
+        AND probe_lease_until = $4::timestamptz
+        AND probe_lease_until > now()`,
+    [probe.provider, probe.scopeKey, probe.operation, probe.leaseUntil, input.reasonCode, resumeAt],
+  );
+  if (result.rowCount) invalidate();
+  return Boolean(result.rowCount);
 }
 
 interface CapacityRow {
@@ -420,6 +479,35 @@ export async function peekSemanticCapacityAvailable(
       ? resumeMs !== null && resumeMs <= nowMs
       : resumeMs === null || resumeMs <= nowMs;
   });
+}
+
+/**
+ * Short-lived (2s TTL) cached + in-flight-coalesced wrapper around
+ * `peekSemanticCapacityAvailable` for high-frequency worker claim ticks.
+ * Never mutates circuit state or acquires probe leases; read errors propagate
+ * (without being cached) so callers keep their own fail-open/fail-closed policy.
+ */
+export async function peekSemanticCapacityAvailableCached(
+  accounts: ProviderCapacityAccount[] = [],
+  nowMs: number = Date.now(),
+  dbOverride?: CapacityDb,
+  operation: string = DEFAULT_CAPACITY_OPERATION,
+): Promise<boolean> {
+  const key = `${operation}\u0000${accountsSignature(accounts)}`;
+  const fresh = peekCached.get(key);
+  if (fresh && nowMs - fresh.at < CACHE_TTL_MS && nowMs >= fresh.at) return fresh.value;
+  const existing = peekInFlight.get(key);
+  if (existing) return existing;
+  const promise = peekSemanticCapacityAvailable(accounts, nowMs, dbOverride, operation)
+    .then(value => {
+      peekCached.set(key, { at: nowMs, value });
+      return value;
+    })
+    .finally(() => {
+      if (peekInFlight.get(key) === promise) peekInFlight.delete(key);
+    });
+  peekInFlight.set(key, promise);
+  return promise;
 }
 
 export interface GeminiCapacityScopeBlock {

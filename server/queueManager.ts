@@ -218,7 +218,7 @@ import { processFeaturedChannelInspectionJob } from './featuredChannelAdapterWor
 import { processCountryBoundaryReprocessJob } from './countryBoundaryRecovery';
 import { QuotaAllocationExhaustedError } from './quotaCapacity';
 import { isGeminiSemanticCooldownActive, isGeminiOrgCooldownActive, isGeminiFreeSemanticCooldownActive } from './providerResilience';
-import { peekSemanticCapacityAvailable } from './providerCapacityState';
+import { peekSemanticCapacityAvailableCached } from './providerCapacityState';
 import { configuredGeminiRoutes, geminiRouteOrg } from './evidenceEngine/providers/GeminiSemanticProvider';
 import { shouldUseGeminiFreeSemantic, configuredGeminiFreeRoutes, geminiFreeCredentialExhausted } from './evidenceEngine/providers/GeminiFreeSemanticProvider';
 import { recordExecutionStage, withExecutionTrace } from './executionTrace';
@@ -2327,7 +2327,7 @@ export async function processNextSearchJob(
     // errors fail open to match the prior status helper so a transient or
     // pre-migration DB failure does not freeze discovery.
     if (!semanticCapacityCheck) {
-      semanticCapacityCheck = peekSemanticCapacityAvailable(semanticCapacityAccounts).catch(error => {
+      semanticCapacityCheck = peekSemanticCapacityAvailableCached(semanticCapacityAccounts).catch(error => {
         console.warn('[ProviderCapacity] Capacity peek failed; allowing claim:', String(error?.message || error));
         return true;
       });
