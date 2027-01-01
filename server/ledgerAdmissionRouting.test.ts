@@ -1198,6 +1198,7 @@ test('cached communityIntents prevent CROSS_CHANNEL_NO_MATCH and sibling FOUND p
   });
   assert.equal(withIntents.action, 'KEEP_PENDING', 'cached communityIntents must stay pending for normal borrow replay');
 
+  const leaseToken = '11111111-1111-4111-8111-111111111111';
   const obs = [
     {
       id: 'f1',
@@ -1207,7 +1208,7 @@ test('cached communityIntents prevent CROSS_CHANNEL_NO_MATCH and sibling FOUND p
       retryable: false,
       failure_class: null,
       observed_at: '2026-12-30T00:00:00.000Z',
-      provenance: { surface: 'CREATOR_WEBSITES', required: true, crawlerTelemetry: { mode: 'STATIC', pagesInspected: 1 } },
+      provenance: { surface: 'CREATOR_WEBSITES', required: true, workLeaseToken: leaseToken, crawlerTelemetry: { mode: 'STATIC', pagesInspected: 1 } },
     },
     {
       id: 'f2',
@@ -1217,7 +1218,7 @@ test('cached communityIntents prevent CROSS_CHANNEL_NO_MATCH and sibling FOUND p
       retryable: true,
       failure_class: 'RENDERED_FALLBACK_SATURATED',
       observed_at: '2026-12-30T00:01:00.000Z',
-      provenance: { surface: 'CREATOR_WEBSITES', required: true, crawlerTelemetry: { mode: 'RENDERED', pagesInspected: 0 } },
+      provenance: { surface: 'CREATOR_WEBSITES', required: true, workLeaseToken: leaseToken, crawlerTelemetry: { mode: 'RENDERED', pagesInspected: 0 } },
     },
   ];
   const inserted: any[] = [];
@@ -1235,13 +1236,17 @@ test('cached communityIntents prevent CROSS_CHANNEL_NO_MATCH and sibling FOUND p
   assert.equal(inserted.length, 1);
   assert.equal(inserted[0].terminal_evidence.staticPageInspected, true);
   assert.equal(inserted[0].terminal_evidence.claimHasFound, true);
-  assert.notEqual(inserted[0].state, 'RESOLVED', 'sibling FOUND paired with rendered saturation must stay claimable');
+  assert.ok(
+    inserted[0].state === 'PENDING' || inserted[0].state === 'PARKED_INFRA',
+    `sibling FOUND paired with rendered saturation must stay claimable (got ${inserted[0].state})`,
+  );
 
   let updatedEvidence: Record<string, unknown> | null = null;
   const compDb = {
     async query(sql: string, params?: unknown[]) {
       if (sql.includes('FROM external_acquisition_observations')) return { rows: obs };
       if (sql.includes('UPDATE community_acquisition_url_state') && sql.includes('terminal_evidence=$11')) {
+        assert.equal(params?.[12], leaseToken);
         updatedEvidence = JSON.parse(String(params?.[10] || '{}'));
         return { rows: [{ work_key: inserted[0].work_key }], rowCount: 1 };
       }
@@ -1257,7 +1262,7 @@ test('cached communityIntents prevent CROSS_CHANNEL_NO_MATCH and sibling FOUND p
       normalizedUrl: 'https://www.instagram.com/found_then_sat',
       surface: 'CREATOR_WEBSITES',
       state: 'RUNNING',
-      leaseToken: null,
+      leaseToken,
       required: true,
       recall: false,
       priority: 100,

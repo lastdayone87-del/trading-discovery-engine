@@ -1451,7 +1451,7 @@ export async function retireUnusableCommunityWork(
                    AND si.last_observed_at IS NOT DISTINCT FROM x.cache_observed_at::timestamptz
                    AND si.claim_status IS DISTINCT FROM 'PENDING'
                    AND COALESCE(si.provenance->>'coverageBorrowable','') <> 'false'
-                   AND (x.cache_outcome <> 'INSPECTED_NO_MATCH' OR si.retryable IS NOT TRUE)
+                   AND (x.cache_outcome <> 'INSPECTED_NO_MATCH' OR (si.retryable IS NOT TRUE AND COALESCE(jsonb_array_length(si.community_intents), 0) = 0))
                    AND (x.cache_failure_class IS NULL OR UPPER(COALESCE(si.failure_class,'')) = x.cache_failure_class)
               )
             )`

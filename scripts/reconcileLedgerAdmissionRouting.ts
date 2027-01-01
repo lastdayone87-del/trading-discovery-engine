@@ -196,6 +196,7 @@ export async function runLedgerAdmissionRoutingReconciliation(options: {
       const inspectionByIdentity = new Map<string, { cached: CachedSiteInspection; rawObservedAt: string | null }>();
       if (siteInspectionsAvailable && identities.length > 0) {
         let cachedRows: any[] = [];
+        if (readClient) await readClient.query('SAVEPOINT sp_site_inspections');
         try {
           const cachedRes = await db.query(
             `SELECT site_identity, identity_tier, canonical_url, final_url, outcome,
@@ -207,8 +208,13 @@ export async function runLedgerAdmissionRoutingReconciliation(options: {
               WHERE site_identity = ANY($1::text[])`,
             [identities],
           );
+          if (readClient) await readClient.query('RELEASE SAVEPOINT sp_site_inspections');
           cachedRows = Array.isArray(cachedRes.rows) ? cachedRes.rows : [];
         } catch (error) {
+          if (readClient) {
+            await readClient.query('ROLLBACK TO SAVEPOINT sp_site_inspections').catch(() => undefined);
+            await readClient.query('RELEASE SAVEPOINT sp_site_inspections').catch(() => undefined);
+          }
           if ((error as { code?: unknown } | null)?.code !== '42P01') throw error;
           siteInspectionsAvailable = false;
         }
@@ -319,7 +325,7 @@ export async function runLedgerAdmissionRoutingReconciliation(options: {
                      AND si.last_observed_at IS NOT DISTINCT FROM x.cache_observed_at::timestamptz
                      AND si.claim_status IS DISTINCT FROM 'PENDING'
                      AND COALESCE(si.provenance->>'coverageBorrowable','') <> 'false'
-                     AND (x.cache_outcome <> 'INSPECTED_NO_MATCH' OR si.retryable IS NOT TRUE)
+                     AND (x.cache_outcome <> 'INSPECTED_NO_MATCH' OR (si.retryable IS NOT TRUE AND COALESCE(jsonb_array_length(si.community_intents), 0) = 0))
                      AND (x.cache_failure_class IS NULL OR UPPER(COALESCE(si.failure_class,'')) = x.cache_failure_class)
                 )
               )`
