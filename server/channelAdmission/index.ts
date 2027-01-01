@@ -1388,6 +1388,9 @@ export async function resolveAdmissionReview(input: {
       }
     }
   }
+  if (input.action === 'ADMIT') {
+    await assertCountryAllowed(targetCountry, `admission_human_review:${row.channel_id}`);
+  }
   const recorded = await recordAdmissionOutcome({
     decision: {
       candidateId: row.id,
@@ -1472,8 +1475,29 @@ export async function resolveAdmissionReview(input: {
         || ['SKIPPED_EXCLUDED', 'SKIPPED_NON_TRADING', 'SKIPPED_LOW_AUDIENCE', 'FAILED_PERMANENT'].includes(channelForDirectConfirm.scan_status)
       ),
     );
-    await assertCountryAllowed(targetCountry, `admission_human_review:${row.channel_id}`);
     if (existingWasRejectedOrSkipped && channelForDirectConfirm) {
+      if (
+        channelForDirectConfirm.trading_status === 'TRADING_CONFIRMED'
+        && channelForDirectConfirm.scan_status === 'FAILED_PERMANENT'
+        && (
+          evaluateLowAudienceGate(channelForDirectConfirm.subscriber_count || undefined).shouldSkipDeepEnrichment
+          || evaluateLowAudienceGate(candidate.subscriberCount || undefined).shouldSkipDeepEnrichment
+        )
+      ) {
+        await reconcileDeferredAdmissionSightings({ channelId: row.channel_id, status: 'ADMITTED' });
+        await reconcileClassificationSighting({
+          channelId: row.channel_id,
+          funnelOutcome: mapClassificationOutcomeToFunnelOutcome({
+            countryStatus: channelForDirectConfirm.country_status,
+            tradingStatus: channelForDirectConfirm.trading_status,
+          }),
+          countryOutcome: channelForDirectConfirm.country_status,
+          tradingOutcome: channelForDirectConfirm.trading_status,
+          persisted: true,
+          metadata: { directAdmissionConfirm: true, lowAudienceSkipped: true },
+        });
+        return { status };
+      }
       // Explicit operator ADMIT override: reopen the terminal rejected/skipped
       // row before confirming directly and enqueueing Gate 3 crawl. Preserve an
       // already-confirmed trading status so dbCore's downgrade guard accepts it.
@@ -1485,7 +1509,15 @@ export async function resolveAdmissionReview(input: {
           : 'UNCERTAIN',
         last_checked: now,
       };
-      const applied = await upsertChannelWithResult(reopened, { preserveDiscordOnUpdate: true });
+      const applied = await upsertChannelWithResult(reopened, {
+        preserveDiscordOnUpdate: true,
+        requireStatusSnapshot: {
+          country: channelForDirectConfirm.country,
+          country_status: channelForDirectConfirm.country_status,
+          scan_status: channelForDirectConfirm.scan_status,
+          trading_status: channelForDirectConfirm.trading_status,
+        },
+      });
       if (!applied) {
         throw new Error('ADMISSION_OVERRIDE_REOPEN_FAILED');
       }

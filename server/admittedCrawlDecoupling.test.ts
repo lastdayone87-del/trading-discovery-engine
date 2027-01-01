@@ -147,12 +147,14 @@ test('HUMAN approval path, Gate 3 vocab extraction, and queue SQL preserve AI in
   const admissionSrc = readFileSync(new URL('./channelAdmission/index.ts', import.meta.url), 'utf8');
   const humanStart = admissionSrc.indexOf("candidate.admissionDecisionSource = 'HUMAN';");
   assert.ok(humanStart > 0);
-  const humanBefore = admissionSrc.slice(Math.max(0, humanStart - 800), humanStart);
+  const humanBefore = admissionSrc.slice(Math.max(0, humanStart - 2500), humanStart);
+  assert.match(humanBefore, /assertCountryAllowed\(targetCountry,/);
   assert.match(humanBefore, /deferSightingReconciliation:\s*true/);
-  const humanAfter = admissionSrc.slice(humanStart, humanStart + 3400);
+  const humanAfter = admissionSrc.slice(humanStart, humanStart + 4200);
   assert.match(humanAfter, /reconcileClassificationSighting\(/);
-  assert.match(humanAfter, /assertCountryAllowed\(targetCountry,/);
+  assert.match(humanAfter, /evaluateLowAudienceGate\(/);
   assert.match(humanAfter, /upsertChannelWithResult\(reopened,/);
+  assert.match(humanAfter, /requireStatusSnapshot:/);
   assert.match(humanAfter, /existingWasRejectedOrSkipped/);
   assert.match(humanAfter, /confirmAdmittedChannelDirectly\(/);
   assert.match(humanAfter, /reconcileDeferredAdmissionSightings\(/);
