@@ -1290,6 +1290,7 @@ export async function retireUnusableCommunityWork(
   db?: CommunityWorkDb,
   options: {
     siteInspectionsByIdentity?: ReadonlyMap<string, CachedSiteInspection>;
+    rawObservedAtByIdentity?: ReadonlyMap<string, string | null>;
     nowMs?: number;
     relevanceEnforcementEnabled?: boolean;
   } = {},
@@ -1343,7 +1344,7 @@ export async function retireUnusableCommunityWork(
       ? null
       : await loadSiteInspectionsByIdentity(databaseClient, pendingRows.map(row => String(row.url || '')));
     const inspectionMap = options.siteInspectionsByIdentity ?? loaded!.byIdentity;
-    const rawObservedMap = loaded?.rawObservedAtByIdentity;
+    const rawObservedMap = options.rawObservedAtByIdentity ?? loaded?.rawObservedAtByIdentity;
 
     const toResolve: Array<{
       work_key: string;

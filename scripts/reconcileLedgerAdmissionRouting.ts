@@ -135,9 +135,15 @@ export async function runLedgerAdmissionRoutingReconciliation(options: {
     : (apply
       ? createOperatorWriteDbPool('ledger-admission-routing-apply')
       : createReadOnlyDbPool('ledger-admission-routing-dry-run'));
-  const db = options.db || ownedPool!;
-
+  let readClient: Awaited<ReturnType<NonNullable<typeof ownedPool>['connect']>> | null = null;
+  let readTxOpen = false;
   try {
+    if (!apply && ownedPool) {
+      readClient = await ownedPool.connect();
+      await readClient.query('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+      readTxOpen = true;
+    }
+    const db = options.db || readClient || ownedPool!;
     const relevanceEnforcementEnabled = options.relevanceEnforcementEnabled !== undefined
       ? options.relevanceEnforcementEnabled
       : await readRelevanceEnforcementEnabled(db);
@@ -388,8 +394,18 @@ export async function runLedgerAdmissionRoutingReconciliation(options: {
       if (rows.length < batchLimit) break;
     }
 
+    if (readClient && readTxOpen) {
+      await readClient.query('COMMIT');
+      readTxOpen = false;
+    }
     return summary;
   } finally {
+    if (readClient) {
+      if (readTxOpen) {
+        await readClient.query('ROLLBACK').catch(() => undefined);
+      }
+      readClient.release();
+    }
     if (ownedPool) {
       await ownedPool.end().catch(() => undefined);
     }
