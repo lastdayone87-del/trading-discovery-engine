@@ -2566,8 +2566,8 @@ export async function processNextSearchJob(
         {lane:acquisitionLaneForJobType(job.type),jobType:job.type,jobId:job.id,slicePass:Math.max(1,legacyRetryState.sliceCount+1)},
         {
           legacyRetryBudget,
-          youtubeDeadlineAt: retryYoutubeDeadlineAt,
           stageTimer,
+          youtubeDeadlineAt: retryYoutubeDeadlineAt,
           onLegacySeedProgress: async (progress: LegacyRetryProgress) => {
             // Crash-safe ordering: never durably mark newly completed URLs until
             // inspectAndValidateChannel finishes persisting observations and

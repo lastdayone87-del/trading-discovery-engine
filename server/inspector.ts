@@ -1439,7 +1439,7 @@ export async function scrapeRecentVideoDescriptionsWithCoverage(youtubeUrl:strin
   const runWithDeadline=async <T>(promise:Promise<T>):Promise<T|'__DEADLINE__'>=>{
     if(deadlineAt===undefined)return promise;
     const remaining=deadlineAt-Date.now();
-    if(remaining<=0)return '__DEADLINE__';
+    if(remaining<=0){promise.catch(()=>undefined);return '__DEADLINE__';}
     let timer:ReturnType<typeof setTimeout>|undefined;
     try{
       return await Promise.race([
@@ -1974,7 +1974,7 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
     const raceYouTubeDeadline=async <T>(promise:Promise<T>):Promise<T|'__YT_DEADLINE__'>=>{
       if(ytDeadlineAt===undefined)return promise;
       const remaining=ytDeadlineAt-Date.now();
-      if(remaining<=0)return '__YT_DEADLINE__';
+      if(remaining<=0){promise.catch(()=>undefined);return '__YT_DEADLINE__';}
       let timer:ReturnType<typeof setTimeout>|undefined;
       try{
         return await Promise.race([
@@ -2021,8 +2021,10 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
       // URL-only retries reuse stored video context without refetching YouTube,
       // and must not promote unauthoritative preloaded snippets into channelSampled.
       if(debugLog)debugLog.discordRegexAttempts.push({source:'RECENT_VIDEO_DESCRIPTIONS_SKIPPED',result:'URL_ONLY_RETRY_REUSED_CONTEXT'});
+    }else if(ytDeadlineExceeded()&&Boolean(channelData.channelId&&(creatorLikelyTrading||channelData.forceLiveFetch||videoDescs.length<5))){
+      acquisitionOutcomes.push({requestedUrl:`youtube-api:channel:${channelData.channelId}:recent-video-descriptions`,surface:'RECENT_VIDEO_DESCRIPTIONS',required:true,outcome:'ACQUISITION_FAILED',retryable:true,failureClass:'RECENT_VIDEO_DESCRIPTION_DEADLINE_EXCEEDED',detail:'Recent-video description fetch skipped because retry deadline elapsed',observedAt:now});
     }else if(ytDeadlineExceeded()){
-      acquisitionOutcomes.push({requestedUrl:channelData.channelId?`youtube-api:channel:${channelData.channelId}:recent-video-descriptions`:`${(channelData.youtubeUrl||'').replace(/\/+$/,'')}/videos`,surface:'RECENT_VIDEO_DESCRIPTIONS',required:true,outcome:'ACQUISITION_FAILED',retryable:true,failureClass:'RECENT_VIDEO_DESCRIPTION_DEADLINE_EXCEEDED',detail:'Recent-video description fetch skipped because retry deadline elapsed',observedAt:now});
+      // No Data API fetch would have run (e.g. >=5 stored descriptions on a non-trading/non-forced retry).
     }else if(channelData.channelId&&(creatorLikelyTrading||channelData.forceLiveFetch)){try{const loadApi=()=>raceYouTubeDeadline((channelData.recentVideoDescriptionsLoader||((id: string) => fetchRecentVideoDescriptionsWithIds(id, method => { recentDescriptionMethod = method; })))(channelData.channelId));const apiDescs=stageTimer?await stageTimer.measure('youtubeApiDescsMs',loadApi):await loadApi();if(apiDescs==='__YT_DEADLINE__'){acquisitionOutcomes.push({requestedUrl:`youtube-api:channel:${channelData.channelId}:recent-video-descriptions`,surface:'RECENT_VIDEO_DESCRIPTIONS',required:true,outcome:'ACQUISITION_FAILED',retryable:true,failureClass:'RECENT_VIDEO_DESCRIPTION_DEADLINE_EXCEEDED',detail:'Recent-video description API fetch exceeded retry deadline',observedAt:now});}else{acquiredRecentDescriptionSurfaces.push(`youtube-api:channel:${channelData.channelId}:recent-video-descriptions`);if(debugLog)debugLog.discordRegexAttempts.push({source:'RECENT_VIDEO_DESCRIPTIONS_METHOD',result:recentDescriptionMethod});authoritative=true;trackChannelSampled(apiDescs);const apiTexts=normalizeSampledVideoDescriptions(apiDescs).map(item=>item.description);if(apiTexts.length)videoDescs=Array.from(new Set([...apiTexts,...preloaded]));}}catch(e){acquisitionOutcomes.push({requestedUrl:`youtube-api:channel:${channelData.channelId}:recent-video-descriptions`,surface:'RECENT_VIDEO_DESCRIPTIONS',required:true,outcome:'ACQUISITION_FAILED',retryable:true,failureClass:'RECENT_VIDEO_DESCRIPTION_API_FAILED',retryAt:retryAtFromUnknown(e),detail:e instanceof Error?e.message:String(e),observedAt:now});}}else if(videoDescs.length<5&&channelData.channelId){try{const loadApi=()=>raceYouTubeDeadline((channelData.recentVideoDescriptionsLoader||((id: string) => fetchRecentVideoDescriptionsWithIds(id, method => { recentDescriptionMethod = method; })))(channelData.channelId));const apiDescs=stageTimer?await stageTimer.measure('youtubeApiDescsMs',loadApi):await loadApi();if(apiDescs==='__YT_DEADLINE__'){acquisitionOutcomes.push({requestedUrl:`youtube-api:channel:${channelData.channelId}:recent-video-descriptions`,surface:'RECENT_VIDEO_DESCRIPTIONS',required:true,outcome:'ACQUISITION_FAILED',retryable:true,failureClass:'RECENT_VIDEO_DESCRIPTION_DEADLINE_EXCEEDED',detail:'Recent-video description API fetch exceeded retry deadline',observedAt:now});}else{acquiredRecentDescriptionSurfaces.push(`youtube-api:channel:${channelData.channelId}:recent-video-descriptions`);if(debugLog)debugLog.discordRegexAttempts.push({source:'RECENT_VIDEO_DESCRIPTIONS_METHOD',result:recentDescriptionMethod});authoritative=true;trackChannelSampled(apiDescs);const apiTexts=normalizeSampledVideoDescriptions(apiDescs).map(item=>item.description);if(apiTexts.length)videoDescs=Array.from(new Set([...apiTexts,...videoDescs]));}}catch(e){acquisitionOutcomes.push({requestedUrl:`youtube-api:channel:${channelData.channelId}:recent-video-descriptions`,surface:'RECENT_VIDEO_DESCRIPTIONS',required:true,outcome:'ACQUISITION_FAILED',retryable:true,failureClass:'RECENT_VIDEO_DESCRIPTION_API_FAILED',retryAt:retryAtFromUnknown(e),detail:e instanceof Error?e.message:String(e),observedAt:now});}}
   // Channel-sample continuation: the aggregated-language voter needs ≥8
   // usable authoritative descriptions, so keep sampling (keyless scrape tops

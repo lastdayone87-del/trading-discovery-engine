@@ -510,7 +510,9 @@ export async function fetchLiveYouTubeChannelData(
       ? null
       : await fetchPublicYouTubePageDetailed(youtubeUrl, 0, fetchImpl, remainingTimeoutMs(), deadlineAt);
     const rootSkippedByDeadline = rootSkippedBeforeFetch
-      || (rootFetch?.status === 'TEMPORARY_FAILURE' && rootFetch.reason === 'DEADLINE_EXCEEDED');
+      || (rootFetch?.status === 'TEMPORARY_FAILURE'
+        && (rootFetch.reason === 'DEADLINE_EXCEEDED'
+          || (rootFetch.reason === 'TIMEOUT' && deadlineAt !== undefined && Date.now() >= deadlineAt)));
     const aboutPage = aboutFetch.status === 'AVAILABLE' && aboutFetch.html
       ? { html: aboutFetch.html, finalUrl: aboutFetch.finalUrl || aboutUrl, truncated: Boolean(aboutFetch.truncated) }
       : null;

@@ -365,14 +365,11 @@ test('scrapeRecentVideoDescriptionsWithCoverage sets hitDeadline=true even when 
       'https://www.youtube.com/@stage2cut',
       (async (url: string) => {
         if (url.endsWith('/videos')) return { html, finalUrl: url, status: 200 };
-        return await new Promise(resolve => {
-          setTimeout(() => {
-            fakeNow += 50;
-            resolve({ html: '<html><head><meta name="description" content="first video"></head></html>', finalUrl: url, status: 200 });
-          }, 0);
-        });
+        await Promise.resolve();
+        fakeNow += 5001;
+        return { html: '<html><head><meta name="description" content="first video"></head></html>', finalUrl: url, status: 200 };
       }) as never,
-      { deadlineAt: fakeNow + 20 },
+      { deadlineAt: fakeNow + 5000 },
     );
     assert.equal(partial.attempted, 1);
     assert.equal(partial.acquired, 1);
