@@ -37,7 +37,86 @@ const PATH_TENANT_HOSTS = [
   'stan.store',
 ] as const;
 
-export const SITE_IDENTITY_POLICY_VERSION = 'site-identity-v1';
+export const SITE_IDENTITY_POLICY_VERSION = 'site-identity-v2';
+
+/** Strip invisible zero-width formatting characters observed in creator-pasted
+ * TradingView URLs (e.g. `/u/vmanena%E2%80%8B%E2%80%8B`). */
+function cleanPathSegment(raw: string): string {
+  let decoded = raw;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    decoded = raw;
+  }
+  return decoded.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+}
+
+/** Extract the short alphanumeric ID prefix from TradingView slugged paths
+ * (e.g. `jPsZrU9S-Bitcoin-Sees-...` -> `jPsZrU9S`), keeping the raw segment
+ * when no slug dash is present (e.g. `JhlLo63I`). */
+function tradingViewSlugId(segment: string): string {
+  const dashIdx = segment.indexOf('-');
+  if (dashIdx > 0) {
+    const prefix = segment.slice(0, dashIdx);
+    if (/^[A-Za-z0-9_]{4,32}$/.test(prefix)) return prefix;
+  }
+  return segment;
+}
+
+/** Evidence-backed multi-segment path-tenant resolution for TradingView, where
+ * single-segment PATH_TENANT_HOSTS would collapse all `/u/*`, `/x/*`, `/chart/*`,
+ * and `/script/*` URLs into one row per prefix. Canonicalizes `www.` and locale
+ * subdomains (`ar.`, `de.`, `in.`, `br.`, `it.`, …) to `tradingview.com` so
+ * cross-locale links for the same handle/ID share one identity. */
+function tradingViewMultiSegmentIdentity(host: string, parsed: URL): SiteIdentity | null {
+  if (!suffixMatch(host, 'tradingview.com')) return null;
+  const segments = parsed.pathname.split('/').map(cleanPathSegment).filter(Boolean);
+  if (segments.length === 0) return null;
+  const root = segments[0].toLowerCase();
+  if (root === 'u' && segments.length >= 2) {
+    return {
+      siteIdentity: `tradingview.com/u/${segments[1].toLowerCase()}`,
+      tier: 'C',
+      basis: 'multi-segment path-tenant tradingview.com/u',
+      crawlUrl: parsed.toString(),
+    };
+  }
+  if (root === 'x' && segments.length >= 2) {
+    return {
+      siteIdentity: `tradingview.com/x/${segments[1]}`,
+      tier: 'C',
+      basis: 'multi-segment path-tenant tradingview.com/x',
+      crawlUrl: parsed.toString(),
+    };
+  }
+  if (root === 'script' && segments.length >= 2) {
+    return {
+      siteIdentity: `tradingview.com/script/${tradingViewSlugId(segments[1])}`,
+      tier: 'C',
+      basis: 'multi-segment path-tenant tradingview.com/script',
+      crawlUrl: parsed.toString(),
+    };
+  }
+  if (root === 'chart') {
+    if (segments.length >= 3) {
+      return {
+        siteIdentity: `tradingview.com/chart/${segments[1].toUpperCase()}/${tradingViewSlugId(segments[2])}`,
+        tier: 'C',
+        basis: 'multi-segment path-tenant tradingview.com/chart/<symbol>/<id>',
+        crawlUrl: parsed.toString(),
+      };
+    }
+    if (segments.length === 2) {
+      return {
+        siteIdentity: `tradingview.com/chart/${tradingViewSlugId(segments[1])}`,
+        tier: 'C',
+        basis: 'multi-segment path-tenant tradingview.com/chart/<id>',
+        crawlUrl: parsed.toString(),
+      };
+    }
+  }
+  return null;
+}
 
 function asciiHost(raw: string): string | null {
   const trimmed = raw.trim().toLowerCase();
@@ -90,6 +169,9 @@ export function canonicalSiteIdentity(requestedUrl: string, finalUrl?: string | 
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
   const host = asciiHost(parsed.hostname);
   if (!host || !host.includes('.')) return null;
+
+  const multiSegment = tradingViewMultiSegmentIdentity(host, parsed);
+  if (multiSegment) return multiSegment;
 
   const pathTenant = PATH_TENANT_HOSTS.find(entry => suffixMatch(host, entry));
   if (pathTenant) {
