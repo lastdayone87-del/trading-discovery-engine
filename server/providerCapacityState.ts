@@ -91,10 +91,25 @@ export async function recordProviderCapacityExhausted(input: {
        (provider, scope_key, operation, state, reason_code, resume_at, observed_at, updated_at, source_event_id, generation, probe_lease_until)
      VALUES ($1,$2,$3,$4,$5,$6,now(),now(),$7,1,NULL)
      ON CONFLICT (provider, scope_key, operation) DO UPDATE SET
-       state=CASE WHEN provider_capacity_state.state='BLOCKED' THEN 'BLOCKED' ELSE excluded.state END,
-       reason_code=excluded.reason_code,
+       state=CASE
+         WHEN provider_capacity_state.state='BLOCKED'
+           OR (provider_capacity_state.state='PROBING' AND provider_capacity_state.reason_code='PROVIDER_ROUTE_UNAUTHORIZED')
+         THEN 'BLOCKED'
+         ELSE excluded.state
+       END,
+       reason_code=CASE
+         WHEN provider_capacity_state.reason_code='PROVIDER_ROUTE_UNAUTHORIZED'
+          AND provider_capacity_state.state IN ('BLOCKED','PROBING')
+          AND excluded.state<>'BLOCKED'
+         THEN provider_capacity_state.reason_code
+         ELSE excluded.reason_code
+       END,
        resume_at=CASE
-         WHEN provider_capacity_state.state='EXHAUSTED'
+         WHEN provider_capacity_state.state='BLOCKED'
+          AND excluded.state<>'BLOCKED'
+          AND provider_capacity_state.resume_at IS NULL
+         THEN NULL
+         WHEN provider_capacity_state.state IN ('EXHAUSTED','BLOCKED')
           AND provider_capacity_state.resume_at IS NOT NULL
           AND excluded.resume_at IS NOT NULL
           AND provider_capacity_state.resume_at > excluded.resume_at
@@ -376,7 +391,7 @@ export async function getSemanticCapacityStatus(
  * Guardrail-1 Decision 2 precheck). Unlike getSemanticCapacityStatus this
  * NEVER grants a PROBING lease: a discarded lease would strand the row in
  * PROBING (false `available: false` for concurrent workers until expiry,
- * recovery never recorded as HEALTHY). Probe-eligible rows (every blocker
+ * recovery never recorded as HEALTHY). Probe-eligible rows (any blocker
  * at/past resume_at) count as available — the actual provider call's own
  * slot/cooldown machinery governs the attempt, and a served call through
  * the legacy lane records success. Read errors PROPAGATE so callers can
@@ -393,8 +408,8 @@ export async function peekSemanticCapacityAvailable(
   const { healthy, blockers } = effectiveCapacity(rows, accounts, operation);
   if (healthy) return true;
   // Mirror probe eligibility: active PROBING leases and future resume_at block;
-  // expired EXHAUSTED/PROBING/BLOCKED rows may run one controlled recovery probe.
-  return blockers.every(row => {
+  // any expired EXHAUSTED/PROBING/BLOCKED row may run one controlled recovery probe.
+  return blockers.some(row => {
     const leaseMs = expiryMs(row.probe_lease_until);
     if (leaseMs !== null && leaseMs > nowMs) return false;
     const resumeMs = expiryMs(row.resume_at);

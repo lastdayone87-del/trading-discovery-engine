@@ -355,6 +355,22 @@ export async function callDecision2(input: {
     let callId: string | null = null;
     const startedAt = now();
     let probeSettled = false;
+    const backoffHeldProbe = async (reasonCode: string): Promise<void> => {
+      if (!heldProbe) return;
+      try {
+        await capacity.recordExhausted({
+          provider: 'gemini',
+          scopeKey: heldProbe.scopeKey,
+          operation: heldProbe.operation,
+          state: 'EXHAUSTED',
+          reasonCode,
+          resumeAt: now() + 90_000,
+        });
+        probeSettled = true;
+      } catch {
+        // Leave probeSettled=false so finally releases the lease.
+      }
+    };
     try {
       callId = await input.logger.reserve({
         role: 'PRIMARY',
@@ -458,6 +474,9 @@ export async function callDecision2(input: {
           }
         }
         const errorCode = `DECISION2_HTTP_${response.status}`;
+        if (!rateLimited && !unauthorized) {
+          await backoffHeldProbe(errorCode);
+        }
         let completeSucceeded = false;
         try {
           await input.logger.complete({
@@ -488,6 +507,7 @@ export async function callDecision2(input: {
       }
       const parsed = parseDecision2Response(body);
       if (!parsed) {
+        await backoffHeldProbe('DECISION2_INVALID_RESPONSE');
         await input.logger.complete({
           id: callId,
           outcome: 'ERROR',
@@ -537,6 +557,7 @@ export async function callDecision2(input: {
       const errorCode = error instanceof Error && error.name === 'TimeoutError'
         ? 'DECISION2_TIMEOUT'
         : `DECISION2_TRANSPORT:${error instanceof Error ? error.name : 'UNKNOWN'}`;
+      await backoffHeldProbe(errorCode);
       await input.logger.complete({ id: callId, outcome: 'ERROR', latencyMs, errorCode }).catch(error => console.warn('[UnifiedAdmission] Decision 2 ledger complete failed:', error instanceof Error ? error.message : String(error)));
       recordFailure(failure({ errorCode, retryable: true, latencyMs }));
     } finally {

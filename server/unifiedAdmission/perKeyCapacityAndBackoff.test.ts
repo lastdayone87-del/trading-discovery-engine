@@ -312,7 +312,8 @@ test('callDecision2 acquires and releases atomic probe lease on reset-eligible E
   assert.equal(skipped.ok, false);
   assert.equal(fetchCalled, false);
 
-  // Lease acquired, transport error -> probe lease MUST be released.
+  // Lease acquired, transport error -> applies 90s backoff via recordExhausted (instead of releasing with a past resume_at).
+  const backoffs: Array<{ scopeKey: string; operation: string; state: string; reasonCode: string; resumeAt: number }> = [];
   const failed = await callDecision2({
     text: 'x',
     channelId: 'UCprobe-rel',
@@ -323,13 +324,43 @@ test('callDecision2 acquires and releases atomic probe lease on reset-eligible E
       getScopeBlocks: async () => blocks,
       tryAcquireProbe: async (scopeKey, operation) => ({ provider: 'gemini', scopeKey, operation, leaseUntil: '2026-12-31T15:02:00Z' }),
       releaseProbe: async (probe) => { released.push(`${probe.scopeKey}:${probe.operation}`); },
-      recordExhausted: async (inp) => inp.resumeAt,
+      recordExhausted: async (inp) => {
+        backoffs.push({ scopeKey: inp.scopeKey, operation: inp.operation, state: inp.state, reasonCode: inp.reasonCode, resumeAt: inp.resumeAt });
+        return inp.resumeAt;
+      },
       recordSuccess: async () => undefined,
     },
     logger: { reserve: async () => 'id-pr', complete: async () => undefined },
     fetchImpl: async () => { throw new Error('network boom'); },
   });
   assert.equal(failed.ok, false);
+  assert.deepEqual(released, []);
+  assert.deepEqual(backoffs, [{
+    scopeKey: 'slot-1',
+    operation: 'unified-admission-decision2',
+    state: 'EXHAUSTED',
+    reasonCode: 'DECISION2_TRANSPORT:Error',
+    resumeAt: nowMs + 90_000,
+  }]);
+
+  // If recording the 90s backoff fails, the probe lease MUST still be released in finally.
+  const failedWrite = await callDecision2({
+    text: 'x',
+    channelId: 'UCprobe-rel-fallback',
+    checksum: 'chk-pr-fb',
+    env: { GEMINI_API_KEY: 'k1' },
+    now: () => nowMs,
+    capacity: {
+      getScopeBlocks: async () => blocks,
+      tryAcquireProbe: async (scopeKey, operation) => ({ provider: 'gemini', scopeKey, operation, leaseUntil: '2026-12-31T15:02:00Z' }),
+      releaseProbe: async (probe) => { released.push(`${probe.scopeKey}:${probe.operation}`); },
+      recordExhausted: async () => { throw new Error('db down'); },
+      recordSuccess: async () => undefined,
+    },
+    logger: { reserve: async () => 'id-pr-fb', complete: async () => undefined },
+    fetchImpl: async () => { throw new Error('network boom'); },
+  });
+  assert.equal(failedWrite.ok, false);
   assert.deepEqual(released, ['slot-1:unified-admission-decision2']);
 });
 

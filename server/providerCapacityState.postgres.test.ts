@@ -325,6 +325,80 @@ maybe('an expired worker cannot release a newer probe lease', async () => {
   assert.equal((await getSemanticCapacityStatus([gemini('gemini-project-1')], Date.now(), db)).probe, true);
 });
 
+maybe('recordProviderCapacityExhausted preserves BLOCKED, PROVIDER_ROUTE_UNAUTHORIZED, and longer or null resume_at', async () => {
+  const db = requirePool();
+  await db.query(`DELETE FROM provider_capacity_state`);
+  resetProviderCapacityCacheForTests();
+
+  const longResume = Date.now() + 24 * 60 * 60_000;
+  const shortResume = Date.now() + 90_000;
+  await recordProviderCapacityExhausted({
+    provider: 'gemini',
+    scopeKey: 'slot-6',
+    operation: '*',
+    state: 'BLOCKED',
+    reasonCode: 'PROVIDER_ROUTE_UNAUTHORIZED',
+    resumeAt: longResume,
+  }, db);
+
+  await recordProviderCapacityExhausted({
+    provider: 'gemini',
+    scopeKey: 'slot-6',
+    operation: '*',
+    state: 'EXHAUSTED',
+    reasonCode: 'DECISION2_HTTP_500',
+    resumeAt: shortResume,
+  }, db);
+
+  const afterShort = (await db.query(
+    `SELECT state, reason_code, resume_at FROM provider_capacity_state WHERE scope_key='slot-6' AND operation='*'`,
+  )).rows[0];
+  assert.equal(afterShort.state, 'BLOCKED');
+  assert.equal(afterShort.reason_code, 'PROVIDER_ROUTE_UNAUTHORIZED');
+  assert.ok(Date.parse(afterShort.resume_at) > shortResume + 60 * 60_000, '24h resume_at must not be shortened to 90s');
+
+  // Expired PROBING row for an unauthorized route hitting transient EXHAUSTED returns to BLOCKED | PROVIDER_ROUTE_UNAUTHORIZED.
+  await db.query(
+    `UPDATE provider_capacity_state
+        SET state='PROBING', resume_at=now()-interval '1 minute', probe_lease_until=now()+interval '2 minutes'
+      WHERE scope_key='slot-6' AND operation='*'`,
+  );
+  await recordProviderCapacityExhausted({
+    provider: 'gemini',
+    scopeKey: 'slot-6',
+    operation: '*',
+    state: 'EXHAUSTED',
+    reasonCode: 'DECISION2_TIMEOUT',
+    resumeAt: shortResume,
+  }, db);
+  const afterProbingFail = (await db.query(
+    `SELECT state, reason_code, resume_at, probe_lease_until FROM provider_capacity_state WHERE scope_key='slot-6' AND operation='*'`,
+  )).rows[0];
+  assert.equal(afterProbingFail.state, 'BLOCKED');
+  assert.equal(afterProbingFail.reason_code, 'PROVIDER_ROUTE_UNAUTHORIZED');
+  assert.equal(afterProbingFail.probe_lease_until, null);
+  assert.ok(Date.parse(afterProbingFail.resume_at) >= shortResume - 2_000);
+
+  // Permanent BLOCKED (resume_at IS NULL) must never be downgraded to a timed resume_at by EXHAUSTED.
+  await db.query(
+    `UPDATE provider_capacity_state SET state='BLOCKED', resume_at=NULL WHERE scope_key='slot-6' AND operation='*'`,
+  );
+  await recordProviderCapacityExhausted({
+    provider: 'gemini',
+    scopeKey: 'slot-6',
+    operation: '*',
+    state: 'EXHAUSTED',
+    reasonCode: 'DECISION2_HTTP_500',
+    resumeAt: shortResume,
+  }, db);
+  const afterNullBlock = (await db.query(
+    `SELECT state, reason_code, resume_at FROM provider_capacity_state WHERE scope_key='slot-6' AND operation='*'`,
+  )).rows[0];
+  assert.equal(afterNullBlock.state, 'BLOCKED');
+  assert.equal(afterNullBlock.reason_code, 'PROVIDER_ROUTE_UNAUTHORIZED');
+  assert.equal(afterNullBlock.resume_at, null);
+});
+
 after(async () => {
   if (!pool) return;
   try { await pool.query(`DROP TABLE IF EXISTS provider_capacity_state`); } finally { await pool.end(); }

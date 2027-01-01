@@ -183,7 +183,7 @@ test('nonAiClassificationEligibilitySql enforces per-job predicates including un
   assert.ok(!sql.includes('qwen:'));
 });
 
-test('queueManager uses per-job cooldown filtering, leaves PROCESS untouched, removes VERIFY from semanticGateNeeded, and releases non-AI probe leases including errors', () => {
+test('queueManager uses per-job cooldown filtering, leaves PROCESS untouched, removes VERIFY from semanticGateNeeded, and peeks capacity without acquiring probe leases', () => {
   const gateBlock = queueSource.slice(
     queueSource.indexOf('const semanticGateNeeded ='),
     queueSource.indexOf('const geminiFreeSelectedForGate ='),
@@ -196,11 +196,10 @@ test('queueManager uses per-job cooldown filtering, leaves PROCESS untouched, re
   assert.match(queueSource, /classificationCooldownNonAiOnly = !classificationSemanticHealthy;/);
   assert.match(queueSource, /classificationCooldownNonAiOnly \? \{ nonAiOnly: true, admissionModeActive, glmOperational \} : undefined/);
 
-  assert.match(queueSource, /const isNonAiClassification = jobType === CLASSIFICATION_JOB_TYPE\s+&& isNonAiClassificationJob\(options\?\.jobPayload, \{/);
-  assert.match(queueSource, /if \(jobType && semanticJobTypes\.has\(jobType\) && !isNonAiClassification\) return;/);
-  assert.match(queueSource, /try \{\s*job = await claimNextJob\(/);
-  assert.match(queueSource, /catch \(error\) \{\s*await releaseUnusedCapacityProbe\(\);\s*throw error;\s*\}/);
-  assert.match(queueSource, /await releaseUnusedCapacityProbe\(job\.type, \{ jobPayload: job\.payload, admissionModeActive, glmOperational \}\);/);
+  assert.doesNotMatch(queueSource, /getSemanticCapacityStatus/);
+  assert.doesNotMatch(queueSource, /releaseUnusedCapacityProbe/);
+  assert.match(queueSource, /peekSemanticCapacityAvailable\(semanticCapacityAccounts\)/);
+  assert.match(queueSource, /const job = await claimNextJob\(/);
 
   assert.match(queueSource, /Country, deterministic, Qwen-row and v13/);
   assert.ok(!queueSource.includes('Qwen-row and v12'));
