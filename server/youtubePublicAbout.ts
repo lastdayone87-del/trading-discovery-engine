@@ -461,10 +461,18 @@ export function youtubeChannelAboutUrl(youtubeUrl: string): string {
 export async function fetchLiveYouTubeChannelData(
   youtubeUrl: string,
   enableDebug?: boolean,
-  fetchImpl: typeof fetch = fetch
+  fetchImpl: typeof fetch = fetch,
+  options?: { deadlineAt?: number },
 ): Promise<PublicYouTubeChannelAbout | null> {
   if (!youtubeUrl || !youtubeUrl.startsWith('http')) return null;
   try {
+    const deadlineAt = typeof options?.deadlineAt === 'number' && Number.isFinite(options.deadlineAt)
+      ? options.deadlineAt
+      : undefined;
+    const remainingTimeoutMs = (): number => deadlineAt === undefined
+      ? 20_000
+      : Math.max(1, Math.min(20_000, deadlineAt - Date.now()));
+    if (deadlineAt !== undefined && Date.now() >= deadlineAt) return null;
     const aboutUrl = youtubeChannelAboutUrl(youtubeUrl);
     // Sequential About-then-root (never parallel): About carries the
     // external links, root is an independent evidence surface (header CTA,
@@ -475,10 +483,10 @@ export async function fetchLiveYouTubeChannelData(
     // Detailed fetches distinguish definitive 404/410 (authoritative empty)
     // from transient failures (retryable), which the null-returning wrapper
     // cannot express.
-    const aboutFetch = await fetchPublicYouTubePageDetailed(aboutUrl, 0, fetchImpl, 20_000);
-    const rootFetch = aboutUrl === youtubeUrl
+    const aboutFetch = await fetchPublicYouTubePageDetailed(aboutUrl, 0, fetchImpl, remainingTimeoutMs());
+    const rootFetch = aboutUrl === youtubeUrl || (deadlineAt !== undefined && Date.now() >= deadlineAt)
       ? null
-      : await fetchPublicYouTubePageDetailed(youtubeUrl, 0, fetchImpl, 20_000);
+      : await fetchPublicYouTubePageDetailed(youtubeUrl, 0, fetchImpl, remainingTimeoutMs());
     const aboutPage = aboutFetch.status === 'AVAILABLE' && aboutFetch.html
       ? { html: aboutFetch.html, finalUrl: aboutFetch.finalUrl || aboutUrl, truncated: Boolean(aboutFetch.truncated) }
       : null;

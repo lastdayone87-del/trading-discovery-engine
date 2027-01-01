@@ -2163,7 +2163,7 @@ async function runCommunityLedgerRetrySlice(
         jobId: job.id,
         slicePass: Math.max(1, job.attempts || 1),
       },
-      { allowedUrls, seedUrls, slicePass: Math.max(1, job.attempts || 1) },
+      { allowedUrls, seedUrls, slicePass: Math.max(1, job.attempts || 1), urlOnlyRetry: true },
     );
   } catch (error) {
     await releaseCommunityWorkSlice(slice, db, new Date(Date.now() + 60_000).toISOString());
@@ -5400,7 +5400,7 @@ export async function inspectAndValidateChannel(
   scheduleRetry: boolean = true,
   executionMarker?: { jobId: string; attemptNumber: number; generation?: number; isRetryOwnedReacquire?: boolean; clickOffsets?: Record<string, number> },
   attribution?: ChannelInspectionAttributionInput,
-  inspectionScope?: { allowedUrls?: ReadonlySet<string>; seedUrls?: Array<{url:string;surface:string;leaseToken?:string|null;priority?:number}>; slicePass?: number },
+  inspectionScope?: { allowedUrls?: ReadonlySet<string>; seedUrls?: Array<{url:string;surface:string;leaseToken?:string|null;priority?:number}>; slicePass?: number; urlOnlyRetry?: boolean },
 ): Promise<{ debugLog?: any; inspection?: Awaited<ReturnType<typeof runChannelInspection>>; retryDirective?: CommunityRetryDirective } | void> {
   // Phase 0 lane attribution: explicit caller lane > execution marker > the
   // inspection shape. The attribution is observational only and never changes
@@ -5612,7 +5612,8 @@ export async function inspectAndValidateChannel(
             return Boolean(normalized && inspectionScope.allowedUrls!.has(normalized));
           }
         : undefined,
-      ledgerSeedUrls: inspectionScope?.seedUrls
+      ledgerSeedUrls: inspectionScope?.seedUrls,
+      urlOnlyRetry: inspectionScope?.urlOnlyRetry,
     });
     // Carry only controls this run actually examined into any retry directive.
     // A pre-click failure leaves the previous per-seed offsets unchanged, so
