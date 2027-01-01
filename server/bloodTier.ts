@@ -205,13 +205,18 @@ function hasInteractiveCommunityControl(html: string): boolean {
   return false;
 }
 
+const MAX_HEAD_SCAN_CHARS = 256 * 1024;
+const CANONICAL_TV_SNAPSHOT_IMG_RE = /^https:\/\/s3\.tradingview\.com\/snapshots\/([A-Za-z0-9])\/([A-Za-z0-9_-]+)\.(?:png|jpe?g|webp)$/;
+
 /**
  * Recognizes legitimate static TradingView chart-image share pages (`/x/<id>`),
  * which intentionally render only 1 anchor (`/`), Copy link, and Launch chart.
- * Requires HTTP 200, a TradingView host and `/x/<id>` path, `TradingView` in the
- * title, explicit `<head>` boundaries, and a direct `<head> > <meta property="og:image">`
- * element pointing to `https://s3.tradingview.com/snapshots/<c>/<id>.<ext>` with
- * exact directory character case matching `id[0]` and a lowercase extension.
+ * Requires HTTP 200, HTTPS TradingView host and `/x/<id>` path, `TradingView`
+ * in both envelope and DOM `<head> > <title>`, explicit non-self-closing `<head>`
+ * boundaries within a bounded prefix, and a direct `<head> > <meta property="og:image">`
+ * element strictly within those offsets matching the exact canonical
+ * `https://s3.tradingview.com/snapshots/<c>/<id>.<ext>` URL (exact directory char
+ * case, lowercase extension, no query/hash/dot-segments/userinfo/port).
  */
 function isStaticTradingViewChartSnapshot(
   finalUrl: string,
@@ -226,44 +231,55 @@ function isStaticTradingViewChartSnapshot(
   } catch {
     return false;
   }
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+  if (parsed.protocol !== 'https:') return false;
   const host = parsed.hostname.toLowerCase();
   if (host !== 'tradingview.com' && !host.endsWith('.tradingview.com')) return false;
   const pathMatch = /^\/x\/([A-Za-z0-9_-]{4,32})\/?$/.exec(parsed.pathname);
   if (!pathMatch) return false;
   const snapshotId = pathMatch[1];
 
-  const $ = cheerio.load(html, { sourceCodeLocationInfo: true });
+  // Bound cheerio parsing so pathological multi-MiB bodies cannot stall CPU or spike heap.
+  const headSlice = html.slice(0, MAX_HEAD_SCAN_CHARS);
+  const $ = cheerio.load(headSlice, { sourceCodeLocationInfo: true });
   const headEl = $('head').get(0);
   const bodyEl = $('body').get(0);
   const headLoc = headEl?.sourceCodeLocation;
   const bodyLoc = bodyEl?.sourceCodeLocation;
   // Fail closed when explicit <head> start or explicit </head> / <body> end boundary is missing.
   if (!headLoc?.startTag || (!headLoc.endTag && !bodyLoc?.startTag)) return false;
+  const headStartRaw = headSlice.slice(headLoc.startTag.startOffset, headLoc.startTag.endOffset);
+  if (/\/>\s*$/.test(headStartRaw)) return false;
+  const headContentStart = headLoc.startTag.endOffset;
+  const headContentEnd = headLoc.endTag && bodyLoc?.startTag
+    ? Math.min(headLoc.endTag.startOffset, bodyLoc.startTag.startOffset)
+    : (headLoc.endTag?.startOffset ?? bodyLoc?.startTag?.startOffset);
+  if (headContentStart === undefined || headContentEnd === undefined || headContentStart > headContentEnd) {
+    return false;
+  }
+
+  // Verify DOM <title> inside the explicit <head> bounds also identifies TradingView.
+  const titleEl = $('head > title').get(0);
+  const titleLoc = titleEl?.sourceCodeLocation;
+  if (
+    !titleLoc
+    || titleLoc.startOffset < headContentStart
+    || titleLoc.endOffset > headContentEnd
+    || !/TradingView/i.test($(titleEl).text())
+  ) {
+    return false;
+  }
 
   const metaEls = $('head > meta').toArray();
   for (const el of metaEls) {
+    const metaLoc = el.sourceCodeLocation;
+    // Reject HTML5 parse5 "after head" reparented elements (e.g. after </head> or duplicate <head>).
+    if (!metaLoc || metaLoc.startOffset < headContentStart || metaLoc.endOffset > headContentEnd) continue;
     const prop = (el.attribs?.property || '').trim().toLowerCase();
     if (prop !== 'og:image') continue;
     const content = (el.attribs?.content || '').trim();
-    if (!content) continue;
-    try {
-      const imgUrl = new URL(content);
-      if (
-        imgUrl.protocol !== 'https:'
-        || imgUrl.hostname.toLowerCase() !== 's3.tradingview.com'
-        || imgUrl.username
-        || imgUrl.password
-        || imgUrl.port
-      ) {
-        continue;
-      }
-      const imgMatch = /^\/snapshots\/([A-Za-z0-9])\/([A-Za-z0-9_-]+)\.(?:png|jpe?g|webp)$/.exec(imgUrl.pathname);
-      if (imgMatch && imgMatch[1] === snapshotId[0] && imgMatch[2] === snapshotId) {
-        return true;
-      }
-    } catch {
-      continue;
+    const imgMatch = CANONICAL_TV_SNAPSHOT_IMG_RE.exec(content);
+    if (imgMatch && imgMatch[1] === snapshotId[0] && imgMatch[2] === snapshotId) {
+      return true;
     }
   }
   return false;
@@ -584,10 +600,13 @@ export async function attemptBloodTier(
 
     // Missing expected links, community buttons/aria-labels, or thin SPA shell (< 3 anchors) escalates.
     // Verified static TradingView /x/<id> chart-image share pages legitimately render only 1 anchor.
-    const isStaticTvSnapshot = isStaticTradingViewChartSnapshot(finalUrl, targetStatus, title, html);
-    const interactiveEvidence = hasCommunityLinkEvidence(hrefs)
-      || hasInteractiveCommunityControl(html)
-      || (hrefs.length < 3 && !isStaticTvSnapshot);
+    // Short-circuit so cheerio parsing never runs when escalation/clean-miss is already decided or on 0-anchor empty renders.
+    const hasCommunityClue = hasCommunityLinkEvidence(hrefs) || hasInteractiveCommunityControl(html);
+    const interactiveEvidence = hasCommunityClue
+      || (hrefs.length < 3 && (
+        hrefs.length === 0
+        || !isStaticTradingViewChartSnapshot(finalUrl, targetStatus, title, html)
+      ));
     logAttempt({
       requestId,
       durationMs: Date.now() - startedAt,

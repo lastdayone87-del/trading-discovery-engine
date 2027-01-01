@@ -694,6 +694,136 @@ test('bloodTier treats static TradingView /x/<id> chart snapshots as clean misse
     });
     assert.equal(upperMatch.kind, 'complete-no-match');
     if (upperMatch.kind === 'complete-no-match') assert.equal(upperMatch.interactiveEvidence, false);
+
+    // 17. HTML5 parse5 "after head" reparenting bypasses: meta after </head>, duplicate <head>, self-closing <head/>.
+    for (const [label, html] of [
+      ['meta-after-head-close', `<!doctype html><html><head><title>Chart Image — TradingView</title></head><meta property="og:image" content="https://s3.tradingview.com/snapshots/y/yKAQBisD.png"><body><a href="/"></a>${'<!-- pad -->'.repeat(80)}</body></html>`],
+      ['duplicate-head', `<!doctype html><html><head><title>Chart Image — TradingView</title></head><head><meta property="og:image" content="https://s3.tradingview.com/snapshots/y/yKAQBisD.png"></head><body><a href="/"></a>${'<!-- pad -->'.repeat(80)}</body></html>`],
+      ['self-closing-head', `<!doctype html><html><head/><title>Chart Image — TradingView</title><meta property="og:image" content="https://s3.tradingview.com/snapshots/y/yKAQBisD.png"><body><a href="/"></a>${'<!-- pad -->'.repeat(80)}</body></html>`],
+    ]) {
+      const reparented = await attemptBloodTier('https://www.tradingview.com/x/yKAQBisD', {
+        resolveHost: publicResolver,
+        fetchImpl: (async () => jsonResponse({
+          url: 'https://www.tradingview.com/x/yKAQBisD',
+          status: 200,
+          title: 'Chart Image — TradingView',
+          content_type: 'text/html',
+          content: html,
+        })) as typeof fetch,
+      });
+      assert.equal(reparented.kind, 'complete-no-match', label);
+      if (reparented.kind === 'complete-no-match') assert.equal(reparented.interactiveEvidence, true, `${label} must escalate`);
+    }
+
+    // 18. Empty render (0 anchors) with valid SSR <head> must still escalate.
+    const zeroAnchors = await attemptBloodTier('https://www.tradingview.com/x/yKAQBisD', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://www.tradingview.com/x/yKAQBisD',
+        status: 200,
+        title: 'Chart Image — TradingView',
+        content_type: 'text/html',
+        content: `<!doctype html><html><head><title>Chart Image — TradingView</title><meta property="og:image" content="https://s3.tradingview.com/snapshots/y/yKAQBisD.png"></head><body><div id="app"></div>${'<!-- pad -->'.repeat(80)}</body></html>`,
+      })) as typeof fetch,
+    });
+    assert.equal(zeroAnchors.kind, 'complete-no-match');
+    if (zeroAnchors.kind === 'complete-no-match') assert.equal(zeroAnchors.interactiveEvidence, true);
+
+    // 19. Community link on /x/<id> still escalates even with valid snapshot metadata.
+    const communityLinkOnTv = await attemptBloodTier('https://www.tradingview.com/x/yKAQBisD', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://www.tradingview.com/x/yKAQBisD',
+        status: 200,
+        title: 'Chart Image — TradingView',
+        content_type: 'text/html',
+        content: tvSnapshotHtml('<a href="/community">Community</a>'),
+      })) as typeof fetch,
+    });
+    assert.equal(communityLinkOnTv.kind, 'complete-no-match');
+    if (communityLinkOnTv.kind === 'complete-no-match') assert.equal(communityLinkOnTv.interactiveEvidence, true);
+
+    // 20. Non-canonical og:image URLs (query, fragment, dot-segment, encoded char, trailing slash, default port) escalate.
+    for (const [label, badOg] of [
+      ['query-string', 'https://s3.tradingview.com/snapshots/y/yKAQBisD.png?foo=bar'],
+      ['fragment', 'https://s3.tradingview.com/snapshots/y/yKAQBisD.png#frag'],
+      ['dot-segment', 'https://s3.tradingview.com/snapshots/x/../y/yKAQBisD.png'],
+      ['encoded-char', 'https://s3.tradingview.com/snapshots/y/%79KAQBisD.png'],
+      ['trailing-slash', 'https://s3.tradingview.com/snapshots/y/yKAQBisD.png/'],
+      ['explicit-port', 'https://s3.tradingview.com:443/snapshots/y/yKAQBisD.png'],
+    ]) {
+      const badOgRes = await attemptBloodTier('https://www.tradingview.com/x/yKAQBisD', {
+        resolveHost: publicResolver,
+        fetchImpl: (async () => jsonResponse({
+          url: 'https://www.tradingview.com/x/yKAQBisD',
+          status: 200,
+          title: 'Chart Image — TradingView',
+          content_type: 'text/html',
+          content: tvSnapshotHtml('', badOg),
+        })) as typeof fetch,
+      });
+      assert.equal(badOgRes.kind, 'complete-no-match', label);
+      if (badOgRes.kind === 'complete-no-match') assert.equal(badOgRes.interactiveEvidence, true, `${label} must escalate`);
+    }
+
+    // 21. name="og:image" (not property="og:image") must still escalate.
+    const nameAttrMeta = await attemptBloodTier('https://www.tradingview.com/x/yKAQBisD', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://www.tradingview.com/x/yKAQBisD',
+        status: 200,
+        title: 'Chart Image — TradingView',
+        content_type: 'text/html',
+        content: `<!doctype html><html><head><title>Chart Image — TradingView</title><meta name="og:image" content="https://s3.tradingview.com/snapshots/y/yKAQBisD.png"></head><body><a href="/"></a>${'<!-- pad -->'.repeat(80)}</body></html>`,
+      })) as typeof fetch,
+    });
+    assert.equal(nameAttrMeta.kind, 'complete-no-match');
+    if (nameAttrMeta.kind === 'complete-no-match') assert.equal(nameAttrMeta.interactiveEvidence, true);
+
+    // 22. DOM <title> missing TradingView (envelope spoof) must still escalate.
+    const domTitleMismatch = await attemptBloodTier('https://www.tradingview.com/x/yKAQBisD', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://www.tradingview.com/x/yKAQBisD',
+        status: 200,
+        title: 'Chart Image — TradingView',
+        content_type: 'text/html',
+        content: tvSnapshotHtml('', 'https://s3.tradingview.com/snapshots/y/yKAQBisD.png', 'Generic Page'),
+      })) as typeof fetch,
+    });
+    assert.equal(domTitleMismatch.kind, 'complete-no-match');
+    if (domTitleMismatch.kind === 'complete-no-match') assert.equal(domTitleMismatch.interactiveEvidence, true);
+
+    // 23. Plain HTTP finalUrl must still escalate (HTTPS only).
+    const httpOnly = await attemptBloodTier('https://www.tradingview.com/x/yKAQBisD', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'http://www.tradingview.com/x/yKAQBisD',
+        status: 200,
+        title: 'Chart Image — TradingView',
+        content_type: 'text/html',
+        content: tvSnapshotHtml(),
+      })) as typeof fetch,
+    });
+    assert.equal(httpOnly.kind, 'complete-no-match');
+    if (httpOnly.kind === 'complete-no-match') assert.equal(httpOnly.interactiveEvidence, true);
+
+    // 24. Snapshot metadata past 256 KiB prefix fails closed without parsing full multi-MiB body.
+    const hugeHead = `<!doctype html><html><head><title>Chart Image — TradingView</title>${'<!-- x -->'.repeat(27000)}<meta property="og:image" content="https://s3.tradingview.com/snapshots/y/yKAQBisD.png"></head><body><a href="/"></a></body></html>`;
+    const t0 = Date.now();
+    const hugeHeadRes = await attemptBloodTier('https://www.tradingview.com/x/yKAQBisD', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://www.tradingview.com/x/yKAQBisD',
+        status: 200,
+        title: 'Chart Image — TradingView',
+        content_type: 'text/html',
+        content: hugeHead,
+      })) as typeof fetch,
+    });
+    assert.ok(Date.now() - t0 < 500, 'bounded head parse must complete quickly');
+    assert.equal(hugeHeadRes.kind, 'complete-no-match');
+    if (hugeHeadRes.kind === 'complete-no-match') assert.equal(hugeHeadRes.interactiveEvidence, true);
   });
 });
 
