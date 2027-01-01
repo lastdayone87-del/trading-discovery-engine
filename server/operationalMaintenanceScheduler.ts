@@ -21,10 +21,12 @@ import { supersedeConfirmedReviewDebt } from './reviewStore';
 import { runQwenProjectorSweep } from './qwenLane/projector';
 import { drainSemanticPrefilterOutcomes, requeueSemanticPrefilterOutcomes } from './semanticPrefilter';
 import {
-  BROWSER_UNAVAILABLE_PARK_REASONS,
   promoteDueCommunityWork,
   resetStaleCommunityWork,
+  resolveSkippedCommunityParkReasons,
+  type BrowserTierAvailabilityInput,
 } from './communityAcquisitionWorkStore';
+export { resolveSkippedCommunityParkReasons, type BrowserTierAvailabilityInput };
 import { browserCapabilityIsUnavailable } from './browserCapability';
 import { bloodTierConfigFromEnv, isBloodTierCoolingDown } from './bloodTier';
 import { isMoliTierCoolingDown, moliTierConfigFromEnv } from './browserCommunityFallback';
@@ -50,34 +52,6 @@ export const CONFIRMED_REVIEW_DEBT_SWEEP_INTERVAL_MS = 15 * 60_000;
  */
 export function classificationResolutionRecoveryApplyEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return String(env.CLASSIFICATION_RESOLUTION_RECOVERY_APPLY || '').trim().toLowerCase() === 'true';
-}
-
-export interface BrowserTierAvailabilityInput {
-  localBrowserUnavailable: boolean;
-  localChromiumEnabled: boolean;
-  remoteBrowserEnabled: boolean;
-  bloodEnabled: boolean;
-  bloodCoolingDown?: boolean;
-  moliEnabled: boolean;
-  moliCoolingDown?: boolean;
-  lightpandaEnabled: boolean;
-  lightpandaCoolingDown?: boolean;
-}
-
-/**
- * Determine which parked browser failure reasons should stay parked rather than
- * churning back into PENDING every maintenance tick. `localBrowserUnavailable`
- * reflects only the local Chromium launch probe, and coarse park reasons
- * (`REMOTE_BROWSER_UNAVAILABLE`, `BROWSER_RUNTIME_UNAVAILABLE`) can still be
- * retried by any healthy enabled lightweight tier (Blood, Moli, Lightpanda).
- */
-export function resolveSkippedCommunityParkReasons(input: BrowserTierAvailabilityInput): readonly string[] {
-  const localAvailable = !input.localBrowserUnavailable && input.localChromiumEnabled;
-  const fullChromiumAvailable = localAvailable || input.remoteBrowserEnabled;
-  const lightweightAvailable = (input.bloodEnabled && !input.bloodCoolingDown)
-    || (input.moliEnabled && !input.moliCoolingDown)
-    || (input.lightpandaEnabled && !input.lightpandaCoolingDown);
-  return (fullChromiumAvailable || lightweightAvailable) ? [] : BROWSER_UNAVAILABLE_PARK_REASONS;
 }
 
 export interface OperationalMaintenanceDependencies {
@@ -242,7 +216,9 @@ export function createOperationalMaintenanceScheduler(
 
   let started = false;
   let inFlight: Promise<void> | null = null;
+  let communityWorkInFlight: Promise<void> | null = null;
   let timer: unknown = null;
+  let communityWorkTimer: unknown = null;
   let watchdogTimer: unknown = null;
   let runStartedAtMs: number | null = null;
   let lastStaleChannelLockRecoveryMs: number | null = null;
@@ -312,6 +288,35 @@ export function createOperationalMaintenanceScheduler(
     }
   };
 
+  const runCommunityWorkMaintenance = async (): Promise<void> => {
+    if (!dependencies.resetStaleCommunityWork && !dependencies.promoteDueCommunityWork) return;
+    if (communityWorkInFlight) return communityWorkInFlight;
+    const nowMs = now();
+    if (lastCommunityWorkMaintenanceMs !== null
+      && nowMs - lastCommunityWorkMaintenanceMs < communityWorkMaintenanceIntervalMs) {
+      return;
+    }
+    lastCommunityWorkMaintenanceMs = nowMs;
+    const pending = (async () => {
+      if (dependencies.resetStaleCommunityWork) {
+        await isolate('community_work_reset_stale', async () => {
+          const reset = Number(await dependencies.resetStaleCommunityWork!() || 0);
+          if (reset > 0) console.info(`[Operational Maintenance] reset ${reset} stale community work lease(s).`);
+        });
+      }
+      if (dependencies.promoteDueCommunityWork) {
+        await isolate('community_work_promote_due', async () => {
+          const promoted = Number(await dependencies.promoteDueCommunityWork!() || 0);
+          if (promoted > 0) console.info(`[Operational Maintenance] promoted ${promoted} due parked community work row(s).`);
+        });
+      }
+    })().finally(() => {
+      if (communityWorkInFlight === pending) communityWorkInFlight = null;
+    });
+    communityWorkInFlight = pending;
+    return pending;
+  };
+
   const execute = async (): Promise<void> => {
     const nowMs = now();
     ticks += 1;
@@ -337,23 +342,7 @@ export function createOperationalMaintenanceScheduler(
     await isolate('orphan_investigation_reconciliation', () => dependencies.reconcileOrphanInvestigations());
     await isolate('community_acquisition_recovery', () => dependencies.reconcileCommunityAcquisitionRecovery());
     await isolate('legacy_community_retry_ownership', () => dependencies.reconcileLegacyCommunityRetryOwnership());
-    if ((dependencies.resetStaleCommunityWork || dependencies.promoteDueCommunityWork)
-      && (lastCommunityWorkMaintenanceMs === null
-        || nowMs - lastCommunityWorkMaintenanceMs >= communityWorkMaintenanceIntervalMs)) {
-      lastCommunityWorkMaintenanceMs = nowMs;
-      if (dependencies.resetStaleCommunityWork) {
-        await isolate('community_work_reset_stale', async () => {
-          const reset = Number(await dependencies.resetStaleCommunityWork!() || 0);
-          if (reset > 0) console.info(`[Operational Maintenance] reset ${reset} stale community work lease(s).`);
-        });
-      }
-      if (dependencies.promoteDueCommunityWork) {
-        await isolate('community_work_promote_due', async () => {
-          const promoted = Number(await dependencies.promoteDueCommunityWork!() || 0);
-          if (promoted > 0) console.info(`[Operational Maintenance] promoted ${promoted} due parked community work row(s).`);
-        });
-      }
-    }
+    await runCommunityWorkMaintenance();
     await isolate('provider_deferred_projection', () => dependencies.projectProviderDeferredEnrichment());
     await isolate('operational_enrichment_recovery', () => dependencies.reconcileOperationalEnrichmentRecovery());
     if (lastClassificationResolutionSweepMs === null
@@ -473,9 +462,27 @@ export function createOperationalMaintenanceScheduler(
     return pending;
   };
 
+  const startCommunityWorkTimer = (): void => {
+    if (!dependencies.resetStaleCommunityWork && !dependencies.promoteDueCommunityWork) return;
+    if (communityWorkTimer !== null) return;
+    const communityTick = async (): Promise<void> => {
+      communityWorkTimer = null;
+      if (!started) return;
+      try {
+        await runCommunityWorkMaintenance();
+      } catch (error) {
+        recordFailure('community_work_maintenance_tick', error);
+      }
+      if (!started) return;
+      communityWorkTimer = setTimer(() => { void communityTick(); }, communityWorkMaintenanceIntervalMs);
+    };
+    communityWorkTimer = setTimer(() => { void communityTick(); }, communityWorkMaintenanceIntervalMs);
+  };
+
   const start = (): void => {
     if (started) return;
     started = true;
+    startCommunityWorkTimer();
     // A sweep may still be in flight from before stop(). Re-arm its watchdog
     // rather than starting a second sweep; the original tick will schedule the
     // next interval once that sweep settles.
@@ -501,6 +508,10 @@ export function createOperationalMaintenanceScheduler(
     if (timer !== null) {
       clearTimer(timer);
       timer = null;
+    }
+    if (communityWorkTimer !== null) {
+      clearTimer(communityWorkTimer);
+      communityWorkTimer = null;
     }
   };
 

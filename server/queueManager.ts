@@ -250,10 +250,16 @@ import {
   completeCommunityWorkSlice,
   hasCommunityWorkRows,
   materializeCommunityWorkForChannel,
+  promoteDueCommunityWorkForChannel,
   releaseCommunityWorkSlice,
+  resolveSkippedCommunityParkReasons,
   retireTerminalChannelCommunityWork,
   retireUnusableCommunityWork,
 } from './communityAcquisitionWorkStore';
+import { bloodTierConfigFromEnv, isBloodTierCoolingDown } from './bloodTier';
+import { isMoliTierCoolingDown, moliTierConfigFromEnv } from './browserCommunityFallback';
+import { isLightpandaTierCoolingDown, lightpandaTierConfigFromEnv } from './lightpandaTier';
+import { localChromiumFallbackEnabled, remoteBrowserTierConfigFromEnv } from './remoteBrowserTier';
 
 const WORKER_ID = `worker_${process.pid}`;
 
@@ -2123,6 +2129,22 @@ async function runCommunityLedgerRetrySlice(
   }
   if (!(await hasCommunityWorkRows(channel.channel_id, db))) return false;
   stageTimer?.setMode('ledger');
+
+  // Channel-scoped indexed promotion (`channel_id, state, next_eligible_at`) so
+  // a woken job immediately claims its own due parked URLs without waiting for
+  // the 60s global sweep, while preserving browser-unavailable exclusions.
+  const skipParkReasons = resolveSkippedCommunityParkReasons({
+    localBrowserUnavailable: browserCapabilityIsUnavailable(),
+    localChromiumEnabled: localChromiumFallbackEnabled(),
+    remoteBrowserEnabled: remoteBrowserTierConfigFromEnv().enabled,
+    bloodEnabled: bloodTierConfigFromEnv().enabled,
+    bloodCoolingDown: isBloodTierCoolingDown(),
+    moliEnabled: moliTierConfigFromEnv().enabled,
+    moliCoolingDown: isMoliTierCoolingDown(),
+    lightpandaEnabled: lightpandaTierConfigFromEnv().enabled,
+    lightpandaCoolingDown: isLightpandaTierCoolingDown(),
+  });
+  await promoteDueCommunityWorkForChannel(channel.channel_id, db, 8, { skipParkReasons });
 
   const slice = await claimCommunityWorkSlice(channel.channel_id, db, 8);
   const deferred = (summary: Awaited<ReturnType<typeof communityWorkSummary>>) => Object.assign(

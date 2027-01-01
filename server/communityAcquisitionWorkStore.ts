@@ -712,13 +712,40 @@ export const BROWSER_UNAVAILABLE_PARK_REASONS = [
   'BROWSER_LAUNCH_FAILED',
   'BROWSER_GATE_SATURATION',
   'CAPACITY_ADMISSION_UNAVAILABLE',
-  'COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE',
 ] as const;
 
 export const REMOTE_BROWSER_ONLY_PARK_REASONS = [
   'REMOTE_BROWSER_UNAVAILABLE',
   'BROWSER_RUNTIME_UNAVAILABLE',
 ] as const;
+
+export interface BrowserTierAvailabilityInput {
+  localBrowserUnavailable: boolean;
+  localChromiumEnabled: boolean;
+  remoteBrowserEnabled: boolean;
+  bloodEnabled: boolean;
+  bloodCoolingDown?: boolean;
+  moliEnabled: boolean;
+  moliCoolingDown?: boolean;
+  lightpandaEnabled: boolean;
+  lightpandaCoolingDown?: boolean;
+}
+
+/**
+ * Determine which parked browser failure reasons should stay parked rather than
+ * churning back into PENDING every maintenance tick. `localBrowserUnavailable`
+ * reflects only the local Chromium launch probe, and coarse park reasons
+ * (`REMOTE_BROWSER_UNAVAILABLE`, `BROWSER_RUNTIME_UNAVAILABLE`) can still be
+ * retried by any healthy enabled lightweight tier (Blood, Moli, Lightpanda).
+ */
+export function resolveSkippedCommunityParkReasons(input: BrowserTierAvailabilityInput): readonly string[] {
+  const localAvailable = !input.localBrowserUnavailable && input.localChromiumEnabled;
+  const fullChromiumAvailable = localAvailable || input.remoteBrowserEnabled;
+  const lightweightAvailable = (input.bloodEnabled && !input.bloodCoolingDown)
+    || (input.moliEnabled && !input.moliCoolingDown)
+    || (input.lightpandaEnabled && !input.lightpandaCoolingDown);
+  return (fullChromiumAvailable || lightweightAvailable) ? [] : BROWSER_UNAVAILABLE_PARK_REASONS;
+}
 
 /** Promote bounded parked rows whose backoff has elapsed. */
 export async function promoteDueCommunityWork(
@@ -736,7 +763,7 @@ export async function promoteDueCommunityWork(
          FROM community_acquisition_url_state
         WHERE state IN ('PARKED_INFRA','PARKED_EXTERNAL')
           AND next_eligible_at <= now()
-          ${excludedReasons.length > 0 ? `AND COALESCE(terminal_reason, '') <> ALL($2::text[])` : ''}
+          AND ($2::text[] IS NULL OR COALESCE(terminal_reason, '') <> ALL($2::text[]))
         ORDER BY next_eligible_at, first_observed_at, work_key
         LIMIT $1
         FOR UPDATE SKIP LOCKED
@@ -746,9 +773,44 @@ export async function promoteDueCommunityWork(
        FROM due
       WHERE s.work_key=due.work_key
       RETURNING s.work_key`,
-    excludedReasons.length > 0
-      ? [Math.max(1, Math.floor(limit)), excludedReasons]
-      : [Math.max(1, Math.floor(limit))],
+    [Math.max(1, Math.floor(limit)), excludedReasons.length > 0 ? excludedReasons : null],
+  );
+  return result.rowCount || 0;
+}
+
+/**
+ * Promote bounded due parked rows for a single channel using the
+ * `(channel_id, state, next_eligible_at)` index so a woken retry job can
+ * immediately claim its own due URLs without running a global table sweep.
+ */
+export async function promoteDueCommunityWorkForChannel(
+  channelId: string,
+  db?: CommunityWorkDb,
+  limit = 8,
+  options: { skipBrowserParked?: boolean; skipParkReasons?: readonly string[] } = {},
+): Promise<number> {
+  const databaseClient = await database(db);
+  const excludedReasons = options.skipParkReasons
+    ? [...options.skipParkReasons]
+    : (options.skipBrowserParked === true ? [...BROWSER_UNAVAILABLE_PARK_REASONS] : []);
+  const result = await databaseClient.query(
+    `WITH due AS (
+       SELECT work_key
+         FROM community_acquisition_url_state
+        WHERE channel_id = $1
+          AND state IN ('PARKED_INFRA','PARKED_EXTERNAL')
+          AND next_eligible_at <= now()
+          AND ($3::text[] IS NULL OR COALESCE(terminal_reason, '') <> ALL($3::text[]))
+        ORDER BY next_eligible_at, first_observed_at, work_key
+        LIMIT $2
+        FOR UPDATE SKIP LOCKED
+     )
+     UPDATE community_acquisition_url_state s
+        SET state='PENDING', next_eligible_at=now(), updated_at=now()
+       FROM due
+      WHERE s.work_key=due.work_key
+      RETURNING s.work_key`,
+    [channelId, Math.max(1, Math.floor(limit)), excludedReasons.length > 0 ? excludedReasons : null],
   );
   return result.rowCount || 0;
 }
