@@ -183,7 +183,7 @@ test('nonAiClassificationEligibilitySql enforces per-job predicates including un
   assert.ok(!sql.includes('qwen:'));
 });
 
-test('queueManager uses per-job cooldown filtering, leaves PROCESS untouched, removes VERIFY from semanticGateNeeded, and releases non-AI probe leases including errors', () => {
+test('queueManager uses per-job cooldown filtering for both CLASSIFY and PROCESS, removes VERIFY from semanticGateNeeded, and releases non-AI probe leases including errors', () => {
   const gateBlock = queueSource.slice(
     queueSource.indexOf('const semanticGateNeeded ='),
     queueSource.indexOf('const geminiFreeSelectedForGate ='),

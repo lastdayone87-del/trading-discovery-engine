@@ -93,12 +93,12 @@ function nonEmptyTrimmed(value: unknown): boolean {
  */
 export const ALREADY_CONFIRMED_CHANNEL_SQL_GUARD = `EXISTS (
   SELECT 1 FROM channels c
-  WHERE c.channel_id = NULLIF(btrim(COALESCE(
-    payload->'candidate'->>'channelId',
-    payload->'raw'->>'channelId',
-    payload->>'channelId',
+  WHERE c.channel_id = NULLIF(COALESCE(
+    NULLIF(btrim(payload->'candidate'->>'channelId'), ''),
+    NULLIF(btrim(payload->'raw'->>'channelId'), ''),
+    NULLIF(btrim(payload->>'channelId'), ''),
     ''
-  )), '')
+  ), '')
     AND c.trading_status = 'TRADING_CONFIRMED'
 )`;
 

@@ -117,11 +117,14 @@ test('maybeRouteConfirmedChannelToGate3Crawl skips UNCERTAIN, COMPLETED, LOCKED,
     ), false, `expected skip for scan_status=${scan_status}`);
   }
 
-  // Enqueue returning false (e.g. reopen_blocked) must NOT drop ownership.
-  assert.equal(await maybeRouteConfirmedChannelToGate3Crawl(
-    { channelId: 'UC_4', candidate: undefined, source: 'automated_query', nonAiCooldown: true },
-    { getChannelById: async () => makeChannel({ scan_status: 'PENDING' }), enqueuePostAdmissionGate3Crawl: async () => false },
-  ), false);
+  // Enqueue returning false (e.g. reopen_blocked) must throw retryable error instead of falling through.
+  await assert.rejects(
+    () => maybeRouteConfirmedChannelToGate3Crawl(
+      { channelId: 'UC_4', candidate: undefined, source: 'automated_query', nonAiCooldown: true },
+      { getChannelById: async () => makeChannel({ scan_status: 'PENDING' }), enqueuePostAdmissionGate3Crawl: async () => false },
+    ),
+    /Failed to enqueue Gate 3 crawl for confirmed channel/,
+  );
 
   assert.equal(enqueueCalls, 0);
 });

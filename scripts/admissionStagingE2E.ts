@@ -370,11 +370,13 @@ async function main(): Promise<void> {
     assert.equal(candidate?.status, 'ADMITTED');
     const channel = await getChannelById(humanAdmitEvidence.channelId);
     assert.equal(channel?.admission_status, 'ADMITTED');
-    const jobs = await db.query(`SELECT id FROM jobs WHERE payload->>'channelId'=$1 AND type='CLASSIFY_DISCOVERED_CHANNEL'`, [humanAdmitEvidence.channelId]);
-    assert.equal(jobs.rowCount, 1);
+    const classifyJobs = await db.query(`SELECT id FROM jobs WHERE payload->>'channelId'=$1 AND type='CLASSIFY_DISCOVERED_CHANNEL'`, [humanAdmitEvidence.channelId]);
+    assert.equal(classifyJobs.rowCount, 0);
+    const gate3Jobs = await db.query(`SELECT id FROM jobs WHERE payload->>'channelId'=$1 AND type='RETRY_COMMUNITY_ACQUISITION'`, [humanAdmitEvidence.channelId]);
+    assert.equal(gate3Jobs.rowCount, 1);
     const ledger = await db.query(`SELECT decision FROM semantic_admission_decisions WHERE channel_id=$1 ORDER BY created_at DESC LIMIT 1`, [humanAdmitEvidence.channelId]);
     assert.equal(ledger.rows[0]?.decision, 'ADMIT');
-    return { status: resolved.status, classificationJobs: jobs.rowCount };
+    return { status: resolved.status, classificationJobs: classifyJobs.rowCount, gate3Jobs: gate3Jobs.rowCount };
   });
 
   await check('human review REJECT projects an existing deferred channel', async () => {

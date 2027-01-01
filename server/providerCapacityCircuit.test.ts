@@ -18,7 +18,10 @@ test('semantic claim gate and provider circuit are wired', () => {
   assert.match(queue, /claimableOverride\.includes\('ENRICH_CHANNEL'\)/);
   assert.match(queue, /releaseUnusedCapacityProbe\(\)/);
   assert.match(queue, /const wantsProcess = Boolean\(claimableOverride\?\.includes\('PROCESS_DISCOVERED_CHANNEL'\)\);/);
-  assert.match(queue, /if \(wantsProcess\) claimableTypes\.push\('PROCESS_DISCOVERED_CHANNEL'\);/);
+  assert.match(
+    queue,
+    /if \(wantsClassify \|\| wantsProcess\) \{\s*const classificationSemanticHealthy = !\(await semanticRoutesCooling\(\)\) && await semanticCapacity\(\);\s*classificationCooldownNonAiOnly = !classificationSemanticHealthy;\s*if \(wantsClassify\) claimableTypes\.push\(CLASSIFICATION_JOB_TYPE\);\s*if \(wantsProcess\) claimableTypes\.push\('PROCESS_DISCOVERED_CHANNEL'\);\s*\}/,
+  );
   assert.match(queue, /scopeKey: geminiRouteOrg\(route\)/);
   assert.match(dbCore, /providerCapacityExhausted/);
   assert.match(dbCore, /RETRYING_WITHOUT_ATTEMPT/);

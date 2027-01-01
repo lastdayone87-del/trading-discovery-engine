@@ -25,7 +25,8 @@ test('classification-cap overflow is durably enqueued instead of running inline'
 test('overflow jobs run in the enrichment lane with admission already decided', () => {
   const start = source.indexOf("if(job.type==='PROCESS_DISCOVERED_CHANNEL')");
   assert.ok(start >= 0);
-  const block = source.slice(start, start + 1800);
+  const end = source.indexOf("if(job.type==='INSPECT_PLAYLIST')", start);
+  const block = source.slice(start, end > start ? end : start + 2600);
   assert.match(block, /assertCountryAllowed[\s\S]*processDiscoveredChannelContained/,
     'country policy must be checked before the pipeline starts');
   assert.match(block, /if \(!outcome\)[\s\S]*await completeJob\(job\.id\)/,
@@ -36,8 +37,9 @@ test('overflow jobs run in the enrichment lane with admission already decided', 
   assert.match(block, /await completeJob\(job\.id\)/);
 });
 
-test('overflow jobs follow semantic availability and are claimable only by the enrichment pool', () => {
-  assert.match(source, /claimableOverride\?\.includes\('PROCESS_DISCOVERED_CHANNEL'\) && !\(await semanticRoutesCooling\(\)\) && await semanticCapacity\(\)/);
+test('overflow jobs stay claimable for non-AI/admitted rows during cooldown and run only in the enrichment pool', () => {
+  assert.match(source, /const wantsProcess = Boolean\(claimableOverride\?\.includes\('PROCESS_DISCOVERED_CHANNEL'\)\);/);
+  assert.match(source, /if \(wantsProcess\) claimableTypes\.push\('PROCESS_DISCOVERED_CHANNEL'\);/);
   assert.match(source, /\[CLASSIFICATION_JOB_TYPE, ADMISSION_VERIFICATION_JOB_TYPE, 'PROCESS_DISCOVERED_CHANNEL'\]/);
 });
 

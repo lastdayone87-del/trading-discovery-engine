@@ -5342,7 +5342,7 @@ export async function maybeRouteConfirmedChannelToGate3Crawl(
       };
   const enqueueGate3 = deps?.enqueuePostAdmissionGate3Crawl
     ?? (await import('./channelAdmission/index')).enqueuePostAdmissionGate3Crawl;
-  return enqueueGate3({
+  const enqueued = await enqueueGate3({
     channelId: existing.channel_id,
     candidate,
     source: (input.source || existing.discovery_source || 'automated_query') as DiscoverySource,
@@ -5350,6 +5350,13 @@ export async function maybeRouteConfirmedChannelToGate3Crawl(
     pageNumber: input.pageNumber,
     admissionDecisionId: input.admissionDecisionId || existing.admission_decision_id || 'confirmed-crawl-bypass',
   });
+  if (!enqueued) {
+    throw Object.assign(
+      new Error(`Failed to enqueue Gate 3 crawl for confirmed channel ${existing.channel_id}`),
+      { code: 'CONFIRMED_CHANNEL_GATE3_ENQUEUE_FAILED', retryable: true },
+    );
+  }
+  return true;
 }
 
 export async function processClassificationJob(

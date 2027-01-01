@@ -1238,9 +1238,7 @@ Return ONLY a valid JSON object with format:
         try {
           const orgIds = [...new Set(geminiRoutes.map(route => geminiRouteOrg(route)))];
           const [initialCoolingOrgs, initialBlockedOrgs] = await Promise.all([
-            orgIds.length > 1
-              ? resolveCoolingGeminiOrgs(orgIds, orgId => getGeminiOrgSemanticCooldownExpiry(orgId))
-              : Promise.resolve(new Set<string>()),
+            resolveCoolingGeminiOrgs(orgIds, orgId => getGeminiOrgSemanticCooldownExpiry(orgId)),
             resolveBlockedGeminiOrgs(geminiRoutes, 'vocabulary-extraction'),
           ]);
           const hasCallableGeminiRoute = geminiRoutes.some(route => {
