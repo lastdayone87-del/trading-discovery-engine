@@ -1621,7 +1621,7 @@ test('guardrail 1: capacity precheck precedes every admission semantic call (str
   // The durable-circuit arm is a NON-MUTATING peek (no PROBING lease is
   // granted/discarded here) OR-ed with the daily-budget predicate, so a
   // cap-exhausted but circuit-healthy lane still routes to GLM.
-  assert.match(admission, /peekSemanticCapacityAvailable\(accounts\)/);
+  assert.match(admission, /peekSemanticCapacityAvailable\(accounts, Date\.now\(\), undefined, DECISION_2_OPERATION\)/);
   assert.match(admission, /unifiedDailyBudgetExhausted\(\)/);
   // A persisted evaluation for this checksum is reused with zero provider
   // calls, so exhaustion must not divert candidates that already have one.

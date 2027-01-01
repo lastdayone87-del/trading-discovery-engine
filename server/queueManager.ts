@@ -186,7 +186,6 @@ import {
   classificationJobIdempotencyKey,
   classificationDayBucket,
   classificationQueryScopeKey,
-  isNonAiClassificationJob,
   mapClassificationOutcomeToFunnelOutcome,
   resolveClassificationDecouplingConfig,
   resolveDiscoveryWorkerLanePlan,
@@ -219,7 +218,7 @@ import { processFeaturedChannelInspectionJob } from './featuredChannelAdapterWor
 import { processCountryBoundaryReprocessJob } from './countryBoundaryRecovery';
 import { QuotaAllocationExhaustedError } from './quotaCapacity';
 import { isGeminiSemanticCooldownActive, isGeminiOrgCooldownActive, isGeminiFreeSemanticCooldownActive } from './providerResilience';
-import { getSemanticCapacityStatus, releaseProviderCapacityProbe, type ProviderCapacityProbe, type ProviderCapacityStatus } from './providerCapacityState';
+import { peekSemanticCapacityAvailableCached } from './providerCapacityState';
 import { configuredGeminiRoutes, geminiRouteOrg } from './evidenceEngine/providers/GeminiSemanticProvider';
 import { shouldUseGeminiFreeSemantic, configuredGeminiFreeRoutes, geminiFreeCredentialExhausted } from './evidenceEngine/providers/GeminiFreeSemanticProvider';
 import { recordExecutionStage, withExecutionTrace } from './executionTrace';
@@ -2346,8 +2345,7 @@ export async function processNextSearchJob(
       : await isGeminiSemanticCooldownActive();
     return geminiCooling;
   };
-  let semanticCapacityProbe: Promise<ProviderCapacityStatus> | null = null;
-  let takenCapacityProbe: ProviderCapacityProbe | null = null;
+  let semanticCapacityCheck: Promise<boolean> | null = null;
   const semanticCapacity = async (): Promise<boolean> => {
     if (!semanticGateNeeded) return true;
     if (geminiFreeSelectedForGate) {
@@ -2355,41 +2353,18 @@ export async function processNextSearchJob(
     } else if (await freeTierFallbackHealthy()) {
       return true;
     }
-    // Resolve lazily, only when this tick is about to offer a semantic job
-    // type. Taking the one-shot probe lease on a tick that never claims
-    // semantic work would block the real probe for the lease duration.
-    if (!semanticCapacityProbe) {
-      semanticCapacityProbe = getSemanticCapacityStatus(semanticCapacityAccounts);
-    }
-    const status = await semanticCapacityProbe;
-    if (status.probe && status.probeAccount) takenCapacityProbe = status.probeAccount;
-    return status.available;
-  };
-  const semanticJobTypes = new Set<string>([
-    CLASSIFICATION_JOB_TYPE,
-    ADMISSION_VERIFICATION_JOB_TYPE,
-    'PROCESS_DISCOVERED_CHANNEL',
-    'ENRICH_CHANNEL',
-    'POST_APPROVAL_ENRICH',
-    'FORCE_REVIEW_RESCAN',
-    'RESOLVE_STAGED_CANDIDATE',
-  ]);
-  const releaseUnusedCapacityProbe = async (
-    jobType?: string,
-    options?: { jobPayload?: unknown; admissionModeActive?: boolean; glmOperational?: boolean },
-  ): Promise<void> => {
-    if (!takenCapacityProbe) return;
-    const isNonAiClassification = jobType === CLASSIFICATION_JOB_TYPE
-      && isNonAiClassificationJob(options?.jobPayload, {
-        admissionModeActive: options?.admissionModeActive === true,
-        glmOperational: options?.glmOperational === true,
+    // Non-mutating peek: this claim gate never passes a probe lease into the
+    // claimed job handler, so acquiring a probe lease here would strand
+    // PROBING leases that prevent recovery probes and healthy serving. Read
+    // errors fail open to match the prior status helper so a transient or
+    // pre-migration DB failure does not freeze discovery.
+    if (!semanticCapacityCheck) {
+      semanticCapacityCheck = peekSemanticCapacityAvailableCached(semanticCapacityAccounts).catch(error => {
+        console.warn('[ProviderCapacity] Capacity peek failed; allowing claim:', String(error?.message || error));
+        return true;
       });
-    if (jobType && semanticJobTypes.has(jobType) && !isNonAiClassification) return;
-    const probe = takenCapacityProbe;
-    takenCapacityProbe = null;
-    await releaseProviderCapacityProbe(probe).catch(error => {
-      console.warn('[ProviderCapacity] Failed to release an unused probe lease:', String(error?.message || error));
-    });
+    }
+    return semanticCapacityCheck;
   };
   if (!pauseStates.searchJobs && (!claimableOverride || claimableOverride.includes('SEARCH_YOUTUBE'))) claimableTypes.push('SEARCH_YOUTUBE');
   if (!pauseStates.searchJobs && (!claimableOverride || claimableOverride.includes('MANUAL_SEARCH_PAGE'))) claimableTypes.push('MANUAL_SEARCH_PAGE');
@@ -2495,30 +2470,20 @@ export async function processNextSearchJob(
     if(control.rowCount&&!control.rows[0].scoring_paused&&(!claimableOverride||claimableOverride.includes('SCORE_CANDIDATES')))claimableTypes.push('SCORE_CANDIDATES');
     if(control.rowCount&&!control.rows[0].ai_paused&&(!claimableOverride||claimableOverride.includes('AI_ADJUDICATE_CANDIDATE')))claimableTypes.push('AI_ADJUDICATE_CANDIDATE');
   }
-  if (claimableTypes.length === 0) { await releaseUnusedCapacityProbe(); return false; }
+  if (claimableTypes.length === 0) return false;
 
   const glmOperational = glmCascadeOperational();
   const browserBlockedRetryPatterns = browserCapabilityIsUnavailable() ? ['%BROWSER_RUNTIME_UNAVAILABLE%'] : undefined;
-  let job: DurableJob | null = null;
-  try {
-    job = await claimNextJob(
-      workerId,
-      claimableTypes,
-      browserBlockedRetryPatterns,
-      ['RECONCILIATION_REQUIRED'],
-      [...CORPUS_CLAIM_BUDGET_GUARDS, ...RESOLUTION_CLAIM_BUDGET_GUARDS],
-      enrichProbeOnly,
-      classificationCooldownNonAiOnly ? { nonAiOnly: true, admissionModeActive, glmOperational } : undefined,
-    );
-  } catch (error) {
-    await releaseUnusedCapacityProbe();
-    throw error;
-  }
-  if (!job) { await releaseUnusedCapacityProbe(); return false; }
-  // A probe is permission for semantic work only. If this tick claimed a
-  // search/enrichment job or a non-AI classification handoff instead, release
-  // the lease immediately.
-  await releaseUnusedCapacityProbe(job.type, { jobPayload: job.payload, admissionModeActive, glmOperational });
+  const job = await claimNextJob(
+    workerId,
+    claimableTypes,
+    browserBlockedRetryPatterns,
+    ['RECONCILIATION_REQUIRED'],
+    [...CORPUS_CLAIM_BUDGET_GUARDS, ...RESOLUTION_CLAIM_BUDGET_GUARDS],
+    enrichProbeOnly,
+    classificationCooldownNonAiOnly ? { nonAiOnly: true, admissionModeActive, glmOperational } : undefined,
+  );
+  if (!job) return false;
   const investigationId=String(job.payload?.investigationId||''),investigationStepId=String(job.payload?.investigationStepId||'');
   const traceId=String(job.payload?.traceId||'');
   return withExecutionTrace(traceId, async()=>{
