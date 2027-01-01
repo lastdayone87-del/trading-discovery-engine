@@ -14,6 +14,7 @@ import { chromium } from 'playwright';
 import { attemptBloodTier, bloodTierConfigFromEnv } from './bloodTier';
 import { attemptLightpandaTier, lightpandaTierConfigFromEnv } from './lightpandaTier';
 import type { TierTrailEntry } from './crawlerTelemetry';
+import { recordBrowserRenderFinish, recordBrowserRenderStart } from './crawlBrowserTelemetry';
 import { attemptRemoteBrowserTier, localChromiumFallbackEnabled, remoteBrowserEndpointConfigured, remoteBrowserTierConfigFromEnv } from './remoteBrowserTier';
 import type {
   RenderedLifecycleStage,
@@ -5536,9 +5537,38 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
         ? 'escalated-to-local-chromium'
         : 'escalation-required';
     let escalationSource: { tier: string; finalUrl: string; startedAt: number } | null = null;
+    const recordTierRender = async <T extends { kind: string; reason?: string } | null>(
+      tierName: string,
+      run: () => Promise<T>,
+    ): Promise<T> => {
+      const renderStart = recordBrowserRenderStart();
+      try {
+        const result = await run();
+        const kind = result?.kind || 'error';
+        const reason = String(result?.reason || '');
+        const isDeferred = kind === 'deferred';
+        const ok = kind === 'hit' || kind === 'complete-no-match' || isDeferred;
+        const timedOut = /timeout/i.test(kind) || /timeout/i.test(reason);
+        recordBrowserRenderFinish({
+          startedAtMs: renderStart,
+          ok,
+          timedOut: !isDeferred && timedOut,
+          failureClass: ok ? undefined : `${tierName.toUpperCase()}_${(reason || kind).toUpperCase().replace(/[^A-Z0-9_]/g, '_')}`,
+        });
+        return result;
+      } catch (err) {
+        recordBrowserRenderFinish({
+          startedAtMs: renderStart,
+          ok: false,
+          timedOut: /timeout|abort/i.test(String(err)),
+          failureClass: `${tierName.toUpperCase()}_ERROR`,
+        });
+        throw err;
+      }
+    };
     if (bloodTierEnabled) {
       const startedAt = Date.now();
-      const oc = await attemptBloodTier(seedUrl, makeTierOpts()).catch(() => null);
+      const oc = await recordTierRender('blood', () => attemptBloodTier(seedUrl, makeTierOpts())).catch(() => null);
       noteTierOutcome(oc);
       recordTier('blood', oc, startedAt);
       deductTierTime(startedAt);
@@ -5560,7 +5590,7 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
       else appendNotStartedTier('moli', 'disabled', 'incomplete');
     } else if (moliTierEnabled) {
       const startedAt = Date.now();
-      const oc = await attemptMoliTier(seedUrl, makeTierOpts()).catch(() => null);
+      const oc = await recordTierRender('moli', () => attemptMoliTier(seedUrl, makeTierOpts())).catch(() => null);
       noteTierOutcome(oc);
       recordTier('moli', oc, startedAt);
       deductTierTime(startedAt);
@@ -5582,7 +5612,7 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
       else appendNotStartedTier('lightpanda', 'disabled', 'incomplete');
     } else if (lightpandaTierEnabled) {
       const startedAt = Date.now();
-      const oc = await attemptLightpandaTier(seedUrl, makeTierOpts()).catch(() => null);
+      const oc = await recordTierRender('lightpanda', () => attemptLightpandaTier(seedUrl, makeTierOpts())).catch(() => null);
       noteTierOutcome(oc);
       recordTier('lightpanda', oc, startedAt);
       deductTierTime(startedAt);
@@ -5601,7 +5631,7 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
     }
     if (remoteTierEnabled) {
       const startedAt = Date.now();
-      const oc = await attemptRemoteBrowserTier(seedUrl, makeTierOpts()).catch(() => null);
+      const oc = await recordTierRender('browserless', () => attemptRemoteBrowserTier(seedUrl, makeTierOpts())).catch(() => null);
       noteTierOutcome(oc);
       recordTier('browserless', oc, startedAt);
       deductTierTime(startedAt);
@@ -5704,10 +5734,12 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
     };
   }
 
+  let browserTelemetryStart: number | null = null;
   try {
     telemetry.tierTrail = tierTrail;
     const gateRequestedAtMs = Date.now();
-    return await renderedFallbackGate.run<BrowserFallbackResult>((gateAdmittedAtMs) => (async () => {
+    const browserResult = await renderedFallbackGate.run<BrowserFallbackResult>((gateAdmittedAtMs) => (async () => {
+      browserTelemetryStart = recordBrowserRenderStart();
       // Admission wait is capacity evidence, measured before lifecycle
       // bookkeeping so gate pressure remains visible. It is never an
       // acquisition failure or a reason to consume retry ownership.
@@ -7500,10 +7532,33 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
         }
       }
     })(), limits.admissionLane || 'UNKNOWN', { isWorkStarted: renderedCrawlStarted, maxWaitMs: limits.maxGateWaitMs });
+    if (browserTelemetryStart !== null) {
+      const failClass = browserResult.failureClass;
+      const failedOutcome = Boolean(failClass)
+        || browserResult.timedOut === true
+        || !browserResult.complete
+        || (browserResult.inspectedPages === 0 && !browserResult.foundInvite);
+      recordBrowserRenderFinish({
+        startedAtMs: browserTelemetryStart,
+        ok: !failedOutcome,
+        timedOut: browserResult.timedOut === true || failClass === 'RENDERED_TIMEOUT',
+        failureClass: failedOutcome ? (failClass || (browserResult.timedOut ? 'RENDERED_TIMEOUT' : !browserResult.complete ? 'INCOMPLETE_COVERAGE' : 'NO_PAGE_PROCESSED')) : undefined,
+      });
+    }
+    return browserResult;
   } catch (error:any) {
     if (!telemetry.crawlFinishedAt) telemetry.crawlFinishedAt = new Date().toISOString();
     const candidates=mergeDiscordCandidates(discovered);
     const saturated=error?.message==='RENDERED_FALLBACK_SATURATED';
+    if (typeof browserTelemetryStart === 'number') {
+      const errMsg = String(error?.message || error || '');
+      recordBrowserRenderFinish({
+        startedAtMs: browserTelemetryStart,
+        ok: false,
+        timedOut: /timeout|timed out|abort/i.test(errMsg),
+        failureClass: saturated ? 'RENDERED_FALLBACK_SATURATED' : 'RENDERED_ERROR',
+      });
+    }
     const retryAtValue = Number(error?.retryAt);
     const retryAt = Number.isFinite(retryAtValue) && retryAtValue > 0 ? retryAtValue : undefined;
     const timedOutWaitMs = Number(error?.gateWaitMs);
