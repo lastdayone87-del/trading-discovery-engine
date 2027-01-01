@@ -633,3 +633,144 @@ test('createRetryStageTimer preserves thrown error and finishes cleanly', async 
   assert.ok(finished.staticWebsiteMs >= 0);
   assert.ok(Number.isFinite(finished.eventLoopLagMaxMs) && finished.eventLoopLagMaxMs >= 0);
 });
+
+test('crawlExternalLinks emits retryable PARTIALLY_INSPECTED when Discord iframe budget is exhausted', async () => {
+  const fetchImpl: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url.endsWith('/robots.txt')) return htmlResponse('', 404);
+    if (url === 'https://iframes.example/') {
+      return htmlResponse(
+        '<html><head><title>Frames</title></head><body><iframe src="https://discord.com/widget?id=111111111111111111"></iframe><iframe src="https://discord.com/widget?id=222222222222222222"></iframe></body></html>',
+      );
+    }
+    if (url.includes('discord.com/api/guilds/')) {
+      return new Response(JSON.stringify({ id: '111111111111111111', name: 'Test Guild', instant_invite: null }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    return htmlResponse('<html><body>ok</body></html>');
+  };
+  const res = await crawlExternalLinks(
+    ['https://iframes.example/'],
+    [],
+    undefined,
+    fetchImpl,
+    'CREATOR_WEBSITES',
+    false,
+    undefined,
+    false,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    PUBLIC_RESOLVER,
+    { maxPages: 1, deadlineAt: Date.now() + 60_000 },
+  );
+  assert.equal(res.budgetCut, true, 'truncated iframe crawl must set budgetCut');
+  assert.equal(res.outcome, 'PARTIALLY_INSPECTED', 'truncated iframe crawl must not return clean INSPECTED_NO_MATCH');
+  assert.ok(
+    res.observations.some(o => o.outcome === 'PARTIALLY_INSPECTED' && o.retryable === true && o.failureClass === 'STATIC_BUDGET_GAP' && String(o.detail).includes('from same-page iframe')),
+    'must emit retryable partial observation for deferred iframe surface',
+  );
+});
+
+test('runChannelInspection re-injects absent deferred URLs, retires invalid ones, bounds Discord surfaces, and emits partial obs on rendered skip', async () => {
+  const seen: string[] = [];
+  const res = await runChannelInspection({
+    channelId: 'UCdeferredAndDiscord',
+    channelName: 'Deferred Trader',
+    channelBio: 'https://discord.com/servers/guild-one-111111111111111111 https://discord.com/servers/guild-two-222222222222222222',
+    channelLinks: [
+      'https://discord.com/servers/guild-one-111111111111111111',
+      'https://discord.com/servers/guild-two-222222222222222222',
+    ],
+    videoDescriptions: Array.from({ length: 8 }, (_, i) => `Video ${i + 1}`),
+    videoDescriptionsAuthoritative: true,
+    aboutEvidenceAuthoritative: true,
+    aboutEvidenceObservedAt: new Date().toISOString(),
+    youtubeUrl: 'https://www.youtube.com/channel/UCdeferredAndDiscord',
+    creatorLikelyTrading: true,
+    destinationResolver: PUBLIC_RESOLVER,
+    externalFetchImpl: async (input) => {
+      const url = String(input);
+      seen.push(url);
+      if (url.endsWith('/robots.txt')) return htmlResponse('', 404);
+      return htmlResponse(makeRichPage(`Page ${url}`));
+    },
+    legacyRetryBudget: {
+      maxUrls: 1,
+      maxPages: 10,
+      wallClockMs: 60_000,
+      deadlineAt: Date.now() + 60_000,
+      maxSlices: 10,
+      state: {
+        completedUrls: [],
+        deferredUrls: ['https://absent-deferred.example/', 'not-a-valid-url'],
+        sliceCount: 1,
+      },
+    },
+  });
+  assert.ok(res.legacyRetryProgress, 'legacy progress must be reported');
+  assert.equal(res.legacyRetryProgress.seedsAttempted, 1, 'Discord public surfaces must consume legacyRetryBudget.maxUrls');
+  assert.equal(res.legacyRetryProgress.budgetHit, true);
+  assert.ok(res.legacyRetryProgress.deferredUrls.includes('https://absent-deferred.example/'), 'absent deferred URL must be re-injected and preserved');
+  assert.ok(res.legacyRetryProgress.completedUrls.includes('not-a-valid-url'), 'invalid deferred URL must retire cleanly');
+  assert.ok(
+    res.legacyRetryProgress.deferredUrls.some(u => u.includes('guild-two-222222222222222222')),
+    'excess Discord surface seed must be deferred',
+  );
+
+  // Confirm rendered-skip emits a retryable PARTIALLY_INSPECTED observation.
+  const resSkip = await runChannelInspection({
+    channelId: 'UCskipPartialObs',
+    channelName: 'Skip Partial Trader',
+    channelBio: 'https://skip-partial.example/',
+    channelLinks: ['https://skip-partial.example/'],
+    videoDescriptions: Array.from({ length: 8 }, (_, i) => `Video ${i + 1}`),
+    videoDescriptionsAuthoritative: true,
+    aboutEvidenceAuthoritative: true,
+    aboutEvidenceObservedAt: new Date().toISOString(),
+    youtubeUrl: 'https://www.youtube.com/channel/UCskipPartialObs',
+    creatorLikelyTrading: true,
+    destinationResolver: PUBLIC_RESOLVER,
+    externalFetchImpl: async (input) => {
+      const url = String(input);
+      if (url.endsWith('/robots.txt')) return htmlResponse('', 404);
+      return htmlResponse(makeRichPage(`Clean ${url}`));
+    },
+    legacyRetryBudget: {
+      maxUrls: 4,
+      maxPages: 1,
+      wallClockMs: 60_000,
+      deadlineAt: Date.now() + 60_000,
+      maxSlices: 10,
+      state: { completedUrls: [], deferredUrls: [], sliceCount: 0 },
+    },
+  });
+  assert.ok(
+    resSkip.acquisitionOutcomes.some(o => o.outcome === 'PARTIALLY_INSPECTED' && o.retryable === true && o.failureClass === 'STATIC_BUDGET_GAP' && String(o.detail).includes('deferred by legacy retry budget')),
+    'budget-skipped rendered fallback must record retryable PARTIALLY_INSPECTED observation',
+  );
+});
+
+test('queueManager guards legacy deferred sweep before ledger completion and avoids premature mid-slice completed writes', async () => {
+  const { readFileSync } = await import('node:fs');
+  const queueSource = readFileSync(new URL('./queueManager.ts', import.meta.url), 'utf8');
+  assert.match(
+    queueSource,
+    /const hasPendingLegacyDeferred = legacyRetryState\.deferredUrls\.length > 0\s*&& legacyRetryState\.sliceCount < legacyRetryBudget\.maxSlices;/,
+    'must guard ledger transition while legacy deferred URLs remain under maxSlices',
+  );
+  assert.match(
+    queueSource,
+    /if \(!hasPendingLegacyDeferred && await runCommunityLedgerRetrySlice\(channel, job, rawDetails, stageTimer\)\) return true;/,
+    'must finish active deferred legacy sweep before ledger can close the job',
+  );
+  assert.match(
+    queueSource,
+    /onLegacySeedProgress: async \(progress: LegacyRetryProgress\) => \{[\s\S]{0,400}mergeLegacyRetryState\(legacyRetryState, \[\], progress\.deferredUrls, false\)/,
+    'onLegacySeedProgress must not persist newly completed URLs before observation/candidate persistence',
+  );
+});

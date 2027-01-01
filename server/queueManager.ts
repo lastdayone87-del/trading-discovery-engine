@@ -2524,13 +2524,17 @@ export async function processNextSearchJob(
       }
       const stageTimer = createRetryStageTimer('pending', { jobId: job.id, channelId: channel.channel_id });
       try {
+      const legacyRetryState = resolveLegacyRetryState(job.payload?.legacyRetryState);
+      const legacyRetryBudget = resolveLegacyRetryBudget(process.env, legacyRetryState);
+      // Finish any in-progress legacy deferred sweep before allowing ledger
+      // ownership to materialize and close the job without those URLs.
+      const hasPendingLegacyDeferred = legacyRetryState.deferredUrls.length > 0
+        && legacyRetryState.sliceCount < legacyRetryBudget.maxSlices;
       // Phase 1: once the URL ledger exists, the channel job is a batch owner
       // and a bounded slice owns the actual crawl/attempt budget. A false
       // return means no ledger rows are available, so legacy behavior runs.
-      if (await runCommunityLedgerRetrySlice(channel, job, rawDetails, stageTimer)) return true;
+      if (!hasPendingLegacyDeferred && await runCommunityLedgerRetrySlice(channel, job, rawDetails, stageTimer)) return true;
       stageTimer.setMode('legacy');
-      const legacyRetryState = resolveLegacyRetryState(job.payload?.legacyRetryState);
-      const legacyRetryBudget = resolveLegacyRetryBudget(process.env, legacyRetryState);
       // job.attempts is the post-claim number matching this attempt's
       // job_attempts row; the marker call throws on a stale/recovered claim so
       // inspection never starts unmarked.
@@ -2555,7 +2559,10 @@ export async function processNextSearchJob(
           legacyRetryBudget,
           stageTimer,
           onLegacySeedProgress: async (progress: LegacyRetryProgress) => {
-            const checkpointState = mergeLegacyRetryState(legacyRetryState, progress.completedUrls, progress.deferredUrls, false);
+            // Crash-safe ordering: never durably mark newly completed URLs until
+            // inspectAndValidateChannel finishes persisting observations and
+            // admitting discovered candidates. Persist only deferredUrls mid-slice.
+            const checkpointState = mergeLegacyRetryState(legacyRetryState, [], progress.deferredUrls, false);
             await persistLegacyRetryState(job.id, checkpointState, undefined, legacyClaim).catch(() => undefined);
           },
         },
