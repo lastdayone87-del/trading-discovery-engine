@@ -2745,7 +2745,11 @@ export async function fetchYouTubeChannelEnrichment(
   };
   const loadPublicAbout = async (): Promise<any> => {
     if (publicAboutCheckpoint !== undefined) return publicAboutCheckpoint;
-    publicAboutCheckpoint = await fetchPublicAboutEvidence(`https://www.youtube.com/channel/${channelId}`)
+    publicAboutCheckpoint = await fetchPublicAboutEvidence(
+      `https://www.youtube.com/channel/${channelId}`,
+      fetch,
+      { callerClass: 'enrichment' },
+    )
       .catch(error => ({ status: 'TEMPORARY_FAILURE', reason: error instanceof Error ? error.message : String(error) }));
     if (
       publicAboutCheckpoint?.status === 'AUTHORITATIVE_EMPTY'

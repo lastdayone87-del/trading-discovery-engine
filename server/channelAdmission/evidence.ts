@@ -281,7 +281,11 @@ async function fetchAdmissionEvidenceUnbounded(input: AdmissionEvidenceInput, de
       let publicAboutObservedAt: string | undefined;
       let innertubeAboutObservedAt: string | undefined;
       const [about, innertubeAbout] = await Promise.all([
-        fetchPublicAboutEvidence(`https://www.youtube.com/channel/${input.candidate.channelId}`)
+        fetchPublicAboutEvidence(
+          `https://www.youtube.com/channel/${input.candidate.channelId}`,
+          fetch,
+          { callerClass: 'admission' },
+        )
           .then(res => {
             if (
               res?.status === 'AUTHORITATIVE_EMPTY'

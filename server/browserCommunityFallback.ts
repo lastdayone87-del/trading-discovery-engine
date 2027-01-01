@@ -14,6 +14,7 @@ import { chromium } from 'playwright';
 import { attemptBloodTier, bloodTierConfigFromEnv } from './bloodTier';
 import { attemptLightpandaTier, lightpandaTierConfigFromEnv } from './lightpandaTier';
 import type { TierTrailEntry } from './crawlerTelemetry';
+import { recordBrowserRenderFinish, recordBrowserRenderStart } from './crawlBrowserTelemetry';
 import { attemptRemoteBrowserTier, localChromiumFallbackEnabled, remoteBrowserEndpointConfigured, remoteBrowserTierConfigFromEnv } from './remoteBrowserTier';
 import type {
   RenderedLifecycleStage,
@@ -5704,10 +5705,11 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
     };
   }
 
+  const browserTelemetryStart = recordBrowserRenderStart();
   try {
     telemetry.tierTrail = tierTrail;
     const gateRequestedAtMs = Date.now();
-    return await renderedFallbackGate.run<BrowserFallbackResult>((gateAdmittedAtMs) => (async () => {
+    const browserResult = await renderedFallbackGate.run<BrowserFallbackResult>((gateAdmittedAtMs) => (async () => {
       // Admission wait is capacity evidence, measured before lifecycle
       // bookkeeping so gate pressure remains visible. It is never an
       // acquisition failure or a reason to consume retry ownership.
@@ -7500,10 +7502,26 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
         }
       }
     })(), limits.admissionLane || 'UNKNOWN', { isWorkStarted: renderedCrawlStarted, maxWaitMs: limits.maxGateWaitMs });
+    const failClass = browserResult.failureClass;
+    const failedOutcome = Boolean(failClass) || (browserResult.inspectedPages === 0 && !browserResult.foundInvite);
+    recordBrowserRenderFinish({
+      startedAtMs: browserTelemetryStart,
+      ok: !failedOutcome,
+      timedOut: browserResult.timedOut === true || failClass === 'RENDERED_TIMEOUT',
+      failureClass: failedOutcome ? (failClass || 'NO_PAGE_PROCESSED') : undefined,
+    });
+    return browserResult;
   } catch (error:any) {
     if (!telemetry.crawlFinishedAt) telemetry.crawlFinishedAt = new Date().toISOString();
     const candidates=mergeDiscordCandidates(discovered);
     const saturated=error?.message==='RENDERED_FALLBACK_SATURATED';
+    const errMsg = String(error?.message || error || '');
+    recordBrowserRenderFinish({
+      startedAtMs: browserTelemetryStart,
+      ok: false,
+      timedOut: /timeout|timed out|abort/i.test(errMsg),
+      failureClass: saturated ? 'RENDERED_FALLBACK_SATURATED' : 'RENDERED_ERROR',
+    });
     const retryAtValue = Number(error?.retryAt);
     const retryAt = Number.isFinite(retryAtValue) && retryAtValue > 0 ? retryAtValue : undefined;
     const timedOutWaitMs = Number(error?.gateWaitMs);

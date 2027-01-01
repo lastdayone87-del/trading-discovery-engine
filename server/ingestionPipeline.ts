@@ -436,7 +436,7 @@ async function validateCountryWithHydration(
     (candidate as any).publicAboutCheckedAt = now;
     candidate.countryMetadataCheckedAt = now;
     try {
-      const liveAbout = await fetchLiveYouTubeChannelData(candidate.youtubeUrl);
+      const liveAbout = await fetchLiveYouTubeChannelData(candidate.youtubeUrl, undefined, fetch, { callerClass: 'search' });
       if (applyPublicAboutToCandidate(candidate, liveAbout)) {
         (candidate as any).publicAboutStatus = 'ATTEMPTED_SUCCEEDED';
         const afterLinks = candidate.channelLinks || [];

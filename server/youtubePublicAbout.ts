@@ -38,8 +38,85 @@ export interface PublicYouTubeChannelAbout {
   aboutDefinitiveNotFound?: boolean;
 }
 
+export type PublicAboutCallerClass = 'retry' | 'admission' | 'enrichment' | 'search' | 'other';
+
+export interface PublicAboutTimingSample {
+  callerClass: PublicAboutCallerClass;
+  pacerWaitMs: number;
+  fetchMs: number;
+  status: PublicAboutAcquisitionStatus;
+}
+
+export interface PublicAboutRequestOptions {
+  deadlineAt?: number;
+  callerClass?: PublicAboutCallerClass;
+  onTiming?: (sample: PublicAboutTimingSample) => void;
+}
+
+interface PacerClassCounters {
+  requestsGranted: number;
+  requestsDeadlineRejected: number;
+  waitMsTotal: number;
+  waitMsMax: number;
+  fetchMsTotal: number;
+  rateLimitedCount: number;
+  consentBlockedCount: number;
+  waitSamplesMs: number[];
+}
+
+export interface PublicAboutPacerTelemetrySnapshot {
+  event: 'youtube_about_pacer_telemetry';
+  windowMs: number;
+  minIntervalMs: number;
+  unusedSlotsApprox: number;
+  byCallerClass: Record<PublicAboutCallerClass, {
+    requestsGranted: number;
+    requestsDeadlineRejected: number;
+    waitMsAvg: number;
+    waitMsP50: number;
+    waitMsP90: number;
+    waitMsMax: number;
+    fetchMsAvg: number;
+    rateLimitedCount: number;
+    consentBlockedCount: number;
+  }>;
+}
+
+const MAX_PACER_WAIT_SAMPLES = 200;
+const PACER_EMIT_INTERVAL_MS = 60_000;
+const PACER_CALLER_CLASSES: readonly PublicAboutCallerClass[] = ['retry', 'admission', 'enrichment', 'search', 'other'];
+
+function emptyClassCounters(): PacerClassCounters {
+  return {
+    requestsGranted: 0,
+    requestsDeadlineRejected: 0,
+    waitMsTotal: 0,
+    waitMsMax: 0,
+    fetchMsTotal: 0,
+    rateLimitedCount: 0,
+    consentBlockedCount: 0,
+    waitSamplesMs: [],
+  };
+}
+
+function createPacerTelemetryState(nowMs: number = Date.now()) {
+  return {
+    windowStartedAtMs: nowMs,
+    lastEmittedAtMs: nowMs,
+    unusedSlotMsTotal: 0,
+    byClass: {
+      retry: emptyClassCounters(),
+      admission: emptyClassCounters(),
+      enrichment: emptyClassCounters(),
+      search: emptyClassCounters(),
+      other: emptyClassCounters(),
+    } as Record<PublicAboutCallerClass, PacerClassCounters>,
+  };
+}
+
 let publicAboutCooldownUntilMs = 0;
 let nextPublicAboutRequestAtMs = 0;
+let pacerTelemetry = createPacerTelemetryState();
 const PUBLIC_ABOUT_MIN_INTERVAL_MS = 1_000;
 const PUBLIC_ABOUT_RATE_LIMIT_COOLDOWN_MS = 60_000;
 const PUBLIC_ABOUT_CONSENT_COOLDOWN_MS = 5 * 60_000;
@@ -47,21 +124,106 @@ const PUBLIC_ABOUT_CONSENT_COOLDOWN_MS = 5 * 60_000;
 export function resetPublicAboutPacingForTests(): void {
   publicAboutCooldownUntilMs = 0;
   nextPublicAboutRequestAtMs = 0;
+  pacerTelemetry = createPacerTelemetryState();
 }
 
 export function publicAboutCooldownRemainingMs(now: number = Date.now()): number {
   return Math.max(0, publicAboutCooldownUntilMs - now);
 }
 
-async function pacePublicAboutRequest(deadlineAt?: number): Promise<boolean> {
+function pacerPercentile(sorted: number[], p: number): number {
+  if (!sorted.length) return 0;
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.floor((sorted.length - 1) * p)));
+  return Math.round(sorted[idx]);
+}
+
+export function publicAboutPacerTelemetrySnapshot(nowMs: number = Date.now()): PublicAboutPacerTelemetrySnapshot {
+  const byCallerClass = {} as PublicAboutPacerTelemetrySnapshot['byCallerClass'];
+  for (const cls of PACER_CALLER_CLASSES) {
+    const c = pacerTelemetry.byClass[cls];
+    const sorted = [...c.waitSamplesMs].sort((a, b) => a - b);
+    byCallerClass[cls] = {
+      requestsGranted: c.requestsGranted,
+      requestsDeadlineRejected: c.requestsDeadlineRejected,
+      waitMsAvg: c.requestsGranted > 0 ? Math.round(c.waitMsTotal / c.requestsGranted) : 0,
+      waitMsP50: pacerPercentile(sorted, 0.5),
+      waitMsP90: pacerPercentile(sorted, 0.9),
+      waitMsMax: Math.round(c.waitMsMax),
+      fetchMsAvg: c.requestsGranted > 0 ? Math.round(c.fetchMsTotal / c.requestsGranted) : 0,
+      rateLimitedCount: c.rateLimitedCount,
+      consentBlockedCount: c.consentBlockedCount,
+    };
+  }
+  return {
+    event: 'youtube_about_pacer_telemetry',
+    windowMs: Math.max(0, nowMs - pacerTelemetry.windowStartedAtMs),
+    minIntervalMs: PUBLIC_ABOUT_MIN_INTERVAL_MS,
+    unusedSlotsApprox: Math.floor(pacerTelemetry.unusedSlotMsTotal / PUBLIC_ABOUT_MIN_INTERVAL_MS),
+    byCallerClass,
+  };
+}
+
+export function maybeEmitPublicAboutPacerTelemetry(
+  nowMs: number = Date.now(),
+  emitIntervalMs: number = PACER_EMIT_INTERVAL_MS,
+): PublicAboutPacerTelemetrySnapshot | null {
+  if (nowMs - pacerTelemetry.lastEmittedAtMs < emitIntervalMs) return null;
+  const hasActivity = PACER_CALLER_CLASSES.some(
+    cls => pacerTelemetry.byClass[cls].requestsGranted > 0 || pacerTelemetry.byClass[cls].requestsDeadlineRejected > 0,
+  );
+  if (!hasActivity) {
+    pacerTelemetry.lastEmittedAtMs = nowMs;
+    return null;
+  }
+  const snapshot = publicAboutPacerTelemetrySnapshot(nowMs);
+  pacerTelemetry = createPacerTelemetryState(nowMs);
+  try {
+    console.log(JSON.stringify(snapshot));
+  } catch {
+    // Telemetry must never interrupt fetch execution.
+  }
+  return snapshot;
+}
+
+function recordPacerOutcome(
+  callerClass: PublicAboutCallerClass,
+  pacerWaitMs: number,
+  fetchMs: number,
+  status: PublicAboutAcquisitionStatus,
+  nowMs: number,
+): void {
+  const bucket = pacerTelemetry.byClass[callerClass];
+  bucket.fetchMsTotal += Math.max(0, fetchMs);
+  if (status === 'RATE_LIMITED') bucket.rateLimitedCount += 1;
+  if (status === 'CONSENT_BLOCKED') bucket.consentBlockedCount += 1;
+  if (bucket.waitSamplesMs.length >= MAX_PACER_WAIT_SAMPLES) bucket.waitSamplesMs.shift();
+  bucket.waitSamplesMs.push(Math.max(0, pacerWaitMs));
+  maybeEmitPublicAboutPacerTelemetry(nowMs);
+}
+
+async function pacePublicAboutRequest(
+  deadlineAt?: number,
+  callerClass: PublicAboutCallerClass = 'other',
+): Promise<{ allowed: boolean; waitMs: number }> {
   const now = Date.now();
+  const bucket = pacerTelemetry.byClass[callerClass];
   const scheduled = Math.max(now, nextPublicAboutRequestAtMs);
   if (typeof deadlineAt === 'number' && Number.isFinite(deadlineAt) && scheduled >= deadlineAt) {
-    return false;
+    bucket.requestsDeadlineRejected += 1;
+    maybeEmitPublicAboutPacerTelemetry(now);
+    return { allowed: false, waitMs: 0 };
+  }
+  if (nextPublicAboutRequestAtMs > 0 && now > nextPublicAboutRequestAtMs) {
+    pacerTelemetry.unusedSlotMsTotal += now - nextPublicAboutRequestAtMs;
   }
   nextPublicAboutRequestAtMs = scheduled + PUBLIC_ABOUT_MIN_INTERVAL_MS;
-  if (scheduled > now) await new Promise(resolve => setTimeout(resolve, scheduled - now));
-  return true;
+  const waitMs = Math.max(0, scheduled - now);
+  if (waitMs > 0) await new Promise(resolve => setTimeout(resolve, waitMs));
+  const actualWaitMs = Math.max(0, Date.now() - now);
+  bucket.requestsGranted += 1;
+  bucket.waitMsTotal += actualWaitMs;
+  if (actualWaitMs > bucket.waitMsMax) bucket.waitMsMax = actualWaitMs;
+  return { allowed: true, waitMs: actualWaitMs };
 }
 
 /** Match inspection short-bio threshold: treat under 20 chars as insufficient About text. */
@@ -163,32 +325,48 @@ export async function fetchPublicYouTubePageDetailed(
   fetchImpl: typeof fetch = fetch,
   timeoutMs = 10_000,
   deadlineAt?: number,
+  options?: Pick<PublicAboutRequestOptions, 'callerClass' | 'onTiming'>,
 ): Promise<PublicAboutPageFetch> {
+  const callerClass: PublicAboutCallerClass = options?.callerClass ?? 'other';
+  const emitTiming = (pacerWaitMs: number, fetchMs: number, status: PublicAboutAcquisitionStatus) => {
+    recordPacerOutcome(callerClass, pacerWaitMs, fetchMs, status, Date.now());
+    try {
+      options?.onTiming?.({ callerClass, pacerWaitMs, fetchMs, status });
+    } catch {
+      // Telemetry callbacks must never interrupt fetch execution.
+    }
+  };
   if (depth > 2) return { status: 'TEMPORARY_FAILURE', reason: 'REDIRECT_DEPTH' };
   const hasDeadline = typeof deadlineAt === 'number' && Number.isFinite(deadlineAt);
   if (hasDeadline && Date.now() >= deadlineAt) {
     return { status: 'TEMPORARY_FAILURE', reason: 'DEADLINE_EXCEEDED' };
   }
-  if (!(await pacePublicAboutRequest(deadlineAt))) {
+  const pace = await pacePublicAboutRequest(deadlineAt, callerClass);
+  if (!pace.allowed) {
     return { status: 'TEMPORARY_FAILURE', reason: 'DEADLINE_EXCEEDED' };
   }
+  const pacerWaitMs = pace.waitMs;
   // Check again after pacing: a companion request may have hit 429/consent
   // while this request was waiting, and legacy callers use this fetcher
   // directly without the outer admission cooldown guard.
   if (hasDeadline && Date.now() >= deadlineAt) {
+    emitTiming(pacerWaitMs, 0, 'TEMPORARY_FAILURE');
     return { status: 'TEMPORARY_FAILURE', reason: 'DEADLINE_EXCEEDED' };
   }
   const cooldownRemaining = publicAboutCooldownRemainingMs();
   if (cooldownRemaining > 0) {
+    emitTiming(pacerWaitMs, 0, 'RATE_LIMITED');
     return { status: 'RATE_LIMITED', reason: `COOLDOWN_${cooldownRemaining}MS` };
   }
   const remainingMs = hasDeadline ? deadlineAt - Date.now() : timeoutMs;
   if (hasDeadline && remainingMs <= 0) {
+    emitTiming(pacerWaitMs, 0, 'TEMPORARY_FAILURE');
     return { status: 'TEMPORARY_FAILURE', reason: 'DEADLINE_EXCEEDED' };
   }
   const effectiveTimeoutMs = hasDeadline ? Math.max(1, Math.min(timeoutMs, remainingMs)) : Math.max(1_000, timeoutMs);
   const controller = new AbortController();
   const id = setTimeout(() => controller.abort(), effectiveTimeoutMs);
+  const fetchStartedAt = Date.now();
   try {
     const res = await fetchImpl(url, {
       signal: controller.signal,
@@ -200,14 +378,18 @@ export async function fetchPublicYouTubePageDetailed(
       },
       redirect: 'follow'
     });
+    const fetchMs = Math.max(0, Date.now() - fetchStartedAt);
     if (!res.ok) {
       if (res.status === 404 || res.status === 410) {
+        emitTiming(pacerWaitMs, fetchMs, 'NOT_FOUND');
         return { status: 'NOT_FOUND', httpStatus: res.status, reason: `HTTP_${res.status}` };
       }
       if (res.status === 429) {
         publicAboutCooldownUntilMs = Math.max(publicAboutCooldownUntilMs, Date.now() + PUBLIC_ABOUT_RATE_LIMIT_COOLDOWN_MS);
+        emitTiming(pacerWaitMs, fetchMs, 'RATE_LIMITED');
         return { status: 'RATE_LIMITED', httpStatus: res.status, reason: 'HTTP_429' };
       }
+      emitTiming(pacerWaitMs, fetchMs, 'TEMPORARY_FAILURE');
       return { status: 'TEMPORARY_FAILURE', httpStatus: res.status, reason: `HTTP_${res.status}` };
     }
     const contentType = res.headers.get('content-type') || '';
@@ -216,17 +398,22 @@ export async function fetchPublicYouTubePageDetailed(
       !contentType.includes('json') &&
       !contentType.includes('plain')
     ) {
+      emitTiming(pacerWaitMs, fetchMs, 'TEMPORARY_FAILURE');
       return { status: 'TEMPORARY_FAILURE', httpStatus: res.status, reason: 'NON_HTML_CONTENT' };
     }
     const bounded = await readBoundedResponseText(res);
+    const totalFetchMs = Math.max(0, Date.now() - fetchStartedAt);
     const consentBlocked = /consent\.youtube\.com|Before you continue to YouTube|We use cookies and data/i.test(bounded.text.slice(0, 20_000));
     if (consentBlocked) {
       publicAboutCooldownUntilMs = Math.max(publicAboutCooldownUntilMs, Date.now() + PUBLIC_ABOUT_CONSENT_COOLDOWN_MS);
+      emitTiming(pacerWaitMs, totalFetchMs, 'CONSENT_BLOCKED');
       return { status: 'CONSENT_BLOCKED', httpStatus: res.status, reason: 'CONSENT_WALL' };
     }
     if (!bounded.text.trim()) {
+      emitTiming(pacerWaitMs, totalFetchMs, 'INCOMPLETE_RESPONSE');
       return { status: 'INCOMPLETE_RESPONSE', httpStatus: res.status, reason: 'EMPTY_BODY' };
     }
+    emitTiming(pacerWaitMs, totalFetchMs, 'AVAILABLE');
     return {
       status: 'AVAILABLE',
       html: bounded.text,
@@ -235,6 +422,8 @@ export async function fetchPublicYouTubePageDetailed(
       httpStatus: res.status,
     };
   } catch (error) {
+    const totalFetchMs = Math.max(0, Date.now() - fetchStartedAt);
+    emitTiming(pacerWaitMs, totalFetchMs, 'TEMPORARY_FAILURE');
     const message = String((error as Error)?.message || error || '');
     if (/abort|timeout|timed out/i.test(message)) {
       return { status: 'TEMPORARY_FAILURE', reason: 'TIMEOUT' };
@@ -483,12 +672,15 @@ export async function fetchLiveYouTubeChannelData(
   youtubeUrl: string,
   enableDebug?: boolean,
   fetchImpl: typeof fetch = fetch,
-  options?: { deadlineAt?: number },
+  options?: PublicAboutRequestOptions,
 ): Promise<PublicYouTubeChannelAbout | null> {
   if (!youtubeUrl || !youtubeUrl.startsWith('http')) return null;
   try {
     const deadlineAt = typeof options?.deadlineAt === 'number' && Number.isFinite(options.deadlineAt)
       ? options.deadlineAt
+      : undefined;
+    const pacingOpts = options?.callerClass || options?.onTiming
+      ? { callerClass: options?.callerClass, onTiming: options?.onTiming }
       : undefined;
     const remainingTimeoutMs = (): number => deadlineAt === undefined
       ? 20_000
@@ -504,11 +696,11 @@ export async function fetchLiveYouTubeChannelData(
     // Detailed fetches distinguish definitive 404/410 (authoritative empty)
     // from transient failures (retryable), which the null-returning wrapper
     // cannot express.
-    const aboutFetch = await fetchPublicYouTubePageDetailed(aboutUrl, 0, fetchImpl, remainingTimeoutMs(), deadlineAt);
+    const aboutFetch = await fetchPublicYouTubePageDetailed(aboutUrl, 0, fetchImpl, remainingTimeoutMs(), deadlineAt, pacingOpts);
     const rootSkippedBeforeFetch = aboutUrl !== youtubeUrl && deadlineAt !== undefined && Date.now() >= deadlineAt;
     const rootFetch = aboutUrl === youtubeUrl || rootSkippedBeforeFetch
       ? null
-      : await fetchPublicYouTubePageDetailed(youtubeUrl, 0, fetchImpl, remainingTimeoutMs(), deadlineAt);
+      : await fetchPublicYouTubePageDetailed(youtubeUrl, 0, fetchImpl, remainingTimeoutMs(), deadlineAt, pacingOpts);
     const rootSkippedByDeadline = rootSkippedBeforeFetch
       || (rootFetch?.status === 'TEMPORARY_FAILURE'
         && (rootFetch.reason === 'DEADLINE_EXCEEDED'
@@ -573,6 +765,7 @@ export async function fetchLiveYouTubeChannelData(
 export async function fetchPublicAboutEvidence(
   youtubeUrl: string,
   fetchImpl: typeof fetch = fetch,
+  options?: Pick<PublicAboutRequestOptions, 'callerClass' | 'onTiming'>,
 ): Promise<{ status: PublicAboutAcquisitionStatus; about?: PublicYouTubeChannelAbout; reason?: string }> {
   if (!youtubeUrl || !youtubeUrl.startsWith('http')) {
     return { status: 'NOT_FOUND', reason: 'INVALID_URL' };
@@ -581,13 +774,16 @@ export async function fetchPublicAboutEvidence(
   if (cooldownRemaining > 0) {
     return { status: 'RATE_LIMITED', reason: `COOLDOWN_${cooldownRemaining}MS` };
   }
+  const pacingOpts = options?.callerClass || options?.onTiming
+    ? { callerClass: options?.callerClass, onTiming: options?.onTiming }
+    : undefined;
   const aboutUrl = youtubeChannelAboutUrl(youtubeUrl);
   // Sequential About-then-root (see fetchLiveYouTubeChannelData): root is an
   // independent evidence surface and is always fetched, one at a time.
-  const aboutPage = await fetchPublicYouTubePageDetailed(aboutUrl, 0, fetchImpl, 20_000);
+  const aboutPage = await fetchPublicYouTubePageDetailed(aboutUrl, 0, fetchImpl, 20_000, undefined, pacingOpts);
   const rootPage = aboutUrl === youtubeUrl
     ? null
-    : await fetchPublicYouTubePageDetailed(youtubeUrl, 0, fetchImpl, 20_000);
+    : await fetchPublicYouTubePageDetailed(youtubeUrl, 0, fetchImpl, 20_000, undefined, pacingOpts);
   const pageStatuses = [aboutPage?.status, rootPage?.status].filter(Boolean) as string[];
   const priority: PublicAboutAcquisitionStatus[] = ['RATE_LIMITED', 'CONSENT_BLOCKED', 'TEMPORARY_FAILURE', 'INCOMPLETE_RESPONSE', 'NOT_FOUND'];
   const failureStatus = priority.find(candidate => pageStatuses.includes(candidate) && candidate !== 'NOT_FOUND');
