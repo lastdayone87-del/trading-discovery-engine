@@ -8,6 +8,7 @@
  * dropping unfinished URLs.
  */
 import { monitorEventLoopDelay, type IntervalHistogram } from 'node:perf_hooks';
+import { normalizeVisitUrl } from './visitUrl';
 
 export const DEFAULT_LEGACY_RETRY_MAX_URLS = 6;
 export const DEFAULT_LEGACY_RETRY_MAX_PAGES = 18;
@@ -44,6 +45,10 @@ function clampInt(raw: unknown, fallback: number, min: number, max: number): num
   return Math.min(max, Math.max(min, parsed));
 }
 
+function legacyUrlKey(raw: string): string {
+  return normalizeVisitUrl(raw) || raw.trim();
+}
+
 function uniqueBoundedUrls(items: unknown, max: number): string[] {
   if (!Array.isArray(items)) return [];
   const seen = new Set<string>();
@@ -51,8 +56,10 @@ function uniqueBoundedUrls(items: unknown, max: number): string[] {
   for (const raw of items) {
     if (typeof raw !== 'string') continue;
     const trimmed = raw.trim();
-    if (!trimmed || seen.has(trimmed)) continue;
-    seen.add(trimmed);
+    if (!trimmed) continue;
+    const key = legacyUrlKey(trimmed);
+    if (seen.has(key)) continue;
+    seen.add(key);
     out.push(trimmed);
     if (out.length >= max) break;
   }
@@ -93,8 +100,9 @@ export function resolveLegacyRetryBudget(
 
 /**
  * Merges per-slice progress monotonically: URLs completed in this slice leave
- * `deferredUrls` and join `completedUrls`; unfinished URLs remain deferred for
- * resumption on the next attempt. Keeps total stored arrays bounded.
+ * `deferredUrls` and join `completedUrls` (compared by normalized visit key);
+ * unfinished URLs remain deferred for resumption on the next attempt. Keeps
+ * total stored arrays bounded.
  */
 export function mergeLegacyRetryState(
   prev: LegacyRetryState,
@@ -103,9 +111,9 @@ export function mergeLegacyRetryState(
   incrementSliceCount = true,
 ): LegacyRetryState {
   const completed = uniqueBoundedUrls([...prev.completedUrls, ...completedThisSlice], MAX_LEGACY_RETRY_TRACKED_URLS);
-  const completedSet = new Set(completed);
+  const completedKeys = new Set(completed.map(legacyUrlKey));
   const deferred = uniqueBoundedUrls(
-    [...deferredThisSlice, ...prev.deferredUrls].filter(url => !completedSet.has(url)),
+    [...deferredThisSlice, ...prev.deferredUrls].filter(url => !completedKeys.has(legacyUrlKey(url))),
     MAX_LEGACY_RETRY_TRACKED_URLS,
   );
   return {

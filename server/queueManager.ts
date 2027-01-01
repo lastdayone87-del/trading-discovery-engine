@@ -2538,6 +2538,11 @@ export async function processNextSearchJob(
       // unresolved acquisition for the same channel: its inspection must
       // re-acquire rather than borrow its own incomplete coverage in a loop.
       // First-time inspections leave the flag unset and borrow normally.
+      const legacyClaim = {
+        workerId: job.locked_by || null,
+        attemptNumber: job.attempts,
+        generation: job.reopen_generation,
+      };
       const inspectionResult=await inspectAndValidateChannel(
         channel,
         rawDetails,
@@ -2551,7 +2556,7 @@ export async function processNextSearchJob(
           stageTimer,
           onLegacySeedProgress: async (progress: LegacyRetryProgress) => {
             const checkpointState = mergeLegacyRetryState(legacyRetryState, progress.completedUrls, progress.deferredUrls, false);
-            await persistLegacyRetryState(job.id, checkpointState).catch(() => undefined);
+            await persistLegacyRetryState(job.id, checkpointState, undefined, legacyClaim).catch(() => undefined);
           },
         },
       );
@@ -2565,17 +2570,22 @@ export async function processNextSearchJob(
         });
         const nextState = mergeLegacyRetryState(legacyRetryState, legacyProgress.completedUrls, legacyProgress.deferredUrls, true);
         if (shouldDeferLegacyRetrySlice(legacyRetryBudget, legacyProgress, nextState)) {
-          await persistLegacyRetryState(job.id, nextState).catch(error => {
-            console.warn(JSON.stringify({ event: 'legacy_retry_state_persist_failed', jobId: job.id, channelId: channel.channel_id, error: error instanceof Error ? error.message : String(error), timestamp: new Date().toISOString() }));
-          });
+          // Persist legacyRetryState atomically inside rescheduleJob's transaction
+          // so a write failure can never refund the attempt with a stale sliceCount.
+          const updatedClickOffsets = inspectionResult && typeof inspectionResult === 'object'
+            ? inspectionResult.inspection?.nextClickOffsets
+            : undefined;
           const rescheduled = await rescheduleJob(
             job.id,
             new Date(Date.now() + 5_000).toISOString(),
             `Legacy retry slice completed ${legacyProgress.completedUrls.length} URL(s); rescheduled with ${nextState.deferredUrls.length} deferred URL(s)`,
+            legacyClaim,
             {
-              workerId: job.locked_by || null,
-              attemptNumber: job.attempts,
-              generation: job.reopen_generation,
+              ...(job.payload || {}),
+              ...(updatedClickOffsets && Object.keys(updatedClickOffsets).length
+                ? { clickOffsets: { ...(job.payload?.clickOffsets || {}), ...updatedClickOffsets } }
+                : {}),
+              legacyRetryState: nextState,
             },
           );
           if (!rescheduled) {
@@ -2589,6 +2599,8 @@ export async function processNextSearchJob(
         await persistLegacyRetryState(
           job.id,
           nextState.deferredUrls.length === 0 ? { completedUrls: [], deferredUrls: [], sliceCount: 0 } : nextState,
+          undefined,
+          legacyClaim,
         ).catch(() => undefined);
       }
       // The retry worker replaces this inspection result with a bare error
@@ -5067,20 +5079,36 @@ export async function persistLegacyRetryState(
   jobId: string,
   state: LegacyRetryState | undefined,
   clientOverride?: { query(sql: string, params?: unknown[]): Promise<unknown> },
+  claim?: { workerId?: string | null; attemptNumber?: number; generation?: number },
 ): Promise<void> {
   if (!jobId || !state) return;
   const safe = resolveLegacyRetryState(state);
   const db = clientOverride || await getDb();
+  const workerId = claim?.workerId ?? null;
+  const attemptNumber = claim?.attemptNumber ?? null;
+  const generation = claim?.generation ?? null;
   if (safe.completedUrls.length === 0 && safe.deferredUrls.length === 0 && safe.sliceCount === 0) {
     await db.query(
-      `UPDATE jobs SET payload=(payload - 'legacyRetryState'),updated_at=now() WHERE id=$1 AND status='PROCESSING'`,
-      [jobId],
+      `UPDATE jobs
+          SET payload=(payload - 'legacyRetryState'),updated_at=now()
+        WHERE id=$1
+          AND status='PROCESSING'
+          AND ($2::text IS NULL OR locked_by=$2)
+          AND ($3::int IS NULL OR attempts=$3)
+          AND ($4::int IS NULL OR reopen_generation=$4)`,
+      [jobId, workerId, attemptNumber, generation],
     );
     return;
   }
   await db.query(
-    `UPDATE jobs SET payload=jsonb_set(payload,'{legacyRetryState}',$2::jsonb),updated_at=now() WHERE id=$1 AND status='PROCESSING'`,
-    [jobId, JSON.stringify(safe)],
+    `UPDATE jobs
+        SET payload=jsonb_set(payload,'{legacyRetryState}',$2::jsonb),updated_at=now()
+      WHERE id=$1
+        AND status='PROCESSING'
+        AND ($3::text IS NULL OR locked_by=$3)
+        AND ($4::int IS NULL OR attempts=$4)
+        AND ($5::int IS NULL OR reopen_generation=$5)`,
+    [jobId, JSON.stringify(safe), workerId, attemptNumber, generation],
   );
 }
 

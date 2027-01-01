@@ -407,7 +407,195 @@ test('persistLegacyRetryState writes state and clears key when reset to empty', 
     'job-123',
     { completedUrls: [], deferredUrls: [], sliceCount: 0 },
     mockDb,
+    { workerId: 'worker-1', attemptNumber: 2, generation: 0 },
   );
   assert.equal(queries.length, 2);
   assert.match(queries[1].sql, /payload - 'legacyRetryState'/);
+  assert.match(queries[1].sql, /locked_by=\$2/);
+  assert.match(queries[1].sql, /attempts=\$3/);
+  assert.match(queries[1].sql, /reopen_generation=\$4/);
+  assert.deepEqual(queries[1].params?.slice(1), ['worker-1', 2, 0]);
+});
+
+test('mergeLegacyRetryState clears deferred URLs across normalized variants', () => {
+  const prev = {
+    completedUrls: [],
+    deferredUrls: ['https://EXAMPLE.com/', 'https://other.example/page#top'],
+    sliceCount: 1,
+  };
+  const merged = mergeLegacyRetryState(
+    prev,
+    ['https://example.com', 'https://other.example/page'],
+    [],
+    true,
+  );
+  assert.deepEqual(merged.deferredUrls, []);
+  assert.equal(merged.completedUrls.length, 2);
+  assert.equal(merged.sliceCount, 2);
+});
+
+test('persistLegacyRetryState includes claim-ownership guards on non-empty writes', async () => {
+  const queries: Array<{ sql: string; params?: unknown[] }> = [];
+  const mockDb = {
+    async query(sql: string, params?: unknown[]) {
+      queries.push({ sql, params });
+      return { rowCount: 1 };
+    },
+  };
+  await persistLegacyRetryState(
+    'job-456',
+    { completedUrls: ['https://a.example/'], deferredUrls: ['https://b.example/'], sliceCount: 1 },
+    mockDb,
+    { workerId: 'w-9', attemptNumber: 3, generation: 1 },
+  );
+  assert.equal(queries.length, 1);
+  assert.match(queries[0].sql, /locked_by=\$3/);
+  assert.match(queries[0].sql, /attempts=\$4/);
+  assert.match(queries[0].sql, /reopen_generation=\$5/);
+  assert.deepEqual(queries[0].params?.slice(2), ['w-9', 3, 1]);
+});
+
+test('crawlExternalLinks stops failing child fetches once sliceFetchAttempts hits sliceBudget.maxPages', async () => {
+  const fetched: string[] = [];
+  const fetchImpl: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url.endsWith('/robots.txt')) return htmlResponse('', 404);
+    fetched.push(url);
+    if (url === 'https://failkids.example/') {
+      return htmlResponse(makeRichPage('Home', [
+        'https://failkids.example/a',
+        'https://failkids.example/b',
+        'https://failkids.example/c',
+        'https://failkids.example/d',
+        'https://failkids.example/e',
+      ]));
+    }
+    return htmlResponse('not found', 404);
+  };
+  const res = await crawlExternalLinks(
+    ['https://failkids.example/'],
+    [],
+    undefined,
+    fetchImpl,
+    'CREATOR_WEBSITES',
+    false,
+    undefined,
+    false,
+    undefined,
+    null,
+    false,
+    undefined,
+    undefined,
+    PUBLIC_RESOLVER,
+    { maxPages: 3, deadlineAt: Date.now() + 30_000 },
+  );
+  assert.equal(fetched.length, 3, 'root + 2 failing child fetches must stop at maxPages=3');
+  assert.equal(res.budgetCut, true);
+  assert.equal(res.outcome, 'PARTIALLY_INSPECTED');
+});
+
+test('runChannelInspection blocks renderedFallback when legacyBudget.maxPages is already exhausted on website and social loops', async () => {
+  let renderedCalls = 0;
+  const fetchImpl: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url.endsWith('/robots.txt')) return htmlResponse('', 404);
+    return htmlResponse(makeRichPage(`Page ${url}`));
+  };
+  const resWeb = await runChannelInspection({
+    channelId: 'UCmaxPagesWeb',
+    channelName: 'MaxPages Trader',
+    channelBio: 'https://webcap.example/',
+    channelLinks: ['https://webcap.example/'],
+    videoDescriptions: Array.from({ length: 8 }, (_, i) => `Video ${i + 1} desc.`),
+    videoDescriptionsAuthoritative: true,
+    aboutEvidenceAuthoritative: true,
+    aboutEvidenceObservedAt: new Date().toISOString(),
+    youtubeUrl: 'https://www.youtube.com/channel/UCmaxPagesWeb',
+    creatorLikelyTrading: true,
+    destinationResolver: PUBLIC_RESOLVER,
+    externalFetchImpl: fetchImpl,
+    renderedFallback: async (seedUrl: string) => {
+      renderedCalls++;
+      return { foundInvite: null, foundLocation: seedUrl, candidates: [], inspectedPages: 1, scrolls: 0, clicks: 0, complete: true, retryable: false, timedOut: false, detail: 'rendered' };
+    },
+    legacyRetryBudget: {
+      maxUrls: 6,
+      maxPages: 1,
+      wallClockMs: 60_000,
+      deadlineAt: Date.now() + 60_000,
+      maxSlices: 10,
+      state: { completedUrls: [], deferredUrls: [], sliceCount: 0 },
+    },
+  });
+  assert.equal(renderedCalls, 0, 'website renderedFallback must not run when maxPages=1 is already spent');
+  assert.ok(resWeb.legacyRetryProgress?.budgetHit);
+  assert.deepEqual(resWeb.legacyRetryProgress?.deferredUrls, ['https://webcap.example/']);
+  assert.deepEqual(resWeb.legacyRetryProgress?.completedUrls, []);
+  assert.ok(resWeb.retryDirective, 'zero-progress deferral must keep retryDirective active');
+  const nextState = mergeLegacyRetryState(
+    { completedUrls: [], deferredUrls: [], sliceCount: 0 },
+    resWeb.legacyRetryProgress!.completedUrls,
+    resWeb.legacyRetryProgress!.deferredUrls,
+    true,
+  );
+  assert.equal(
+    shouldDeferLegacyRetrySlice(
+      { maxUrls: 6, maxPages: 1, wallClockMs: 60_000, deadlineAt: Date.now() + 60_000, maxSlices: 10, state: { completedUrls: [], deferredUrls: [], sliceCount: 0 } },
+      resWeb.legacyRetryProgress!,
+      nextState,
+    ),
+    false,
+    'zero-progress slice must NOT defer attempt-free',
+  );
+});
+
+test('runChannelInspection clears previously deferred URLs skipped by admission boundary and bounds messagingUrls', async () => {
+  const seen: string[] = [];
+  const res = await runChannelInspection({
+    channelId: 'UCskipAndMsg',
+    channelName: 'SkipAndMsg Trader',
+    channelBio: 'https://t.me/s/traderone https://t.me/s/tradertwo https://valid.example/',
+    channelLinks: ['https://t.me/s/traderone', 'https://t.me/s/tradertwo', 'https://valid.example/'],
+    videoDescriptions: Array.from({ length: 8 }, (_, i) => `Video ${i + 1} desc.`),
+    videoDescriptionsAuthoritative: true,
+    aboutEvidenceAuthoritative: true,
+    aboutEvidenceObservedAt: new Date().toISOString(),
+    youtubeUrl: 'https://www.youtube.com/channel/UCskipAndMsg',
+    creatorLikelyTrading: false,
+    destinationResolver: PUBLIC_RESOLVER,
+    externalFetchImpl: async (input) => {
+      const url = String(input);
+      if (url.endsWith('/robots.txt')) return htmlResponse('', 404);
+      seen.push(url);
+      return htmlResponse(makeRichPage(`Preview ${url}`));
+    },
+    legacyRetryBudget: {
+      maxUrls: 1,
+      maxPages: 10,
+      wallClockMs: 60_000,
+      deadlineAt: Date.now() + 60_000,
+      maxSlices: 10,
+      state: { completedUrls: [], deferredUrls: ['https://t.me/s/tradertwo', 'https://bad.invalid/app.png'], sliceCount: 1 },
+    },
+  });
+  assert.ok(res.legacyRetryProgress);
+  assert.equal(res.legacyRetryProgress.seedsAttempted, 1, 'messagingUrls must count against legacyRetryBudget.maxUrls');
+  assert.equal(res.legacyRetryProgress.budgetHit, true);
+  assert.deepEqual(seen, ['https://t.me/s/tradertwo'], 'deferred messaging URL should be prioritized first');
+  assert.ok(res.legacyRetryProgress.deferredUrls.includes('https://t.me/s/traderone'));
+  assert.ok(res.legacyRetryProgress.deferredUrls.includes('https://valid.example/'));
+});
+
+test('createRetryStageTimer preserves thrown error and finishes cleanly', async () => {
+  const timer = createRetryStageTimer('legacy', { jobId: 'job-err', channelId: 'UCerr' });
+  await assert.rejects(
+    timer.measure('staticWebsiteMs', async () => {
+      throw new Error('boom');
+    }),
+    /boom/,
+  );
+  const finished = timer.finish();
+  assert.equal(finished.event, 'community_retry_stage_timing');
+  assert.ok(finished.staticWebsiteMs >= 0);
+  assert.ok(Number.isFinite(finished.eventLoopLagMaxMs) && finished.eventLoopLagMaxMs >= 0);
 });
