@@ -41,11 +41,11 @@
  * This module performs no I/O. Callers wire REJECT behind the existing
  * relevance-enforcement flag until production enablement is approved.
  */
-import { isNonTradingReferenceOrApplicationUrl } from './acquisitionRelevance';
+import { FORM_HOSTS, isNonTradingReferenceOrApplicationUrl } from './acquisitionRelevance';
 
 export type AdmissionRoute = 'REJECT_CLEARLY_UNRELATED' | 'STATIC_ONLY' | 'BROWSER_ELIGIBLE';
 
-export const ADMISSION_ROUTING_POLICY_VERSION = 'admission-routing-v1';
+export const ADMISSION_ROUTING_POLICY_VERSION = 'admission-routing-v2';
 
 export interface AdmissionRouteInput {
   url: string;
@@ -103,6 +103,16 @@ const BROKER_LABELS = new Set([
   'ftmo', 'tradingview', 'ctrader', 'metatrader',
 ]);
 
+/** Structural auth/SSO and payment/checkout signals (subdomain prefix or path
+ * segment). Scoped to static-only (never blanket-reject): community hosts like
+ * whop.com/<group> remain BROWSER_ELIGIBLE while whop.com/checkout/plan_* and
+ * sso.ftmo.com/auth/... stop entering browser retry loops. */
+const AUTH_HOST_PREFIX_RE = /^(?:sso|login|auth|signin|accounts?)\./i;
+const AUTH_PATH_RE = /(?:^|\/)(?:login|signin|sign-in|sso|oauth|auth|ap\/signin)(?:\/|\?|$)/i;
+const PAYMENT_HOST_PREFIX_RE = /^(?:checkout|pay|billing)\./i;
+const PAYMENT_PLATFORM_HOSTS = new Set(['paypal.com', 'checkout.stripe.com', 'buy.stripe.com']);
+const PAYMENT_PATH_RE = /(?:^|\/)(?:checkout|check-out|payment|billing|invoice|webscr)(?:\/|\?|$)/i;
+
 /** Deterministic unrelated app/content destinations. Spotify app pages
  * carry no embeddable invite surface; play/app stores likewise. Matched
  * only after positive-signal guards have had their chance to override. */
@@ -158,6 +168,11 @@ function isBrokerHost(host: string): boolean {
   return labels.length >= 2 && BROKER_LABELS.has(labels[labels.length - 2]);
 }
 
+function isFormSurface(host: string, pathname: string): boolean {
+  if (host === 'docs.google.com') return pathname.startsWith('/forms/');
+  return FORM_HOSTS.has(host) || hostMatchesFamily(host, new Set(['forms.gle', 'typeform.com']));
+}
+
 export function classifyAdmissionRoute(input: AdmissionRouteInput): AdmissionRouteDecision {
   const decision = (route: AdmissionRoute, reason: string): AdmissionRouteDecision => (
     { route, reason, policyVersion: ADMISSION_ROUTING_POLICY_VERSION }
@@ -179,6 +194,17 @@ export function classifyAdmissionRoute(input: AdmissionRouteInput): AdmissionRou
     if (STATIC_ONLY_SOCIAL_HOSTS.has(fullHost) || STATIC_ONLY_SOCIAL_HOSTS.has(host)) {
       return decision('STATIC_ONLY', 'social-profile-host:static-only-measured-zero-yield');
     }
+    // 2b. Structural auth/SSO and payment/checkout surfaces: static-only even on
+    // broker/community hosts (e.g. whop.com/checkout/plan_* vs whop.com/<group>,
+    // sso.ftmo.com/auth/...). Non-auth/non-checkout community paths stay eligible.
+    if (AUTH_HOST_PREFIX_RE.test(host) || AUTH_PATH_RE.test(parsed.pathname)) {
+      return decision('STATIC_ONLY', 'auth-sso:static-only');
+    }
+    if (PAYMENT_HOST_PREFIX_RE.test(host)
+      || hostMatchesFamily(host, PAYMENT_PLATFORM_HOSTS)
+      || PAYMENT_PATH_RE.test(parsed.pathname)) {
+      return decision('STATIC_ONLY', 'payment-checkout:static-only');
+    }
     // 3. Positive signals force eligibility (guard precedence).
     if (input.creatorCanonical) return decision('BROWSER_ELIGIBLE', 'creator-canonical:guard');
     if (input.communityHint) return decision('BROWSER_ELIGIBLE', 'community-hint:guard');
@@ -198,11 +224,14 @@ export function classifyAdmissionRoute(input: AdmissionRouteInput): AdmissionRou
       || isNonTradingReferenceOrApplicationUrl(parsed.toString())) {
       return decision('REJECT_CLEARLY_UNRELATED', 'deterministic-unrelated-destination:no-positive-signal');
     }
-    // 5. Static-only demotions.
+    // 5. Static-only demotions (reusing FORM_HOSTS from acquisitionRelevance.ts).
+    if (isFormSurface(host, parsed.pathname)) {
+      return decision('STATIC_ONLY', 'form-surface:static-only');
+    }
     if (SHORTENER_HOST_RE.test(host)) {
       return decision('STATIC_ONLY', 'shortener:static-redirect-resolution-only');
     }
-    if (NEWS_ARTICLE_PATH.test(parsed.pathname)) {
+    if (NEWS_ARTICLE_PATH.test(parsed.pathname) && !/^\/hc\/[^/]+\/articles\//i.test(parsed.pathname)) {
       return decision('STATIC_ONLY', 'news-article-path:static-only');
     }
     if (typeof input.priority === 'number' && Number.isFinite(input.priority)
