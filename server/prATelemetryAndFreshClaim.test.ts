@@ -18,6 +18,7 @@ import {
 } from './youtubePublicAbout';
 import {
   crawlBrowserTelemetrySnapshot,
+  maybeEmitCrawlBrowserTelemetry,
   recordBrowserEscalation,
   recordBrowserRenderFinish,
   recordBrowserRenderStart,
@@ -64,14 +65,37 @@ test('chooseCommunityRetryLane produces exact 1-in-4, 1-in-10, and 1-in-20 backl
   }
 });
 
-test('no claimable fresh rows routes 100% of claims to the backlog lane with no redundant fallback', () => {
-  const plan = chooseCommunityRetryLane({ oldestFreshAgeMs: null, claimSeq: 0 });
+test('reserve() allocates exact 1-in-N backlog turns across concurrent async callers', async () => {
+  for (const [ageMs, interval, total] of [
+    [30 * 60_000, 4, 40],
+    [3 * 60 * 60_000, 10, 40],
+    [12 * 60 * 60_000, 20, 40],
+  ] as const) {
+    const scheduler = createCommunityRetryLaneScheduler();
+    const plans = await Promise.all(
+      Array.from({ length: total }, async () => {
+        const reserved = scheduler.reserve(ageMs);
+        await new Promise(resolve => setTimeout(resolve, 1));
+        return reserved;
+      }),
+    );
+    const backlogCount = plans.filter(p => p.primary === 'backlog').length;
+    const freshCount = plans.filter(p => p.primary === 'fresh').length;
+    assert.equal(backlogCount, total / interval);
+    assert.equal(freshCount, total - backlogCount);
+  }
+});
+
+test('no claimable fresh rows routes 100% of claims to the backlog lane without advancing seq', () => {
+  const scheduler = createCommunityRetryLaneScheduler();
+  const plan = scheduler.reserve(null);
   assert.equal(plan.primary, 'backlog');
   assert.equal(plan.fallback, null);
   assert.equal(plan.backlogInterval, null);
+  assert.equal(scheduler.getClaimSeq(), 0);
 });
 
-test('buildCommunityRetryLaneSelectSql separates fresh and backlog lanes and preserves SKIP LOCKED', () => {
+test('buildCommunityRetryLaneSelectSql uses exact complement predicates and preserves SKIP LOCKED', () => {
   const nonAi = nonAiClassificationEligibilitySql('$7', '$8');
   const freshSql = buildCommunityRetryLaneSelectSql('fresh', nonAi);
   const backlogSql = buildCommunityRetryLaneSelectSql('backlog', nonAi);
@@ -81,23 +105,24 @@ test('buildCommunityRetryLaneSelectSql separates fresh and backlog lanes and pre
   assert.ok(freshSql.includes(existsSql), 'fresh SQL must verify channels.admitted_at >= now() - 24h');
   assert.match(freshSql, /ORDER BY priority DESC,first_enqueued_at ASC,id ASC LIMIT 1 FOR UPDATE SKIP LOCKED/);
 
-  assert.ok(backlogSql.includes(`NOT (${existsSql})`), 'backlog SQL must exclude fresh-admitted channels');
+  assert.ok(
+    backlogSql.includes(`NOT (COALESCE(first_enqueued_at, '-infinity'::timestamptz) >= now() - interval '24 hours' AND ${existsSql})`),
+    'backlog SQL must be exact complement of fresh SQL so reopened/NULL rows are never orphaned',
+  );
   assert.match(backlogSql, /ORDER BY priority DESC,updated_at ASC,id ASC LIMIT 1 FOR UPDATE SKIP LOCKED/);
 });
 
-test('lane claiming preserves lease, ownership, heartbeat, and recovery safeguards in dbCore', () => {
+test('lane claiming uses atomic reserve(), avoids negative cache overwrite, and preserves safeguards', () => {
   const dbCore = readFileSync(new URL('./dbCore.ts', import.meta.url), 'utf8');
   const claimBody = dbCore.slice(
     dbCore.indexOf('export async function claimNextJob('),
     dbCore.indexOf('export async function completeJob('),
   );
-  // Empty primary lane falls through to fallback lane inside the claim loop.
+  assert.match(claimBody, /communityRetryLaneScheduler\.reserve\(oldestFreshAgeMs\)/);
+  assert.doesNotMatch(claimBody, /oldestEnqueuedAtMs:\s*null/);
   assert.match(claimBody, /const lanesToTry: CommunityRetryLane\[\] = lanePlan\.fallback \? \[lanePlan\.primary, lanePlan\.fallback\] : \[lanePlan\.primary\];/);
-  // Existing lock/ownership/attempt/generation write path stays identical.
   assert.match(claimBody, /SET status='PROCESSING',locked_by=\$1,locked_at=now\(\),attempts=attempts\+1,updated_at=now\(\) WHERE id=\$2 RETURNING \*/);
   assert.match(claimBody, /INSERT INTO job_attempts\(job_id,attempt_number,generation,status\)/);
-  assert.match(claimBody, /if \(claimedRetryLane\) \{ communityRetryLaneScheduler\.recordClaim\(\); \}/);
-  // Expired-lease recovery helper remains untouched in dbCore.
   assert.match(dbCore, /export async function recoverStaleJobs\(/);
 });
 
@@ -116,7 +141,7 @@ test('retryStageTimer records non-negative aboutPacerWaitMs and aboutFetchMs sep
   assert.equal(out.totalMs, 700);
 });
 
-test('youtubePublicAbout pacer keeps 1000ms interval and records wait vs fetch per caller class', async () => {
+test('youtubePublicAbout pacer keeps 1000ms interval, tracks completedCount, and separates cooldowns from 429s', async () => {
   resetPublicAboutPacingForTests();
   const timings: Array<{ callerClass: string; pacerWaitMs: number; fetchMs: number; status: string }> = [];
   const fakeFetch: typeof fetch = async () => {
@@ -144,31 +169,62 @@ test('youtubePublicAbout pacer keeps 1000ms interval and records wait vs fetch p
   const snap = publicAboutPacerTelemetrySnapshot();
   assert.equal(snap.minIntervalMs, 1_000);
   assert.equal(snap.byCallerClass.retry.requestsGranted, 1);
+  assert.equal(snap.byCallerClass.retry.requestsCompleted, 1);
+  assert.ok(snap.byCallerClass.retry.fetchMsAvg >= 10);
   assert.equal(snap.byCallerClass.admission.requestsGranted, 1);
+  assert.equal(snap.byCallerClass.admission.requestsCompleted, 1);
   assert.equal(snap.byCallerClass.enrichment.requestsGranted, 0);
+
+  // Trigger a single upstream 429, then verify cooldown rejection increments cooldownBlockedCount (not rateLimitedCount).
+  resetPublicAboutPacingForTests();
+  const fetch429: typeof fetch = async () => new Response('rate limited', { status: 429 });
+  await fetchPublicYouTubePageDetailed('https://www.youtube.com/channel/UC3/about', 0, fetch429, 5_000, undefined, {
+    callerClass: 'retry',
+  });
+  await fetchPublicYouTubePageDetailed('https://www.youtube.com/channel/UC4/about', 0, fakeFetch, 5_000, undefined, {
+    callerClass: 'retry',
+  });
+  const snap429 = publicAboutPacerTelemetrySnapshot();
+  assert.equal(snap429.byCallerClass.retry.rateLimitedCount, 1);
+  assert.equal(snap429.byCallerClass.retry.cooldownBlockedCount, 1);
   resetPublicAboutPacingForTests();
 });
 
-test('crawlBrowserTelemetry tracks renders, failures, timeouts, static vs escalation, and memory', () => {
-  resetCrawlBrowserTelemetryForTests(1_000);
+test('crawlBrowserTelemetry records real durations, nearest-rank p90, and preserves activeRenders across rotation', () => {
+  const baseNow = Date.now();
+  resetCrawlBrowserTelemetryForTests(baseNow);
   const s1 = recordBrowserRenderStart();
-  recordBrowserRenderFinish({ startedAtMs: s1 - 120, ok: true, nowMs: 1_120 });
+  recordBrowserRenderFinish({ startedAtMs: s1, ok: true, nowMs: s1 + 120 });
   const s2 = recordBrowserRenderStart();
-  recordBrowserRenderFinish({ startedAtMs: s2 - 350, ok: false, timedOut: true, failureClass: 'TIMEOUT', nowMs: 1_350 });
-  recordStaticExtractionOutcome(true, 1_400);
-  recordStaticExtractionOutcome(false, 1_450);
-  recordBrowserEscalation('WEBSITE_STATIC_INSUFFICIENT', 1_500);
-  const snap = crawlBrowserTelemetrySnapshot(2_000);
-  assert.equal(snap.pagesEntered, 2);
-  assert.equal(snap.pagesCompleted, 1);
-  assert.equal(snap.pagesFailed, 1);
-  assert.equal(snap.pagesTimedOut, 1);
-  assert.equal(snap.activeRenders, 0);
-  assert.equal(snap.staticSuccessCount, 1);
-  assert.equal(snap.staticFailedCount, 1);
-  assert.equal(snap.escalationCount, 1);
-  assert.equal(snap.escalationReasons.WEBSITE_STATIC_INSUFFICIENT, 1);
-  assert.equal(snap.failureByClass.TIMEOUT, 1);
-  assert.ok(snap.rssMb > 0);
+  recordBrowserRenderFinish({ startedAtMs: s2, ok: false, timedOut: true, failureClass: 'TIMEOUT', nowMs: s2 + 350 });
+  // Start an in-flight render before rotating window.
+  const sInFlight = recordBrowserRenderStart();
+  recordStaticExtractionOutcome(true, s2 + 400);
+  recordStaticExtractionOutcome(false, s2 + 450);
+  recordBrowserEscalation('WEBSITE_STATIC_INSUFFICIENT', s2 + 500);
+
+  const preRotate = crawlBrowserTelemetrySnapshot(s2 + 600);
+  assert.equal(preRotate.pagesEntered, 3);
+  assert.equal(preRotate.pagesCompleted, 1);
+  assert.equal(preRotate.pagesFailed, 1);
+  assert.equal(preRotate.pagesTimedOut, 1);
+  assert.equal(preRotate.activeRenders, 1);
+  assert.equal(preRotate.totalRenderBusyMs, 470);
+  // Nearest-rank p90 over [120, 350]: ceil(2 * 0.9) - 1 = index 1 => 350
+  assert.equal(preRotate.renderMsP90, 350);
+  assert.equal(preRotate.staticSuccessCount, 1);
+  assert.equal(preRotate.staticFailedCount, 1);
+  assert.equal(preRotate.escalationCount, 1);
+  assert.equal(preRotate.escalationReasons.WEBSITE_STATIC_INSUFFICIENT, 1);
+  assert.equal(preRotate.failureByClass.TIMEOUT, 1);
+  assert.ok(preRotate.rssMb > 0);
+
+  // Rotate window while 1 render is still in flight; activeRenders must survive.
+  const emitted = maybeEmitCrawlBrowserTelemetry(baseNow + 61_000, 60_000);
+  assert.ok(emitted !== null);
+  const postRotate = crawlBrowserTelemetrySnapshot(baseNow + 61_500);
+  assert.equal(postRotate.activeRenders, 1);
+  recordBrowserRenderFinish({ startedAtMs: sInFlight, ok: true, nowMs: sInFlight + 200 });
+  assert.equal(crawlBrowserTelemetrySnapshot(baseNow + 62_000).activeRenders, 0);
   resetCrawlBrowserTelemetryForTests();
 });

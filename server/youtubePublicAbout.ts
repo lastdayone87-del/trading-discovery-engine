@@ -55,11 +55,13 @@ export interface PublicAboutRequestOptions {
 
 interface PacerClassCounters {
   requestsGranted: number;
+  requestsCompleted: number;
   requestsDeadlineRejected: number;
   waitMsTotal: number;
   waitMsMax: number;
   fetchMsTotal: number;
   rateLimitedCount: number;
+  cooldownBlockedCount: number;
   consentBlockedCount: number;
   waitSamplesMs: number[];
 }
@@ -71,6 +73,7 @@ export interface PublicAboutPacerTelemetrySnapshot {
   unusedSlotsApprox: number;
   byCallerClass: Record<PublicAboutCallerClass, {
     requestsGranted: number;
+    requestsCompleted: number;
     requestsDeadlineRejected: number;
     waitMsAvg: number;
     waitMsP50: number;
@@ -78,6 +81,7 @@ export interface PublicAboutPacerTelemetrySnapshot {
     waitMsMax: number;
     fetchMsAvg: number;
     rateLimitedCount: number;
+    cooldownBlockedCount: number;
     consentBlockedCount: number;
   }>;
 }
@@ -89,11 +93,13 @@ const PACER_CALLER_CLASSES: readonly PublicAboutCallerClass[] = ['retry', 'admis
 function emptyClassCounters(): PacerClassCounters {
   return {
     requestsGranted: 0,
+    requestsCompleted: 0,
     requestsDeadlineRejected: 0,
     waitMsTotal: 0,
     waitMsMax: 0,
     fetchMsTotal: 0,
     rateLimitedCount: 0,
+    cooldownBlockedCount: 0,
     consentBlockedCount: 0,
     waitSamplesMs: [],
   };
@@ -133,7 +139,7 @@ export function publicAboutCooldownRemainingMs(now: number = Date.now()): number
 
 function pacerPercentile(sorted: number[], p: number): number {
   if (!sorted.length) return 0;
-  const idx = Math.min(sorted.length - 1, Math.max(0, Math.floor((sorted.length - 1) * p)));
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * p) - 1));
   return Math.round(sorted[idx]);
 }
 
@@ -144,13 +150,15 @@ export function publicAboutPacerTelemetrySnapshot(nowMs: number = Date.now()): P
     const sorted = [...c.waitSamplesMs].sort((a, b) => a - b);
     byCallerClass[cls] = {
       requestsGranted: c.requestsGranted,
+      requestsCompleted: c.requestsCompleted,
       requestsDeadlineRejected: c.requestsDeadlineRejected,
       waitMsAvg: c.requestsGranted > 0 ? Math.round(c.waitMsTotal / c.requestsGranted) : 0,
       waitMsP50: pacerPercentile(sorted, 0.5),
       waitMsP90: pacerPercentile(sorted, 0.9),
       waitMsMax: Math.round(c.waitMsMax),
-      fetchMsAvg: c.requestsGranted > 0 ? Math.round(c.fetchMsTotal / c.requestsGranted) : 0,
+      fetchMsAvg: c.requestsCompleted > 0 ? Math.round(c.fetchMsTotal / c.requestsCompleted) : 0,
       rateLimitedCount: c.rateLimitedCount,
+      cooldownBlockedCount: c.cooldownBlockedCount,
       consentBlockedCount: c.consentBlockedCount,
     };
   }
@@ -191,10 +199,15 @@ function recordPacerOutcome(
   fetchMs: number,
   status: PublicAboutAcquisitionStatus,
   nowMs: number,
+  options?: { bucket?: PacerClassCounters; cooldownBlocked?: boolean },
 ): void {
-  const bucket = pacerTelemetry.byClass[callerClass];
+  // Always record onto the same bucket that received `requestsGranted` so
+  // window rotations during an in-flight fetch never split grant vs outcome.
+  const bucket = options?.bucket ?? pacerTelemetry.byClass[callerClass];
+  bucket.requestsCompleted += 1;
   bucket.fetchMsTotal += Math.max(0, fetchMs);
-  if (status === 'RATE_LIMITED') bucket.rateLimitedCount += 1;
+  if (options?.cooldownBlocked) bucket.cooldownBlockedCount += 1;
+  else if (status === 'RATE_LIMITED') bucket.rateLimitedCount += 1;
   if (status === 'CONSENT_BLOCKED') bucket.consentBlockedCount += 1;
   if (bucket.waitSamplesMs.length >= MAX_PACER_WAIT_SAMPLES) bucket.waitSamplesMs.shift();
   bucket.waitSamplesMs.push(Math.max(0, pacerWaitMs));
@@ -204,12 +217,11 @@ function recordPacerOutcome(
 async function pacePublicAboutRequest(
   deadlineAt?: number,
   callerClass: PublicAboutCallerClass = 'other',
-): Promise<{ allowed: boolean; waitMs: number }> {
+): Promise<{ allowed: boolean; waitMs: number; bucket?: PacerClassCounters }> {
   const now = Date.now();
-  const bucket = pacerTelemetry.byClass[callerClass];
   const scheduled = Math.max(now, nextPublicAboutRequestAtMs);
   if (typeof deadlineAt === 'number' && Number.isFinite(deadlineAt) && scheduled >= deadlineAt) {
-    bucket.requestsDeadlineRejected += 1;
+    pacerTelemetry.byClass[callerClass].requestsDeadlineRejected += 1;
     maybeEmitPublicAboutPacerTelemetry(now);
     return { allowed: false, waitMs: 0 };
   }
@@ -220,10 +232,13 @@ async function pacePublicAboutRequest(
   const waitMs = Math.max(0, scheduled - now);
   if (waitMs > 0) await new Promise(resolve => setTimeout(resolve, waitMs));
   const actualWaitMs = Math.max(0, Date.now() - now);
+  // Look up the active window's bucket AFTER awaiting the pacer sleep so a
+  // concurrent emission during the wait cannot orphan this grant.
+  const bucket = pacerTelemetry.byClass[callerClass];
   bucket.requestsGranted += 1;
   bucket.waitMsTotal += actualWaitMs;
   if (actualWaitMs > bucket.waitMsMax) bucket.waitMsMax = actualWaitMs;
-  return { allowed: true, waitMs: actualWaitMs };
+  return { allowed: true, waitMs: actualWaitMs, bucket };
 }
 
 /** Match inspection short-bio threshold: treat under 20 chars as insufficient About text. */
@@ -328,8 +343,17 @@ export async function fetchPublicYouTubePageDetailed(
   options?: Pick<PublicAboutRequestOptions, 'callerClass' | 'onTiming'>,
 ): Promise<PublicAboutPageFetch> {
   const callerClass: PublicAboutCallerClass = options?.callerClass ?? 'other';
-  const emitTiming = (pacerWaitMs: number, fetchMs: number, status: PublicAboutAcquisitionStatus) => {
-    recordPacerOutcome(callerClass, pacerWaitMs, fetchMs, status, Date.now());
+  let grantedBucket: PacerClassCounters | undefined;
+  const emitTiming = (
+    pacerWaitMs: number,
+    fetchMs: number,
+    status: PublicAboutAcquisitionStatus,
+    cooldownBlocked = false,
+  ) => {
+    recordPacerOutcome(callerClass, pacerWaitMs, fetchMs, status, Date.now(), {
+      bucket: grantedBucket,
+      cooldownBlocked,
+    });
     try {
       options?.onTiming?.({ callerClass, pacerWaitMs, fetchMs, status });
     } catch {
@@ -345,6 +369,7 @@ export async function fetchPublicYouTubePageDetailed(
   if (!pace.allowed) {
     return { status: 'TEMPORARY_FAILURE', reason: 'DEADLINE_EXCEEDED' };
   }
+  grantedBucket = pace.bucket;
   const pacerWaitMs = pace.waitMs;
   // Check again after pacing: a companion request may have hit 429/consent
   // while this request was waiting, and legacy callers use this fetcher
@@ -355,7 +380,7 @@ export async function fetchPublicYouTubePageDetailed(
   }
   const cooldownRemaining = publicAboutCooldownRemainingMs();
   if (cooldownRemaining > 0) {
-    emitTiming(pacerWaitMs, 0, 'RATE_LIMITED');
+    emitTiming(pacerWaitMs, 0, 'RATE_LIMITED', true);
     return { status: 'RATE_LIMITED', reason: `COOLDOWN_${cooldownRemaining}MS` };
   }
   const remainingMs = hasDeadline ? deadlineAt - Date.now() : timeoutMs;

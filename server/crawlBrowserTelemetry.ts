@@ -54,8 +54,14 @@ function incrementCounter(map: Record<string, number>, key: string): void {
 
 function percentile(sorted: number[], p: number): number {
   if (!sorted.length) return 0;
-  const idx = Math.min(sorted.length - 1, Math.max(0, Math.floor((sorted.length - 1) * p)));
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * p) - 1));
   return Math.round(sorted[idx]);
+}
+
+function rotateWindow(nowMs: number = Date.now()): void {
+  const inFlight = state.activeRenders;
+  state = newState(nowMs);
+  state.activeRenders = inFlight;
 }
 
 export function resetCrawlBrowserTelemetryForTests(nowMs: number = Date.now()): void {
@@ -174,7 +180,7 @@ export function maybeEmitCrawlBrowserTelemetry(
     return null;
   }
   const snap = crawlBrowserTelemetrySnapshot(nowMs);
-  state = newState(nowMs);
+  rotateWindow(nowMs);
   try {
     console.log(JSON.stringify(snap));
   } catch {

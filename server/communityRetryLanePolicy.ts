@@ -71,6 +71,7 @@ export function chooseCommunityRetryLane(input: {
 
 export interface CommunityRetryLaneScheduler {
   plan(oldestFreshAgeMs: number | null): CommunityRetryLanePlan;
+  reserve(oldestFreshAgeMs: number | null): CommunityRetryLanePlan;
   recordClaim(): void;
   getClaimSeq(): number;
   reset(): void;
@@ -81,6 +82,15 @@ export function createCommunityRetryLaneScheduler(): CommunityRetryLaneScheduler
   return {
     plan(oldestFreshAgeMs) {
       return chooseCommunityRetryLane({ oldestFreshAgeMs, claimSeq });
+    },
+    reserve(oldestFreshAgeMs) {
+      const decision = chooseCommunityRetryLane({ oldestFreshAgeMs, claimSeq });
+      // Advance synchronously before any awaited DB work so concurrent workers
+      // receive distinct turns and preserve the 1-in-N allocation.
+      if (decision.backlogInterval !== null) {
+        claimSeq += 1;
+      }
+      return decision;
     },
     recordClaim() {
       claimSeq += 1;

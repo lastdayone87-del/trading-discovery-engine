@@ -5015,10 +5015,13 @@ export function resetCommunityRetryLaneStateForTests(): void {
 export function buildCommunityRetryLaneSelectSql(lane: CommunityRetryLane, nonAiSql: string): string {
   const eligibility = claimJobEligibilityPredicatesSql(nonAiSql);
   const freshPredicate = communityRetryFreshExistsSql('jobs');
+  const freshWindowPredicate = `first_enqueued_at >= now() - interval '${COMMUNITY_RETRY_FRESH_WINDOW_HOURS} hours' AND ${freshPredicate}`;
   if (lane === 'fresh') {
-    return `SELECT * FROM jobs WHERE status='PENDING' AND run_after<=now() AND type=$1::text AND first_enqueued_at >= now() - interval '${COMMUNITY_RETRY_FRESH_WINDOW_HOURS} hours' AND ${freshPredicate} AND ${eligibility} AND NOT (id = ANY($4::uuid[])) ORDER BY priority DESC,first_enqueued_at ASC,id ASC LIMIT 1 FOR UPDATE SKIP LOCKED`;
+    return `SELECT * FROM jobs WHERE status='PENDING' AND run_after<=now() AND type=$1::text AND ${freshWindowPredicate} AND ${eligibility} AND NOT (id = ANY($4::uuid[])) ORDER BY priority DESC,first_enqueued_at ASC,id ASC LIMIT 1 FOR UPDATE SKIP LOCKED`;
   }
-  return `SELECT * FROM jobs WHERE status='PENDING' AND run_after<=now() AND type=$1::text AND NOT (${freshPredicate}) AND ${eligibility} AND NOT (id = ANY($4::uuid[])) ORDER BY priority DESC,updated_at ASC,id ASC LIMIT 1 FOR UPDATE SKIP LOCKED`;
+  // Exact complement of fresh so reopened/NULL-first_enqueued_at fresh-channel
+  // jobs are never orphaned between lanes.
+  return `SELECT * FROM jobs WHERE status='PENDING' AND run_after<=now() AND type=$1::text AND NOT (COALESCE(first_enqueued_at, '-infinity'::timestamptz) >= now() - interval '${COMMUNITY_RETRY_FRESH_WINDOW_HOURS} hours' AND ${freshPredicate}) AND ${eligibility} AND NOT (id = ANY($4::uuid[])) ORDER BY priority DESC,updated_at ASC,id ASC LIMIT 1 FOR UPDATE SKIP LOCKED`;
 }
 
 async function resolveCachedOldestFreshAgeMs(client: any, nonAiSql: string, params: unknown[]): Promise<number | null> {
@@ -5101,7 +5104,6 @@ export async function claimNextJob(workerId:string,types?:string[],excludedError
     const deniedIds: string[] = [];
     const lockedGuards = new Set<ClaimBudgetGuard>();
     let claimedRow: any = null;
-    let claimedRetryLane: CommunityRetryLane | null = null;
     for (;;) {
       const singleType = effectiveTypes !== null && effectiveTypes.length === 1;
       const retryOnlyClaim = singleType && isCommunityRetryOnlyClaim(effectiveTypes || undefined);
@@ -5110,19 +5112,17 @@ export async function claimNextJob(workerId:string,types?:string[],excludedError
       if (retryOnlyClaim) {
         const retryParams = [effectiveTypes![0], excludedErrorPatterns||null, excludedReconciliationStatuses||null, deniedIds, enrichProbeOnly, nonAiClassificationOnly, admissionModeActive, glmOperational];
         const oldestFreshAgeMs = await resolveCachedOldestFreshAgeMs(client, nonAiSql, retryParams);
-        const lanePlan = communityRetryLaneScheduler.plan(oldestFreshAgeMs);
+        const lanePlan = communityRetryLaneScheduler.reserve(oldestFreshAgeMs);
         const lanesToTry: CommunityRetryLane[] = lanePlan.fallback ? [lanePlan.primary, lanePlan.fallback] : [lanePlan.primary];
         for (const lane of lanesToTry) {
           const laneSql = buildCommunityRetryLaneSelectSql(lane, nonAiSql);
           const res = await client.query(laneSql, retryParams);
           if (res.rowCount) {
             row = res.rows[0];
-            claimedRetryLane = lane;
             break;
           }
-          if (lane === 'fresh') {
-            communityRetryOldestFreshCache = { cachedAtMs: Date.now(), oldestEnqueuedAtMs: null };
-          }
+          // Do NOT write a negative cache entry on empty fresh pick: SKIP LOCKED
+          // contention or concurrent enqueues do not prove zero fresh work exists.
         }
         if (!row) break;
       } else if (multiTypeClockV2) {
@@ -5152,7 +5152,7 @@ export async function claimNextJob(workerId:string,types?:string[],excludedError
       if (effectiveTypes !== null && !effectiveTypes.length) break;
     }
     if (!claimedRow) { await client.query('COMMIT'); return null; }
-    const job=claimedRow;const upd=await client.query(`UPDATE jobs SET status='PROCESSING',locked_by=$1,locked_at=now(),attempts=attempts+1,updated_at=now() WHERE id=$2 RETURNING *`,[workerId,job.id]);await client.query(`INSERT INTO job_attempts(job_id,attempt_number,generation,status) VALUES($1,$2,$3,'PROCESSING')`,[job.id,upd.rows[0].attempts,Number(upd.rows[0].reopen_generation||0)]); await client.query('COMMIT');if (claimedRetryLane) { communityRetryLaneScheduler.recordClaim(); }claimed=rowToJob(upd.rows[0]);
+    const job=claimedRow;const upd=await client.query(`UPDATE jobs SET status='PROCESSING',locked_by=$1,locked_at=now(),attempts=attempts+1,updated_at=now() WHERE id=$2 RETURNING *`,[workerId,job.id]);await client.query(`INSERT INTO job_attempts(job_id,attempt_number,generation,status) VALUES($1,$2,$3,'PROCESSING')`,[job.id,upd.rows[0].attempts,Number(upd.rows[0].reopen_generation||0)]); await client.query('COMMIT');claimed=rowToJob(upd.rows[0]);
     }catch(e){await client.query('ROLLBACK'); throw e;}finally{client.release();}
   // Trace persistence is deliberately outside the claim transaction. The old
   // implementation inserted diagnostic rows before COMMIT, so any trace-only
