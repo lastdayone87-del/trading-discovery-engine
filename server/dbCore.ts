@@ -5105,6 +5105,7 @@ export async function rescheduleJob(
   note:string,
   claim?:{workerId?:string|null;attemptNumber?:number;generation?:number},
   payload?:any,
+  payloadMerge?:Record<string,unknown>,
 ):Promise<boolean>{
   const db=await getDb();
   const client=await db.connect();
@@ -5125,14 +5126,17 @@ export async function rescheduleJob(
               parked_at=NULL,
               last_progress_at=now(),
               updated_at=now(),
-              payload=COALESCE($7::jsonb,payload)
+              payload=CASE
+                WHEN $8::jsonb IS NOT NULL THEN COALESCE($7::jsonb,payload) || $8::jsonb
+                ELSE COALESCE($7::jsonb,payload)
+              END
         WHERE id=$1
           AND status='PROCESSING'
           AND ($4::text IS NULL OR locked_by=$4)
           AND ($5::int IS NULL OR attempts=$5)
           AND ($6::int IS NULL OR reopen_generation=$6)
       RETURNING id`,
-      [jobId,message,runAfter,claim?.workerId??null,claim?.attemptNumber??null,claim?.generation??null,payload===undefined?null:JSON.stringify(payload)],
+      [jobId,message,runAfter,claim?.workerId??null,claim?.attemptNumber??null,claim?.generation??null,payload===undefined?null:JSON.stringify(payload),payloadMerge===undefined?null:JSON.stringify(payloadMerge)],
     );
     if(!updated.rowCount){await client.query('ROLLBACK');return false;}
     await client.query(
