@@ -1450,6 +1450,17 @@ export async function resolveAdmissionReview(input: {
     let channelForDirectConfirm = currentChannel || null;
     if (channelForDirectConfirm?.scan_status === 'LOCKED') {
       await reconcileDeferredAdmissionSightings({ channelId: row.channel_id, status: 'ADMITTED' });
+      await reconcileClassificationSighting({
+        channelId: row.channel_id,
+        funnelOutcome: mapClassificationOutcomeToFunnelOutcome({
+          countryStatus: channelForDirectConfirm.country_status,
+          tradingStatus: channelForDirectConfirm.trading_status || 'UNCERTAIN',
+        }),
+        countryOutcome: channelForDirectConfirm.country_status,
+        tradingOutcome: channelForDirectConfirm.trading_status || 'UNCERTAIN',
+        persisted: true,
+        metadata: { directAdmissionConfirm: true, lockedRowPreserved: true },
+      });
       return { status };
     }
     const existingWasRejectedOrSkipped = Boolean(
@@ -1461,16 +1472,23 @@ export async function resolveAdmissionReview(input: {
         || ['SKIPPED_EXCLUDED', 'SKIPPED_NON_TRADING', 'SKIPPED_LOW_AUDIENCE', 'FAILED_PERMANENT'].includes(channelForDirectConfirm.scan_status)
       ),
     );
+    await assertCountryAllowed(targetCountry, `admission_human_review:${row.channel_id}`);
     if (existingWasRejectedOrSkipped && channelForDirectConfirm) {
       // Explicit operator ADMIT override: reopen the terminal rejected/skipped
-      // row before confirming directly and enqueueing Gate 3 crawl.
+      // row before confirming directly and enqueueing Gate 3 crawl. Preserve an
+      // already-confirmed trading status so dbCore's downgrade guard accepts it.
       const reopened: ChannelRecord = {
         ...channelForDirectConfirm,
         scan_status: 'CLASSIFICATION_PENDING',
-        trading_status: 'UNCERTAIN',
+        trading_status: channelForDirectConfirm.trading_status === 'TRADING_CONFIRMED'
+          ? 'TRADING_CONFIRMED'
+          : 'UNCERTAIN',
         last_checked: now,
       };
-      await upsertChannel(reopened, { preserveDiscordOnUpdate: true });
+      const applied = await upsertChannelWithResult(reopened, { preserveDiscordOnUpdate: true });
+      if (!applied) {
+        throw new Error('ADMISSION_OVERRIDE_REOPEN_FAILED');
+      }
       channelForDirectConfirm = reopened;
     }
     const direct = await confirmAdmittedChannelDirectly({

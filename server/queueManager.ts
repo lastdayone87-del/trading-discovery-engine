@@ -5325,6 +5325,8 @@ export async function maybeRouteConfirmedChannelToGate3Crawl(
   if (isTerminalState(existing)) return false;
   const scanStatus = String(existing.scan_status || '');
   if (scanStatus === 'COMPLETED' || scanStatus === 'LOCKED' || scanStatus === 'FAILED_PERMANENT' || scanStatus.startsWith('SKIPPED_')) return false;
+  const subscriberCount = input.candidate?.subscriberCount || existing.subscriber_count || undefined;
+  if (evaluateLowAudienceGate(subscriberCount).shouldSkipDeepEnrichment) return false;
   const candidate: DiscoveredChannelRaw = input.candidate
     ? {
         ...input.candidate,

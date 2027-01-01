@@ -117,6 +117,12 @@ test('maybeRouteConfirmedChannelToGate3Crawl skips UNCERTAIN, COMPLETED, LOCKED,
     ), false);
   }
 
+  // Confirmed channel below the low-audience threshold must NOT bypass the low-audience budget gate.
+  assert.equal(await maybeRouteConfirmedChannelToGate3Crawl(
+    { channelId: 'UC_lowaud', candidate: undefined, source: 'automated_query', nonAiCooldown: true },
+    { getChannelById: async () => makeChannel({ subscriber_count: '10' }), enqueuePostAdmissionGate3Crawl: enqueue },
+  ), false);
+
   // COMPLETED, LOCKED, and SKIPPED_* channels must not duplicate crawl ownership.
   for (const scan_status of ['COMPLETED', 'LOCKED', 'SKIPPED_NON_TRADING', 'SKIPPED_LOW_AUDIENCE', 'FAILED_PERMANENT'] as const) {
     assert.equal(await maybeRouteConfirmedChannelToGate3Crawl(
@@ -143,7 +149,10 @@ test('HUMAN approval path, Gate 3 vocab extraction, and queue SQL preserve AI in
   assert.ok(humanStart > 0);
   const humanBefore = admissionSrc.slice(Math.max(0, humanStart - 800), humanStart);
   assert.match(humanBefore, /deferSightingReconciliation:\s*true/);
-  const humanAfter = admissionSrc.slice(humanStart, humanStart + 2400);
+  const humanAfter = admissionSrc.slice(humanStart, humanStart + 3400);
+  assert.match(humanAfter, /reconcileClassificationSighting\(/);
+  assert.match(humanAfter, /assertCountryAllowed\(targetCountry,/);
+  assert.match(humanAfter, /upsertChannelWithResult\(reopened,/);
   assert.match(humanAfter, /existingWasRejectedOrSkipped/);
   assert.match(humanAfter, /confirmAdmittedChannelDirectly\(/);
   assert.match(humanAfter, /reconcileDeferredAdmissionSightings\(/);
