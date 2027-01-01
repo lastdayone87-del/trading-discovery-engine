@@ -20,7 +20,7 @@ test('inspection-start marker lands after channel load and immediately before in
   // therefore leave unmarked rows that can never count as executed.
   assert.match(
     queueManager,
-    /recordExecutionStage\('DISPATCHER','REACHED'[\s\S]*?if\(job\.type==='RETRY_COMMUNITY_ACQUISITION'\)[\s\S]*?getChannelById[\s\S]*?if\(!channel\)[\s\S]*?inspectAndValidateChannel\(channel,rawDetails,false,false,false,\{jobId:job\.id,attemptNumber:job\.attempts,generation:job\.reopen_generation,isRetryOwnedReacquire:true,clickOffsets:resolveInspectionClickOffsets\(job\.payload\.clickOffsets\)\},\{lane:acquisitionLaneForJobType\(job\.type\),jobType:job\.type,jobId:job\.id,slicePass:1\}\)/,
+    /recordExecutionStage\('DISPATCHER','REACHED'[\s\S]*?if\(job\.type==='RETRY_COMMUNITY_ACQUISITION'\)[\s\S]*?getChannelById[\s\S]*?if\(!channel\)[\s\S]*?inspectAndValidateChannel\(\s*channel,\s*rawDetails,\s*false,\s*false,\s*false,\s*\{jobId:job\.id,attemptNumber:job\.attempts,generation:job\.reopen_generation,isRetryOwnedReacquire:true,clickOffsets:resolveInspectionClickOffsets\(job\.payload\.clickOffsets\)\},\s*\{lane:acquisitionLaneForJobType\(job\.type\),jobType:job\.type,jobId:job\.id,slicePass:Math\.max\(1,legacyRetryState\.sliceCount\+1\)\},\s*\{\s*legacyRetryBudget,\s*stageTimer,/,
   );
   assert.match(
     queueManager,

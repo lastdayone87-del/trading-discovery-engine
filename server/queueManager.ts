@@ -98,6 +98,18 @@ import { recordAcquisitionInspectionEvent } from './acquisitionLaneTelemetry';
 import { acquisitionLaneForJobType, summarizeAcquisitionInspection, type AcquisitionAttribution, type AcquisitionLane, type AcquisitionLaneInspection } from './acquisitionLaneTaxonomy';
 import { applyCommunityIntentEvidence } from './communityIntent';
 import { validateDiscordInvite } from './discordValidator';
+import {
+  createRetryStageTimer,
+  emitRetryStageTiming,
+  mergeLegacyRetryState,
+  resolveLegacyRetryBudget,
+  resolveLegacyRetryState,
+  shouldDeferLegacyRetrySlice,
+  type LegacyRetryBudget,
+  type LegacyRetryProgress,
+  type LegacyRetryState,
+  type RetryStageTimer,
+} from './retryAttemptBudget';
 import {canProjectDiscordValidation,hasEstablishedValidatedDiscordSelection,hasRetainedLastKnownGoodDiscordInvite,isSameSelectedDiscordCandidate,projectDiscordValidation,reconcileDiscordDiscoveryFromInspection} from './discordProjection';
 import { searchYouTubeChannels, searchYouTubeChannelPage, generateCountryQueries, fetchYouTubeChannelEnrichment, fetchYouTubeChannelCountryMetadata, DiscoveredChannelRaw, RetrievalLane } from './youtube';
 import { isYouTubeSearchQueryQuarantineFailure } from './youtubeInputQuarantine';
@@ -2091,6 +2103,7 @@ async function runCommunityLedgerRetrySlice(
   channel: ChannelRecord,
   job: DurableJob,
   rawDetails?: DiscoveredChannelRaw,
+  stageTimer?: RetryStageTimer,
 ): Promise<boolean> {
   const db = await getDb();
   // A terminal channel cannot acquire anything. Retire its active ledger work
@@ -2101,11 +2114,19 @@ async function runCommunityLedgerRetrySlice(
     await completeJob(job.id);
     return true;
   }
-  await resetStaleCommunityWork(db);
-  await materializeCommunityWorkForChannel(channel.channel_id, { db });
-  await retireUnusableCommunityWork(channel.channel_id, db);
-  await promoteDueCommunityWork(db, 200);
+  const runLedgerPrep = async () => {
+    await resetStaleCommunityWork(db);
+    await materializeCommunityWorkForChannel(channel.channel_id, { db });
+    await retireUnusableCommunityWork(channel.channel_id, db);
+    await promoteDueCommunityWork(db, 200);
+  };
+  if (stageTimer) {
+    await stageTimer.measure('ledgerPrepMs', runLedgerPrep);
+  } else {
+    await runLedgerPrep();
+  }
   if (!(await hasCommunityWorkRows(channel.channel_id, db))) return false;
+  stageTimer?.setMode('ledger');
 
   const slice = await claimCommunityWorkSlice(channel.channel_id, db, 8);
   const deferred = (summary: Awaited<ReturnType<typeof communityWorkSummary>>) => Object.assign(
@@ -2163,7 +2184,7 @@ async function runCommunityLedgerRetrySlice(
         jobId: job.id,
         slicePass: Math.max(1, job.attempts || 1),
       },
-      { allowedUrls, seedUrls, slicePass: Math.max(1, job.attempts || 1) },
+      { allowedUrls, seedUrls, slicePass: Math.max(1, job.attempts || 1), stageTimer },
     );
   } catch (error) {
     await releaseCommunityWorkSlice(slice, db, new Date(Date.now() + 60_000).toISOString());
@@ -2501,10 +2522,15 @@ export async function processNextSearchJob(
         await completeJob(job.id);
         return true;
       }
+      const stageTimer = createRetryStageTimer('pending', { jobId: job.id, channelId: channel.channel_id });
+      try {
       // Phase 1: once the URL ledger exists, the channel job is a batch owner
       // and a bounded slice owns the actual crawl/attempt budget. A false
       // return means no ledger rows are available, so legacy behavior runs.
-      if (await runCommunityLedgerRetrySlice(channel, job, rawDetails)) return true;
+      if (await runCommunityLedgerRetrySlice(channel, job, rawDetails, stageTimer)) return true;
+      stageTimer.setMode('legacy');
+      const legacyRetryState = resolveLegacyRetryState(job.payload?.legacyRetryState);
+      const legacyRetryBudget = resolveLegacyRetryBudget(process.env, legacyRetryState);
       // job.attempts is the post-claim number matching this attempt's
       // job_attempts row; the marker call throws on a stale/recovered claim so
       // inspection never starts unmarked.
@@ -2512,7 +2538,59 @@ export async function processNextSearchJob(
       // unresolved acquisition for the same channel: its inspection must
       // re-acquire rather than borrow its own incomplete coverage in a loop.
       // First-time inspections leave the flag unset and borrow normally.
-      const inspectionResult=await inspectAndValidateChannel(channel,rawDetails,false,false,false,{jobId:job.id,attemptNumber:job.attempts,generation:job.reopen_generation,isRetryOwnedReacquire:true,clickOffsets:resolveInspectionClickOffsets(job.payload.clickOffsets)},{lane:acquisitionLaneForJobType(job.type),jobType:job.type,jobId:job.id,slicePass:1});
+      const inspectionResult=await inspectAndValidateChannel(
+        channel,
+        rawDetails,
+        false,
+        false,
+        false,
+        {jobId:job.id,attemptNumber:job.attempts,generation:job.reopen_generation,isRetryOwnedReacquire:true,clickOffsets:resolveInspectionClickOffsets(job.payload.clickOffsets)},
+        {lane:acquisitionLaneForJobType(job.type),jobType:job.type,jobId:job.id,slicePass:Math.max(1,legacyRetryState.sliceCount+1)},
+        {
+          legacyRetryBudget,
+          stageTimer,
+          onLegacySeedProgress: async (progress: LegacyRetryProgress) => {
+            const checkpointState = mergeLegacyRetryState(legacyRetryState, progress.completedUrls, progress.deferredUrls, false);
+            await persistLegacyRetryState(job.id, checkpointState).catch(() => undefined);
+          },
+        },
+      );
+      const legacyProgress = inspectionResult && typeof inspectionResult === 'object' ? inspectionResult.inspection?.legacyRetryProgress : undefined;
+      if (legacyProgress) {
+        stageTimer.recordCounts({
+          seedsAttempted: legacyProgress.seedsAttempted,
+          seedsDeferred: legacyProgress.deferredUrls.length,
+          pagesInspected: legacyProgress.pagesInspected,
+          budgetHit: legacyProgress.budgetHit,
+        });
+        const nextState = mergeLegacyRetryState(legacyRetryState, legacyProgress.completedUrls, legacyProgress.deferredUrls, true);
+        if (shouldDeferLegacyRetrySlice(legacyRetryBudget, legacyProgress, nextState)) {
+          await persistLegacyRetryState(job.id, nextState).catch(error => {
+            console.warn(JSON.stringify({ event: 'legacy_retry_state_persist_failed', jobId: job.id, channelId: channel.channel_id, error: error instanceof Error ? error.message : String(error), timestamp: new Date().toISOString() }));
+          });
+          const rescheduled = await rescheduleJob(
+            job.id,
+            new Date(Date.now() + 5_000).toISOString(),
+            `Legacy retry slice completed ${legacyProgress.completedUrls.length} URL(s); rescheduled with ${nextState.deferredUrls.length} deferred URL(s)`,
+            {
+              workerId: job.locked_by || null,
+              attemptNumber: job.attempts,
+              generation: job.reopen_generation,
+            },
+          );
+          if (!rescheduled) {
+            console.warn('[CommunityAcquisition] legacy retry slice reschedule lost its claim; leaving recovery to the stale-claim sweep');
+          }
+          return true;
+        }
+        // Clear state once the full legacy URL list has been swept so any later
+        // full retry attempt can re-acquire unresolved URLs; preserve state when
+        // deferred URLs remain after hitting the zero-progress/maxSlices guard.
+        await persistLegacyRetryState(
+          job.id,
+          nextState.deferredUrls.length === 0 ? { completedUrls: [], deferredUrls: [], sliceCount: 0 } : nextState,
+        ).catch(() => undefined);
+      }
       // The retry worker replaces this inspection result with a bare error
       // below. Lift the execution counters now so the shadow classifier can
       // distinguish a post-work browser/runtime failure from an unstarted
@@ -2557,6 +2635,9 @@ export async function processNextSearchJob(
       }
       await settlePostAdmissionCommunityJob(refreshed||channel,job,rawDetails);
       await completeJob(job.id);return true;
+      } finally {
+        emitRetryStageTiming(stageTimer.finish());
+      }
     }
     if(job.type==='TERM_HARVEST'){await processTermHarvestJob(job);return true;}
     if(job.type==='SCORE_CANDIDATES'){await processCandidateScoringJob(job);return true;}
@@ -4979,6 +5060,30 @@ export async function persistCommunityRetryClickOffsets(
   );
 }
 
+/** Persist Stage 1 legacy retry slice progress on the currently processing
+ * retry job so worker restarts or attempt-free deferred slices resume where
+ * the previous slice left off without losing unfinished URLs. */
+export async function persistLegacyRetryState(
+  jobId: string,
+  state: LegacyRetryState | undefined,
+  clientOverride?: { query(sql: string, params?: unknown[]): Promise<unknown> },
+): Promise<void> {
+  if (!jobId || !state) return;
+  const safe = resolveLegacyRetryState(state);
+  const db = clientOverride || await getDb();
+  if (safe.completedUrls.length === 0 && safe.deferredUrls.length === 0 && safe.sliceCount === 0) {
+    await db.query(
+      `UPDATE jobs SET payload=(payload - 'legacyRetryState'),updated_at=now() WHERE id=$1 AND status='PROCESSING'`,
+      [jobId],
+    );
+    return;
+  }
+  await db.query(
+    `UPDATE jobs SET payload=jsonb_set(payload,'{legacyRetryState}',$2::jsonb),updated_at=now() WHERE id=$1 AND status='PROCESSING'`,
+    [jobId, JSON.stringify(safe)],
+  );
+}
+
 /**
  * Projects a live post-inspection country rejection onto the channel row.
  * Mutates and returns the same row: country_status REJECTED, detected
@@ -5400,7 +5505,7 @@ export async function inspectAndValidateChannel(
   scheduleRetry: boolean = true,
   executionMarker?: { jobId: string; attemptNumber: number; generation?: number; isRetryOwnedReacquire?: boolean; clickOffsets?: Record<string, number> },
   attribution?: ChannelInspectionAttributionInput,
-  inspectionScope?: { allowedUrls?: ReadonlySet<string>; seedUrls?: Array<{url:string;surface:string;leaseToken?:string|null;priority?:number}>; slicePass?: number },
+  inspectionScope?: { allowedUrls?: ReadonlySet<string>; seedUrls?: Array<{url:string;surface:string;leaseToken?:string|null;priority?:number}>; slicePass?: number; legacyRetryBudget?: LegacyRetryBudget; stageTimer?: RetryStageTimer; onLegacySeedProgress?: (progress: LegacyRetryProgress) => Promise<void> | void },
 ): Promise<{ debugLog?: any; inspection?: Awaited<ReturnType<typeof runChannelInspection>>; retryDirective?: CommunityRetryDirective } | void> {
   // Phase 0 lane attribution: explicit caller lane > execution marker > the
   // inspection shape. The attribution is observational only and never changes
@@ -5612,7 +5717,10 @@ export async function inspectAndValidateChannel(
             return Boolean(normalized && inspectionScope.allowedUrls!.has(normalized));
           }
         : undefined,
-      ledgerSeedUrls: inspectionScope?.seedUrls
+      ledgerSeedUrls: inspectionScope?.seedUrls,
+      legacyRetryBudget: inspectionScope?.legacyRetryBudget,
+      stageTimer: inspectionScope?.stageTimer,
+      onLegacySeedProgress: inspectionScope?.onLegacySeedProgress
     });
     // Carry only controls this run actually examined into any retry directive.
     // A pre-click failure leaves the previous per-seed offsets unchanged, so
