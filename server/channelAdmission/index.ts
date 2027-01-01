@@ -1469,6 +1469,7 @@ export async function resolveAdmissionReview(input: {
     const existingWasRejectedOrSkipped = Boolean(
       channelForDirectConfirm
       && channelForDirectConfirm.country_status !== 'REJECTED'
+      && channelForDirectConfirm.scan_status !== 'COMPLETED'
       && (
         channelForDirectConfirm.trading_status === 'NON_TRADING'
         || channelForDirectConfirm.trading_status === 'HUMAN_REJECTED'
@@ -1492,7 +1493,8 @@ export async function resolveAdmissionReview(input: {
           locationTag: evidence.country,
           externalLinks: evidence.links,
         }, targetCountry);
-        const skippedForRejectedCountry = country.status === 'REJECTED';
+        const skippedForRejectedCountry = country.status === 'REJECTED'
+          && channelForDirectConfirm.country_status !== 'CONFIRMED';
         const effectiveCountryStatus = skippedForRejectedCountry
           ? 'REJECTED'
           : channelForDirectConfirm.country_status;

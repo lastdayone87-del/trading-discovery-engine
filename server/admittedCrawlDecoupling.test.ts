@@ -154,6 +154,8 @@ test('HUMAN approval path, Gate 3 vocab extraction, and queue SQL preserve AI in
   assert.match(humanAfter, /reconcileClassificationSighting\(/);
   assert.match(humanAfter, /evaluateLowAudienceGate\(/);
   assert.match(humanAfter, /validateChannelCountry\(/);
+  assert.match(humanAfter, /channelForDirectConfirm\.scan_status !== 'COMPLETED'/);
+  assert.match(humanAfter, /channelForDirectConfirm\.country_status !== 'CONFIRMED'/);
   assert.match(humanAfter, /persisted:\s*!skippedForRejectedCountry/);
   assert.match(humanAfter, /upsertChannelWithResult\(reopened,/);
   assert.match(humanAfter, /requireStatusSnapshot:/);
