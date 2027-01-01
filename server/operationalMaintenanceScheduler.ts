@@ -27,6 +27,9 @@ import {
   resetStaleCommunityWork,
 } from './communityAcquisitionWorkStore';
 import { browserCapabilityIsUnavailable } from './browserCapability';
+import { bloodTierConfigFromEnv } from './bloodTier';
+import { moliTierConfigFromEnv } from './browserCommunityFallback';
+import { lightpandaTierConfigFromEnv } from './lightpandaTier';
 import { localChromiumFallbackEnabled, remoteBrowserTierConfigFromEnv } from './remoteBrowserTier';
 
 /**
@@ -48,6 +51,29 @@ export const CONFIRMED_REVIEW_DEBT_SWEEP_INTERVAL_MS = 15 * 60_000;
  */
 export function classificationResolutionRecoveryApplyEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return String(env.CLASSIFICATION_RESOLUTION_RECOVERY_APPLY || '').trim().toLowerCase() === 'true';
+}
+
+export interface BrowserTierAvailabilityInput {
+  localBrowserUnavailable: boolean;
+  localChromiumEnabled: boolean;
+  remoteBrowserEnabled: boolean;
+  bloodEnabled: boolean;
+  moliEnabled: boolean;
+  lightpandaEnabled: boolean;
+}
+
+/**
+ * Determine which parked browser failure reasons should stay parked rather than
+ * churning back into PENDING every maintenance tick. `localBrowserUnavailable`
+ * reflects only the local Chromium launch probe, so it must never suppress
+ * promotions while remote, Blood, Moli, or Lightpanda tiers remain enabled.
+ */
+export function resolveSkippedCommunityParkReasons(input: BrowserTierAvailabilityInput): readonly string[] {
+  const localAvailable = !input.localBrowserUnavailable && input.localChromiumEnabled;
+  const fullChromiumAvailable = localAvailable || input.remoteBrowserEnabled;
+  if (fullChromiumAvailable) return [];
+  const lightweightAvailable = input.bloodEnabled || input.moliEnabled || input.lightpandaEnabled;
+  return lightweightAvailable ? REMOTE_BROWSER_ONLY_PARK_REASONS : BROWSER_UNAVAILABLE_PARK_REASONS;
 }
 
 export interface OperationalMaintenanceDependencies {
@@ -538,11 +564,14 @@ export function createDefaultDependencies(): OperationalMaintenanceDependencies 
     reconcileStaleClassificationSightings: () => reconcileStaleClassificationSightings(200),
     resetStaleCommunityWork: async () => resetStaleCommunityWork(await getDb()),
     promoteDueCommunityWork: async () => {
-      const skipParkReasons = browserCapabilityIsUnavailable()
-        ? BROWSER_UNAVAILABLE_PARK_REASONS
-        : (!remoteBrowserTierConfigFromEnv().enabled && !localChromiumFallbackEnabled()
-          ? REMOTE_BROWSER_ONLY_PARK_REASONS
-          : []);
+      const skipParkReasons = resolveSkippedCommunityParkReasons({
+        localBrowserUnavailable: browserCapabilityIsUnavailable(),
+        localChromiumEnabled: localChromiumFallbackEnabled(),
+        remoteBrowserEnabled: remoteBrowserTierConfigFromEnv().enabled,
+        bloodEnabled: bloodTierConfigFromEnv().enabled,
+        moliEnabled: moliTierConfigFromEnv().enabled,
+        lightpandaEnabled: lightpandaTierConfigFromEnv().enabled,
+      });
       return promoteDueCommunityWork(await getDb(), 200, { skipParkReasons });
     },
     sweepQuerySaturation: async () => {
