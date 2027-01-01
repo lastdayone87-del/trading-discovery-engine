@@ -2696,7 +2696,8 @@ export async function fetchYouTubeChannelEnrichment(
   fallback: DiscoveredChannelRaw,
   stage:1|2|3=1,
   onAdditionalQuota?: YouTubeAdditionalQuotaCallback,
-  priority:YouTubeRequestPriority='enrichment'
+  priority:YouTubeRequestPriority='enrichment',
+  aboutCallerClass: 'retry' | 'admission' | 'enrichment' | 'search' | 'other' = 'enrichment'
 ): Promise<DiscoveredChannelRaw> {
   assertOfficialYouTubeQuotaOriginKnown('fetchYouTubeChannelEnrichment');
   const keyPool = getYouTubeKeyPool();
@@ -2745,7 +2746,11 @@ export async function fetchYouTubeChannelEnrichment(
   };
   const loadPublicAbout = async (): Promise<any> => {
     if (publicAboutCheckpoint !== undefined) return publicAboutCheckpoint;
-    publicAboutCheckpoint = await fetchPublicAboutEvidence(`https://www.youtube.com/channel/${channelId}`)
+    publicAboutCheckpoint = await fetchPublicAboutEvidence(
+      `https://www.youtube.com/channel/${channelId}`,
+      fetch,
+      { callerClass: aboutCallerClass },
+    )
       .catch(error => ({ status: 'TEMPORARY_FAILURE', reason: error instanceof Error ? error.message : String(error) }));
     if (
       publicAboutCheckpoint?.status === 'AUTHORITATIVE_EMPTY'

@@ -46,7 +46,7 @@ test('keyless public About hydrates a missing count before the low-audience gate
 test('enrichment claim falls back to keyless public About when official statistics are unavailable', () => {
   const source = read('server/queueManager.ts');
   const hydrate = source.indexOf('fetchYouTubeChannelCountryMetadata(channelId, candidate)');
-  const publicAbout = source.indexOf('fetchLiveYouTubeChannelData(channel.youtube_url)', hydrate);
+  const publicAbout = source.indexOf("fetchLiveYouTubeChannelData(channel.youtube_url, undefined, fetch, { callerClass: 'enrichment' })", hydrate);
   const skip = source.indexOf('if (claimAudienceGate.shouldSkipDeepEnrichment) {', hydrate);
   assert.ok(hydrate >= 0 && publicAbout > hydrate, 'public About fallback follows official hydration');
   assert.ok(skip > publicAbout, 'public About count is evaluated by the claim-time audience gate');

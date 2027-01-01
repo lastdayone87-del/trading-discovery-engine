@@ -148,6 +148,8 @@ export interface RetryStageTimings {
   mode: RetryExecutionMode;
   ledgerPrepMs: number;
   youtubeAboutMs: number;
+  aboutPacerWaitMs: number;
+  aboutFetchMs: number;
   youtubeApiDescsMs: number;
   innertubeMs: number;
   videosScrapeMs: number;
@@ -160,10 +162,22 @@ export interface RetryStageTimings {
   budgetHit: boolean;
 }
 
+type RetryStageKey = keyof Pick<
+  RetryStageTimings,
+  | 'ledgerPrepMs'
+  | 'youtubeAboutMs'
+  | 'aboutPacerWaitMs'
+  | 'aboutFetchMs'
+  | 'youtubeApiDescsMs'
+  | 'innertubeMs'
+  | 'videosScrapeMs'
+  | 'staticWebsiteMs'
+>;
+
 export interface RetryStageTimer {
   setMode(mode: RetryExecutionMode): void;
-  add(stage: keyof Pick<RetryStageTimings, 'ledgerPrepMs' | 'youtubeAboutMs' | 'youtubeApiDescsMs' | 'innertubeMs' | 'videosScrapeMs' | 'staticWebsiteMs'>, ms: number): void;
-  measure<T>(stage: keyof Pick<RetryStageTimings, 'ledgerPrepMs' | 'youtubeAboutMs' | 'youtubeApiDescsMs' | 'innertubeMs' | 'videosScrapeMs' | 'staticWebsiteMs'>, fn: () => Promise<T>): Promise<T>;
+  add(stage: RetryStageKey, ms: number): void;
+  measure<T>(stage: RetryStageKey, fn: () => Promise<T>): Promise<T>;
   recordCounts(counts: Partial<Pick<RetryStageTimings, 'seedsAttempted' | 'seedsDeferred' | 'pagesInspected' | 'budgetHit'>>): void;
   finish(): RetryStageTimings;
 }
@@ -178,6 +192,8 @@ export function createRetryStageTimer(
   const durations = {
     ledgerPrepMs: 0,
     youtubeAboutMs: 0,
+    aboutPacerWaitMs: 0,
+    aboutFetchMs: 0,
     youtubeApiDescsMs: 0,
     innertubeMs: 0,
     videosScrapeMs: 0,
@@ -250,6 +266,8 @@ export function createRetryStageTimer(
         mode,
         ledgerPrepMs: Math.round(durations.ledgerPrepMs),
         youtubeAboutMs: Math.round(durations.youtubeAboutMs),
+        aboutPacerWaitMs: Math.round(durations.aboutPacerWaitMs),
+        aboutFetchMs: Math.round(durations.aboutFetchMs),
         youtubeApiDescsMs: Math.round(durations.youtubeApiDescsMs),
         innertubeMs: Math.round(durations.innertubeMs),
         videosScrapeMs: Math.round(durations.videosScrapeMs),
