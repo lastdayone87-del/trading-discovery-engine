@@ -37,7 +37,7 @@ test('urlOnlyRetry skips redundant YouTube About, API, InnerTube, and /videos fe
   assert.equal(aboutCalls, 0);
   assert.equal(videoApiCalls, 0);
   assert.ok(result, 'inspection should still complete cleanly');
-  assert.equal(result.steps.some(step => (step.step as string) === 'CHANNEL_ABOUT'), false);
+  assert.equal(result.acquisitionOutcomes?.some(outcome => outcome.surface === 'YOUTUBE_ABOUT'), false);
   // Preloaded discovery snippets must NOT be promoted into authoritative observedVideoDescriptions.
   assert.equal(result.observedVideoDescriptions?.length ?? 0, 0);
 });
@@ -243,4 +243,89 @@ test('urlOnlyRetry with forceLiveFetch still refreshes YouTube About and videos'
 
   assert.equal(aboutCalls, 1);
   assert.equal(videoApiCalls, 1);
+});
+
+test('urlOnlyRetry does not skip About when only bio exists or videos when authoritative sample is empty', async () => {
+  let aboutCalls = 0;
+  let videoApiCalls = 0;
+
+  await runChannelInspection({
+    channelId: 'UC_stage2_bioonly',
+    channelBio: 'A long stored channel bio without any observed external links yet.',
+    channelLinks: [],
+    videoDescriptions: [],
+    videoDescriptionsAuthoritative: true,
+    recentVideoDescriptions: [],
+    youtubeUrl: 'https://www.youtube.com/@stage2bioonly',
+    creatorLikelyTrading: true,
+    urlOnlyRetry: true,
+    forceLiveFetch: false,
+    liveChannelDataLoader: async () => {
+      aboutCalls++;
+      return { bio: 'About bio', channelLinks: [], rawHtml: '', fetchLog: '' };
+    },
+    recentVideoDescriptionsLoader: async () => {
+      videoApiCalls++;
+      return Array.from({ length: 8 }, (_, idx) => ({
+        videoId: `bo_${idx}`,
+        description: `Trading episode ${idx}`,
+      }));
+    },
+    externalFetchImpl: async () => {
+      throw new Error('unexpected external fetch');
+    },
+  });
+
+  assert.equal(aboutCalls, 1);
+  assert.equal(videoApiCalls, 1);
+});
+
+test('rootSkippedByDeadline preserves partial About metadata while keeping retryable failure ownership', async () => {
+  const result = await runChannelInspection({
+    channelId: 'UC_stage2_rootpartial',
+    channelBio: '',
+    channelLinks: [],
+    videoDescriptions: ['Existing video description text.'],
+    youtubeUrl: 'https://www.youtube.com/@stage2rootpartial',
+    creatorLikelyTrading: true,
+    urlOnlyRetry: true,
+    forceLiveFetch: false,
+    liveChannelDataLoader: async () => ({
+      bio: 'Trading education',
+      channelLinks: [],
+      externalLinksIncomplete: true,
+      rootSkippedByDeadline: true,
+      rawHtml: '',
+      fetchLog: '',
+    }),
+    externalFetchImpl: async () => {
+      throw new Error('unexpected external fetch');
+    },
+  });
+
+  const outcomes = result.acquisitionOutcomes || [];
+  assert.ok(
+    outcomes.some(o => o.surface === 'YOUTUBE_ABOUT' && o.outcome === 'ACQUISITION_FAILED' && o.retryable === true),
+    'expected retryable YOUTUBE_ABOUT failure when root surface was skipped at deadline',
+  );
+  assert.ok(
+    outcomes.some(o => o.surface === 'CHANNEL_EXTERNAL_LINKS' && o.outcome === 'ACQUISITION_FAILED' && o.retryable === true),
+    'expected retryable CHANNEL_EXTERNAL_LINKS failure when root surface was skipped and links are empty',
+  );
+});
+
+test('scrapeRecentVideoDescriptionsWithCoverage counts attempted only for started watch fetches', async () => {
+  const html = Array.from({ length: 6 }, (_, idx) => `"videoId":"cnt0000000${idx}"`).join(',');
+  const startedAt = Date.now();
+  const partial = await scrapeRecentVideoDescriptionsWithCoverage(
+    'https://www.youtube.com/@stage2cnt',
+    (async (url: string) => {
+      if (url.endsWith('/videos')) return { html, finalUrl: url, status: 200 };
+      await new Promise(resolve => setTimeout(resolve, 40));
+      return { html: '<html><head><meta name="description" content="desc"></head></html>', finalUrl: url, status: 200 };
+    }) as never,
+    { deadlineAt: startedAt + 20 },
+  );
+  assert.equal(partial.attempted, 1, 'only the single watch fetch that started before deadline should be counted as attempted');
+  assert.equal(partial.acquired, 0);
 });

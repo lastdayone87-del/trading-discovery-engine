@@ -2163,7 +2163,13 @@ async function runCommunityLedgerRetrySlice(
         jobId: job.id,
         slicePass: Math.max(1, job.attempts || 1),
       },
-      { allowedUrls, seedUrls, slicePass: Math.max(1, job.attempts || 1), urlOnlyRetry: true },
+      {
+        allowedUrls,
+        seedUrls,
+        slicePass: Math.max(1, job.attempts || 1),
+        urlOnlyRetry: true,
+        youtubeDeadlineAt: Date.now() + 30_000,
+      },
     );
   } catch (error) {
     await releaseCommunityWorkSlice(slice, db, new Date(Date.now() + 60_000).toISOString());
@@ -5400,7 +5406,7 @@ export async function inspectAndValidateChannel(
   scheduleRetry: boolean = true,
   executionMarker?: { jobId: string; attemptNumber: number; generation?: number; isRetryOwnedReacquire?: boolean; clickOffsets?: Record<string, number> },
   attribution?: ChannelInspectionAttributionInput,
-  inspectionScope?: { allowedUrls?: ReadonlySet<string>; seedUrls?: Array<{url:string;surface:string;leaseToken?:string|null;priority?:number}>; slicePass?: number; urlOnlyRetry?: boolean },
+  inspectionScope?: { allowedUrls?: ReadonlySet<string>; seedUrls?: Array<{url:string;surface:string;leaseToken?:string|null;priority?:number}>; slicePass?: number; urlOnlyRetry?: boolean; youtubeDeadlineAt?: number },
 ): Promise<{ debugLog?: any; inspection?: Awaited<ReturnType<typeof runChannelInspection>>; retryDirective?: CommunityRetryDirective } | void> {
   // Phase 0 lane attribution: explicit caller lane > execution marker > the
   // inspection shape. The attribution is observational only and never changes
@@ -5597,7 +5603,7 @@ export async function inspectAndValidateChannel(
         : undefined,
       socialLinks: rawDetails?.channelLinks || [],
       youtubeUrl: channel.youtube_url,
-      forceLiveFetch: isManualScan || (!rawDetails?.description && !isFreshAuthoritativeAboutEvidence({
+      forceLiveFetch: isManualScan || (!inspectionScope?.urlOnlyRetry && !rawDetails?.description && !isFreshAuthoritativeAboutEvidence({
         aboutEvidenceAuthoritative: rawDetails?.aboutEvidenceAuthoritative,
         aboutEvidenceObservedAt: rawDetails?.aboutEvidenceObservedAt,
       })),
@@ -5614,6 +5620,7 @@ export async function inspectAndValidateChannel(
         : undefined,
       ledgerSeedUrls: inspectionScope?.seedUrls,
       urlOnlyRetry: inspectionScope?.urlOnlyRetry,
+      youtubeDeadlineAt: inspectionScope?.youtubeDeadlineAt,
     });
     // Carry only controls this run actually examined into any retry directive.
     // A pre-click failure leaves the previous per-seed offsets unchanged, so
@@ -5631,7 +5638,7 @@ export async function inspectAndValidateChannel(
     // canary setting, so quota and parser load stay bounded. Unvalidated
     // static candidates do not suppress expansion; downstream validation and
     // global dedupe still decide the winner.
-    if (inspection && isYouTubeSurfaceExpansionEligible(channel)) {
+    if (inspection && !inspectionScope?.urlOnlyRetry && isYouTubeSurfaceExpansionEligible(channel)) {
       // Read the canary settings only for eligible zero-invite channels so
       // ordinary inspections do not pay two settings queries.
       let youtubeExpansionEnabled = false;

@@ -32,6 +32,8 @@ export interface PublicYouTubeChannelAbout {
    * empty evidence while this is set.
    */
   externalLinksIncomplete?: boolean;
+  /** True when the independent root fetch was skipped because deadlineAt elapsed. */
+  rootSkippedByDeadline?: boolean;
   /** Both surfaces definitively absent (HTTP 404/410): authoritative empty. */
   aboutDefinitiveNotFound?: boolean;
 }
@@ -156,18 +158,31 @@ export async function fetchPublicYouTubePageDetailed(
   depth = 0,
   fetchImpl: typeof fetch = fetch,
   timeoutMs = 10_000,
+  deadlineAt?: number,
 ): Promise<PublicAboutPageFetch> {
   if (depth > 2) return { status: 'TEMPORARY_FAILURE', reason: 'REDIRECT_DEPTH' };
+  const hasDeadline = typeof deadlineAt === 'number' && Number.isFinite(deadlineAt);
+  if (hasDeadline && Date.now() >= deadlineAt) {
+    return { status: 'TEMPORARY_FAILURE', reason: 'DEADLINE_EXCEEDED' };
+  }
   await pacePublicAboutRequest();
   // Check again after pacing: a companion request may have hit 429/consent
   // while this request was waiting, and legacy callers use this fetcher
   // directly without the outer admission cooldown guard.
+  if (hasDeadline && Date.now() >= deadlineAt) {
+    return { status: 'TEMPORARY_FAILURE', reason: 'DEADLINE_EXCEEDED' };
+  }
   const cooldownRemaining = publicAboutCooldownRemainingMs();
   if (cooldownRemaining > 0) {
     return { status: 'RATE_LIMITED', reason: `COOLDOWN_${cooldownRemaining}MS` };
   }
+  const remainingMs = hasDeadline ? deadlineAt - Date.now() : timeoutMs;
+  if (hasDeadline && remainingMs <= 0) {
+    return { status: 'TEMPORARY_FAILURE', reason: 'DEADLINE_EXCEEDED' };
+  }
+  const effectiveTimeoutMs = hasDeadline ? Math.max(1, Math.min(timeoutMs, remainingMs)) : Math.max(1_000, timeoutMs);
   const controller = new AbortController();
-  const id = setTimeout(() => controller.abort(), Math.max(1_000, timeoutMs));
+  const id = setTimeout(() => controller.abort(), effectiveTimeoutMs);
   try {
     const res = await fetchImpl(url, {
       signal: controller.signal,
@@ -483,11 +498,11 @@ export async function fetchLiveYouTubeChannelData(
     // Detailed fetches distinguish definitive 404/410 (authoritative empty)
     // from transient failures (retryable), which the null-returning wrapper
     // cannot express.
-    const aboutFetch = await fetchPublicYouTubePageDetailed(aboutUrl, 0, fetchImpl, remainingTimeoutMs());
+    const aboutFetch = await fetchPublicYouTubePageDetailed(aboutUrl, 0, fetchImpl, remainingTimeoutMs(), deadlineAt);
     const rootSkippedByDeadline = aboutUrl !== youtubeUrl && deadlineAt !== undefined && Date.now() >= deadlineAt;
     const rootFetch = aboutUrl === youtubeUrl || rootSkippedByDeadline
       ? null
-      : await fetchPublicYouTubePageDetailed(youtubeUrl, 0, fetchImpl, remainingTimeoutMs());
+      : await fetchPublicYouTubePageDetailed(youtubeUrl, 0, fetchImpl, remainingTimeoutMs(), deadlineAt);
     const aboutPage = aboutFetch.status === 'AVAILABLE' && aboutFetch.html
       ? { html: aboutFetch.html, finalUrl: aboutFetch.finalUrl || aboutUrl, truncated: Boolean(aboutFetch.truncated) }
       : null;
@@ -518,11 +533,12 @@ export async function fetchLiveYouTubeChannelData(
     // a definitive empty About page: return null so callers record
     // ATTEMPTED_FAILED (retryable) instead of ATTEMPTED_EMPTY (terminal).
     if (truncated && !bio?.trim() && channelLinks.length === 0) return null;
-    const externalLinksIncomplete = (!aboutPage || truncated) && channelLinks.length === 0;
+    const externalLinksIncomplete = ((!aboutPage || truncated) && channelLinks.length === 0) || rootSkippedByDeadline;
     return {
       ...(bio?.trim() ? { bio } : {}),
       ...(channelLinks.length ? { channelLinks } : {}),
       ...(externalLinksIncomplete ? { externalLinksIncomplete: true } : {}),
+      ...(rootSkippedByDeadline ? { rootSkippedByDeadline: true } : {}),
       thumbnailUrl: aboutParsed?.thumbnailUrl || rootParsed?.thumbnailUrl,
       ...(subscriberCountText ? { subscriberCountText } : {}),
       // Debug HTML/log must describe the surface that supplied the selected
