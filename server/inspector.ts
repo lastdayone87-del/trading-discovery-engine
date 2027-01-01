@@ -1325,7 +1325,7 @@ export async function crawlExternalLinks(links:string[],logDetails:string[]=[],d
         observedAt:new Date().toISOString(),
         telemetry:staticCrawlerTelemetry({pagesInspected:0,redirectsFollowed:0}),
       });
-      break;
+      continue;
     }
     const acquired=await acquireDiscordPublicSurface({surface:ref,sourceSurface:surface,fetchImpl,resolveHost});
     iframePagesConsumed+=Math.max(1,Number(acquired.pagesInspected)||0);
@@ -2164,6 +2164,12 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
   // Re-inject saved deferred URLs from prior legacy slices even if refreshed
   // metadata (About bio / recent video sample) no longer lists them.
   const legacyRetiredDeferred:string[]=[];
+  const legacyDeferredAliases=new Map<string,string[]>();
+  const registerLegacyAlias=(canonicalKey:string,rawAlias:string):void=>{
+    const existing=legacyDeferredAliases.get(canonicalKey);
+    if(existing){if(!existing.includes(rawAlias))existing.push(rawAlias);}
+    else legacyDeferredAliases.set(canonicalKey,[rawAlias]);
+  };
   if(legacyBudget?.state.deferredUrls.length){
     const existingNormalized=new Set(Array.from(uniqueUrls.values()).map(u=>normalizeVisitUrl(u.url)).filter((k):k is string=>Boolean(k)));
     for(const rawDeferred of legacyBudget.state.deferredUrls){
@@ -2180,6 +2186,13 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
         continue;
       }
       const dk=normalizeVisitUrl(normalizedDeferred.url);
+      if(dk&&dk!==visitKey){
+        if(legacyCompletedKeys.has(dk)){
+          legacyRetiredDeferred.push(rawDeferred);
+          continue;
+        }
+        registerLegacyAlias(dk,rawDeferred);
+      }
       if(dk&&existingNormalized.has(dk))continue;
       if(dk)existingNormalized.add(dk);
       uniqueUrls.set(normalizedDeferred.url,{url:normalizedDeferred.url,wrapperUrl:normalizedDeferred.wrapperUrl,kind:normalizedDeferred.kind,contextMatches:false,source:'LEGACY_DEFERRED'});
@@ -2693,6 +2706,17 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
     const key=normalizeVisitUrl(rawUrl);
     if(key)legacyCompletedKeys.add(key);
     legacyCompletedThisSlice.push(rawUrl);
+    if(key){
+      const aliases=legacyDeferredAliases.get(key);
+      if(aliases){
+        for(const alias of aliases){
+          const ak=normalizeVisitUrl(alias);
+          if(ak)legacyCompletedKeys.add(ak);
+          legacyCompletedThisSlice.push(alias);
+        }
+        legacyDeferredAliases.delete(key);
+      }
+    }
   };
   const markLegacyDeferred=(rawUrl:string):void=>{
     if(!legacyBudget)return;

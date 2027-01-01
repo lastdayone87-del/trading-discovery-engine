@@ -774,3 +774,55 @@ test('queueManager guards legacy deferred sweep before ledger completion and avo
     'onLegacySeedProgress must not persist newly completed URLs before observation/candidate persistence',
   );
 });
+
+test('wrapped deferredUrls aliases clear when unwrapped URL completes (both already-present and re-injected)', async () => {
+  const unwrappedA = 'https://alias-present.example/';
+  const wrappedA = `https://www.youtube.com/redirect?q=${encodeURIComponent(unwrappedA)}`;
+  const unwrappedB = 'https://alias-reinject.example/';
+  const wrappedB = `https://www.youtube.com/redirect?q=${encodeURIComponent(unwrappedB)}`;
+  const fetched: string[] = [];
+
+  const res = await runChannelInspection({
+    channelId: 'UCaliasDeferred',
+    channelName: 'Alias Deferred Trader',
+    channelBio: unwrappedA,
+    channelLinks: [unwrappedA],
+    videoDescriptions: Array.from({ length: 8 }, (_, i) => `Video ${i + 1}`),
+    videoDescriptionsAuthoritative: true,
+    aboutEvidenceAuthoritative: true,
+    aboutEvidenceObservedAt: new Date().toISOString(),
+    youtubeUrl: 'https://www.youtube.com/channel/UCaliasDeferred',
+    creatorLikelyTrading: false,
+    destinationResolver: PUBLIC_RESOLVER,
+    externalFetchImpl: async (input) => {
+      const url = String(input);
+      if (url.endsWith('/robots.txt')) return htmlResponse('', 404);
+      fetched.push(url);
+      return htmlResponse(makeRichPage(`Clean ${url}`));
+    },
+    legacyRetryBudget: {
+      maxUrls: 4,
+      maxPages: 10,
+      wallClockMs: 60_000,
+      deadlineAt: Date.now() + 60_000,
+      maxSlices: 10,
+      state: { completedUrls: [], deferredUrls: [wrappedA, wrappedB], sliceCount: 1 },
+    },
+  });
+
+  assert.ok(fetched.includes(unwrappedA), 'already-present unwrapped URL must be fetched');
+  assert.ok(fetched.includes(unwrappedB), 're-injected unwrapped URL from wrapped deferredUrls must be fetched');
+  assert.ok(res.legacyRetryProgress, 'must return legacyRetryProgress');
+  const merged = mergeLegacyRetryState(
+    { completedUrls: [], deferredUrls: [wrappedA, wrappedB], sliceCount: 1 },
+    res.legacyRetryProgress.completedUrls,
+    res.legacyRetryProgress.deferredUrls,
+    true,
+  );
+  assert.deepEqual(
+    merged.deferredUrls,
+    [],
+    'completing unwrapped URLs must clear both wrapped deferredUrls aliases from retry state',
+  );
+});
+
