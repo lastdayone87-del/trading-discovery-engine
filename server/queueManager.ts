@@ -2108,6 +2108,7 @@ async function runCommunityLedgerRetrySlice(
   job: DurableJob,
   rawDetails?: DiscoveredChannelRaw,
   stageTimer?: RetryStageTimer,
+  youtubeDeadlineAt?: number,
 ): Promise<boolean> {
   const db = await getDb();
   // A terminal channel cannot acquire anything. Retire its active ledger work
@@ -2208,7 +2209,14 @@ async function runCommunityLedgerRetrySlice(
         jobId: job.id,
         slicePass: Math.max(1, job.attempts || 1),
       },
-      { allowedUrls, seedUrls, slicePass: Math.max(1, job.attempts || 1), stageTimer },
+      {
+        allowedUrls,
+        seedUrls,
+        slicePass: Math.max(1, job.attempts || 1),
+        urlOnlyRetry: true,
+        youtubeDeadlineAt: youtubeDeadlineAt ?? (Date.now() + 30_000),
+        stageTimer,
+      },
     );
   } catch (error) {
     await releaseCommunityWorkSlice(slice, db, new Date(Date.now() + 60_000).toISOString());
@@ -2557,7 +2565,8 @@ export async function processNextSearchJob(
       // Phase 1: once the URL ledger exists, the channel job is a batch owner
       // and a bounded slice owns the actual crawl/attempt budget. A false
       // return means no ledger rows are available, so legacy behavior runs.
-      if (!hasPendingLegacyDeferred && await runCommunityLedgerRetrySlice(channel, job, rawDetails, stageTimer)) return true;
+      const retryYoutubeDeadlineAt = Date.now() + 30_000;
+      if (!hasPendingLegacyDeferred && await runCommunityLedgerRetrySlice(channel, job, rawDetails, stageTimer, retryYoutubeDeadlineAt)) return true;
       stageTimer.setMode('legacy');
       // job.attempts is the post-claim number matching this attempt's
       // job_attempts row; the marker call throws on a stale/recovered claim so
@@ -2582,6 +2591,7 @@ export async function processNextSearchJob(
         {
           legacyRetryBudget,
           stageTimer,
+          youtubeDeadlineAt: retryYoutubeDeadlineAt,
           onLegacySeedProgress: async (progress: LegacyRetryProgress) => {
             // Crash-safe ordering: never durably mark newly completed URLs until
             // inspectAndValidateChannel finishes persisting observations and
@@ -5564,7 +5574,7 @@ export async function inspectAndValidateChannel(
   scheduleRetry: boolean = true,
   executionMarker?: { jobId: string; attemptNumber: number; generation?: number; isRetryOwnedReacquire?: boolean; clickOffsets?: Record<string, number> },
   attribution?: ChannelInspectionAttributionInput,
-  inspectionScope?: { allowedUrls?: ReadonlySet<string>; seedUrls?: Array<{url:string;surface:string;leaseToken?:string|null;priority?:number}>; slicePass?: number; legacyRetryBudget?: LegacyRetryBudget; stageTimer?: RetryStageTimer; onLegacySeedProgress?: (progress: LegacyRetryProgress) => Promise<void> | void },
+  inspectionScope?: { allowedUrls?: ReadonlySet<string>; seedUrls?: Array<{url:string;surface:string;leaseToken?:string|null;priority?:number}>; slicePass?: number; urlOnlyRetry?: boolean; youtubeDeadlineAt?: number; legacyRetryBudget?: LegacyRetryBudget; stageTimer?: RetryStageTimer; onLegacySeedProgress?: (progress: LegacyRetryProgress) => Promise<void> | void },
 ): Promise<{ debugLog?: any; inspection?: Awaited<ReturnType<typeof runChannelInspection>>; retryDirective?: CommunityRetryDirective; candidatePersistenceOk?: boolean } | void> {
   // Phase 0 lane attribution: explicit caller lane > execution marker > the
   // inspection shape. The attribution is observational only and never changes
@@ -5762,7 +5772,7 @@ export async function inspectAndValidateChannel(
         : undefined,
       socialLinks: rawDetails?.channelLinks || [],
       youtubeUrl: channel.youtube_url,
-      forceLiveFetch: isManualScan || (!rawDetails?.description && !isFreshAuthoritativeAboutEvidence({
+      forceLiveFetch: isManualScan || (!inspectionScope?.urlOnlyRetry && !rawDetails?.description && !isFreshAuthoritativeAboutEvidence({
         aboutEvidenceAuthoritative: rawDetails?.aboutEvidenceAuthoritative,
         aboutEvidenceObservedAt: rawDetails?.aboutEvidenceObservedAt,
       })),
@@ -5778,9 +5788,11 @@ export async function inspectAndValidateChannel(
           }
         : undefined,
       ledgerSeedUrls: inspectionScope?.seedUrls,
+      urlOnlyRetry: inspectionScope?.urlOnlyRetry,
+      youtubeDeadlineAt: inspectionScope?.youtubeDeadlineAt,
       legacyRetryBudget: inspectionScope?.legacyRetryBudget,
       stageTimer: inspectionScope?.stageTimer,
-      onLegacySeedProgress: inspectionScope?.onLegacySeedProgress
+      onLegacySeedProgress: inspectionScope?.onLegacySeedProgress,
     });
     // Carry only controls this run actually examined into any retry directive.
     // A pre-click failure leaves the previous per-seed offsets unchanged, so
@@ -5798,7 +5810,7 @@ export async function inspectAndValidateChannel(
     // canary setting, so quota and parser load stay bounded. Unvalidated
     // static candidates do not suppress expansion; downstream validation and
     // global dedupe still decide the winner.
-    if (inspection && isYouTubeSurfaceExpansionEligible(channel)) {
+    if (inspection && !inspectionScope?.urlOnlyRetry && isYouTubeSurfaceExpansionEligible(channel)) {
       // Read the canary settings only for eligible zero-invite channels so
       // ordinary inspections do not pay two settings queries.
       let youtubeExpansionEnabled = false;
