@@ -681,19 +681,32 @@ test('bloodTier treats static TradingView /x/<id> chart snapshots as clean misse
       if (badCanon.kind === 'complete-no-match') assert.equal(badCanon.interactiveEvidence, true, `${label} must escalate`);
     }
 
-    // 16. Exact uppercase directory char matching uppercase ID first char succeeds (qgy).
-    const upperMatch = await attemptBloodTier('https://www.tradingview.com/x/YKAQBisD', {
+    // 16. Real TradingView S3 always uses lowercase first-char directory even for uppercase-starting IDs.
+    const upperIdLowerDir = await attemptBloodTier('https://www.tradingview.com/x/KY6iF5N9', {
       resolveHost: publicResolver,
       fetchImpl: (async () => jsonResponse({
-        url: 'https://www.tradingview.com/x/YKAQBisD',
+        url: 'https://www.tradingview.com/x/KY6iF5N9',
         status: 200,
         title: 'Chart Image — TradingView',
         content_type: 'text/html',
-        content: tvSnapshotHtml('', 'https://s3.tradingview.com/snapshots/Y/YKAQBisD.png'),
+        content: tvSnapshotHtml('', 'https://s3.tradingview.com/snapshots/k/KY6iF5N9.png'),
       })) as typeof fetch,
     });
-    assert.equal(upperMatch.kind, 'complete-no-match');
-    if (upperMatch.kind === 'complete-no-match') assert.equal(upperMatch.interactiveEvidence, false);
+    assert.equal(upperIdLowerDir.kind, 'complete-no-match');
+    if (upperIdLowerDir.kind === 'complete-no-match') assert.equal(upperIdLowerDir.interactiveEvidence, false);
+
+    const upperIdUpperDir = await attemptBloodTier('https://www.tradingview.com/x/KY6iF5N9', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://www.tradingview.com/x/KY6iF5N9',
+        status: 200,
+        title: 'Chart Image — TradingView',
+        content_type: 'text/html',
+        content: tvSnapshotHtml('', 'https://s3.tradingview.com/snapshots/K/KY6iF5N9.png'),
+      })) as typeof fetch,
+    });
+    assert.equal(upperIdUpperDir.kind, 'complete-no-match');
+    if (upperIdUpperDir.kind === 'complete-no-match') assert.equal(upperIdUpperDir.interactiveEvidence, true);
 
     // 17. HTML5 parse5 "after head" reparenting bypasses: meta after </head>, duplicate <head>, self-closing <head/>.
     for (const [label, html] of [
