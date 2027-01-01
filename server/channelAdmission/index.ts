@@ -497,6 +497,14 @@ export function buildDirectAdmissionConfirmedChannel(input: {
     };
   }
 
+  if (existing?.scan_status === 'LOCKED') {
+    return {
+      channel: existing,
+      shouldEnqueueGate3: false,
+      skippedForRejectedCountry: false,
+    };
+  }
+
   const existingCompleted = existing?.scan_status === 'COMPLETED';
   const alreadyConfirmedCompleted = existingCompleted && existing?.trading_status === 'TRADING_CONFIRMED';
   if (alreadyConfirmedCompleted) {
@@ -1381,6 +1389,9 @@ export async function resolveAdmissionReview(input: {
       }
     }
   }
+  if (input.action === 'ADMIT') {
+    await assertCountryAllowed(targetCountry, `admission_human_review:${row.channel_id}`);
+  }
   const recorded = await recordAdmissionOutcome({
     decision: {
       candidateId: row.id,
@@ -1419,7 +1430,7 @@ export async function resolveAdmissionReview(input: {
         source,
         now,
       }));
-      await markChannelAdmitted({ channelId: row.channel_id, decisionId, status: 'ADMITTED' });
+      await markChannelAdmitted({ channelId: row.channel_id, decisionId, status: 'ADMITTED', deferSightingReconciliation: true });
     } else {
       existing.admitted_at = existing.admitted_at || now;
       existing.admission_status = 'ADMITTED';
@@ -1429,7 +1440,7 @@ export async function resolveAdmissionReview(input: {
         existing.trading_status = 'UNCERTAIN';
       }
       await upsertChannel(existing, { preserveDiscordOnUpdate: true });
-      await markChannelAdmitted({ channelId: row.channel_id, decisionId, status: 'ADMITTED' });
+      await markChannelAdmitted({ channelId: row.channel_id, decisionId, status: 'ADMITTED', deferSightingReconciliation: true });
     }
     candidate.admissionDecisionId = decisionId;
     candidate.admissionStatus = 'ADMITTED';
@@ -1439,17 +1450,114 @@ export async function resolveAdmissionReview(input: {
     candidate.admissionCitations = Array.isArray(row.semantic_output?.citations) ? row.semantic_output.citations : [];
     candidate.admissionEvidenceHash = row.evidence_hash || undefined;
     candidate.admissionCategory = 'General Trading';
-    const queued = await enqueueClassificationAfterAdmission({
+    const currentChannel = await getChannelById(row.channel_id);
+    let channelForDirectConfirm = currentChannel || null;
+    if (channelForDirectConfirm?.scan_status === 'LOCKED') {
+      await reconcileDeferredAdmissionSightings({ channelId: row.channel_id, status: 'ADMITTED' });
+      await reconcileClassificationSighting({
+        channelId: row.channel_id,
+        funnelOutcome: mapClassificationOutcomeToFunnelOutcome({
+          countryStatus: channelForDirectConfirm.country_status,
+          tradingStatus: channelForDirectConfirm.trading_status || 'UNCERTAIN',
+        }),
+        countryOutcome: channelForDirectConfirm.country_status,
+        tradingOutcome: channelForDirectConfirm.trading_status || 'UNCERTAIN',
+        persisted: true,
+        metadata: { directAdmissionConfirm: true, lockedRowPreserved: true },
+      });
+      return { status };
+    }
+    const existingWasRejectedOrSkipped = Boolean(
+      channelForDirectConfirm
+      && channelForDirectConfirm.country_status !== 'REJECTED'
+      && channelForDirectConfirm.scan_status !== 'COMPLETED'
+      && (
+        channelForDirectConfirm.trading_status === 'NON_TRADING'
+        || channelForDirectConfirm.trading_status === 'HUMAN_REJECTED'
+        || ['SKIPPED_EXCLUDED', 'SKIPPED_NON_TRADING', 'SKIPPED_LOW_AUDIENCE', 'FAILED_PERMANENT'].includes(channelForDirectConfirm.scan_status)
+      ),
+    );
+    if (existingWasRejectedOrSkipped && channelForDirectConfirm) {
+      if (
+        channelForDirectConfirm.trading_status === 'TRADING_CONFIRMED'
+        && channelForDirectConfirm.scan_status === 'FAILED_PERMANENT'
+        && (
+          evaluateLowAudienceGate(channelForDirectConfirm.subscriber_count || undefined).shouldSkipDeepEnrichment
+          || evaluateLowAudienceGate(candidate.subscriberCount || undefined).shouldSkipDeepEnrichment
+        )
+      ) {
+        const country = await validateChannelCountry({
+          channelName: evidence.channelName,
+          description: evidence.description,
+          videoTitles: evidence.videos.map(video => video.title),
+          videoDescriptions: evidence.videos.map(video => video.description),
+          locationTag: evidence.country,
+          externalLinks: evidence.links,
+        }, targetCountry);
+        const skippedForRejectedCountry = country.status === 'REJECTED'
+          && channelForDirectConfirm.country_status !== 'CONFIRMED';
+        const effectiveCountryStatus = skippedForRejectedCountry
+          ? 'REJECTED'
+          : channelForDirectConfirm.country_status;
+        await reconcileDeferredAdmissionSightings({ channelId: row.channel_id, status: 'ADMITTED' });
+        await reconcileClassificationSighting({
+          channelId: row.channel_id,
+          funnelOutcome: mapClassificationOutcomeToFunnelOutcome({
+            countryStatus: effectiveCountryStatus,
+            tradingStatus: channelForDirectConfirm.trading_status,
+          }),
+          countryOutcome: effectiveCountryStatus,
+          tradingOutcome: channelForDirectConfirm.trading_status,
+          persisted: !skippedForRejectedCountry,
+          metadata: {
+            directAdmissionConfirm: true,
+            lowAudienceSkipped: true,
+            ...(skippedForRejectedCountry ? { skippedForRejectedCountry: true } : {}),
+          },
+          includeAdmissionUncertain: skippedForRejectedCountry,
+        });
+        return { status };
+      }
+      // Explicit operator ADMIT override: reopen the terminal rejected/skipped
+      // row before confirming directly and enqueueing Gate 3 crawl. Preserve an
+      // already-confirmed trading status so dbCore's downgrade guard accepts it.
+      const reopened: ChannelRecord = {
+        ...channelForDirectConfirm,
+        scan_status: 'CLASSIFICATION_PENDING',
+        trading_status: channelForDirectConfirm.trading_status === 'TRADING_CONFIRMED'
+          ? 'TRADING_CONFIRMED'
+          : 'UNCERTAIN',
+        last_checked: now,
+      };
+      const applied = await upsertChannelWithResult(reopened, {
+        preserveDiscordOnUpdate: true,
+        requireStatusSnapshot: {
+          country: channelForDirectConfirm.country,
+          country_status: channelForDirectConfirm.country_status,
+          scan_status: channelForDirectConfirm.scan_status,
+          trading_status: channelForDirectConfirm.trading_status,
+        },
+      });
+      if (!applied) {
+        throw new Error('ADMISSION_OVERRIDE_REOPEN_FAILED');
+      }
+      channelForDirectConfirm = reopened;
+    }
+    const direct = await confirmAdmittedChannelDirectly({
+      evidence,
       candidate,
+      existing: channelForDirectConfirm,
+      decisionId,
       targetCountry,
       source,
       queryRunId: row.query_run_id || undefined,
       queryId: row.query_id || undefined,
       discoveryJobId: row.job_id || undefined,
       pageNumber: row.page_number || undefined,
-      admissionDecisionId: decisionId,
     });
-    if (!queued) throw new Error('ADMISSION_CLASSIFICATION_ENQUEUE_FAILED');
+    if (!direct.queued && !direct.skippedForRejectedCountry) {
+      throw new Error('ADMISSION_DIRECT_CRAWL_ENQUEUE_FAILED');
+    }
     return { status };
   } catch (error) {
     // The ledger decision is already durable. Reopen the candidate rather than

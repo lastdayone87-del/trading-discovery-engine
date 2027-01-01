@@ -1237,6 +1237,20 @@ Return ONLY a valid JSON object with format:
       if (!parsed && geminiRoutes.length > 0) {
         try {
           const orgIds = [...new Set(geminiRoutes.map(route => geminiRouteOrg(route)))];
+          const [initialCoolingOrgs, initialBlockedOrgs] = await Promise.all([
+            resolveCoolingGeminiOrgs(orgIds, orgId => getGeminiOrgSemanticCooldownExpiry(orgId)),
+            resolveBlockedGeminiOrgs(geminiRoutes, 'vocabulary-extraction'),
+          ]);
+          const hasCallableGeminiRoute = geminiRoutes.some(route => {
+            if (isGeminiRouteUnauthorizedBlocked(route)) return false;
+            const orgId = geminiRouteOrg(route);
+            if (initialCoolingOrgs.has(orgId)) return false;
+            const block = initialBlockedOrgs.get(orgId);
+            return !block || block.probeEligible === true;
+          });
+          if (!hasCallableGeminiRoute) {
+            console.info(`[Vocabulary Extraction] All Gemini routes cooling/blocked for channel ${channel.channel_id}; using heuristic vocabulary extraction without blocking crawl settlement.`);
+          } else {
           // callGeminiSafe only retries transient non-quota 503s; re-resolve
           // blocked/cooling orgs on each attempt so a fresh lockout is honored.
           const response = await callGeminiSafe(async () => {
@@ -1313,6 +1327,7 @@ Return ONLY a valid JSON object with format:
           // response must not be recorded as a successful extraction while
           // extracted-query discovery is paused.
           if (isAdmissible(geminiParsed)) parsed = geminiParsed;
+          }
         } catch (e: any) {
           const msg = e?.message || String(e);
           const isQuota = msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED') || msg.includes('quota');

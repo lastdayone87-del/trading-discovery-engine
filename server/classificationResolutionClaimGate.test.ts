@@ -24,7 +24,7 @@ test('probe-only claims are restricted to unhydrated stage-1/2 jobs', () => {
   const queue = readFileSync(new URL('./queueManager.ts', import.meta.url), 'utf8');
   assert.match(dbCore, /enrichProbeOnly=false/);
   assert.match(dbCore, /NOT \$5::boolean OR type <> 'ENRICH_CHANNEL'/);
-  assert.match(dbCore, /NOT \$6::boolean OR type <> '\$\{CLASSIFICATION_JOB_TYPE\}' OR \$\{nonAiSql\}/);
+  assert.match(dbCore, /NOT \$6::boolean OR type NOT IN \('\$\{CLASSIFICATION_JOB_TYPE\}','PROCESS_DISCOVERED_CHANNEL'\) OR \$\{nonAiSql\}/);
   assert.match(queue, /enrichProbeOnly = enrichmentProbe && !enrichmentFullyClaimable/);
   assert.match(queue, /RESOLUTION_CLAIM_BUDGET_GUARDS\],\s*enrichProbeOnly/);
 });

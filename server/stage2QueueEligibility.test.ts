@@ -183,7 +183,7 @@ test('nonAiClassificationEligibilitySql enforces per-job predicates including un
   assert.ok(!sql.includes('qwen:'));
 });
 
-test('queueManager uses per-job cooldown filtering, leaves PROCESS untouched, removes VERIFY from semanticGateNeeded, and peeks capacity without acquiring probe leases', () => {
+test('queueManager uses per-job cooldown filtering for both CLASSIFY and PROCESS, removes VERIFY from semanticGateNeeded, and peeks capacity without acquiring probe leases', () => {
   const gateBlock = queueSource.slice(
     queueSource.indexOf('const semanticGateNeeded ='),
     queueSource.indexOf('const geminiFreeSelectedForGate ='),
@@ -203,13 +203,13 @@ test('queueManager uses per-job cooldown filtering, leaves PROCESS untouched, re
 
   assert.match(queueSource, /Country, deterministic, Qwen-row and v13/);
   assert.ok(!queueSource.includes('Qwen-row and v12'));
-  assert.match(queueSource, /claimableOverride\?\.includes\('PROCESS_DISCOVERED_CHANNEL'\) && !\(await semanticRoutesCooling\(\)\) && await semanticCapacity\(\)/);
+  assert.match(queueSource, /if \(wantsProcess\) claimableTypes\.push\('PROCESS_DISCOVERED_CHANNEL'\);/);
 
   const claimHelpers = dbCoreSource.slice(
     dbCoreSource.indexOf('function claimJobEligibilityPredicatesSql('),
     dbCoreSource.indexOf('export async function claimNextJob('),
   );
-  assert.match(claimHelpers, /\(NOT \$6::boolean OR type <> '\$\{CLASSIFICATION_JOB_TYPE\}' OR \$\{nonAiSql\}\)/);
+  assert.match(claimHelpers, /\(NOT \$6::boolean OR type NOT IN \('\$\{CLASSIFICATION_JOB_TYPE\}','PROCESS_DISCOVERED_CHANNEL'\) OR \$\{nonAiSql\}\)/);
   assert.equal(
     (claimHelpers.match(/const eligibility = claimJobEligibilityPredicatesSql\(nonAiSql\);/g) || []).length,
     3,

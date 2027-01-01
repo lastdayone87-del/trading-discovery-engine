@@ -17,7 +17,11 @@ test('semantic claim gate and provider circuit are wired', () => {
   const verifyLine = queue.split('\n').find(line => line.includes("claimableTypes.push('VERIFY_CHANNEL_ADMISSION')")) || '';
   assert.doesNotMatch(verifyLine, /semanticRoutesCooling|semanticCapacity/, 'VERIFY claim condition must not consult semantic health');
   assert.match(queue, /claimableOverride\.includes\('ENRICH_CHANNEL'\)/);
-  assert.match(queue, /claimableOverride\?\.includes\('PROCESS_DISCOVERED_CHANNEL'\) && !\(await semanticRoutesCooling\(\)\) && await semanticCapacity\(\)/);
+  assert.match(queue, /const wantsProcess = Boolean\(claimableOverride\?\.includes\('PROCESS_DISCOVERED_CHANNEL'\)\);/);
+  assert.match(
+    queue,
+    /if \(wantsClassify \|\| wantsProcess\) \{\s*const classificationSemanticHealthy = !\(await semanticRoutesCooling\(\)\) && await semanticCapacity\(\);\s*classificationCooldownNonAiOnly = !classificationSemanticHealthy;\s*if \(wantsClassify\) claimableTypes\.push\(CLASSIFICATION_JOB_TYPE\);\s*if \(wantsProcess\) claimableTypes\.push\('PROCESS_DISCOVERED_CHANNEL'\);\s*\}/,
+  );
   assert.match(queue, /scopeKey: geminiRouteOrg\(route\)/);
   assert.match(dbCore, /providerCapacityExhausted/);
   assert.match(dbCore, /RETRYING_WITHOUT_ATTEMPT/);
