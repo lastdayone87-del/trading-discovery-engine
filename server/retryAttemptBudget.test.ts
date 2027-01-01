@@ -644,7 +644,7 @@ test('crawlExternalLinks emits retryable PARTIALLY_INSPECTED when Discord iframe
         '<html><head><title>Frames</title></head><body><iframe src="https://discord.com/widget?id=111111111111111111"></iframe><iframe src="https://discord.com/widget?id=222222222222222222"></iframe></body></html>',
       );
     }
-    if (url.includes('discord.com/api/guilds/')) {
+    if (/discord\.com\/api(?:\/v\d+)?\/guilds\//.test(url)) {
       discordFetches.push(url);
       return new Response(JSON.stringify({ id: '111111111111111111', name: 'Test Guild', instant_invite: null }), {
         status: 200,
@@ -675,6 +675,32 @@ test('crawlExternalLinks emits retryable PARTIALLY_INSPECTED when Discord iframe
   assert.equal(res.outcome, 'PARTIALLY_INSPECTED', 'truncated iframe crawl must not return clean INSPECTED_NO_MATCH');
   const iframePartials = res.observations.filter(o => o.outcome === 'PARTIALLY_INSPECTED' && o.retryable === true && o.failureClass === 'STATIC_BUDGET_GAP' && String(o.detail).includes('from same-page iframe'));
   assert.equal(iframePartials.length, 2, 'must emit retryable partial observation for every deferred iframe surface');
+
+  // Permitted-fetch control: maxPages: 2 fetches 1 root + 1 widget and defers the 2nd widget.
+  discordFetches.length = 0;
+  const resTwo = await crawlExternalLinks(
+    ['https://iframes.example/'],
+    [],
+    undefined,
+    fetchImpl,
+    'CREATOR_WEBSITES',
+    false,
+    undefined,
+    false,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    PUBLIC_RESOLVER,
+    { maxPages: 2, deadlineAt: Date.now() + 60_000 },
+  );
+  assert.equal(discordFetches.length, 1, 'maxPages: 2 must permit exactly one widget fetch');
+  assert.equal(resTwo.budgetCut, true);
+  assert.equal(
+    resTwo.observations.filter(o => o.outcome === 'PARTIALLY_INSPECTED' && o.failureClass === 'STATIC_BUDGET_GAP' && String(o.detail).includes('from same-page iframe')).length,
+    1,
+  );
 });
 
 test('crawlExternalLinks shares sliceFetchAttempts across links and guards same-origin iframe fetches', async () => {
@@ -832,6 +858,16 @@ test('queueManager guards legacy deferred sweep before ledger completion and avo
     queueSource,
     /onLegacySeedProgress: async \(progress: LegacyRetryProgress\) => \{[\s\S]{0,400}mergeLegacyRetryState\(legacyRetryState, \[\], progress\.deferredUrls, false\)/,
     'onLegacySeedProgress must not persist newly completed URLs before observation/candidate persistence',
+  );
+  assert.match(
+    queueSource,
+    /candidatePersistenceOk\s*=\s*false/,
+    'inspectAndValidateChannel catch must set candidatePersistenceOk = false',
+  );
+  assert.match(
+    queueSource,
+    /persistenceOk \? legacyProgress\.completedUrls : \[\]/,
+    'processNextSearchJob must not commit completedUrls when candidatePersistenceOk is false',
   );
 });
 

@@ -2575,7 +2575,13 @@ export async function processNextSearchJob(
           pagesInspected: legacyProgress.pagesInspected,
           budgetHit: legacyProgress.budgetHit,
         });
-        const nextState = mergeLegacyRetryState(legacyRetryState, legacyProgress.completedUrls, legacyProgress.deferredUrls, true);
+        const persistenceOk = (inspectionResult && typeof inspectionResult === 'object' ? inspectionResult.candidatePersistenceOk : undefined) !== false;
+        const nextState = mergeLegacyRetryState(
+          legacyRetryState,
+          persistenceOk ? legacyProgress.completedUrls : [],
+          persistenceOk ? legacyProgress.deferredUrls : [...legacyProgress.completedUrls, ...legacyProgress.deferredUrls],
+          true,
+        );
         if (shouldDeferLegacyRetrySlice(legacyRetryBudget, legacyProgress, nextState)) {
           // Merge legacyRetryState atomically onto the live payload inside
           // rescheduleJob's transaction so concurrent channelAdmission updates
@@ -5535,7 +5541,7 @@ export async function inspectAndValidateChannel(
   executionMarker?: { jobId: string; attemptNumber: number; generation?: number; isRetryOwnedReacquire?: boolean; clickOffsets?: Record<string, number> },
   attribution?: ChannelInspectionAttributionInput,
   inspectionScope?: { allowedUrls?: ReadonlySet<string>; seedUrls?: Array<{url:string;surface:string;leaseToken?:string|null;priority?:number}>; slicePass?: number; legacyRetryBudget?: LegacyRetryBudget; stageTimer?: RetryStageTimer; onLegacySeedProgress?: (progress: LegacyRetryProgress) => Promise<void> | void },
-): Promise<{ debugLog?: any; inspection?: Awaited<ReturnType<typeof runChannelInspection>>; retryDirective?: CommunityRetryDirective } | void> {
+): Promise<{ debugLog?: any; inspection?: Awaited<ReturnType<typeof runChannelInspection>>; retryDirective?: CommunityRetryDirective; candidatePersistenceOk?: boolean } | void> {
   // Phase 0 lane attribution: explicit caller lane > execution marker > the
   // inspection shape. The attribution is observational only and never changes
   // retry, validation, or projection behavior.
@@ -5642,6 +5648,7 @@ export async function inspectAndValidateChannel(
   // error paths must keep the ordinary stale-snapshot protection.
   let discordValidationProjected = false;
   let admittedInspection: typeof inspection;
+  let candidatePersistenceOk = true;
   try {
     // 1. Re-check Country Validation before Discord scanning
     // Provenance boundary: only creator-level fields may enter P2 matching.
@@ -6165,6 +6172,7 @@ export async function inspectAndValidateChannel(
     applyCommunityIntentEvidence(channel, inspection.communityIntent);
 
   } catch (err) {
+    candidatePersistenceOk = false;
     // Preserve any structured discovery even when validation or later
     // processing throws. If the choke-point claim itself failed, fall back to
     // the raw inspection (pre-existing behavior): this must run before catch
@@ -6203,7 +6211,7 @@ export async function inspectAndValidateChannel(
       retryDirective || inspection?.retryDirective,
     );
   }
-  return { debugLog: enableDebug ? finalDebugLog : undefined, inspection, retryDirective };
+  return { debugLog: enableDebug ? finalDebugLog : undefined, inspection, retryDirective, candidatePersistenceOk };
 }
 
 /**
