@@ -487,6 +487,50 @@ test('callDecision2 keeps exclusive probe lease across shared-org siblings so he
     assert.equal(released, 0, `status ${firstStatus} must settle probe healthy via recordSuccess`);
     assert.equal(succeeded, 1);
   }
+
+  // Non-unanimous cross-org 403 (org A returns 403, org B returns 200): org A gets lease-checked 90s backoff.
+  resetDecision2Cooldowns();
+  const crossEnv: NodeJS.ProcessEnv = {
+    GEMINI_API_KEY: 'key-a',
+    GEMINI_ORG_ID: 'org-a',
+    GEMINI_API_KEY_2: 'key-b',
+    GEMINI_ORG_ID_2: 'org-b',
+  };
+  const crossSettled: Array<{ scopeKey: string; reasonCode: string; resumeAt: number }> = [];
+  let crossAttempt = 0;
+  let crossReleased = 0;
+  const crossRes = await callDecision2({
+    text: 'trading channel',
+    channelId: 'UCcross-403-200',
+    checksum: 'chk-cross-403',
+    env: crossEnv,
+    now: () => nowMs,
+    capacity: {
+      getScopeBlocks: async () => new Map([
+        ['org-a', { state: 'EXHAUSTED', operation: '*', resumeAt: nowMs - 60_000, reasonCode: 'PROVIDER_QUOTA_DAILY', probeEligible: true }],
+        ['org-b', { state: 'EXHAUSTED', operation: '*', resumeAt: nowMs - 60_000, reasonCode: 'PROVIDER_QUOTA_DAILY', probeEligible: true }],
+      ]),
+      tryAcquireProbe: async (scopeKey) => ({ provider: 'gemini', scopeKey, operation: '*', leaseUntil: new Date(nowMs + 120_000).toISOString() }),
+      releaseProbe: async () => { crossReleased += 1; },
+      settleProbeExhausted: async (probe, inp) => {
+        crossSettled.push({ scopeKey: probe.scopeKey, reasonCode: inp.reasonCode, resumeAt: inp.resumeAt });
+        return true;
+      },
+      recordExhausted: async (inp) => inp.resumeAt,
+      recordSuccess: async () => undefined,
+    },
+    logger: { reserve: async () => `call-cross-${crossAttempt}`, complete: async () => undefined },
+    fetchImpl: async () => {
+      crossAttempt += 1;
+      if (crossAttempt === 1) return new Response('forbidden', { status: 403 });
+      return new Response(JSON.stringify(VALID_DECISION2_BODY), { status: 200 });
+    },
+  });
+  assert.equal(crossRes.ok, true);
+  assert.equal(crossReleased, 0);
+  assert.equal(crossSettled.length, 1);
+  assert.equal(crossSettled[0].reasonCode, 'DECISION2_HTTP_403');
+  assert.equal(crossSettled[0].resumeAt, nowMs + 90_000);
 });
 
 test('recordProviderCapacityExhausted SQL preserves BLOCKED, PROVIDER_ROUTE_UNAUTHORIZED, permanent NULL, and PROBING unauthorized reset time', async () => {

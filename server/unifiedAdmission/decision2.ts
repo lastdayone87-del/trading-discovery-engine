@@ -472,10 +472,12 @@ export async function callDecision2(input: {
             }
           }
           const errorCode = `DECISION2_HTTP_${response.status}`;
-          // Only defer 90s org backoff for provider-side 5xx (non-503):
-          // - 401/403 are credential failures handled by sibling failover and unanimous BLOCKED.
+          // Only defer 90s org backoff for provider-side 5xx (non-503) and 403:
+          // - 403 still lets shared-org siblings try under the held lease, and
+          //   unanimous 401/403 upgrades to 24h BLOCKED (clearing this entry).
+          // - A non-unanimous 403 (e.g. another org succeeds) still backs off 90s.
           // - 400 is a candidate/payload defect, not route capacity.
-          if (!rateLimited && !unauthorized && response.status >= 500) {
+          if (!rateLimited && !unauthorized && (response.status === 403 || response.status >= 500)) {
             recordDeferredProbeBackoff(slot.orgId, heldProbe, errorCode);
           }
           let completeSucceeded = false;
