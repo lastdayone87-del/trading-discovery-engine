@@ -701,30 +701,127 @@ export async function hasCommunityWorkRows(channelId: string, db?: CommunityWork
   return result.rows.length > 0;
 }
 
+export const BROWSER_UNAVAILABLE_PARK_REASONS = [
+  'REMOTE_BROWSER_UNAVAILABLE',
+  'RENDERED_FALLBACK_SATURATED',
+  'BROWSER_RUNTIME',
+  'BROWSER_RUNTIME_UNAVAILABLE',
+  'BROWSER_BINARY_MISSING',
+  'BROWSER_LINUX_DEPENDENCY_MISSING',
+  'BROWSER_PERMISSION_DENIED',
+  'BROWSER_LAUNCH_FAILED',
+  'BROWSER_GATE_SATURATION',
+  'CAPACITY_ADMISSION_UNAVAILABLE',
+] as const;
+
+export const REMOTE_BROWSER_ONLY_PARK_REASONS = [
+  'REMOTE_BROWSER_UNAVAILABLE',
+  'BROWSER_RUNTIME_UNAVAILABLE',
+] as const;
+
+export interface BrowserTierAvailabilityInput {
+  localBrowserUnavailable: boolean;
+  localChromiumEnabled: boolean;
+  remoteBrowserEnabled: boolean;
+  bloodEnabled: boolean;
+  bloodCoolingDown?: boolean;
+  moliEnabled: boolean;
+  moliCoolingDown?: boolean;
+  lightpandaEnabled: boolean;
+  lightpandaCoolingDown?: boolean;
+}
+
+/**
+ * Determine which parked browser failure reasons should stay parked rather than
+ * churning back into PENDING every maintenance tick. `localBrowserUnavailable`
+ * reflects only the local Chromium launch probe, and coarse park reasons
+ * (`REMOTE_BROWSER_UNAVAILABLE`, `BROWSER_RUNTIME_UNAVAILABLE`) can still be
+ * retried by any healthy enabled lightweight tier (Blood, Moli, Lightpanda).
+ */
+export function resolveSkippedCommunityParkReasons(input: BrowserTierAvailabilityInput): readonly string[] {
+  const localAvailable = !input.localBrowserUnavailable && input.localChromiumEnabled;
+  const fullChromiumAvailable = localAvailable || input.remoteBrowserEnabled;
+  const lightweightAvailable = (input.bloodEnabled && !input.bloodCoolingDown)
+    || (input.moliEnabled && !input.moliCoolingDown)
+    || (input.lightpandaEnabled && !input.lightpandaCoolingDown);
+  return (fullChromiumAvailable || lightweightAvailable) ? [] : BROWSER_UNAVAILABLE_PARK_REASONS;
+}
+
+async function promoteDueCommunityWorkInternal(params: {
+  db?: CommunityWorkDb;
+  limit: number;
+  channelId?: string;
+  options?: { skipBrowserParked?: boolean; skipParkReasons?: readonly string[] };
+}): Promise<number> {
+  const databaseClient = await database(params.db);
+  const options = params.options || {};
+  const excludedReasons = options.skipParkReasons
+    ? [...options.skipParkReasons]
+    : (options.skipBrowserParked === true ? [...BROWSER_UNAVAILABLE_PARK_REASONS] : []);
+  const boundedLimit = Math.max(1, Math.floor(params.limit));
+  const excludedParam = excludedReasons.length > 0 ? excludedReasons : null;
+  const result = params.channelId !== undefined
+    ? await databaseClient.query(
+      `WITH due AS (
+         SELECT work_key
+           FROM community_acquisition_url_state
+          WHERE channel_id = $1
+            AND state IN ('PARKED_INFRA','PARKED_EXTERNAL')
+            AND next_eligible_at <= now()
+            AND ($3::text[] IS NULL OR COALESCE(terminal_reason, '') <> ALL($3::text[]))
+          ORDER BY next_eligible_at, first_observed_at, work_key
+          LIMIT $2
+          FOR UPDATE SKIP LOCKED
+       )
+       UPDATE community_acquisition_url_state s
+          SET state='PENDING', next_eligible_at=now(), updated_at=now()
+         FROM due
+        WHERE s.work_key=due.work_key
+        RETURNING s.work_key`,
+      [params.channelId, boundedLimit, excludedParam],
+    )
+    : await databaseClient.query(
+      `WITH due AS (
+         SELECT work_key
+           FROM community_acquisition_url_state
+          WHERE state IN ('PARKED_INFRA','PARKED_EXTERNAL')
+            AND next_eligible_at <= now()
+            AND ($2::text[] IS NULL OR COALESCE(terminal_reason, '') <> ALL($2::text[]))
+          ORDER BY next_eligible_at, first_observed_at, work_key
+          LIMIT $1
+          FOR UPDATE SKIP LOCKED
+       )
+       UPDATE community_acquisition_url_state s
+          SET state='PENDING', next_eligible_at=now(), updated_at=now()
+         FROM due
+        WHERE s.work_key=due.work_key
+        RETURNING s.work_key`,
+      [boundedLimit, excludedParam],
+    );
+  return result.rowCount || 0;
+}
+
 /** Promote bounded parked rows whose backoff has elapsed. */
 export async function promoteDueCommunityWork(
   db?: CommunityWorkDb,
   limit = 100,
+  options: { skipBrowserParked?: boolean; skipParkReasons?: readonly string[] } = {},
 ): Promise<number> {
-  const databaseClient = await database(db);
-  const result = await databaseClient.query(
-    `WITH due AS (
-       SELECT work_key
-         FROM community_acquisition_url_state
-        WHERE state IN ('PARKED_INFRA','PARKED_EXTERNAL')
-          AND next_eligible_at <= now()
-        ORDER BY next_eligible_at, first_observed_at, work_key
-        LIMIT $1
-        FOR UPDATE SKIP LOCKED
-     )
-     UPDATE community_acquisition_url_state s
-        SET state='PENDING', next_eligible_at=now(), updated_at=now()
-       FROM due
-      WHERE s.work_key=due.work_key
-      RETURNING s.work_key`,
-    [Math.max(1, Math.floor(limit))],
-  );
-  return result.rowCount || 0;
+  return promoteDueCommunityWorkInternal({ db, limit, options });
+}
+
+/**
+ * Promote bounded due parked rows for a single channel using the
+ * `(channel_id, state, next_eligible_at)` index so a woken retry job can
+ * immediately claim its own due URLs without running a global table sweep.
+ */
+export async function promoteDueCommunityWorkForChannel(
+  channelId: string,
+  db?: CommunityWorkDb,
+  limit = 8,
+  options: { skipBrowserParked?: boolean; skipParkReasons?: readonly string[] } = {},
+): Promise<number> {
+  return promoteDueCommunityWorkInternal({ db, limit, channelId, options });
 }
 
 /** Reset crashed RUNNING leases without charging an attempt. */

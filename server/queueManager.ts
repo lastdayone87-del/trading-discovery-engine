@@ -186,7 +186,6 @@ import {
   classificationJobIdempotencyKey,
   classificationDayBucket,
   classificationQueryScopeKey,
-  isNonAiClassificationJob,
   mapClassificationOutcomeToFunnelOutcome,
   resolveClassificationDecouplingConfig,
   resolveDiscoveryWorkerLanePlan,
@@ -219,7 +218,7 @@ import { processFeaturedChannelInspectionJob } from './featuredChannelAdapterWor
 import { processCountryBoundaryReprocessJob } from './countryBoundaryRecovery';
 import { QuotaAllocationExhaustedError } from './quotaCapacity';
 import { isGeminiSemanticCooldownActive, isGeminiOrgCooldownActive, isGeminiFreeSemanticCooldownActive } from './providerResilience';
-import { getSemanticCapacityStatus, releaseProviderCapacityProbe, type ProviderCapacityProbe, type ProviderCapacityStatus } from './providerCapacityState';
+import { peekSemanticCapacityAvailableCached } from './providerCapacityState';
 import { configuredGeminiRoutes, geminiRouteOrg } from './evidenceEngine/providers/GeminiSemanticProvider';
 import { shouldUseGeminiFreeSemantic, configuredGeminiFreeRoutes, geminiFreeCredentialExhausted } from './evidenceEngine/providers/GeminiFreeSemanticProvider';
 import { recordExecutionStage, withExecutionTrace } from './executionTrace';
@@ -250,12 +249,16 @@ import {
   completeCommunityWorkSlice,
   hasCommunityWorkRows,
   materializeCommunityWorkForChannel,
-  promoteDueCommunityWork,
+  promoteDueCommunityWorkForChannel,
   releaseCommunityWorkSlice,
-  resetStaleCommunityWork,
+  resolveSkippedCommunityParkReasons,
   retireTerminalChannelCommunityWork,
   retireUnusableCommunityWork,
 } from './communityAcquisitionWorkStore';
+import { bloodTierConfigFromEnv, isBloodTierCoolingDown } from './bloodTier';
+import { isMoliTierCoolingDown, moliTierConfigFromEnv } from './browserCommunityFallback';
+import { isLightpandaTierCoolingDown, lightpandaTierConfigFromEnv } from './lightpandaTier';
+import { localChromiumFallbackEnabled, remoteBrowserTierConfigFromEnv } from './remoteBrowserTier';
 
 const WORKER_ID = `worker_${process.pid}`;
 
@@ -2104,6 +2107,7 @@ async function runCommunityLedgerRetrySlice(
   job: DurableJob,
   rawDetails?: DiscoveredChannelRaw,
   stageTimer?: RetryStageTimer,
+  youtubeDeadlineAt?: number,
 ): Promise<boolean> {
   const db = await getDb();
   // A terminal channel cannot acquire anything. Retire its active ledger work
@@ -2115,10 +2119,8 @@ async function runCommunityLedgerRetrySlice(
     return true;
   }
   const runLedgerPrep = async () => {
-    await resetStaleCommunityWork(db);
     await materializeCommunityWorkForChannel(channel.channel_id, { db });
     await retireUnusableCommunityWork(channel.channel_id, db);
-    await promoteDueCommunityWork(db, 200);
   };
   if (stageTimer) {
     await stageTimer.measure('ledgerPrepMs', runLedgerPrep);
@@ -2128,17 +2130,39 @@ async function runCommunityLedgerRetrySlice(
   if (!(await hasCommunityWorkRows(channel.channel_id, db))) return false;
   stageTimer?.setMode('ledger');
 
+  // Channel-scoped indexed promotion (`channel_id, state, next_eligible_at`) so
+  // a woken job immediately claims its own due parked URLs without waiting for
+  // the 60s global sweep, while preserving browser-unavailable exclusions.
+  const skipParkReasons = resolveSkippedCommunityParkReasons({
+    localBrowserUnavailable: browserCapabilityIsUnavailable(),
+    localChromiumEnabled: localChromiumFallbackEnabled(),
+    remoteBrowserEnabled: remoteBrowserTierConfigFromEnv().enabled,
+    bloodEnabled: bloodTierConfigFromEnv().enabled,
+    bloodCoolingDown: isBloodTierCoolingDown(),
+    moliEnabled: moliTierConfigFromEnv().enabled,
+    moliCoolingDown: isMoliTierCoolingDown(),
+    lightpandaEnabled: lightpandaTierConfigFromEnv().enabled,
+    lightpandaCoolingDown: isLightpandaTierCoolingDown(),
+  });
+  await promoteDueCommunityWorkForChannel(channel.channel_id, db, 8, { skipParkReasons });
+
   const slice = await claimCommunityWorkSlice(channel.channel_id, db, 8);
-  const deferred = (summary: Awaited<ReturnType<typeof communityWorkSummary>>) => Object.assign(
-    new Error('Community acquisition ledger slice is waiting for capacity'),
-    {
-      code: COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE,
-      retryable: true,
-      retryAt: summary.minNextEligibleAt
-        ? Date.parse(summary.minNextEligibleAt)
-        : Date.now() + 5 * 60_000,
-    },
-  );
+  const deferred = (summary: Awaited<ReturnType<typeof communityWorkSummary>>) => {
+    const nowMs = Date.now();
+    const parsedMin = summary.minNextEligibleAt ? Date.parse(summary.minNextEligibleAt) : NaN;
+    const rawRetryAt = Number.isFinite(parsedMin) ? parsedMin : nowMs + 5 * 60_000;
+    const retryAt = skipParkReasons.length > 0 && rawRetryAt <= nowMs
+      ? nowMs + 60_000
+      : rawRetryAt;
+    return Object.assign(
+      new Error('Community acquisition ledger slice is waiting for capacity'),
+      {
+        code: COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE,
+        retryable: true,
+        retryAt,
+      },
+    );
+  };
 
   if (slice.length === 0) {
     const summary = await communityWorkSummary(channel.channel_id, db);
@@ -2184,7 +2208,14 @@ async function runCommunityLedgerRetrySlice(
         jobId: job.id,
         slicePass: Math.max(1, job.attempts || 1),
       },
-      { allowedUrls, seedUrls, slicePass: Math.max(1, job.attempts || 1), stageTimer },
+      {
+        allowedUrls,
+        seedUrls,
+        slicePass: Math.max(1, job.attempts || 1),
+        urlOnlyRetry: true,
+        youtubeDeadlineAt: youtubeDeadlineAt ?? (Date.now() + 30_000),
+        stageTimer,
+      },
     );
   } catch (error) {
     await releaseCommunityWorkSlice(slice, db, new Date(Date.now() + 60_000).toISOString());
@@ -2314,8 +2345,7 @@ export async function processNextSearchJob(
       : await isGeminiSemanticCooldownActive();
     return geminiCooling;
   };
-  let semanticCapacityProbe: Promise<ProviderCapacityStatus> | null = null;
-  let takenCapacityProbe: ProviderCapacityProbe | null = null;
+  let semanticCapacityCheck: Promise<boolean> | null = null;
   const semanticCapacity = async (): Promise<boolean> => {
     if (!semanticGateNeeded) return true;
     if (geminiFreeSelectedForGate) {
@@ -2323,42 +2353,18 @@ export async function processNextSearchJob(
     } else if (await freeTierFallbackHealthy()) {
       return true;
     }
-    // Resolve lazily, only when this tick is about to offer a semantic job
-    // type. Taking the one-shot probe lease on a tick that never claims
-    // semantic work would block the real probe for the lease duration.
-    if (!semanticCapacityProbe) {
-      semanticCapacityProbe = getSemanticCapacityStatus(semanticCapacityAccounts);
-    }
-    const status = await semanticCapacityProbe;
-    if (status.probe && status.probeAccount) takenCapacityProbe = status.probeAccount;
-    return status.available;
-  };
-  const semanticJobTypes = new Set<string>([
-    CLASSIFICATION_JOB_TYPE,
-    ADMISSION_VERIFICATION_JOB_TYPE,
-    'PROCESS_DISCOVERED_CHANNEL',
-    'ENRICH_CHANNEL',
-    'POST_APPROVAL_ENRICH',
-    'FORCE_REVIEW_RESCAN',
-    'RESOLVE_STAGED_CANDIDATE',
-  ]);
-  const releaseUnusedCapacityProbe = async (
-    jobType?: string,
-    options?: { jobPayload?: unknown; admissionModeActive?: boolean; glmOperational?: boolean; alreadyConfirmedTrading?: boolean },
-  ): Promise<void> => {
-    if (!takenCapacityProbe) return;
-    const isNonAiClassification = (jobType === CLASSIFICATION_JOB_TYPE || jobType === 'PROCESS_DISCOVERED_CHANNEL')
-      && isNonAiClassificationJob(options?.jobPayload, {
-        admissionModeActive: options?.admissionModeActive === true,
-        glmOperational: options?.glmOperational === true,
-        alreadyConfirmedTrading: options?.alreadyConfirmedTrading === true,
+    // Non-mutating peek: this claim gate never passes a probe lease into the
+    // claimed job handler, so acquiring a probe lease here would strand
+    // PROBING leases that prevent recovery probes and healthy serving. Read
+    // errors fail open to match the prior status helper so a transient or
+    // pre-migration DB failure does not freeze discovery.
+    if (!semanticCapacityCheck) {
+      semanticCapacityCheck = peekSemanticCapacityAvailableCached(semanticCapacityAccounts).catch(error => {
+        console.warn('[ProviderCapacity] Capacity peek failed; allowing claim:', String(error?.message || error));
+        return true;
       });
-    if (jobType && semanticJobTypes.has(jobType) && !isNonAiClassification) return;
-    const probe = takenCapacityProbe;
-    takenCapacityProbe = null;
-    await releaseProviderCapacityProbe(probe).catch(error => {
-      console.warn('[ProviderCapacity] Failed to release an unused probe lease:', String(error?.message || error));
-    });
+    }
+    return semanticCapacityCheck;
   };
   if (!pauseStates.searchJobs && (!claimableOverride || claimableOverride.includes('SEARCH_YOUTUBE'))) claimableTypes.push('SEARCH_YOUTUBE');
   if (!pauseStates.searchJobs && (!claimableOverride || claimableOverride.includes('MANUAL_SEARCH_PAGE'))) claimableTypes.push('MANUAL_SEARCH_PAGE');
@@ -2459,39 +2465,20 @@ export async function processNextSearchJob(
     if(control.rowCount&&!control.rows[0].scoring_paused&&(!claimableOverride||claimableOverride.includes('SCORE_CANDIDATES')))claimableTypes.push('SCORE_CANDIDATES');
     if(control.rowCount&&!control.rows[0].ai_paused&&(!claimableOverride||claimableOverride.includes('AI_ADJUDICATE_CANDIDATE')))claimableTypes.push('AI_ADJUDICATE_CANDIDATE');
   }
-  if (claimableTypes.length === 0) { await releaseUnusedCapacityProbe(); return false; }
+  if (claimableTypes.length === 0) return false;
 
   const glmOperational = glmCascadeOperational();
   const browserBlockedRetryPatterns = browserCapabilityIsUnavailable() ? ['%BROWSER_RUNTIME_UNAVAILABLE%'] : undefined;
-  let job: DurableJob | null = null;
-  try {
-    job = await claimNextJob(
-      workerId,
-      claimableTypes,
-      browserBlockedRetryPatterns,
-      ['RECONCILIATION_REQUIRED'],
-      [...CORPUS_CLAIM_BUDGET_GUARDS, ...RESOLUTION_CLAIM_BUDGET_GUARDS],
-      enrichProbeOnly,
-      classificationCooldownNonAiOnly ? { nonAiOnly: true, admissionModeActive, glmOperational } : undefined,
-    );
-  } catch (error) {
-    await releaseUnusedCapacityProbe();
-    throw error;
-  }
-  if (!job) { await releaseUnusedCapacityProbe(); return false; }
-  // A probe is permission for semantic work only. If this tick claimed a
-  // search/enrichment job or a non-AI classification handoff instead, release
-  // the lease immediately.
-  let claimedAlreadyConfirmed = false;
-  if (takenCapacityProbe && (job.type === CLASSIFICATION_JOB_TYPE || job.type === 'PROCESS_DISCOVERED_CHANNEL')) {
-    const p = job.payload as Record<string, any> | undefined;
-    const claimedChannelId = String(p?.candidate?.channelId || p?.raw?.channelId || p?.channelId || '');
-    if (claimedChannelId) {
-      const existingClaimed = await getChannelById(claimedChannelId).catch(() => null);
-      claimedAlreadyConfirmed = existingClaimed?.trading_status === 'TRADING_CONFIRMED';
-    }
-  }
-  await releaseUnusedCapacityProbe(job.type, { jobPayload: job.payload, admissionModeActive, glmOperational, alreadyConfirmedTrading: claimedAlreadyConfirmed });
+  const job = await claimNextJob(
+    workerId,
+    claimableTypes,
+    browserBlockedRetryPatterns,
+    ['RECONCILIATION_REQUIRED'],
+    [...CORPUS_CLAIM_BUDGET_GUARDS, ...RESOLUTION_CLAIM_BUDGET_GUARDS],
+    enrichProbeOnly,
+    classificationCooldownNonAiOnly ? { nonAiOnly: true, admissionModeActive, glmOperational } : undefined,
+  );
+  if (!job) return false;
   const investigationId=String(job.payload?.investigationId||''),investigationStepId=String(job.payload?.investigationStepId||'');
   const traceId=String(job.payload?.traceId||'');
   return withExecutionTrace(traceId, async()=>{
@@ -2538,7 +2525,8 @@ export async function processNextSearchJob(
       // Phase 1: once the URL ledger exists, the channel job is a batch owner
       // and a bounded slice owns the actual crawl/attempt budget. A false
       // return means no ledger rows are available, so legacy behavior runs.
-      if (!hasPendingLegacyDeferred && await runCommunityLedgerRetrySlice(channel, job, rawDetails, stageTimer)) return true;
+      const retryYoutubeDeadlineAt = Date.now() + 30_000;
+      if (!hasPendingLegacyDeferred && await runCommunityLedgerRetrySlice(channel, job, rawDetails, stageTimer, retryYoutubeDeadlineAt)) return true;
       stageTimer.setMode('legacy');
       // job.attempts is the post-claim number matching this attempt's
       // job_attempts row; the marker call throws on a stale/recovered claim so
@@ -2563,6 +2551,7 @@ export async function processNextSearchJob(
         {
           legacyRetryBudget,
           stageTimer,
+          youtubeDeadlineAt: retryYoutubeDeadlineAt,
           onLegacySeedProgress: async (progress: LegacyRetryProgress) => {
             // Crash-safe ordering: never durably mark newly completed URLs until
             // inspectAndValidateChannel finishes persisting observations and
@@ -5663,7 +5652,7 @@ export async function inspectAndValidateChannel(
   scheduleRetry: boolean = true,
   executionMarker?: { jobId: string; attemptNumber: number; generation?: number; isRetryOwnedReacquire?: boolean; clickOffsets?: Record<string, number> },
   attribution?: ChannelInspectionAttributionInput,
-  inspectionScope?: { allowedUrls?: ReadonlySet<string>; seedUrls?: Array<{url:string;surface:string;leaseToken?:string|null;priority?:number}>; slicePass?: number; legacyRetryBudget?: LegacyRetryBudget; stageTimer?: RetryStageTimer; onLegacySeedProgress?: (progress: LegacyRetryProgress) => Promise<void> | void },
+  inspectionScope?: { allowedUrls?: ReadonlySet<string>; seedUrls?: Array<{url:string;surface:string;leaseToken?:string|null;priority?:number}>; slicePass?: number; urlOnlyRetry?: boolean; youtubeDeadlineAt?: number; legacyRetryBudget?: LegacyRetryBudget; stageTimer?: RetryStageTimer; onLegacySeedProgress?: (progress: LegacyRetryProgress) => Promise<void> | void },
 ): Promise<{ debugLog?: any; inspection?: Awaited<ReturnType<typeof runChannelInspection>>; retryDirective?: CommunityRetryDirective; candidatePersistenceOk?: boolean } | void> {
   // Phase 0 lane attribution: explicit caller lane > execution marker > the
   // inspection shape. The attribution is observational only and never changes
@@ -5861,7 +5850,7 @@ export async function inspectAndValidateChannel(
         : undefined,
       socialLinks: rawDetails?.channelLinks || [],
       youtubeUrl: channel.youtube_url,
-      forceLiveFetch: isManualScan || (!rawDetails?.description && !isFreshAuthoritativeAboutEvidence({
+      forceLiveFetch: isManualScan || (!inspectionScope?.urlOnlyRetry && !rawDetails?.description && !isFreshAuthoritativeAboutEvidence({
         aboutEvidenceAuthoritative: rawDetails?.aboutEvidenceAuthoritative,
         aboutEvidenceObservedAt: rawDetails?.aboutEvidenceObservedAt,
       })),
@@ -5877,9 +5866,11 @@ export async function inspectAndValidateChannel(
           }
         : undefined,
       ledgerSeedUrls: inspectionScope?.seedUrls,
+      urlOnlyRetry: inspectionScope?.urlOnlyRetry,
+      youtubeDeadlineAt: inspectionScope?.youtubeDeadlineAt,
       legacyRetryBudget: inspectionScope?.legacyRetryBudget,
       stageTimer: inspectionScope?.stageTimer,
-      onLegacySeedProgress: inspectionScope?.onLegacySeedProgress
+      onLegacySeedProgress: inspectionScope?.onLegacySeedProgress,
     });
     // Carry only controls this run actually examined into any retry directive.
     // A pre-click failure leaves the previous per-seed offsets unchanged, so
@@ -5897,7 +5888,7 @@ export async function inspectAndValidateChannel(
     // canary setting, so quota and parser load stay bounded. Unvalidated
     // static candidates do not suppress expansion; downstream validation and
     // global dedupe still decide the winner.
-    if (inspection && isYouTubeSurfaceExpansionEligible(channel)) {
+    if (inspection && !inspectionScope?.urlOnlyRetry && isYouTubeSurfaceExpansionEligible(channel)) {
       // Read the canary settings only for eligible zero-invite channels so
       // ordinary inspections do not pay two settings queries.
       let youtubeExpansionEnabled = false;

@@ -55,6 +55,7 @@ import type { DiscoveredChannelRaw } from '../youtube';
 import { buildGlmDirectClassification } from '../glmLane/directClassification';
 import { glmCascadeOperational } from '../glmLane/policy';
 import { boundGlmCandidate, enqueueGlmClassification, findGlmDecisionForSnapshot, glmPendingJobExists, markGlmAdmissionHandoff } from '../glmLane/worker';
+import { DECISION_2_OPERATION } from '../unifiedAdmission/decision2';
 import { peekSemanticCapacityAvailable } from '../providerCapacityState';
 import { configuredGeminiRoutes, geminiRouteOrg } from '../evidenceEngine/providers/GeminiSemanticProvider';
 
@@ -2208,7 +2209,7 @@ export async function verifyAdmissionCandidate(
         // park, skipping GLM. Errors propagate to the fail-closed catch at
         // the call site below.
         if (await unifiedDailyBudgetExhausted()) return false;
-        return peekSemanticCapacityAvailable(accounts);
+        return peekSemanticCapacityAvailable(accounts, Date.now(), undefined, DECISION_2_OPERATION);
       });
     try {
       const gate = await evaluatePreSemanticGate(gateSnapshot, {

@@ -6,9 +6,10 @@ test('semantic claim gate and provider circuit are wired', () => {
   const queue = readFileSync(new URL('./queueManager.ts', import.meta.url), 'utf8');
   const dbCore = readFileSync(new URL('./dbCore.ts', import.meta.url), 'utf8');
   const resilience = readFileSync(new URL('./providerResilience.ts', import.meta.url), 'utf8');
-  assert.match(queue, /getSemanticCapacityStatus/);
+  assert.doesNotMatch(queue, /getSemanticCapacityStatus/);
+  assert.doesNotMatch(queue, /releaseUnusedCapacityProbe/);
   assert.match(queue, /await semanticCapacity\(\)/);
-  assert.match(queue, /getSemanticCapacityStatus\(semanticCapacityAccounts\)/);
+  assert.match(queue, /peekSemanticCapacityAvailableCached\(semanticCapacityAccounts\)/);
   // Fix #1: admission claims are NOT gated on semantic health (local
   // stages run regardless; semantic stages precheck capacity inside the
   // admission job). The durable circuit still gates classification/process.
@@ -16,7 +17,6 @@ test('semantic claim gate and provider circuit are wired', () => {
   const verifyLine = queue.split('\n').find(line => line.includes("claimableTypes.push('VERIFY_CHANNEL_ADMISSION')")) || '';
   assert.doesNotMatch(verifyLine, /semanticRoutesCooling|semanticCapacity/, 'VERIFY claim condition must not consult semantic health');
   assert.match(queue, /claimableOverride\.includes\('ENRICH_CHANNEL'\)/);
-  assert.match(queue, /releaseUnusedCapacityProbe\(\)/);
   assert.match(queue, /const wantsProcess = Boolean\(claimableOverride\?\.includes\('PROCESS_DISCOVERED_CHANNEL'\)\);/);
   assert.match(
     queue,

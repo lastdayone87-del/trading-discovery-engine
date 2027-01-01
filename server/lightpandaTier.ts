@@ -132,6 +132,10 @@ export interface LightpandaTierOptions {
   resolveHost?: DnsResolver;
 }
 
+export function isLightpandaTierCoolingDown(nowMs: number = Date.now()): boolean {
+  return nowMs < lightpandaConnectBlockedUntil;
+}
+
 /**
  * Attempt the Lightpanda tier for one seed. Never throws; page-level
  * failures never reset the shared daemon connection (only connection
