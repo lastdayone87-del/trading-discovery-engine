@@ -5321,6 +5321,7 @@ export async function maybeRouteConfirmedChannelToGate3Crawl(
   const loadChannel = deps?.getChannelById ?? getChannelById;
   const existing = await loadChannel(input.channelId);
   if (!existing || existing.trading_status !== 'TRADING_CONFIRMED') return false;
+  if (existing.country_status !== 'CONFIRMED') return false;
   if (isTerminalState(existing)) return false;
   const scanStatus = String(existing.scan_status || '');
   if (scanStatus === 'COMPLETED' || scanStatus === 'LOCKED' || scanStatus === 'FAILED_PERMANENT' || scanStatus.startsWith('SKIPPED_')) return false;

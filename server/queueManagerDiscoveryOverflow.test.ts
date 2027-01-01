@@ -38,8 +38,11 @@ test('overflow jobs run in the enrichment lane with admission already decided', 
 });
 
 test('overflow jobs stay claimable for non-AI/admitted rows during cooldown and run only in the enrichment pool', () => {
-  assert.match(source, /const wantsProcess = Boolean\(claimableOverride\?\.includes\('PROCESS_DISCOVERED_CHANNEL'\)\);/);
-  assert.match(source, /if \(wantsProcess\) claimableTypes\.push\('PROCESS_DISCOVERED_CHANNEL'\);/);
+  assert.match(
+    source,
+    /if \(wantsClassify \|\| wantsProcess\) \{\s*const classificationSemanticHealthy = !\(await semanticRoutesCooling\(\)\) && await semanticCapacity\(\);\s*classificationCooldownNonAiOnly = !classificationSemanticHealthy;\s*if \(wantsClassify\) claimableTypes\.push\(CLASSIFICATION_JOB_TYPE\);\s*if \(wantsProcess\) claimableTypes\.push\('PROCESS_DISCOVERED_CHANNEL'\);\s*\}/,
+  );
+  assert.match(source, /classificationCooldownNonAiOnly \? \{ nonAiOnly: true, admissionModeActive, glmOperational \} : undefined/);
   assert.match(source, /\[CLASSIFICATION_JOB_TYPE, ADMISSION_VERIFICATION_JOB_TYPE, 'PROCESS_DISCOVERED_CHANNEL'\]/);
 });
 

@@ -496,6 +496,14 @@ export function buildDirectAdmissionConfirmedChannel(input: {
     };
   }
 
+  if (existing?.scan_status === 'LOCKED') {
+    return {
+      channel: existing,
+      shouldEnqueueGate3: false,
+      skippedForRejectedCountry: false,
+    };
+  }
+
   const existingCompleted = existing?.scan_status === 'COMPLETED';
   const alreadyConfirmedCompleted = existingCompleted && existing?.trading_status === 'TRADING_CONFIRMED';
   if (alreadyConfirmedCompleted) {
@@ -1439,36 +1447,36 @@ export async function resolveAdmissionReview(input: {
     candidate.admissionEvidenceHash = row.evidence_hash || undefined;
     candidate.admissionCategory = 'General Trading';
     const currentChannel = await getChannelById(row.channel_id);
-    const existingWasRejectedOrSkipped = Boolean(
-      currentChannel
-      && currentChannel.country_status !== 'REJECTED'
-      && (
-        currentChannel.trading_status === 'NON_TRADING'
-        || currentChannel.trading_status === 'HUMAN_REJECTED'
-        || ['SKIPPED_EXCLUDED', 'SKIPPED_NON_TRADING', 'SKIPPED_LOW_AUDIENCE', 'FAILED_PERMANENT'].includes(currentChannel.scan_status)
-      ),
-    );
-    if (existingWasRejectedOrSkipped) {
-      // Preserve explicit operator override behavior for previously rejected or
-      // skipped rows instead of letting confirmAdmittedChannelDirectly silently no-op.
-      const queued = await enqueueClassificationAfterAdmission({
-        candidate,
-        targetCountry,
-        source,
-        queryRunId: row.query_run_id || undefined,
-        queryId: row.query_id || undefined,
-        discoveryJobId: row.job_id || undefined,
-        pageNumber: row.page_number || undefined,
-        admissionDecisionId: decisionId,
-      });
-      if (!queued) throw new Error('ADMISSION_CLASSIFICATION_ENQUEUE_FAILED');
+    let channelForDirectConfirm = currentChannel || null;
+    if (channelForDirectConfirm?.scan_status === 'LOCKED') {
       await reconcileDeferredAdmissionSightings({ channelId: row.channel_id, status: 'ADMITTED' });
       return { status };
+    }
+    const existingWasRejectedOrSkipped = Boolean(
+      channelForDirectConfirm
+      && channelForDirectConfirm.country_status !== 'REJECTED'
+      && (
+        channelForDirectConfirm.trading_status === 'NON_TRADING'
+        || channelForDirectConfirm.trading_status === 'HUMAN_REJECTED'
+        || ['SKIPPED_EXCLUDED', 'SKIPPED_NON_TRADING', 'SKIPPED_LOW_AUDIENCE', 'FAILED_PERMANENT'].includes(channelForDirectConfirm.scan_status)
+      ),
+    );
+    if (existingWasRejectedOrSkipped && channelForDirectConfirm) {
+      // Explicit operator ADMIT override: reopen the terminal rejected/skipped
+      // row before confirming directly and enqueueing Gate 3 crawl.
+      const reopened: ChannelRecord = {
+        ...channelForDirectConfirm,
+        scan_status: 'CLASSIFICATION_PENDING',
+        trading_status: 'UNCERTAIN',
+        last_checked: now,
+      };
+      await upsertChannel(reopened, { preserveDiscordOnUpdate: true });
+      channelForDirectConfirm = reopened;
     }
     const direct = await confirmAdmittedChannelDirectly({
       evidence,
       candidate,
-      existing: currentChannel || null,
+      existing: channelForDirectConfirm,
       decisionId,
       targetCountry,
       source,

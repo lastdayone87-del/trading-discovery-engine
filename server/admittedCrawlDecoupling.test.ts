@@ -109,6 +109,14 @@ test('maybeRouteConfirmedChannelToGate3Crawl skips UNCERTAIN, COMPLETED, LOCKED,
     { getChannelById: async () => makeChannel({ trading_status: 'UNCERTAIN' }), enqueuePostAdmissionGate3Crawl: enqueue },
   ), false);
 
+  // Unconfirmed or rejected country status must NOT bypass Gate-1 country revalidation.
+  for (const country_status of ['UNCERTAIN', 'REJECTED'] as const) {
+    assert.equal(await maybeRouteConfirmedChannelToGate3Crawl(
+      { channelId: 'UC_country', candidate: undefined, source: 'automated_query', nonAiCooldown: true },
+      { getChannelById: async () => makeChannel({ country_status }), enqueuePostAdmissionGate3Crawl: enqueue },
+    ), false);
+  }
+
   // COMPLETED, LOCKED, and SKIPPED_* channels must not duplicate crawl ownership.
   for (const scan_status of ['COMPLETED', 'LOCKED', 'SKIPPED_NON_TRADING', 'SKIPPED_LOW_AUDIENCE', 'FAILED_PERMANENT'] as const) {
     assert.equal(await maybeRouteConfirmedChannelToGate3Crawl(

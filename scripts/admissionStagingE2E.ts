@@ -357,7 +357,7 @@ async function main(): Promise<void> {
     return { candidateStatus: candidate?.status, reasonCodes: candidate?.reason_codes };
   });
 
-  await check('human review ADMIT creates a channel and one durable classification', async () => {
+  await check('human review ADMIT creates a channel and one Gate 3 crawl job', async () => {
     await prepareNeedsReviewCandidate(db, humanAdmitEvidence);
     const resolved = await resolveAdmissionReview({
       channelId: humanAdmitEvidence.channelId,
@@ -376,7 +376,7 @@ async function main(): Promise<void> {
     assert.equal(gate3Jobs.rowCount, 1);
     const ledger = await db.query(`SELECT decision FROM semantic_admission_decisions WHERE channel_id=$1 ORDER BY created_at DESC LIMIT 1`, [humanAdmitEvidence.channelId]);
     assert.equal(ledger.rows[0]?.decision, 'ADMIT');
-    return { status: resolved.status, classificationJobs: classifyJobs.rowCount, gate3Jobs: gate3Jobs.rowCount };
+    return { status: resolved.status, gate3Jobs: gate3Jobs.rowCount };
   });
 
   await check('human review REJECT projects an existing deferred channel', async () => {
