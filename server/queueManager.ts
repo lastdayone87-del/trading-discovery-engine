@@ -2582,7 +2582,7 @@ export async function processNextSearchJob(
           persistenceOk ? legacyProgress.deferredUrls : [...legacyProgress.completedUrls, ...legacyProgress.deferredUrls],
           true,
         );
-        if (shouldDeferLegacyRetrySlice(legacyRetryBudget, legacyProgress, nextState)) {
+        if (persistenceOk && shouldDeferLegacyRetrySlice(legacyRetryBudget, legacyProgress, nextState)) {
           // Merge legacyRetryState atomically onto the live payload inside
           // rescheduleJob's transaction so concurrent channelAdmission updates
           // (postAdmissionSettle, quotaOrigin, cachedMetadata, clickOffsets)

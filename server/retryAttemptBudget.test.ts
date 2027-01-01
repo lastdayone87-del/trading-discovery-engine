@@ -869,6 +869,11 @@ test('queueManager guards legacy deferred sweep before ledger completion and avo
     /persistenceOk \? legacyProgress\.completedUrls : \[\]/,
     'processNextSearchJob must not commit completedUrls when candidatePersistenceOk is false',
   );
+  assert.match(
+    queueSource,
+    /if \(persistenceOk && shouldDeferLegacyRetrySlice\(/,
+    'failed candidate persistence must not trigger attempt-free legacy slice reschedule',
+  );
 });
 
 test('wrapped deferredUrls aliases clear when unwrapped URL completes (both already-present and re-injected)', async () => {
