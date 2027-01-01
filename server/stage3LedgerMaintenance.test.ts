@@ -36,9 +36,11 @@ interface FakeParkedRow {
   work_key: string;
   state: 'PARKED_INFRA' | 'PARKED_EXTERNAL' | 'PENDING' | 'RUNNING';
   terminal_reason: string | null;
+  next_eligible_at?: number;
+  last_attempt_at?: number;
 }
 
-function createStatefulWorkDb(initialRows: FakeParkedRow[]) {
+function createStatefulWorkDb(initialRows: FakeParkedRow[], nowMs = Date.now()) {
   const rows = initialRows.map(row => ({ ...row }));
   const calls: Array<{ sql: string; params?: unknown[] }> = [];
   const db = {
@@ -47,7 +49,11 @@ function createStatefulWorkDb(initialRows: FakeParkedRow[]) {
     async query(sql: string, params?: unknown[]) {
       calls.push({ sql, params });
       if (sql.includes("SET state='PENDING', lease_token=NULL")) {
-        const stale = rows.filter(row => row.state === 'RUNNING');
+        const staleMinutes = Number(params?.[0] ?? 30);
+        const cutoffMs = nowMs - staleMinutes * 60_000;
+        const stale = rows.filter(
+          row => row.state === 'RUNNING' && (row.last_attempt_at ?? 0) < cutoffMs,
+        );
         for (const row of stale) row.state = 'PENDING';
         return { rows: stale.map(row => ({ work_key: row.work_key })), rowCount: stale.length };
       }
@@ -57,6 +63,7 @@ function createStatefulWorkDb(initialRows: FakeParkedRow[]) {
         : new Set<string>();
       const matched = rows
         .filter(row => (row.state === 'PARKED_INFRA' || row.state === 'PARKED_EXTERNAL')
+          && (row.next_eligible_at ?? 0) <= nowMs
           && !excluded.has(row.terminal_reason ?? ''))
         .slice(0, limit);
       for (const row of matched) row.state = 'PENDING';
@@ -67,17 +74,20 @@ function createStatefulWorkDb(initialRows: FakeParkedRow[]) {
 }
 
 test('promoteDueCommunityWork skips browser-unavailable park reasons without starving non-browser rows', async () => {
+  const nowMs = 1_700_000_000_000;
   const fixture: FakeParkedRow[] = [
-    { work_key: 'wk-launch', state: 'PARKED_INFRA', terminal_reason: 'BROWSER_LAUNCH_FAILED' },
-    { work_key: 'wk-remote', state: 'PARKED_INFRA', terminal_reason: 'REMOTE_BROWSER_UNAVAILABLE' },
-    { work_key: 'wk-cap', state: 'PARKED_INFRA', terminal_reason: 'CAPACITY_ADMISSION_UNAVAILABLE' },
-    { work_key: 'wk-rate', state: 'PARKED_EXTERNAL', terminal_reason: 'RATE_LIMIT' },
-    { work_key: 'wk-quota', state: 'PARKED_INFRA', terminal_reason: 'QUOTA_ALLOCATION_EXHAUSTED' },
-    { work_key: 'wk-stale', state: 'RUNNING', terminal_reason: null },
+    { work_key: 'wk-launch', state: 'PARKED_INFRA', terminal_reason: 'BROWSER_LAUNCH_FAILED', next_eligible_at: nowMs - 1_000 },
+    { work_key: 'wk-remote', state: 'PARKED_INFRA', terminal_reason: 'REMOTE_BROWSER_UNAVAILABLE', next_eligible_at: nowMs - 1_000 },
+    { work_key: 'wk-cap', state: 'PARKED_INFRA', terminal_reason: 'CAPACITY_ADMISSION_UNAVAILABLE', next_eligible_at: nowMs - 1_000 },
+    { work_key: 'wk-rate', state: 'PARKED_EXTERNAL', terminal_reason: 'RATE_LIMIT', next_eligible_at: nowMs - 1_000 },
+    { work_key: 'wk-quota', state: 'PARKED_INFRA', terminal_reason: 'QUOTA_ALLOCATION_EXHAUSTED', next_eligible_at: nowMs - 1_000 },
+    { work_key: 'wk-future', state: 'PARKED_EXTERNAL', terminal_reason: 'RATE_LIMIT', next_eligible_at: nowMs + 60_000 },
+    { work_key: 'wk-stale', state: 'RUNNING', terminal_reason: null, last_attempt_at: nowMs - 20 * 60_000 },
+    { work_key: 'wk-fresh', state: 'RUNNING', terminal_reason: null, last_attempt_at: nowMs - 5 * 60_000 },
   ];
 
-  // skipBrowserParked: true excludes browser/capacity rows while promoting non-browser rows even with LIMIT 2.
-  const dbSkip = createStatefulWorkDb(fixture);
+  // skipBrowserParked: true excludes browser/capacity rows and future rows while promoting due non-browser rows even with LIMIT 2.
+  const dbSkip = createStatefulWorkDb(fixture, nowMs);
   const promoted = await promoteDueCommunityWork(dbSkip, 2, { skipBrowserParked: true });
   assert.equal(promoted, 2);
   assert.deepEqual(
@@ -90,22 +100,25 @@ test('promoteDueCommunityWork skips browser-unavailable park reasons without sta
   assert.ok(BROWSER_UNAVAILABLE_PARK_REASONS.includes('COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE'));
 
   // Fine-grained remote-browser-only exclusion leaves saturation/other rows promotable.
-  const dbRemote = createStatefulWorkDb(fixture);
+  const dbRemote = createStatefulWorkDb(fixture, nowMs);
   assert.equal(
     await promoteDueCommunityWork(dbRemote, 10, { skipParkReasons: REMOTE_BROWSER_ONLY_PARK_REASONS }),
     4,
   );
   assert.equal(dbRemote.rows.find(r => r.work_key === 'wk-remote')?.state, 'PARKED_INFRA');
   assert.equal(dbRemote.rows.find(r => r.work_key === 'wk-rate')?.state, 'PENDING');
+  assert.equal(dbRemote.rows.find(r => r.work_key === 'wk-future')?.state, 'PARKED_EXTERNAL');
 
-  // Explicit empty skipParkReasons overrides skipBrowserParked and promotes all 5 parked rows.
-  const dbOverride = createStatefulWorkDb(fixture);
+  // Explicit empty skipParkReasons overrides skipBrowserParked and promotes all 5 due parked rows (skipping wk-future).
+  const dbOverride = createStatefulWorkDb(fixture, nowMs);
   assert.equal(await promoteDueCommunityWork(dbOverride, 10, { skipBrowserParked: true, skipParkReasons: [] }), 5);
   assert.equal(dbOverride.calls[0].sql.includes('<> ALL($2::text[])'), false);
 
-  // resetStaleCommunityWork keeps attempt-free recovery semantics intact.
+  // resetStaleCommunityWork keeps attempt-free recovery semantics intact and skips fresh RUNNING leases.
   assert.equal(await resetStaleCommunityWork(dbOverride, 15), 1);
   assert.equal(dbOverride.rows.find(r => r.work_key === 'wk-stale')?.state, 'PENDING');
+  assert.equal(dbOverride.rows.find(r => r.work_key === 'wk-fresh')?.state, 'RUNNING');
+  assert.equal(dbOverride.rows.find(r => r.work_key === 'wk-future')?.state, 'PARKED_EXTERNAL');
   assert.deepEqual(dbOverride.calls[1].params, ['15']);
 });
 
