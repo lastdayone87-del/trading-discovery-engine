@@ -2693,6 +2693,14 @@ export async function processNextSearchJob(
         admissionDecisionId: typeof p.admissionDecisionId === 'string' ? p.admissionDecisionId : undefined,
         nonAiCooldown: classificationCooldownNonAiOnly,
       })) {
+        const confirmedChannel = await getChannelById(channelId);
+        await reconcileClassificationResult({
+          channelId,
+          jobId: job.id,
+          channel: confirmedChannel,
+          outcome: null,
+          persisted: Boolean(confirmedChannel),
+        });
         await completeJob(job.id);
         return true;
       }
@@ -5361,6 +5369,14 @@ export async function processClassificationJob(
     admissionDecisionId: payload.candidate.admissionDecisionId,
     nonAiCooldown: options?.nonAiCooldown === true,
   })) {
+    const confirmedChannel = await getChannelById(channelId);
+    await reconcileClassificationResult({
+      channelId,
+      jobId: job.id,
+      channel: confirmedChannel,
+      outcome: null,
+      persisted: Boolean(confirmedChannel),
+    });
     return;
   }
   // Let the pipeline apply its terminal-preservation branch. It still performs

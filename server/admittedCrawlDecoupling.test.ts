@@ -130,9 +130,12 @@ test('HUMAN approval path, Gate 3 vocab extraction, and queue SQL preserve AI in
   const admissionSrc = readFileSync(new URL('./channelAdmission/index.ts', import.meta.url), 'utf8');
   const humanStart = admissionSrc.indexOf("candidate.admissionDecisionSource = 'HUMAN';");
   assert.ok(humanStart > 0);
-  const humanSlice = admissionSrc.slice(humanStart, humanStart + 600);
-  assert.match(humanSlice, /confirmAdmittedChannelDirectly\(/);
-  assert.equal(humanSlice.includes('enqueueClassificationAfterAdmission('), false);
+  const humanBefore = admissionSrc.slice(Math.max(0, humanStart - 800), humanStart);
+  assert.match(humanBefore, /deferSightingReconciliation:\s*true/);
+  const humanAfter = admissionSrc.slice(humanStart, humanStart + 2400);
+  assert.match(humanAfter, /existingWasRejectedOrSkipped/);
+  assert.match(humanAfter, /confirmAdmittedChannelDirectly\(/);
+  assert.match(humanAfter, /reconcileDeferredAdmissionSightings\(/);
 
   const vocabSrc = readFileSync(new URL('./queryIntelligence.ts', import.meta.url), 'utf8');
   assert.match(vocabSrc, /All Gemini routes cooling\/blocked for channel/);
@@ -141,9 +144,16 @@ test('HUMAN approval path, Gate 3 vocab extraction, and queue SQL preserve AI in
   const queueSrc = readFileSync(new URL('./queueManager.ts', import.meta.url), 'utf8');
   const processStart = queueSrc.indexOf("if(job.type==='PROCESS_DISCOVERED_CHANNEL'){");
   assert.ok(processStart > 0);
-  const processSlice = queueSrc.slice(processStart, processStart + 900);
+  const processSlice = queueSrc.slice(processStart, processStart + 1100);
   assert.match(processSlice, /assertCountryAllowed\(/);
   assert.match(processSlice, /maybeRouteConfirmedChannelToGate3Crawl\(/);
+  assert.match(processSlice, /reconcileClassificationResult\(/);
+
+  const classifyStart = queueSrc.indexOf('export async function processClassificationJob(');
+  assert.ok(classifyStart > 0);
+  const classifySlice = queueSrc.slice(classifyStart, classifyStart + 1100);
+  assert.match(classifySlice, /maybeRouteConfirmedChannelToGate3Crawl\(/);
+  assert.match(classifySlice, /reconcileClassificationResult\(/);
 
   const dbCoreSrc = readFileSync(new URL('./dbCore.ts', import.meta.url), 'utf8');
   assert.match(dbCoreSrc, /type NOT IN \('\$\{CLASSIFICATION_JOB_TYPE\}','PROCESS_DISCOVERED_CHANNEL'\)/);
