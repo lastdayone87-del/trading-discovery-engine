@@ -219,6 +219,7 @@ export function createOperationalMaintenanceScheduler(
   let communityWorkInFlight: Promise<void> | null = null;
   let timer: unknown = null;
   let communityWorkTimer: unknown = null;
+  let communityWorkTimerGen = 0;
   let watchdogTimer: unknown = null;
   let runStartedAtMs: number | null = null;
   let lastStaleChannelLockRecoveryMs: number | null = null;
@@ -465,7 +466,9 @@ export function createOperationalMaintenanceScheduler(
   const startCommunityWorkTimer = (): void => {
     if (!dependencies.resetStaleCommunityWork && !dependencies.promoteDueCommunityWork) return;
     if (communityWorkTimer !== null) return;
+    const gen = ++communityWorkTimerGen;
     const communityTick = async (): Promise<void> => {
+      if (gen !== communityWorkTimerGen) return;
       communityWorkTimer = null;
       if (!started) return;
       try {
@@ -473,7 +476,7 @@ export function createOperationalMaintenanceScheduler(
       } catch (error) {
         recordFailure('community_work_maintenance_tick', error);
       }
-      if (!started) return;
+      if (!started || gen !== communityWorkTimerGen) return;
       communityWorkTimer = setTimer(() => { void communityTick(); }, communityWorkMaintenanceIntervalMs);
     };
     communityWorkTimer = setTimer(() => { void communityTick(); }, communityWorkMaintenanceIntervalMs);
@@ -504,6 +507,7 @@ export function createOperationalMaintenanceScheduler(
 
   const stop = (): void => {
     started = false;
+    communityWorkTimerGen += 1;
     disarmWatchdog();
     if (timer !== null) {
       clearTimer(timer);

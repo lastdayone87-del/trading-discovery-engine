@@ -747,35 +747,67 @@ export function resolveSkippedCommunityParkReasons(input: BrowserTierAvailabilit
   return (fullChromiumAvailable || lightweightAvailable) ? [] : BROWSER_UNAVAILABLE_PARK_REASONS;
 }
 
+async function promoteDueCommunityWorkInternal(params: {
+  db?: CommunityWorkDb;
+  limit: number;
+  channelId?: string;
+  options?: { skipBrowserParked?: boolean; skipParkReasons?: readonly string[] };
+}): Promise<number> {
+  const databaseClient = await database(params.db);
+  const options = params.options || {};
+  const excludedReasons = options.skipParkReasons
+    ? [...options.skipParkReasons]
+    : (options.skipBrowserParked === true ? [...BROWSER_UNAVAILABLE_PARK_REASONS] : []);
+  const boundedLimit = Math.max(1, Math.floor(params.limit));
+  const excludedParam = excludedReasons.length > 0 ? excludedReasons : null;
+  const result = params.channelId !== undefined
+    ? await databaseClient.query(
+      `WITH due AS (
+         SELECT work_key
+           FROM community_acquisition_url_state
+          WHERE channel_id = $1
+            AND state IN ('PARKED_INFRA','PARKED_EXTERNAL')
+            AND next_eligible_at <= now()
+            AND ($3::text[] IS NULL OR COALESCE(terminal_reason, '') <> ALL($3::text[]))
+          ORDER BY next_eligible_at, first_observed_at, work_key
+          LIMIT $2
+          FOR UPDATE SKIP LOCKED
+       )
+       UPDATE community_acquisition_url_state s
+          SET state='PENDING', next_eligible_at=now(), updated_at=now()
+         FROM due
+        WHERE s.work_key=due.work_key
+        RETURNING s.work_key`,
+      [params.channelId, boundedLimit, excludedParam],
+    )
+    : await databaseClient.query(
+      `WITH due AS (
+         SELECT work_key
+           FROM community_acquisition_url_state
+          WHERE state IN ('PARKED_INFRA','PARKED_EXTERNAL')
+            AND next_eligible_at <= now()
+            AND ($2::text[] IS NULL OR COALESCE(terminal_reason, '') <> ALL($2::text[]))
+          ORDER BY next_eligible_at, first_observed_at, work_key
+          LIMIT $1
+          FOR UPDATE SKIP LOCKED
+       )
+       UPDATE community_acquisition_url_state s
+          SET state='PENDING', next_eligible_at=now(), updated_at=now()
+         FROM due
+        WHERE s.work_key=due.work_key
+        RETURNING s.work_key`,
+      [boundedLimit, excludedParam],
+    );
+  return result.rowCount || 0;
+}
+
 /** Promote bounded parked rows whose backoff has elapsed. */
 export async function promoteDueCommunityWork(
   db?: CommunityWorkDb,
   limit = 100,
   options: { skipBrowserParked?: boolean; skipParkReasons?: readonly string[] } = {},
 ): Promise<number> {
-  const databaseClient = await database(db);
-  const excludedReasons = options.skipParkReasons
-    ? [...options.skipParkReasons]
-    : (options.skipBrowserParked === true ? [...BROWSER_UNAVAILABLE_PARK_REASONS] : []);
-  const result = await databaseClient.query(
-    `WITH due AS (
-       SELECT work_key
-         FROM community_acquisition_url_state
-        WHERE state IN ('PARKED_INFRA','PARKED_EXTERNAL')
-          AND next_eligible_at <= now()
-          AND ($2::text[] IS NULL OR COALESCE(terminal_reason, '') <> ALL($2::text[]))
-        ORDER BY next_eligible_at, first_observed_at, work_key
-        LIMIT $1
-        FOR UPDATE SKIP LOCKED
-     )
-     UPDATE community_acquisition_url_state s
-        SET state='PENDING', next_eligible_at=now(), updated_at=now()
-       FROM due
-      WHERE s.work_key=due.work_key
-      RETURNING s.work_key`,
-    [Math.max(1, Math.floor(limit)), excludedReasons.length > 0 ? excludedReasons : null],
-  );
-  return result.rowCount || 0;
+  return promoteDueCommunityWorkInternal({ db, limit, options });
 }
 
 /**
@@ -789,30 +821,7 @@ export async function promoteDueCommunityWorkForChannel(
   limit = 8,
   options: { skipBrowserParked?: boolean; skipParkReasons?: readonly string[] } = {},
 ): Promise<number> {
-  const databaseClient = await database(db);
-  const excludedReasons = options.skipParkReasons
-    ? [...options.skipParkReasons]
-    : (options.skipBrowserParked === true ? [...BROWSER_UNAVAILABLE_PARK_REASONS] : []);
-  const result = await databaseClient.query(
-    `WITH due AS (
-       SELECT work_key
-         FROM community_acquisition_url_state
-        WHERE channel_id = $1
-          AND state IN ('PARKED_INFRA','PARKED_EXTERNAL')
-          AND next_eligible_at <= now()
-          AND ($3::text[] IS NULL OR COALESCE(terminal_reason, '') <> ALL($3::text[]))
-        ORDER BY next_eligible_at, first_observed_at, work_key
-        LIMIT $2
-        FOR UPDATE SKIP LOCKED
-     )
-     UPDATE community_acquisition_url_state s
-        SET state='PENDING', next_eligible_at=now(), updated_at=now()
-       FROM due
-      WHERE s.work_key=due.work_key
-      RETURNING s.work_key`,
-    [channelId, Math.max(1, Math.floor(limit)), excludedReasons.length > 0 ? excludedReasons : null],
-  );
-  return result.rowCount || 0;
+  return promoteDueCommunityWorkInternal({ db, limit, channelId, options });
 }
 
 /** Reset crashed RUNNING leases without charging an attempt. */

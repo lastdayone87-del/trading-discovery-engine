@@ -155,6 +155,9 @@ test('promoteDueCommunityWork skips browser-unavailable park reasons without sta
   assert.equal(staleAfter.state, 'PENDING');
   assert.equal(staleAfter.attempts, 2, 'stale lease reset must not charge an attempt');
   assert.equal(staleAfter.next_eligible_at, nowMs, 'stale lease reset must make row immediately eligible');
+  assert.match(dbOverride.calls[0].sql, /SET state='PENDING', next_eligible_at=now\(\), updated_at=now\(\)/);
+  assert.match(dbOverride.calls[1].sql, /SET state='PENDING', lease_token=NULL, next_eligible_at=now\(\), updated_at=now\(\)/);
+  assert.doesNotMatch(dbOverride.calls[1].sql.slice(dbOverride.calls[1].sql.indexOf('SET ')), /\battempts\s*=/);
   assert.equal(dbOverride.rows.find(r => r.work_key === 'wk-fresh')?.state, 'RUNNING');
   assert.equal(dbOverride.rows.find(r => r.work_key === 'wk-future')?.state, 'PARKED_EXTERNAL');
   assert.deepEqual(dbOverride.calls[1].params, ['15']);
@@ -314,4 +317,54 @@ test('independent community work timer runs even when an earlier maintenance dep
 
   scheduler.stop();
   releaseStall();
+});
+
+test('stop and start during an in-flight community tick leaves only one active community timer', async () => {
+  let clock = 3_000_000;
+  let releaseReset!: () => void;
+  let activeCount = 0;
+  const resetGate = new Promise<number>(resolve => { releaseReset = () => resolve(1); });
+  const timers: Array<{ cb: () => void; delay: number; cleared: boolean }> = [];
+
+  const scheduler = createOperationalMaintenanceScheduler(
+    stubDeps({
+      resetStaleCommunityWork: () => resetGate,
+      promoteDueCommunityWork: async () => 0,
+    }),
+    {
+      now: () => clock,
+      communityWorkMaintenanceIntervalMs: 60_000,
+      setTimer: (cb, delay) => {
+        const entry = { cb, delay, cleared: false };
+        timers.push(entry);
+        activeCount += 1;
+        return entry;
+      },
+      clearTimer: (handle) => {
+        const entry = handle as { cleared: boolean };
+        if (!entry.cleared) {
+          entry.cleared = true;
+          activeCount -= 1;
+        }
+      },
+    },
+  );
+
+  scheduler.start();
+  const firstCommunity = timers.find(t => t.delay === 60_000)!;
+  firstCommunity.cleared = true;
+  firstCommunity.cb(); // now awaiting resetGate
+  scheduler.stop();
+  scheduler.start();
+  const activeBeforeRelease = timers.filter(t => t.delay === 60_000 && !t.cleared).length;
+  assert.equal(activeBeforeRelease, 1);
+
+  releaseReset();
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  const activeAfterRelease = timers.filter(t => t.delay === 60_000 && !t.cleared).length;
+  assert.equal(activeAfterRelease, 1, 'old community tick must not re-arm a second timer after restart');
+  scheduler.stop();
+  assert.equal(timers.filter(t => t.delay === 60_000 && !t.cleared).length, 0);
+  assert.ok(activeCount >= 0);
 });

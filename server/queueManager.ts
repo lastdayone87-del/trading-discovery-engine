@@ -2147,16 +2147,22 @@ async function runCommunityLedgerRetrySlice(
   await promoteDueCommunityWorkForChannel(channel.channel_id, db, 8, { skipParkReasons });
 
   const slice = await claimCommunityWorkSlice(channel.channel_id, db, 8);
-  const deferred = (summary: Awaited<ReturnType<typeof communityWorkSummary>>) => Object.assign(
-    new Error('Community acquisition ledger slice is waiting for capacity'),
-    {
-      code: COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE,
-      retryable: true,
-      retryAt: summary.minNextEligibleAt
-        ? Date.parse(summary.minNextEligibleAt)
-        : Date.now() + 5 * 60_000,
-    },
-  );
+  const deferred = (summary: Awaited<ReturnType<typeof communityWorkSummary>>) => {
+    const nowMs = Date.now();
+    const parsedMin = summary.minNextEligibleAt ? Date.parse(summary.minNextEligibleAt) : NaN;
+    const rawRetryAt = Number.isFinite(parsedMin) ? parsedMin : nowMs + 5 * 60_000;
+    const retryAt = skipParkReasons.length > 0 && rawRetryAt <= nowMs
+      ? nowMs + 60_000
+      : rawRetryAt;
+    return Object.assign(
+      new Error('Community acquisition ledger slice is waiting for capacity'),
+      {
+        code: COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE,
+        retryable: true,
+        retryAt,
+      },
+    );
+  };
 
   if (slice.length === 0) {
     const summary = await communityWorkSummary(channel.channel_id, db);
