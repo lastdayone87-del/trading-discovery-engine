@@ -32,46 +32,84 @@ function stubDeps(overrides: Partial<OperationalMaintenanceDependencies> = {}): 
   };
 }
 
-test('promoteDueCommunityWork skips browser-unavailable park reasons without starving non-browser rows', async () => {
+interface FakeParkedRow {
+  work_key: string;
+  state: 'PARKED_INFRA' | 'PARKED_EXTERNAL' | 'PENDING' | 'RUNNING';
+  terminal_reason: string | null;
+}
+
+function createStatefulWorkDb(initialRows: FakeParkedRow[]) {
+  const rows = initialRows.map(row => ({ ...row }));
   const calls: Array<{ sql: string; params?: unknown[] }> = [];
   const db = {
+    rows,
+    calls,
     async query(sql: string, params?: unknown[]) {
       calls.push({ sql, params });
-      return { rows: [{ work_key: 'wk-1' }], rowCount: 1 };
+      if (sql.includes("SET state='PENDING', lease_token=NULL")) {
+        const stale = rows.filter(row => row.state === 'RUNNING');
+        for (const row of stale) row.state = 'PENDING';
+        return { rows: stale.map(row => ({ work_key: row.work_key })), rowCount: stale.length };
+      }
+      const limit = Number(params?.[0] ?? 100);
+      const excluded = sql.includes('<> ALL($2::text[])') && Array.isArray(params?.[1])
+        ? new Set(params[1] as string[])
+        : new Set<string>();
+      const matched = rows
+        .filter(row => (row.state === 'PARKED_INFRA' || row.state === 'PARKED_EXTERNAL')
+          && !excluded.has(row.terminal_reason ?? ''))
+        .slice(0, limit);
+      for (const row of matched) row.state = 'PENDING';
+      return { rows: matched.map(row => ({ work_key: row.work_key })), rowCount: matched.length };
     },
   };
+  return db;
+}
 
-  // Default behavior: promotes all due parked rows.
-  assert.equal(await promoteDueCommunityWork(db, 50), 1);
-  assert.equal(calls[0].sql.includes('<> ALL($2::text[])'), false);
-  assert.deepEqual(calls[0].params, [50]);
+test('promoteDueCommunityWork skips browser-unavailable park reasons without starving non-browser rows', async () => {
+  const fixture: FakeParkedRow[] = [
+    { work_key: 'wk-launch', state: 'PARKED_INFRA', terminal_reason: 'BROWSER_LAUNCH_FAILED' },
+    { work_key: 'wk-remote', state: 'PARKED_INFRA', terminal_reason: 'REMOTE_BROWSER_UNAVAILABLE' },
+    { work_key: 'wk-cap', state: 'PARKED_INFRA', terminal_reason: 'CAPACITY_ADMISSION_UNAVAILABLE' },
+    { work_key: 'wk-rate', state: 'PARKED_EXTERNAL', terminal_reason: 'RATE_LIMIT' },
+    { work_key: 'wk-quota', state: 'PARKED_INFRA', terminal_reason: 'QUOTA_ALLOCATION_EXHAUSTED' },
+    { work_key: 'wk-stale', state: 'RUNNING', terminal_reason: null },
+  ];
 
-  // skipBrowserParked: true excludes all browser-unavailable park reasons.
-  assert.equal(await promoteDueCommunityWork(db, 75, { skipBrowserParked: true }), 1);
-  assert.match(calls[1].sql, /COALESCE\(terminal_reason, ''\) <> ALL\(\$2::text\[\]\)/);
-  assert.deepEqual(calls[1].params, [75, [...BROWSER_UNAVAILABLE_PARK_REASONS]]);
+  // skipBrowserParked: true excludes browser/capacity rows while promoting non-browser rows even with LIMIT 2.
+  const dbSkip = createStatefulWorkDb(fixture);
+  const promoted = await promoteDueCommunityWork(dbSkip, 2, { skipBrowserParked: true });
+  assert.equal(promoted, 2);
+  assert.deepEqual(
+    dbSkip.rows.filter(r => r.state === 'PENDING').map(r => r.work_key),
+    ['wk-rate', 'wk-quota'],
+  );
   assert.ok(BROWSER_UNAVAILABLE_PARK_REASONS.includes('BROWSER_LAUNCH_FAILED'));
   assert.ok(BROWSER_UNAVAILABLE_PARK_REASONS.includes('BROWSER_RUNTIME'));
+  assert.ok(BROWSER_UNAVAILABLE_PARK_REASONS.includes('CAPACITY_ADMISSION_UNAVAILABLE'));
+  assert.ok(BROWSER_UNAVAILABLE_PARK_REASONS.includes('COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE'));
 
-  // Fine-grained remote-browser-only exclusion leaves saturation rows promotable for Blood/Moli.
+  // Fine-grained remote-browser-only exclusion leaves saturation/other rows promotable.
+  const dbRemote = createStatefulWorkDb(fixture);
   assert.equal(
-    await promoteDueCommunityWork(db, 100, { skipParkReasons: REMOTE_BROWSER_ONLY_PARK_REASONS }),
-    1,
+    await promoteDueCommunityWork(dbRemote, 10, { skipParkReasons: REMOTE_BROWSER_ONLY_PARK_REASONS }),
+    4,
   );
-  assert.deepEqual(calls[2].params, [100, [...REMOTE_BROWSER_ONLY_PARK_REASONS]]);
+  assert.equal(dbRemote.rows.find(r => r.work_key === 'wk-remote')?.state, 'PARKED_INFRA');
+  assert.equal(dbRemote.rows.find(r => r.work_key === 'wk-rate')?.state, 'PENDING');
 
-  // Explicit empty skipParkReasons overrides skipBrowserParked.
-  assert.equal(await promoteDueCommunityWork(db, 125, { skipBrowserParked: true, skipParkReasons: [] }), 1);
-  assert.equal(calls[3].sql.includes('<> ALL($2::text[])'), false);
-  assert.deepEqual(calls[3].params, [125]);
+  // Explicit empty skipParkReasons overrides skipBrowserParked and promotes all 5 parked rows.
+  const dbOverride = createStatefulWorkDb(fixture);
+  assert.equal(await promoteDueCommunityWork(dbOverride, 10, { skipBrowserParked: true, skipParkReasons: [] }), 5);
+  assert.equal(dbOverride.calls[0].sql.includes('<> ALL($2::text[])'), false);
 
   // resetStaleCommunityWork keeps attempt-free recovery semantics intact.
-  assert.equal(await resetStaleCommunityWork(db, 15), 1);
-  assert.match(calls[4].sql, /SET state='PENDING', lease_token=NULL/);
-  assert.deepEqual(calls[4].params, ['15']);
+  assert.equal(await resetStaleCommunityWork(dbOverride, 15), 1);
+  assert.equal(dbOverride.rows.find(r => r.work_key === 'wk-stale')?.state, 'PENDING');
+  assert.deepEqual(dbOverride.calls[1].params, ['15']);
 });
 
-test('resolveSkippedCommunityParkReasons accounts for remote, local, Blood, Moli, and Lightpanda availability', () => {
+test('resolveSkippedCommunityParkReasons accounts for local, remote, and healthy lightweight tiers', () => {
   // Local Chromium unavailable while remote browser is enabled: promote everything.
   assert.deepEqual(resolveSkippedCommunityParkReasons({
     localBrowserUnavailable: true,
@@ -82,15 +120,41 @@ test('resolveSkippedCommunityParkReasons accounts for remote, local, Blood, Moli
     lightpandaEnabled: false,
   }), []);
 
-  // Remote disabled + local unavailable while Blood/Moli are enabled: keep saturation rows promotable.
+  // Remote disabled + local unavailable while Blood/Moli are healthy: promote everything so lightweight tiers can retry.
   assert.deepEqual(resolveSkippedCommunityParkReasons({
     localBrowserUnavailable: true,
     localChromiumEnabled: false,
     remoteBrowserEnabled: false,
     bloodEnabled: true,
+    bloodCoolingDown: false,
     moliEnabled: true,
+    moliCoolingDown: false,
     lightpandaEnabled: false,
-  }), REMOTE_BROWSER_ONLY_PARK_REASONS);
+  }), []);
+
+  // Only Lightpanda enabled and healthy: must promote everything.
+  assert.deepEqual(resolveSkippedCommunityParkReasons({
+    localBrowserUnavailable: true,
+    localChromiumEnabled: false,
+    remoteBrowserEnabled: false,
+    bloodEnabled: false,
+    moliEnabled: false,
+    lightpandaEnabled: true,
+    lightpandaCoolingDown: false,
+  }), []);
+
+  // Enabled lightweight tiers all cooling down (and no local/remote): skip full browser-unavailable list.
+  assert.deepEqual(resolveSkippedCommunityParkReasons({
+    localBrowserUnavailable: true,
+    localChromiumEnabled: false,
+    remoteBrowserEnabled: false,
+    bloodEnabled: true,
+    bloodCoolingDown: true,
+    moliEnabled: true,
+    moliCoolingDown: true,
+    lightpandaEnabled: true,
+    lightpandaCoolingDown: true,
+  }), BROWSER_UNAVAILABLE_PARK_REASONS);
 
   // Remote disabled + local Chromium healthy and enabled: promote everything.
   assert.deepEqual(resolveSkippedCommunityParkReasons({

@@ -101,6 +101,10 @@ export function resetBloodTierCooldownForTest(): void {
   bloodBlockedUntil = 0;
 }
 
+export function isBloodTierCoolingDown(nowMs: number = Date.now()): boolean {
+  return nowMs < bloodBlockedUntil;
+}
+
 function looksLikeBotWall(title: string, html: string): boolean {
   if (/cloudflare|just a moment|attention required|verify you are (a )?human|checking your browser/i.test(title)) return true;
   return html.length < 8000

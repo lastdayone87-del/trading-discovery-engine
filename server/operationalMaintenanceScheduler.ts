@@ -22,14 +22,13 @@ import { runQwenProjectorSweep } from './qwenLane/projector';
 import { drainSemanticPrefilterOutcomes, requeueSemanticPrefilterOutcomes } from './semanticPrefilter';
 import {
   BROWSER_UNAVAILABLE_PARK_REASONS,
-  REMOTE_BROWSER_ONLY_PARK_REASONS,
   promoteDueCommunityWork,
   resetStaleCommunityWork,
 } from './communityAcquisitionWorkStore';
 import { browserCapabilityIsUnavailable } from './browserCapability';
-import { bloodTierConfigFromEnv } from './bloodTier';
-import { moliTierConfigFromEnv } from './browserCommunityFallback';
-import { lightpandaTierConfigFromEnv } from './lightpandaTier';
+import { bloodTierConfigFromEnv, isBloodTierCoolingDown } from './bloodTier';
+import { isMoliTierCoolingDown, moliTierConfigFromEnv } from './browserCommunityFallback';
+import { isLightpandaTierCoolingDown, lightpandaTierConfigFromEnv } from './lightpandaTier';
 import { localChromiumFallbackEnabled, remoteBrowserTierConfigFromEnv } from './remoteBrowserTier';
 
 /**
@@ -58,22 +57,27 @@ export interface BrowserTierAvailabilityInput {
   localChromiumEnabled: boolean;
   remoteBrowserEnabled: boolean;
   bloodEnabled: boolean;
+  bloodCoolingDown?: boolean;
   moliEnabled: boolean;
+  moliCoolingDown?: boolean;
   lightpandaEnabled: boolean;
+  lightpandaCoolingDown?: boolean;
 }
 
 /**
  * Determine which parked browser failure reasons should stay parked rather than
  * churning back into PENDING every maintenance tick. `localBrowserUnavailable`
- * reflects only the local Chromium launch probe, so it must never suppress
- * promotions while remote, Blood, Moli, or Lightpanda tiers remain enabled.
+ * reflects only the local Chromium launch probe, and coarse park reasons
+ * (`REMOTE_BROWSER_UNAVAILABLE`, `BROWSER_RUNTIME_UNAVAILABLE`) can still be
+ * retried by any healthy enabled lightweight tier (Blood, Moli, Lightpanda).
  */
 export function resolveSkippedCommunityParkReasons(input: BrowserTierAvailabilityInput): readonly string[] {
   const localAvailable = !input.localBrowserUnavailable && input.localChromiumEnabled;
   const fullChromiumAvailable = localAvailable || input.remoteBrowserEnabled;
-  if (fullChromiumAvailable) return [];
-  const lightweightAvailable = input.bloodEnabled || input.moliEnabled || input.lightpandaEnabled;
-  return lightweightAvailable ? REMOTE_BROWSER_ONLY_PARK_REASONS : BROWSER_UNAVAILABLE_PARK_REASONS;
+  const lightweightAvailable = (input.bloodEnabled && !input.bloodCoolingDown)
+    || (input.moliEnabled && !input.moliCoolingDown)
+    || (input.lightpandaEnabled && !input.lightpandaCoolingDown);
+  return (fullChromiumAvailable || lightweightAvailable) ? [] : BROWSER_UNAVAILABLE_PARK_REASONS;
 }
 
 export interface OperationalMaintenanceDependencies {
@@ -569,8 +573,11 @@ export function createDefaultDependencies(): OperationalMaintenanceDependencies 
         localChromiumEnabled: localChromiumFallbackEnabled(),
         remoteBrowserEnabled: remoteBrowserTierConfigFromEnv().enabled,
         bloodEnabled: bloodTierConfigFromEnv().enabled,
+        bloodCoolingDown: isBloodTierCoolingDown(),
         moliEnabled: moliTierConfigFromEnv().enabled,
+        moliCoolingDown: isMoliTierCoolingDown(),
         lightpandaEnabled: lightpandaTierConfigFromEnv().enabled,
+        lightpandaCoolingDown: isLightpandaTierCoolingDown(),
       });
       return promoteDueCommunityWork(await getDb(), 200, { skipParkReasons });
     },
