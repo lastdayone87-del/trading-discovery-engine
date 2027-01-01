@@ -19,6 +19,7 @@ import type { AcquisitionLane } from './acquisitionLaneKeys';
 import { fetchLiveYouTubeChannelData, parseAboutPageMetadataFromHtml } from './youtubePublicAbout';
 import { resolveDocumentBaseUrlFromRoot, stripBaseElements } from './documentBase';
 import { isFreshAuthoritativeAboutEvidence } from './communityRetryPolicy';
+import type { LegacyRetryBudget, LegacyRetryProgress, RetryStageTimer } from './retryAttemptBudget';
 import {effectiveAcquisitionOutcomes,hasMessagingBridgeEvidence,isDiscordCommunityAcquisitionSurface,isDotlessHostnameUrl,isMessagingPreviewUrl,isAuxiliaryTriageCandidate,isAuxiliaryForOutcome,acquisitionOwnershipUrl,isPageAssetInfrastructureUrl,rankCommunitySurfaces,scoreCommunitySurface,assessCrawlAdmission,recoverTruncatedQueryToRoot,isPossiblyTruncatedPath} from './communitySurfacePolicy';
 import {
   decodeCommunityHost,
@@ -249,6 +250,8 @@ export interface InspectionResult {
    * (Whop/Skool/Circle/Patreon). Projected as COMMUNITY_INDICATED_NO_INVITE /
    * PAID_COMMUNITY_INDICATED; never an invite. */
   communityIntent?: CommunityIntentEvidence[];
+  /** Stage 1 legacy retry slice progress (present only when legacyRetryBudget was supplied). */
+  legacyRetryProgress?: LegacyRetryProgress;
 }
 export type ExternalAcquisitionStatus='FOUND'|'INSPECTED_NO_MATCH'|'PARTIALLY_INSPECTED'|'ACQUISITION_FAILED';
 export type AcquisitionSurface='YOUTUBE_ABOUT'|'RECENT_VIDEO_DESCRIPTIONS'|'PINNED_COMMENT'|'YOUTUBE_COMMENTS'|'YOUTUBE_PLAYLIST_ITEMS'|'CHANNEL_EXTERNAL_LINKS'|'CREATOR_WEBSITES'|'SOCIAL_PROFILES'|'DISCORD_VALIDATION';
@@ -713,7 +716,7 @@ async function fetchExternalPage(url:string,fetchImpl:typeof fetch,resolveHost?:
   return {page:{html:fetched.text,finalUrl:fetched.finalUrl,truncated:fetched.truncated}};
 }
 
-export interface ExternalDiscordCrawlResult {foundInvite:string|null;foundLocation?:string;details:string;outcome:ExternalAcquisitionStatus;observations:ExternalAcquisitionObservation[];candidates:DiscordCandidate[];domainWeightShadows?:DomainWeightShadowEvaluation[];/** Terminal-success page URLs (finals) in visit order for the shared-evidence registry. Additive; absent on early failure paths. */visitedUrls?:string[];/** Root-page scored navigation targets (single-seed calls) for lender inventory. Additive. */rootNavigation?:Array<{url:string;score:number}>;/** P4 platform-community evidence observed while crawling (Whop/Skool/Circle/Patreon). Never an invite; absent means no evidence. */communityIntent?:CommunityIntentEvidence[];/** True when this seed contained same-origin/srcdoc frame content; shared-root reuse is refused so a borrower never skips an iframe-only invite. */hasIframeContent?:boolean}
+export interface ExternalDiscordCrawlResult {foundInvite:string|null;foundLocation?:string;details:string;outcome:ExternalAcquisitionStatus;observations:ExternalAcquisitionObservation[];candidates:DiscordCandidate[];domainWeightShadows?:DomainWeightShadowEvaluation[];/** Terminal-success page URLs (finals) in visit order for the shared-evidence registry. Additive; absent on early failure paths. */visitedUrls?:string[];/** Root-page scored navigation targets (single-seed calls) for lender inventory. Additive. */rootNavigation?:Array<{url:string;score:number}>;/** P4 platform-community evidence observed while crawling (Whop/Skool/Circle/Patreon). Never an invite; absent means no evidence. */communityIntent?:CommunityIntentEvidence[];/** True when this seed contained same-origin/srcdoc frame content; shared-root reuse is refused so a borrower never skips an iframe-only invite. */hasIframeContent?:boolean;/** True when a Stage 1 slice budget cut this crawl short before finishing. */budgetCut?:boolean}
 
 /**
  * Shared static lender inventory (v2 L1): terminal-success root inspections
@@ -800,8 +803,9 @@ function preserveResolvedWrapperProvenance(wrapperCandidate:DiscordCandidate,nat
 
 /** Bounded static acquisition that retains every Discord candidate observed
  * within the page budget. A first invite is evidence, not a stop condition. */
-export async function crawlExternalLinks(links:string[],logDetails:string[]=[],debugLog?:any,fetchImpl:typeof fetch=fetch,surface:AcquisitionSurface='CREATOR_WEBSITES',required=false,wrapperUrl?:string,ladderStructured?:boolean,frontier?:FrontierCrawlOptions,seedAdmission?:{admitted:number;considered:number}|null,evaluateDomainWeights?:boolean,preVisited?:string[]|SharedStaticInventory,r6Options?:{loginSemantics?:boolean;partialStaticRetry?:boolean},resolveHost?:DnsResolver):Promise<ExternalDiscordCrawlResult>{
+export async function crawlExternalLinks(links:string[],logDetails:string[]=[],debugLog?:any,fetchImpl:typeof fetch=fetch,surface:AcquisitionSurface='CREATOR_WEBSITES',required=false,wrapperUrl?:string,ladderStructured?:boolean,frontier?:FrontierCrawlOptions,seedAdmission?:{admitted:number;considered:number}|null,evaluateDomainWeights?:boolean,preVisited?:string[]|SharedStaticInventory,r6Options?:{loginSemantics?:boolean;partialStaticRetry?:boolean},resolveHost?:DnsResolver,sliceBudget?:{maxPages:number;deadlineAt:number}):Promise<ExternalDiscordCrawlResult>{
   const explorationLimits=resolveCrawlerExplorationLimits();
+  let anyBudgetCut=false;
   const robotsPolicy=isRobotsCrawlEnforcementEnabled()?new RobotsCrawlPolicy(fetchImpl,resolveHost):null;
   // Per-origin pacing: Crawl-delay is the minimum interval between requests
   // to the same host, not a pause before every fetch. The first request is
@@ -856,12 +860,18 @@ export async function crawlExternalLinks(links:string[],logDetails:string[]=[],d
   let rootNavigation: Array<{ url: string; score: number }> | undefined;
   const discordIframeSurfaces=new Map<string,{surface:DiscordPublicSurfaceRef;parentUrls:Set<string>}>();
   let anyIframeContent=false;
+  let sliceFetchAttempts=0;
   for(const rawUrl of links){
     if(!rawUrl||typeof rawUrl!=='string')continue;let url=rawUrl.trim();if(!url.startsWith('http://')&&!url.startsWith('https://'))url=`https://${url}`;
     // R6 admission boundary (shared): rejected candidates never reach scoring
     // or fetching on any path. No observation is recorded for them, so they
     // can never own retry work either.
     const admission=assessCrawlAdmission(url);if(!admission.eligible){logDetails.push(`Admission rejected (${admission.reasonCode}): ${url}; not crawled.`);continue;}
+    if(sliceBudget&&(sliceBudget.maxPages<=0||sliceFetchAttempts>=sliceBudget.maxPages||Date.now()>=sliceBudget.deadlineAt)){
+      anyBudgetCut=true;
+      observations.push({requestedUrl:url,finalUrl:url,wrapperUrl,surface,required,rootUrl:url,outcome:'PARTIALLY_INSPECTED',retryable:true,failureClass:STATIC_BUDGET_GAP_FAILURE_CLASS,detail:'Legacy retry slice budget exhausted before fetching seed; deferred for next slice.',observedAt:new Date().toISOString(),telemetry:staticCrawlerTelemetry({redirectsFollowed:0,pagesInspected:0,ceiling:'exploration-limit'})});
+      continue;
+    }
     scannedCount++;logDetails.push(`[Link #${scannedCount}] Inspecting target: ${url}`);const beforeSeed=discovered.length;let seedFound=false;let iframeDocumentsInspected=0;const visitedFrameUrls=new Set<string>();
     // Per-URL failure isolation: any unexpected throw for one candidate must
     // never terminate acquisition for the remaining candidates (recall-safe
@@ -965,6 +975,7 @@ export async function crawlExternalLinks(links:string[],logDetails:string[]=[],d
       }
       // The terminal 404/410 barrier only ever consumes the seed's own
       // observation, so only seed fetches pay for the bounded body probe.
+      sliceFetchAttempts++;
       const acquired=await fetchExternalPage(url,fetchImpl,resolveHost,true,undefined,false,robotsPermit,requestStartMarker);
       page=acquired.page;
       // A failed/blocked fetch can still carry terminal invite evidence in a
@@ -1067,6 +1078,9 @@ export async function crawlExternalLinks(links:string[],logDetails:string[]=[],d
         if(srcdoc!==undefined){
           if(sandboxedOpaque){logDetails.push('[iframe] skipped sandboxed srcdoc frame');continue;}
           anyIframeContent=true;
+          if(sliceBudget&&(pagesInspected>=sliceBudget.maxPages||sliceFetchAttempts>=sliceBudget.maxPages||Date.now()>=sliceBudget.deadlineAt)){
+            seedCeiling??='exploration-limit';drops.count('frame-slice');anyBudgetCut=true;logDetails.push('[iframe] slice budget exhausted; srcdoc frame skipped');continue;
+          }
           if(iframeDepth>=MAX_IFRAME_DEPTH){seedCeiling??='frame-slice';drops.count('frame-slice');logDetails.push('[iframe] srcdoc depth cap reached');continue;}
           if(iframeDocumentsInspected>=MAX_IFRAME_DOCUMENTS){seedCeiling??='frame-slice';drops.count('frame-slice');logDetails.push('[iframe] srcdoc count cap reached');continue;}
           iframeDocumentsInspected++;
@@ -1097,6 +1111,9 @@ export async function crawlExternalLinks(links:string[],logDetails:string[]=[],d
         if(visitedFrameUrls.has(normalized)){drops.count('already-visited');continue;}
         if(iframeDepth>=MAX_IFRAME_DEPTH){seedCeiling??='frame-slice';drops.count('frame-slice');logDetails.push(`[iframe] depth cap reached at ${absolute}`);continue;}
         if(iframeDocumentsInspected>=MAX_IFRAME_DOCUMENTS){seedCeiling??='frame-slice';drops.count('frame-slice');logDetails.push(`[iframe] count cap reached at ${absolute}`);continue;}
+        if(sliceBudget&&(pagesInspected>=sliceBudget.maxPages||sliceFetchAttempts>=sliceBudget.maxPages||Date.now()>=sliceBudget.deadlineAt)){
+          seedCeiling??='exploration-limit';drops.count('frame-slice');anyBudgetCut=true;logDetails.push(`[iframe] slice budget exhausted; same-origin frame skipped: ${absolute}`);continue;
+        }
         const frameAdmission=assessCrawlAdmission(absolute);
         if(!frameAdmission.eligible){drops.countUnique('admission-rejected',absolute);continue;}
         visitedFrameUrls.add(normalized);
@@ -1116,6 +1133,7 @@ export async function crawlExternalLinks(links:string[],logDetails:string[]=[],d
           }
         }
         iframeDocumentsInspected++;
+        sliceFetchAttempts++;
         const iframeAcquired=await fetchExternalPage(absolute,fetchImpl,resolveHost,false,currentOrigin,false,robotsPermit,requestStartMarker);
         if(!iframeAcquired.page){
           if(iframeAcquired.observation?.failureClass==='ROBOTS_DISALLOWED')drops.countUnique('robots-disallowed',absolute);
@@ -1178,6 +1196,13 @@ export async function crawlExternalLinks(links:string[],logDetails:string[]=[],d
     const destinationBudget=createDestinationBudget({seedUrl:page.finalUrl});
     let assetFetches=0;
     while(queue.length&&explored<explorationLimits.pageCap&&assetFetches<explorationLimits.pageCap){
+    if(sliceBudget&&(pagesInspected>=sliceBudget.maxPages||sliceFetchAttempts>=sliceBudget.maxPages||Date.now()>=sliceBudget.deadlineAt)){
+      seedCeiling??='exploration-limit';
+      drops.count('exploration-limit');
+      anyBudgetCut=true;
+      logDetails.push(`[Legacy retry budget] stopping child exploration at ${pagesInspected} page(s) (${sliceFetchAttempts} fetch attempt(s)); remaining URLs preserved for retry.`);
+      break;
+    }
     if(frontierOn){
       // P-C stopping arbiter (flag-gated): halts child exploration on
       // coverage, budget, or marginal-yield exhaustion. Roots are always
@@ -1209,6 +1234,7 @@ export async function crawlExternalLinks(links:string[],logDetails:string[]=[],d
       logDetails.push(`[robots] Crawl-delay budget exhausted; child not fetched: ${next.url}`);
       continue;
     }
+    sliceFetchAttempts++;
     const subAcquired=await fetchExternalPage(next.url,fetchImpl,resolveHost,false,undefined,true,(target,currentHop)=>childRedirectPermit(page.finalUrl,next.url,target,currentHop),requestStartMarker),subPage=subAcquired.page;const assetRejected=!subPage&&subAcquired.observation?.failureClass==='UNSUPPORTED_CONTENT_TYPE'&&isAssetContentType(subAcquired.observation.detail);if(assetRejected){drops.count('asset-content-type');assetFetches++;}else explored++;if(subAcquired.observation){if(subAcquired.observation.failureClass==='ROBOTS_DISALLOWED')drops.countUnique('robots-disallowed',subAcquired.observation.finalUrl||next.url);observations.push({...subAcquired.observation,wrapperUrl,surface,required,rootUrl:url,observedAt:new Date().toISOString(),telemetry:staticCrawlerTelemetry({redirectsFollowed,pagesInspected,ceiling:subPage?.truncated?'response-cap':undefined,dropReasons:drops.snapshot()})});}if(!subPage){
       // Child error bodies can contain shared footers. Only scan when the
       // child was nominated as a community-relevant navigation target.
@@ -1290,7 +1316,25 @@ export async function crawlExternalLinks(links:string[],logDetails:string[]=[],d
     }catch(error:any){logDetails.push(`Isolated acquisition error for ${String(rawUrl)}: ${error instanceof Error?error.message:String(error)}; continuing to next candidate.`);observations.push({requestedUrl:String(rawUrl||'unknown'),wrapperUrl,surface,required,rootUrl:String(rawUrl||'unknown'),outcome:'ACQUISITION_FAILED',retryable:true,failureClass:'ISOLATED_ACQUISITION_ERROR',detail:`Per-URL failure isolated; remaining candidates continue: ${error instanceof Error?error.message:String(error)}`,observedAt:new Date().toISOString(),telemetry:staticCrawlerTelemetry({redirectsFollowed:0,pagesInspected:0})});continue;}
   }
   for(const {surface:ref,parentUrls} of discordIframeSurfaces.values()){
+    if(sliceBudget&&(Date.now()>=sliceBudget.deadlineAt||sliceFetchAttempts>=sliceBudget.maxPages)){
+      anyBudgetCut=true;
+      const parents=Array.from(parentUrls);
+      observations.push({
+        requestedUrl:ref.canonicalUrl,
+        surface,
+        required,
+        rootUrl:parents[0],
+        outcome:'PARTIALLY_INSPECTED',
+        retryable:true,
+        failureClass:'STATIC_BUDGET_GAP',
+        detail:`Discord ${ref.kind==='WIDGET'?'widget':'server page'} from same-page iframe (${parents.length} embedding page(s)) deferred because slice budget was exhausted (pages=${sliceFetchAttempts}/${sliceBudget.maxPages}, deadlineExceeded=${Date.now()>=sliceBudget.deadlineAt}).`,
+        observedAt:new Date().toISOString(),
+        telemetry:staticCrawlerTelemetry({pagesInspected:0,redirectsFollowed:0}),
+      });
+      continue;
+    }
     const acquired=await acquireDiscordPublicSurface({surface:ref,sourceSurface:surface,fetchImpl,resolveHost});
+    sliceFetchAttempts+=Math.max(1,Number(acquired.pagesInspected)||0);
     const parents=Array.from(parentUrls);
     for(const parentUrl of parents){
       for(const candidate of acquired.candidates){
@@ -1313,7 +1357,7 @@ export async function crawlExternalLinks(links:string[],logDetails:string[]=[],d
   }
   const candidates=mergeDiscordCandidates(discovered);const failed=observations.filter(item=>item.outcome==='ACQUISITION_FAILED').length,inspected=observations.filter(item=>item.outcome==='INSPECTED_NO_MATCH').length,partial=observations.filter(item=>item.outcome==='PARTIALLY_INSPECTED').length,found=observations.some(item=>item.outcome==='FOUND');const outcome:ExternalAcquisitionStatus=found?'FOUND':(failed&&inspected)||partial>0?'PARTIALLY_INSPECTED':failed?'ACQUISITION_FAILED':'INSPECTED_NO_MATCH';
   logDetails.push(`Crawled ${scannedCount} external link(s); retained ${candidates.length} distinct Discord candidate(s).`);
-  return {foundInvite:candidates[0]?.nativeInviteCode||null,foundLocation:candidates[0]?.sourceUrl,details:logDetails.join('\n'),outcome,observations,candidates,domainWeightShadows,visitedUrls:crawledUrls,rootNavigation,communityIntent:communityIntents,hasIframeContent:anyIframeContent};
+  return {foundInvite:candidates[0]?.nativeInviteCode||null,foundLocation:candidates[0]?.sourceUrl,details:logDetails.join('\n'),outcome,observations,candidates,domainWeightShadows,visitedUrls:crawledUrls,rootNavigation,communityIntent:communityIntents,hasIframeContent:anyIframeContent,...(anyBudgetCut?{budgetCut:true}:{})};
 }
 
 /**
@@ -1600,9 +1644,9 @@ function requiredGapFromRendered(rendered:BrowserFallbackResult):RenderedRequire
  * single item can never throw out of the Step 4/5 loops and prevent subsequent
  * candidates from being attempted.
  */
-async function safeCrawlStatic(seedUrl:string,debugLog:any,fetchImpl:typeof fetch,surface:AcquisitionSurface,wrapperUrl?:string,ladderStructured?:boolean,frontier?:FrontierCrawlOptions,seedAdmission?:{admitted:number;considered:number}|null,evaluateDomainWeights?:boolean,preVisited?:string[]|SharedStaticInventory,r6Options?:{loginSemantics?:boolean;partialStaticRetry?:boolean},resolveHost?:DnsResolver):Promise<{crawlRes:ExternalDiscordCrawlResult}>{
+async function safeCrawlStatic(seedUrl:string,debugLog:any,fetchImpl:typeof fetch,surface:AcquisitionSurface,wrapperUrl?:string,ladderStructured?:boolean,frontier?:FrontierCrawlOptions,seedAdmission?:{admitted:number;considered:number}|null,evaluateDomainWeights?:boolean,preVisited?:string[]|SharedStaticInventory,r6Options?:{loginSemantics?:boolean;partialStaticRetry?:boolean},resolveHost?:DnsResolver,sliceBudget?:{maxPages:number;deadlineAt:number}):Promise<{crawlRes:ExternalDiscordCrawlResult}>{
   try{
-    return {crawlRes:await crawlExternalLinks([seedUrl],[],debugLog,fetchImpl,surface,false,wrapperUrl,ladderStructured,frontier,seedAdmission,evaluateDomainWeights,preVisited,r6Options,resolveHost)};
+    return {crawlRes:await crawlExternalLinks([seedUrl],[],debugLog,fetchImpl,surface,false,wrapperUrl,ladderStructured,frontier,seedAdmission,evaluateDomainWeights,preVisited,r6Options,resolveHost,sliceBudget)};
   }catch(error:any){
     const detail=`Static acquisition isolated for ${seedUrl}; remaining candidates continue.`;
     return {crawlRes:{foundInvite:null,details:detail,outcome:'ACQUISITION_FAILED',observations:[{requestedUrl:seedUrl,wrapperUrl,surface,required:false,outcome:'ACQUISITION_FAILED',retryable:true,failureClass:'ISOLATED_ACQUISITION_ERROR',detail:`${detail} ${error instanceof Error?error.message:String(error)}`,observedAt:new Date().toISOString(),telemetry:staticCrawlerTelemetry({redirectsFollowed:0,pagesInspected:0})}],candidates:[]}};
@@ -1811,7 +1855,38 @@ export function orderVideoDescriptionsForInspection(
     .filter(Boolean)));
 }
 
-export async function runChannelInspection(channelData:{enableDebug?:boolean;channelId:string;channelName?:string;channelBio:string;channelLinks?:string[];pinnedComment?:string;videoDescriptions?:string[];videoDescriptionsAuthoritative?:boolean;aboutEvidenceAuthoritative?:boolean;aboutEvidenceObservedAt?:string;recentVideoDescriptions?:SampledVideoInput[];socialLinks?:string[];youtubeUrl?:string;forceLiveFetch?:boolean;liveChannelDataLoader?:typeof fetchLiveYouTubeChannelData;recentVideoDescriptionsLoader?:(channelId:string)=>Promise<Array<string|{videoId?:string|null;description?:string|null}>>;externalFetchImpl?:typeof fetch;destinationResolver?:DnsResolver;creatorLikelyTrading?:boolean;renderedFallback?:(seedUrl:string,budget?:Partial<BrowserFallbackBudget>)=>Promise<BrowserFallbackResult>;renderedAdmissionLane?:AcquisitionLane;renderedFallbackMaxWaitMs?:number;urlFailureHistoryLoader?:(channelId:string,urls?:string[])=>Promise<UrlFailureRow[]>;siteInspectionStore?:SiteInspectionStore;bypassBorrowedCoverage?:boolean;scanAttempts?:number;clickOffsets?:Record<string,number>;allowedCommunityUrl?:(url:string)=>boolean;ledgerSeedUrls?:Array<{url:string;surface:string;leaseToken?:string|null;priority?:number}>;}):Promise<InspectionResult>{
+export async function runChannelInspection(channelData:{enableDebug?:boolean;channelId:string;channelName?:string;channelBio:string;channelLinks?:string[];pinnedComment?:string;videoDescriptions?:string[];videoDescriptionsAuthoritative?:boolean;aboutEvidenceAuthoritative?:boolean;aboutEvidenceObservedAt?:string;recentVideoDescriptions?:SampledVideoInput[];socialLinks?:string[];youtubeUrl?:string;forceLiveFetch?:boolean;liveChannelDataLoader?:typeof fetchLiveYouTubeChannelData;recentVideoDescriptionsLoader?:(channelId:string)=>Promise<Array<string|{videoId?:string|null;description?:string|null}>>;externalFetchImpl?:typeof fetch;destinationResolver?:DnsResolver;creatorLikelyTrading?:boolean;renderedFallback?:(seedUrl:string,budget?:Partial<BrowserFallbackBudget>)=>Promise<BrowserFallbackResult>;renderedAdmissionLane?:AcquisitionLane;renderedFallbackMaxWaitMs?:number;urlFailureHistoryLoader?:(channelId:string,urls?:string[])=>Promise<UrlFailureRow[]>;siteInspectionStore?:SiteInspectionStore;bypassBorrowedCoverage?:boolean;scanAttempts?:number;clickOffsets?:Record<string,number>;allowedCommunityUrl?:(url:string)=>boolean;ledgerSeedUrls?:Array<{url:string;surface:string;leaseToken?:string|null;priority?:number}>;legacyRetryBudget?:LegacyRetryBudget;stageTimer?:RetryStageTimer;onLegacySeedProgress?:(progress:LegacyRetryProgress)=>Promise<void>|void;}):Promise<InspectionResult>{
+  const stageTimer=channelData.stageTimer;
+  const legacyBudget=channelData.legacyRetryBudget;
+  const legacyCompletedKeys=new Set((legacyBudget?.state.completedUrls||[]).map(u=>normalizeVisitUrl(u)).filter((k):k is string=>Boolean(k)));
+  const legacyDeferredKeys=new Set((legacyBudget?.state.deferredUrls||[]).map(u=>normalizeVisitUrl(u)).filter((k):k is string=>Boolean(k)));
+  const legacyCompletedThisSlice:string[]=[];
+  const legacyDeferredThisSlice:string[]=[];
+  let legacySeedsAttempted=0;
+  let legacyPagesInspected=0;
+  let legacyBudgetHit=false;
+  const countSeedPages=(obs:ExternalAcquisitionObservation[]):number=>{
+    let mainMax=0;
+    let iframePages=0;
+    for(const o of obs){
+      const pages=Math.max(0,Number(o.telemetry?.pagesInspected)||0);
+      if(typeof o.detail==='string'&&o.detail.includes('from same-page iframe'))iframePages+=pages;
+      else if(pages>mainMax)mainMax=pages;
+    }
+    return mainMax+iframePages;
+  };
+  const recordLegacyProgressCheckpoint=async(remainingUrls:string[]=[]):Promise<void>=>{
+    if(!legacyBudget||!channelData.onLegacySeedProgress)return;
+    try{
+      await channelData.onLegacySeedProgress({
+        completedUrls:[...legacyCompletedThisSlice],
+        deferredUrls:[...legacyDeferredThisSlice,...remainingUrls],
+        seedsAttempted:legacySeedsAttempted,
+        pagesInspected:legacyPagesInspected,
+        budgetHit:legacyBudgetHit,
+      });
+    }catch{/* best-effort checkpoint */}
+  };
   const steps:InspectionStep[]=[];const now=new Date().toISOString();let extractedThumbnailUrl:string|undefined;
   const markSsrfSeedRequired = (observations: ExternalAcquisitionObservation[], seedUrl: string): void => {
     const key = normalizeVisitUrl(seedUrl);
@@ -1860,7 +1935,7 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
   const trackChannelSampled = (input: SampledVideoInput[] | null | undefined): void => {
     channelSampled = mergeSampledVideoDescriptions(channelSampled, normalizeSampledVideoDescriptions(input));
   };
-  if(channelData.youtubeUrl||channelData.channelId){const cachedAboutFreshAndComplete=Boolean(channelData.youtubeUrl&&!channelData.forceLiveFetch&&isFreshAuthoritativeAboutEvidence({aboutEvidenceAuthoritative:channelData.aboutEvidenceAuthoritative,aboutEvidenceObservedAt:channelData.aboutEvidenceObservedAt}));const shouldRefreshAbout=Boolean(channelData.youtubeUrl&&!cachedAboutFreshAndComplete&&(channelData.forceLiveFetch||creatorLikelyTrading||links.length===0||bio.length<20));if(cachedAboutFreshAndComplete&&channelData.youtubeUrl){acquiredAboutUrl=channelData.youtubeUrl;acquiredAboutObservedAt=channelData.aboutEvidenceObservedAt!;acquisitionOutcomes.push({requestedUrl:channelData.youtubeUrl,surface:'CHANNEL_EXTERNAL_LINKS',required:true,outcome:'INSPECTED_NO_MATCH',retryable:false,sharedEvidenceFrom:`admission-about:${channelData.channelId}:${acquiredAboutObservedAt}`,detail:'Cached authoritative YouTube About/links evidence reused (fresh and untruncated)',observedAt:acquiredAboutObservedAt,telemetry:staticCrawlerTelemetry({redirectsFollowed:0,pagesInspected:0})});}else if(shouldRefreshAbout&&channelData.youtubeUrl){try{const liveData=await (channelData.liveChannelDataLoader||fetchLiveYouTubeChannelData)(channelData.youtubeUrl,channelData.enableDebug);if(liveData.aboutDefinitiveNotFound){/* Both surfaces 404/410: authoritative empty. No retry outcome, no acquired marker. */}else if(liveData){acquiredAboutUrl=channelData.youtubeUrl;acquiredAboutObservedAt=now;if(liveData.bio)bio=`${bio} ${liveData.bio}`.trim();if(liveData.channelLinks?.length)links=Array.from(new Set([...links,...liveData.channelLinks]));if(liveData.thumbnailUrl)extractedThumbnailUrl=liveData.thumbnailUrl;if(debugLog){debugLog.rawAboutPageHtml=liveData.rawHtml;debugLog.fetchLog=liveData.fetchLog;}const linksIncomplete=(liveData.truncated===true||liveData.externalLinksIncomplete===true)&&links.length===0;if(linksIncomplete){aboutLinksUnacquired=true;acquisitionOutcomes.push({requestedUrl:channelData.youtubeUrl,surface:'CHANNEL_EXTERNAL_LINKS',required:true,outcome:'ACQUISITION_FAILED',retryable:true,failureClass:'YOUTUBE_ABOUT_ACQUISITION_FAILED',retryAt:undefined,detail:'YouTube About external links could not be fully observed (page unavailable or truncated)',observedAt:now});}else{acquisitionOutcomes.push({requestedUrl:channelData.youtubeUrl,surface:'CHANNEL_EXTERNAL_LINKS',required:true,outcome:'INSPECTED_NO_MATCH',retryable:false,detail:'YouTube About acquired; channel external links observed through the About/links surfaces',observedAt:now,telemetry:staticCrawlerTelemetry({redirectsFollowed:0,pagesInspected:1})});}}else{aboutLinksUnacquired=true;acquisitionOutcomes.push({requestedUrl:channelData.youtubeUrl,surface:'YOUTUBE_ABOUT',required:true,outcome:'ACQUISITION_FAILED',retryable:true,failureClass:'YOUTUBE_ABOUT_ACQUISITION_FAILED',retryAt:undefined,detail:'YouTube About page could not be acquired',observedAt:now});if(!links.length)acquisitionOutcomes.push({requestedUrl:channelData.youtubeUrl,surface:'CHANNEL_EXTERNAL_LINKS',required:true,outcome:'ACQUISITION_FAILED',retryable:true,failureClass:'YOUTUBE_ABOUT_ACQUISITION_FAILED',retryAt:undefined,detail:'Channel external links could not be acquired because the YouTube About page fetch failed',observedAt:now});}}catch(e){aboutLinksUnacquired=true;acquisitionOutcomes.push({requestedUrl:channelData.youtubeUrl,surface:'YOUTUBE_ABOUT',required:true,outcome:'ACQUISITION_FAILED',retryable:true,failureClass:'YOUTUBE_ABOUT_ACQUISITION_FAILED',retryAt:retryAtFromUnknown(e),detail:e instanceof Error?e.message:String(e),observedAt:now});if(!links.length)acquisitionOutcomes.push({requestedUrl:channelData.youtubeUrl,surface:'CHANNEL_EXTERNAL_LINKS',required:true,outcome:'ACQUISITION_FAILED',retryable:true,failureClass:'YOUTUBE_ABOUT_ACQUISITION_FAILED',retryAt:retryAtFromUnknown(e),detail:'Channel external links could not be acquired because the YouTube About page fetch failed',observedAt:now});}}
+  if(channelData.youtubeUrl||channelData.channelId){const cachedAboutFreshAndComplete=Boolean(channelData.youtubeUrl&&!channelData.forceLiveFetch&&isFreshAuthoritativeAboutEvidence({aboutEvidenceAuthoritative:channelData.aboutEvidenceAuthoritative,aboutEvidenceObservedAt:channelData.aboutEvidenceObservedAt}));const shouldRefreshAbout=Boolean(channelData.youtubeUrl&&!cachedAboutFreshAndComplete&&(channelData.forceLiveFetch||creatorLikelyTrading||links.length===0||bio.length<20));if(cachedAboutFreshAndComplete&&channelData.youtubeUrl){acquiredAboutUrl=channelData.youtubeUrl;acquiredAboutObservedAt=channelData.aboutEvidenceObservedAt!;acquisitionOutcomes.push({requestedUrl:channelData.youtubeUrl,surface:'CHANNEL_EXTERNAL_LINKS',required:true,outcome:'INSPECTED_NO_MATCH',retryable:false,sharedEvidenceFrom:`admission-about:${channelData.channelId}:${acquiredAboutObservedAt}`,detail:'Cached authoritative YouTube About/links evidence reused (fresh and untruncated)',observedAt:acquiredAboutObservedAt,telemetry:staticCrawlerTelemetry({redirectsFollowed:0,pagesInspected:0})});}else if(shouldRefreshAbout&&channelData.youtubeUrl){try{const fetchAbout=()=>(channelData.liveChannelDataLoader||fetchLiveYouTubeChannelData)(channelData.youtubeUrl!,channelData.enableDebug);const liveData=stageTimer?await stageTimer.measure('youtubeAboutMs',fetchAbout):await fetchAbout();if(liveData.aboutDefinitiveNotFound){/* Both surfaces 404/410: authoritative empty. No retry outcome, no acquired marker. */}else if(liveData){acquiredAboutUrl=channelData.youtubeUrl;acquiredAboutObservedAt=now;if(liveData.bio)bio=`${bio} ${liveData.bio}`.trim();if(liveData.channelLinks?.length)links=Array.from(new Set([...links,...liveData.channelLinks]));if(liveData.thumbnailUrl)extractedThumbnailUrl=liveData.thumbnailUrl;if(debugLog){debugLog.rawAboutPageHtml=liveData.rawHtml;debugLog.fetchLog=liveData.fetchLog;}const linksIncomplete=(liveData.truncated===true||liveData.externalLinksIncomplete===true)&&links.length===0;if(linksIncomplete){aboutLinksUnacquired=true;acquisitionOutcomes.push({requestedUrl:channelData.youtubeUrl,surface:'CHANNEL_EXTERNAL_LINKS',required:true,outcome:'ACQUISITION_FAILED',retryable:true,failureClass:'YOUTUBE_ABOUT_ACQUISITION_FAILED',retryAt:undefined,detail:'YouTube About external links could not be fully observed (page unavailable or truncated)',observedAt:now});}else{acquisitionOutcomes.push({requestedUrl:channelData.youtubeUrl,surface:'CHANNEL_EXTERNAL_LINKS',required:true,outcome:'INSPECTED_NO_MATCH',retryable:false,detail:'YouTube About acquired; channel external links observed through the About/links surfaces',observedAt:now,telemetry:staticCrawlerTelemetry({redirectsFollowed:0,pagesInspected:1})});}}else{aboutLinksUnacquired=true;acquisitionOutcomes.push({requestedUrl:channelData.youtubeUrl,surface:'YOUTUBE_ABOUT',required:true,outcome:'ACQUISITION_FAILED',retryable:true,failureClass:'YOUTUBE_ABOUT_ACQUISITION_FAILED',retryAt:undefined,detail:'YouTube About page could not be acquired',observedAt:now});if(!links.length)acquisitionOutcomes.push({requestedUrl:channelData.youtubeUrl,surface:'CHANNEL_EXTERNAL_LINKS',required:true,outcome:'ACQUISITION_FAILED',retryable:true,failureClass:'YOUTUBE_ABOUT_ACQUISITION_FAILED',retryAt:undefined,detail:'Channel external links could not be acquired because the YouTube About page fetch failed',observedAt:now});}}catch(e){aboutLinksUnacquired=true;acquisitionOutcomes.push({requestedUrl:channelData.youtubeUrl,surface:'YOUTUBE_ABOUT',required:true,outcome:'ACQUISITION_FAILED',retryable:true,failureClass:'YOUTUBE_ABOUT_ACQUISITION_FAILED',retryAt:retryAtFromUnknown(e),detail:e instanceof Error?e.message:String(e),observedAt:now});if(!links.length)acquisitionOutcomes.push({requestedUrl:channelData.youtubeUrl,surface:'CHANNEL_EXTERNAL_LINKS',required:true,outcome:'ACQUISITION_FAILED',retryable:true,failureClass:'YOUTUBE_ABOUT_ACQUISITION_FAILED',retryAt:retryAtFromUnknown(e),detail:'Channel external links could not be acquired because the YouTube About page fetch failed',observedAt:now});}}
     const preloaded=[...videoDescs];let authoritative=false;
     // Gate 3 reuses the authoritative recent-upload sample enrichment already
     // paid for. Without this, a confirmed trading channel triggers the same
@@ -1882,7 +1957,7 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
       const seededTexts=seeded.map(item=>item.description);
       authoritativeInspectionDescriptions=seededTexts;
       if(seededTexts.length)videoDescs=Array.from(new Set([...seededTexts,...preloaded]));
-    }else if(channelData.channelId&&(creatorLikelyTrading||channelData.forceLiveFetch)){try{const apiDescs=await (channelData.recentVideoDescriptionsLoader||((id: string) => fetchRecentVideoDescriptionsWithIds(id, method => { recentDescriptionMethod = method; })))(channelData.channelId);acquiredRecentDescriptionSurfaces.push(`youtube-api:channel:${channelData.channelId}:recent-video-descriptions`);if(debugLog)debugLog.discordRegexAttempts.push({source:'RECENT_VIDEO_DESCRIPTIONS_METHOD',result:recentDescriptionMethod});authoritative=true;trackChannelSampled(apiDescs);const apiTexts=normalizeSampledVideoDescriptions(apiDescs).map(item=>item.description);if(apiTexts.length)videoDescs=Array.from(new Set([...apiTexts,...preloaded]));}catch(e){acquisitionOutcomes.push({requestedUrl:`youtube-api:channel:${channelData.channelId}:recent-video-descriptions`,surface:'RECENT_VIDEO_DESCRIPTIONS',required:true,outcome:'ACQUISITION_FAILED',retryable:true,failureClass:'RECENT_VIDEO_DESCRIPTION_API_FAILED',retryAt:retryAtFromUnknown(e),detail:e instanceof Error?e.message:String(e),observedAt:now});}}else if(videoDescs.length<5&&channelData.channelId){try{const apiDescs=await (channelData.recentVideoDescriptionsLoader||((id: string) => fetchRecentVideoDescriptionsWithIds(id, method => { recentDescriptionMethod = method; })))(channelData.channelId);acquiredRecentDescriptionSurfaces.push(`youtube-api:channel:${channelData.channelId}:recent-video-descriptions`);if(debugLog)debugLog.discordRegexAttempts.push({source:'RECENT_VIDEO_DESCRIPTIONS_METHOD',result:recentDescriptionMethod});authoritative=true;trackChannelSampled(apiDescs);const apiTexts=normalizeSampledVideoDescriptions(apiDescs).map(item=>item.description);if(apiTexts.length)videoDescs=Array.from(new Set([...apiTexts,...videoDescs]));}catch(e){acquisitionOutcomes.push({requestedUrl:`youtube-api:channel:${channelData.channelId}:recent-video-descriptions`,surface:'RECENT_VIDEO_DESCRIPTIONS',required:true,outcome:'ACQUISITION_FAILED',retryable:true,failureClass:'RECENT_VIDEO_DESCRIPTION_API_FAILED',retryAt:retryAtFromUnknown(e),detail:e instanceof Error?e.message:String(e),observedAt:now});}}
+    }else if(channelData.channelId&&(creatorLikelyTrading||channelData.forceLiveFetch)){try{const loadApi=async()=>(channelData.recentVideoDescriptionsLoader||((id: string) => fetchRecentVideoDescriptionsWithIds(id, method => { recentDescriptionMethod = method; })))(channelData.channelId);const apiDescs=stageTimer?await stageTimer.measure('youtubeApiDescsMs',loadApi):await loadApi();acquiredRecentDescriptionSurfaces.push(`youtube-api:channel:${channelData.channelId}:recent-video-descriptions`);if(debugLog)debugLog.discordRegexAttempts.push({source:'RECENT_VIDEO_DESCRIPTIONS_METHOD',result:recentDescriptionMethod});authoritative=true;trackChannelSampled(apiDescs);const apiTexts=normalizeSampledVideoDescriptions(apiDescs).map(item=>item.description);if(apiTexts.length)videoDescs=Array.from(new Set([...apiTexts,...preloaded]));}catch(e){acquisitionOutcomes.push({requestedUrl:`youtube-api:channel:${channelData.channelId}:recent-video-descriptions`,surface:'RECENT_VIDEO_DESCRIPTIONS',required:true,outcome:'ACQUISITION_FAILED',retryable:true,failureClass:'RECENT_VIDEO_DESCRIPTION_API_FAILED',retryAt:retryAtFromUnknown(e),detail:e instanceof Error?e.message:String(e),observedAt:now});}}else if(videoDescs.length<5&&channelData.channelId){try{const loadApi=async()=>(channelData.recentVideoDescriptionsLoader||((id: string) => fetchRecentVideoDescriptionsWithIds(id, method => { recentDescriptionMethod = method; })))(channelData.channelId);const apiDescs=stageTimer?await stageTimer.measure('youtubeApiDescsMs',loadApi):await loadApi();acquiredRecentDescriptionSurfaces.push(`youtube-api:channel:${channelData.channelId}:recent-video-descriptions`);if(debugLog)debugLog.discordRegexAttempts.push({source:'RECENT_VIDEO_DESCRIPTIONS_METHOD',result:recentDescriptionMethod});authoritative=true;trackChannelSampled(apiDescs);const apiTexts=normalizeSampledVideoDescriptions(apiDescs).map(item=>item.description);if(apiTexts.length)videoDescs=Array.from(new Set([...apiTexts,...videoDescs]));}catch(e){acquisitionOutcomes.push({requestedUrl:`youtube-api:channel:${channelData.channelId}:recent-video-descriptions`,surface:'RECENT_VIDEO_DESCRIPTIONS',required:true,outcome:'ACQUISITION_FAILED',retryable:true,failureClass:'RECENT_VIDEO_DESCRIPTION_API_FAILED',retryAt:retryAtFromUnknown(e),detail:e instanceof Error?e.message:String(e),observedAt:now});}}
   // Channel-sample continuation: the aggregated-language voter needs ≥8
   // usable authoritative descriptions, so keep sampling (keyless scrape tops
   // up a short API sample) until the channel-sampled collection — not the
@@ -1897,7 +1972,8 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
     // merged channel sample remains below the 8-description voter minimum.
     if(channelData.channelId){try{
       const {fetchChannelVideoDescriptionsViaInnertube}=await import('./youtubeInnertubeProvider');
-      const fetched=await fetchChannelVideoDescriptionsViaInnertube(channelData.channelId,{maxVideos:10});
+      const runInnertube=()=>fetchChannelVideoDescriptionsViaInnertube(channelData.channelId,{maxVideos:10});
+      const fetched=stageTimer?await stageTimer.measure('innertubeMs',runInnertube):await runInnertube();
       if(fetched.items.length){
       acquiredRecentDescriptionSurfaces.push(`innertube:channel:${channelData.channelId}:recent-video-descriptions`);
         if(fetched.items.length<fetched.videosAttempted)acquisitionOutcomes.push({requestedUrl:`innertube:channel:${channelData.channelId}:recent-video-descriptions`,surface:'RECENT_VIDEO_DESCRIPTIONS',required:true,outcome:'ACQUISITION_FAILED',retryable:true,failureClass:'INNERTUBE_DESCRIPTION_PARTIAL',detail:`Acquired ${fetched.items.length} of ${fetched.videosAttempted} sampled recent-video descriptions`,observedAt:now});
@@ -1911,7 +1987,7 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
       // the retryable default so transient outages still recover.
       const retryable=(e as {retryable?: unknown})?.retryable!==false;
       acquisitionOutcomes.push({requestedUrl:`innertube:channel:${channelData.channelId}:recent-video-descriptions`,surface:'RECENT_VIDEO_DESCRIPTIONS',required:true,outcome:'ACQUISITION_FAILED',retryable,failureClass:'INNERTUBE_DESCRIPTION_FAILED',retryAt:retryable?retryAtFromUnknown(e):undefined,detail:e instanceof Error?e.message:String(e),observedAt:now});}}
-    if(channelSampled.length<8){try{const scraped=await scrapeRecentVideoDescriptionsWithCoverage(channelData.youtubeUrl);acquiredRecentDescriptionSurfaces.push(`${channelData.youtubeUrl.replace(/\/+$/,'')}/videos`);if(scraped.acquired<scraped.attempted)acquisitionOutcomes.push({requestedUrl:`${channelData.youtubeUrl.replace(/\/+$/,'')}/videos`,surface:'RECENT_VIDEO_DESCRIPTIONS',required:true,outcome:'ACQUISITION_FAILED',retryable:true,failureClass:'RECENT_VIDEO_DESCRIPTION_PARTIAL',detail:`Acquired ${scraped.acquired} of ${scraped.attempted} sampled recent-video descriptions`,observedAt:now});trackChannelSampled(scraped.items);if(scraped.descriptions.length)videoDescs=Array.from(new Set([...(authoritative?[]:scraped.descriptions),...videoDescs,...(authoritative?scraped.descriptions:[])]));}catch(e){acquisitionOutcomes.push({requestedUrl:`${channelData.youtubeUrl.replace(/\/+$/,'')}/videos`,surface:'RECENT_VIDEO_DESCRIPTIONS',required:true,outcome:'ACQUISITION_FAILED',retryable:true,failureClass:'RECENT_VIDEO_DESCRIPTION_SCRAPE_FAILED',detail:e instanceof Error?e.message:String(e),observedAt:now});}}
+    if(channelSampled.length<8){try{const runScrape=()=>scrapeRecentVideoDescriptionsWithCoverage(channelData.youtubeUrl!);const scraped=stageTimer?await stageTimer.measure('videosScrapeMs',runScrape):await runScrape();acquiredRecentDescriptionSurfaces.push(`${channelData.youtubeUrl.replace(/\/+$/,'')}/videos`);if(scraped.acquired<scraped.attempted)acquisitionOutcomes.push({requestedUrl:`${channelData.youtubeUrl.replace(/\/+$/,'')}/videos`,surface:'RECENT_VIDEO_DESCRIPTIONS',required:true,outcome:'ACQUISITION_FAILED',retryable:true,failureClass:'RECENT_VIDEO_DESCRIPTION_PARTIAL',detail:`Acquired ${scraped.acquired} of ${scraped.attempted} sampled recent-video descriptions`,observedAt:now});trackChannelSampled(scraped.items);if(scraped.descriptions.length)videoDescs=Array.from(new Set([...(authoritative?[]:scraped.descriptions),...videoDescs,...(authoritative?scraped.descriptions:[])]));}catch(e){acquisitionOutcomes.push({requestedUrl:`${channelData.youtubeUrl.replace(/\/+$/,'')}/videos`,surface:'RECENT_VIDEO_DESCRIPTIONS',required:true,outcome:'ACQUISITION_FAILED',retryable:true,failureClass:'RECENT_VIDEO_DESCRIPTION_SCRAPE_FAILED',detail:e instanceof Error?e.message:String(e),observedAt:now});}}
     }
   }
 
@@ -2090,7 +2166,45 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
   // unrelated subdomains can never merge).
   const wwwSchemeCollapseKey=(rawUrl:string):string|null=>{let parsed:URL;try{parsed=new URL(rawUrl);}catch{return null;}const identity=canonicalSiteIdentity(rawUrl)?.siteIdentity;if(!identity)return null;const host=parsed.hostname.toLowerCase();const stripped=host.replace(/^www\./,'');return `${identity}\u0000${parsed.protocol}\u0000${stripped}\u0000${parsed.port}\u0000${parsed.pathname}\u0000${parsed.search}`;};
   const hostsDifferOnlyByWww=(a:string,b:string):boolean=>{let pa:URL,pb:URL;try{pa=new URL(a);pb=new URL(b);}catch{return false;}const ha=pa.hostname.toLowerCase(),hb=pb.hostname.toLowerCase();return ha!==hb&&(ha===`www.${hb}`||hb===`www.${ha}`)&&pa.port===pb.port;};
-  for(const item of collectedExternalUrls){let seedUrl=item.url;if(item.kind==='WEBSITE'){try{const host=new URL(seedUrl).hostname.toLowerCase();const recovered=recoverTruncatedQueryToRoot(seedUrl,siblingValuedKeysByHost.get(host)??new Set());if(recovered&&recovered!==seedUrl){admissionRecoveryLogs.push(`Recovered truncated query to host root (TRUNCATED_QUERY_PREFIX): ${seedUrl} → ${recovered}`);seedUrl=recovered;}else if(isPossiblyTruncatedPath(seedUrl,siblingPathsByHost.get(host)??new Set())){admissionTruncationSignals.push(`Possibly truncated path (signal only, still eligible): ${seedUrl}`);}}catch{/* recovery never breaks collection */}}const key=seedUrl;const existing=uniqueUrls.get(key);if(existing){if(item.contextMatches&&item.source!=='LEDGER_SLICE'){existing.contextMatches=true;if(existing.source==='LEDGER_SLICE')existing.source=item.source;}if(existing.priority===undefined&&item.priority!==undefined)existing.priority=item.priority;continue;}if(item.kind==='WEBSITE'){const collapseKey=wwwSchemeCollapseKey(seedUrl);if(collapseKey){const primaryKey=collapseIndex.get(collapseKey);const primary=primaryKey?uniqueUrls.get(primaryKey):undefined;if(primary&&hostsDifferOnlyByWww(primary.url,seedUrl)){if(item.contextMatches&&item.source!=='LEDGER_SLICE'){primary.contextMatches=true;if(primary.source==='LEDGER_SLICE')primary.source=item.source;}if(primary.priority===undefined&&item.priority!==undefined)primary.priority=item.priority;seedDedupeLogs.push(`Seed deduplicated (BARE_WWW_DUPLICATE): ${seedUrl} → kept ${primary.url}`);continue;}if(!primaryKey)collapseIndex.set(collapseKey,key);}}uniqueUrls.set(key,{...item,url:seedUrl});}const allCollectedUrls=Array.from(uniqueUrls.values());let websiteUrls=rankCommunitySurfaces(allCollectedUrls.filter(u=>u.kind==='WEBSITE'));let socialBioUrls=rankCommunitySurfaces(allCollectedUrls.filter(u=>u.kind==='SOCIAL')),messagingUrls=rankCommunitySurfaces(allCollectedUrls.filter(u=>u.kind==='MESSAGING'));if(channelData.allowedCommunityUrl){websiteUrls=websiteUrls.filter(item=>allowedByClaim(item.url));socialBioUrls=socialBioUrls.filter(item=>allowedByClaim(item.url));messagingUrls=messagingUrls.filter(item=>allowedByClaim(item.url));}
+  for(const item of collectedExternalUrls){let seedUrl=item.url;if(item.kind==='WEBSITE'){try{const host=new URL(seedUrl).hostname.toLowerCase();const recovered=recoverTruncatedQueryToRoot(seedUrl,siblingValuedKeysByHost.get(host)??new Set());if(recovered&&recovered!==seedUrl){admissionRecoveryLogs.push(`Recovered truncated query to host root (TRUNCATED_QUERY_PREFIX): ${seedUrl} → ${recovered}`);seedUrl=recovered;}else if(isPossiblyTruncatedPath(seedUrl,siblingPathsByHost.get(host)??new Set())){admissionTruncationSignals.push(`Possibly truncated path (signal only, still eligible): ${seedUrl}`);}}catch{/* recovery never breaks collection */}}const key=seedUrl;const existing=uniqueUrls.get(key);if(existing){if(item.contextMatches&&item.source!=='LEDGER_SLICE'){existing.contextMatches=true;if(existing.source==='LEDGER_SLICE')existing.source=item.source;}if(existing.priority===undefined&&item.priority!==undefined)existing.priority=item.priority;continue;}if(item.kind==='WEBSITE'){const collapseKey=wwwSchemeCollapseKey(seedUrl);if(collapseKey){const primaryKey=collapseIndex.get(collapseKey);const primary=primaryKey?uniqueUrls.get(primaryKey):undefined;if(primary&&hostsDifferOnlyByWww(primary.url,seedUrl)){if(item.contextMatches&&item.source!=='LEDGER_SLICE'){primary.contextMatches=true;if(primary.source==='LEDGER_SLICE')primary.source=item.source;}if(primary.priority===undefined&&item.priority!==undefined)primary.priority=item.priority;seedDedupeLogs.push(`Seed deduplicated (BARE_WWW_DUPLICATE): ${seedUrl} → kept ${primary.url}`);continue;}if(!primaryKey)collapseIndex.set(collapseKey,key);}}uniqueUrls.set(key,{...item,url:seedUrl});}
+  // Re-inject saved deferred URLs from prior legacy slices even if refreshed
+  // metadata (About bio / recent video sample) no longer lists them.
+  const legacyRetiredDeferred:string[]=[];
+  const legacyDeferredAliases=new Map<string,string[]>();
+  const registerLegacyAlias=(canonicalKey:string,rawAlias:string):void=>{
+    const existing=legacyDeferredAliases.get(canonicalKey);
+    if(existing){if(!existing.includes(rawAlias))existing.push(rawAlias);}
+    else legacyDeferredAliases.set(canonicalKey,[rawAlias]);
+  };
+  if(legacyBudget?.state.deferredUrls.length){
+    const existingNormalized=new Set(Array.from(uniqueUrls.values()).map(u=>normalizeVisitUrl(u.url)).filter((k):k is string=>Boolean(k)));
+    for(const rawDeferred of legacyBudget.state.deferredUrls){
+      const visitKey=normalizeVisitUrl(rawDeferred);
+      if(visitKey&&legacyCompletedKeys.has(visitKey))continue;
+      if(visitKey&&existingNormalized.has(visitKey))continue;
+      const normalizedDeferred=normalizeExternalUrl(rawDeferred);
+      if(!normalizedDeferred||!assessCrawlAdmission(normalizedDeferred.url).eligible){
+        legacyRetiredDeferred.push(rawDeferred);
+        continue;
+      }
+      if(normalizedDeferred.kind==='DISCORD'&&!discordPublicSurfaceFor(normalizedDeferred.url)){
+        legacyRetiredDeferred.push(rawDeferred);
+        continue;
+      }
+      const dk=normalizeVisitUrl(normalizedDeferred.url);
+      if(dk&&dk!==visitKey){
+        if(legacyCompletedKeys.has(dk)){
+          legacyRetiredDeferred.push(rawDeferred);
+          continue;
+        }
+        registerLegacyAlias(dk,rawDeferred);
+      }
+      if(dk&&existingNormalized.has(dk))continue;
+      if(dk)existingNormalized.add(dk);
+      uniqueUrls.set(normalizedDeferred.url,{url:normalizedDeferred.url,wrapperUrl:normalizedDeferred.wrapperUrl,kind:normalizedDeferred.kind,contextMatches:false,source:'LEGACY_DEFERRED'});
+    }
+  }
+  const allCollectedUrls=Array.from(uniqueUrls.values());let websiteUrls=rankCommunitySurfaces(allCollectedUrls.filter(u=>u.kind==='WEBSITE'));let socialBioUrls=rankCommunitySurfaces(allCollectedUrls.filter(u=>u.kind==='SOCIAL')),messagingUrls=rankCommunitySurfaces(allCollectedUrls.filter(u=>u.kind==='MESSAGING'));if(channelData.allowedCommunityUrl){websiteUrls=websiteUrls.filter(item=>allowedByClaim(item.url));socialBioUrls=socialBioUrls.filter(item=>allowedByClaim(item.url));messagingUrls=messagingUrls.filter(item=>allowedByClaim(item.url));}
 
   // H1: Discord server-directory and widget URLs carry no terminal invite in
   // the URL. They are admitted as a distinct kind and resolved after every
@@ -2099,7 +2213,13 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
   // that named it. Acquisition observations use CHANNEL_EXTERNAL_LINKS as the
   // retry-owning surface because these are external community locators; the
   // candidate itself keeps the original source surface for ownership scoring.
-  const discordSurfaceSeeds=allCollectedUrls.filter(item=>item.kind==='DISCORD'&&(!channelData.allowedCommunityUrl||allowedByClaim(item.url)));
+  let discordSurfaceSeeds=allCollectedUrls.filter(item=>item.kind==='DISCORD'&&(!channelData.allowedCommunityUrl||allowedByClaim(item.url)));
+  if(legacyBudget&&discordSurfaceSeeds.length>1){
+    discordSurfaceSeeds=discordSurfaceSeeds
+      .map((item,index)=>({item,index,rank:(()=>{const k=normalizeVisitUrl(item.url);return k&&legacyDeferredKeys.has(k)?0:1;})()}))
+      .sort((a,b)=>a.rank-b.rank||a.index-b.index)
+      .map(entry=>entry.item);
+  }
   const stepDiscordLogs:string[]=[];
   const discordSurfaceCandidates:DiscordCandidate[]=[];
   const discordSurfaceForSource=(source:string):AcquisitionSurface=>
@@ -2108,12 +2228,37 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
         :source==='PINNED_COMMENT'?'PINNED_COMMENT'
           :source==='SOCIAL_LINKS'?'SOCIAL_PROFILES'
             :'CHANNEL_EXTERNAL_LINKS';
+  if(legacyRetiredDeferred.length){
+    for(const retiredUrl of legacyRetiredDeferred){
+      const rk=normalizeVisitUrl(retiredUrl);
+      if(rk)legacyCompletedKeys.add(rk);
+      legacyCompletedThisSlice.push(retiredUrl);
+    }
+  }
   if(discordSurfaceSeeds.length){
     stepDiscordLogs.push(`Inspecting ${discordSurfaceSeeds.length} Discord server/widget surface URL(s).`);
     let foundSurfaces=0,inspectedSurfaces=0,failedSurfaces=0;
     for(const seed of discordSurfaceSeeds){
       const surface=discordPublicSurfaceFor(seed.url);
-      if(!surface){stepDiscordLogs.push(`Malformed Discord surface skipped: ${seed.url}`);continue;}
+      if(!surface){
+        stepDiscordLogs.push(`Malformed Discord surface skipped: ${seed.url}`);
+        if(legacyBudget){const mk=normalizeVisitUrl(seed.url);if(mk)legacyCompletedKeys.add(mk);legacyCompletedThisSlice.push(seed.url);}
+        continue;
+      }
+      if(legacyBudget){
+        const dk=normalizeVisitUrl(surface.canonicalUrl);
+        if(dk&&legacyCompletedKeys.has(dk)){
+          stepDiscordLogs.push(`[Legacy retry budget] skipped already-completed Discord surface from prior slice: ${surface.canonicalUrl}.`);
+          continue;
+        }
+        if(legacySeedsAttempted>=legacyBudget.maxUrls||legacyPagesInspected>=legacyBudget.maxPages||Date.now()>=legacyBudget.deadlineAt){
+          legacyBudgetHit=true;
+          legacyDeferredThisSlice.push(surface.canonicalUrl);
+          stepDiscordLogs.push(`[Legacy retry budget] deferred Discord surface ${surface.canonicalUrl} (seeds=${legacySeedsAttempted}/${legacyBudget.maxUrls}, pages=${legacyPagesInspected}/${legacyBudget.maxPages}, deadlineExceeded=${Date.now()>=legacyBudget.deadlineAt}).`);
+          continue;
+        }
+        legacySeedsAttempted++;
+      }
       const candidateSourceSurface=discordSurfaceForSource(seed.source);
       const acquired=await acquireDiscordPublicSurface({
         surface,
@@ -2121,6 +2266,14 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
         fetchImpl:channelData.externalFetchImpl||fetch,
         resolveHost:channelData.destinationResolver,
       });
+      if(legacyBudget){
+        legacyPagesInspected+=Math.max(1,Number(acquired.pagesInspected)||0);
+        const ck=normalizeVisitUrl(surface.canonicalUrl);
+        if(ck)legacyCompletedKeys.add(ck);
+        legacyCompletedThisSlice.push(surface.canonicalUrl);
+        const sk=normalizeVisitUrl(seed.url);
+        if(sk&&sk!==ck){legacyCompletedKeys.add(sk);legacyCompletedThisSlice.push(seed.url);}
+      }
       discordSurfaceCandidates.push(...acquired.candidates);
       if(acquired.outcome==='FOUND')foundSurfaces++;
       else if(acquired.outcome==='INSPECTED_NO_MATCH')inspectedSurfaces++;
@@ -2519,15 +2672,72 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
       }
     }catch{/* site cache must never break inspection */}
   };
+  const legacyRank = (rawUrl: string): number => {
+    const key = normalizeVisitUrl(rawUrl);
+    return key && legacyDeferredKeys.has(key) ? 0 : 1;
+  };
+  if (legacyBudget) {
+    if (messagingUrls.length > 1) {
+      messagingUrls = messagingUrls
+        .map((item, index) => ({ item, index, rank: legacyRank(item.url) }))
+        .sort((a, b) => a.rank - b.rank || a.index - b.index)
+        .map(entry => entry.item);
+    }
+    if (socialBioUrls.length > 1) {
+      socialBioUrls = socialBioUrls
+        .map((item, index) => ({ item, index, rank: legacyRank(item.url) }))
+        .sort((a, b) => a.rank - b.rank || a.index - b.index)
+        .map(entry => entry.item);
+    }
+  }
+  const remainingLegacyUrls=(nextWebIdx:number,nextSocIdx:number,nextMsgIdx:number=messagingUrls.length):string[]=>{
+    if(!legacyBudget)return [];
+    const out:string[]=[];
+    for(let i=nextMsgIdx;i<messagingUrls.length;i++){
+      const k=normalizeVisitUrl(messagingUrls[i].url);
+      if(!k||!legacyCompletedKeys.has(k))out.push(messagingUrls[i].url);
+    }
+    for(let i=nextWebIdx;i<websiteUrls.length;i++){
+      const k=normalizeVisitUrl(websiteUrls[i].url);
+      if(!k||!legacyCompletedKeys.has(k))out.push(websiteUrls[i].url);
+    }
+    for(let i=nextSocIdx;i<socialBioUrls.length;i++){
+      const k=normalizeVisitUrl(socialBioUrls[i].url);
+      if(!k||!legacyCompletedKeys.has(k))out.push(socialBioUrls[i].url);
+    }
+    return out;
+  };
+  const markLegacyCompleted=(rawUrl:string):void=>{
+    if(!legacyBudget)return;
+    const key=normalizeVisitUrl(rawUrl);
+    if(key)legacyCompletedKeys.add(key);
+    legacyCompletedThisSlice.push(rawUrl);
+    if(key){
+      const aliases=legacyDeferredAliases.get(key);
+      if(aliases){
+        for(const alias of aliases){
+          const ak=normalizeVisitUrl(alias);
+          if(ak)legacyCompletedKeys.add(ak);
+          legacyCompletedThisSlice.push(alias);
+        }
+        legacyDeferredAliases.delete(key);
+      }
+    }
+  };
+  const markLegacyDeferred=(rawUrl:string):void=>{
+    if(!legacyBudget)return;
+    legacyBudgetHit=true;
+    legacyDeferredThisSlice.push(rawUrl);
+  };
   // Messaging previews are attempted first via the lightweight static path so a
   // cheap FOUND can never be starved by expensive website crawls, and messaging
   // candidates join websiteCandidates before the Step 4 aggregate below.
-  if(messagingUrls.length){step5Logs.push(`Inspecting ${messagingUrls.length} messaging preview URL(s) via lightweight static inspection (0 default Playwright launches; render only on bridge evidence).`);for(const item of messagingUrls){step5Logs.push(`[Messaging preview] ${item.url} (Source: ${item.source})`);let preview:Awaited<ReturnType<typeof crawlMessagingPreview>>|null=null;try{preview=await crawlMessagingPreview(item.url,[],debugLog,channelData.externalFetchImpl||fetch,'CREATOR_WEBSITES',item.wrapperUrl,channelData.destinationResolver);}catch(error:any){acquisitionOutcomes.push({requestedUrl:item.url,wrapperUrl:item.wrapperUrl,surface:'CREATOR_WEBSITES',required:true,outcome:'ACQUISITION_FAILED',retryable:true,failureClass:'ISOLATED_ACQUISITION_ERROR',detail:`Messaging preview isolated after unexpected error; remaining candidates continue: ${error instanceof Error?error.message:String(error)}`,observedAt:now,telemetry:staticCrawlerTelemetry({redirectsFollowed:0,pagesInspected:0})});continue;}acquisitionOutcomes.push(...preview.observations);attachStaticTierTrail(preview.observations,preview.outcome,item.url);websiteCandidates.push(...withSeedProvenance(preview.candidates,item));retainCommunityIntent(preview.communityIntent);if(preview.outcome==='FOUND'){step5Logs.push(`Messaging preview retained Discord candidate(s) statically; no escalation needed.`);continue;}    // Bridge evidence alone justifies escalation: creator classification must
+  if(messagingUrls.length){step5Logs.push(`Inspecting ${messagingUrls.length} messaging preview URL(s) via lightweight static inspection (0 default Playwright launches; render only on bridge evidence).`);for(let msgIdx=0;msgIdx<messagingUrls.length;msgIdx++){const item=messagingUrls[msgIdx];if(legacyBudget){const legacyMsgKey=normalizeVisitUrl(item.url);if(legacyMsgKey&&legacyCompletedKeys.has(legacyMsgKey)){step5Logs.push(`[Legacy retry budget] skipped already-completed messaging URL from prior slice: ${item.url}.`);continue;}if(legacySeedsAttempted>=legacyBudget.maxUrls||legacyPagesInspected>=legacyBudget.maxPages||Date.now()>=legacyBudget.deadlineAt){markLegacyDeferred(item.url);step5Logs.push(`[Legacy retry budget] deferred messaging URL ${item.url} (seeds=${legacySeedsAttempted}/${legacyBudget.maxUrls}, pages=${legacyPagesInspected}/${legacyBudget.maxPages}, deadlineExceeded=${Date.now()>=legacyBudget.deadlineAt}).`);continue;}legacySeedsAttempted++;}step5Logs.push(`[Messaging preview] ${item.url} (Source: ${item.source})`);let preview:Awaited<ReturnType<typeof crawlMessagingPreview>>|null=null;try{const runPreview=()=>crawlMessagingPreview(item.url,[],debugLog,channelData.externalFetchImpl||fetch,'CREATOR_WEBSITES',item.wrapperUrl,channelData.destinationResolver);preview=stageTimer?await stageTimer.measure('staticWebsiteMs',runPreview):await runPreview();}catch(error:any){acquisitionOutcomes.push({requestedUrl:item.url,wrapperUrl:item.wrapperUrl,surface:'CREATOR_WEBSITES',required:true,outcome:'ACQUISITION_FAILED',retryable:true,failureClass:'ISOLATED_ACQUISITION_ERROR',detail:`Messaging preview isolated after unexpected error; remaining candidates continue: ${error instanceof Error?error.message:String(error)}`,observedAt:now,telemetry:staticCrawlerTelemetry({redirectsFollowed:0,pagesInspected:0})});if(legacyBudget){markLegacyCompleted(item.url);await recordLegacyProgressCheckpoint(remainingLegacyUrls(0,0,msgIdx+1));}continue;}if(legacyBudget)legacyPagesInspected+=countSeedPages(preview.observations);acquisitionOutcomes.push(...preview.observations);attachStaticTierTrail(preview.observations,preview.outcome,item.url);websiteCandidates.push(...withSeedProvenance(preview.candidates,item));retainCommunityIntent(preview.communityIntent);if(preview.outcome==='FOUND'){step5Logs.push(`Messaging preview retained Discord candidate(s) statically; no escalation needed.`);if(legacyBudget){markLegacyCompleted(item.url);await recordLegacyProgressCheckpoint(remainingLegacyUrls(0,0,msgIdx+1));}continue;}    // Bridge evidence alone justifies escalation: creator classification must
     // never silently suppress a legitimate messaging discovery path. A
     // truncated preview escalates the same way: the unobserved remainder may
     // hold the invite, so a cut-off prefix without bridge evidence still keeps
     // its rendered-fallback eligibility instead of resolving clean.
-    const previewSsrfBarrier=preview.observations.some(o=>String(o.failureClass||'')==='SSRF_BLOCKED');if(previewSsrfBarrier){step5Logs.push(`[Security barrier] ${item.url} static SSRF destination block is terminal; no rendered escalation.`);continue;}if(preview.outcome==='ACQUISITION_FAILED'||(!preview.bridgeEvidence&&!preview.truncated))continue;const {crawlRenderedCommunitySurface:renderMessagingSurface,wasRenderedResultProcessed}=await import('./browserCommunityFallback');const rendered=await (channelData.renderedFallback||renderMessagingSurface)(item.url,{admissionLane:channelData.renderedAdmissionLane,maxGateWaitMs:channelData.renderedFallbackMaxWaitMs,clickOffset:renderedClickOffsetForSeed(item.url),resolveHost:channelData.destinationResolver,creatorCanonical:undefined}).catch((error:any)=>isolatedRenderedFallback(item.url,error));const renderedProcessed=wasRenderedResultProcessed(rendered);const renderedCandidates=normalizedRenderedCandidates(rendered,'CREATOR_WEBSITES',item.url);websiteCandidates.push(...withSeedProvenance(renderedCandidates,item));const renderedResult=renderedAcquisitionOutcome(rendered,renderedProcessed,renderedCandidates,requiredGapFromRendered(rendered)),renderedOutcome:ExternalAcquisitionStatus=renderedResult.outcome;acquisitionOutcomes.push({requestedUrl:item.url,finalUrl:rendered.foundLocation,wrapperUrl:item.wrapperUrl,surface:'CREATOR_WEBSITES',required:true,outcome:renderedOutcome,retryable:renderedResult.failureClass==='SSRF_BLOCKED'?false:(renderedResult.gapRetryable!==undefined?renderedResult.gapRetryable:(rendered.retryable||!renderedProcessed)),failureClass:renderedResult.failureClass,retryAt:rendered.retryAt,detail:rendered.detail,observedAt:now,telemetry:renderedCrawlerTelemetry({inspectedPages:rendered.inspectedPages,clicks:rendered.clicks,complete:rendered.complete,timedOut:rendered.timedOut,telemetry:{...(rendered.telemetry||{}),tierTrail:[staticTierTrailEntry(preview.observations,preview.outcome,item.url),...((rendered.telemetry?.tierTrail as TierTrailEntry[]|undefined)||[])]},scrollsUsed:rendered.scrolls||0,dropReasons:rendered.dropReasons})});step5Logs.push(renderedCandidates.length?`Messaging rendered fallback retained ${renderedCandidates.length} candidate(s).`:rendered.detail);}}
+    const previewSsrfBarrier=preview.observations.some(o=>String(o.failureClass||'')==='SSRF_BLOCKED');if(previewSsrfBarrier){step5Logs.push(`[Security barrier] ${item.url} static SSRF destination block is terminal; no rendered escalation.`);if(legacyBudget){markLegacyCompleted(item.url);await recordLegacyProgressCheckpoint(remainingLegacyUrls(0,0,msgIdx+1));}continue;}if(preview.outcome==='ACQUISITION_FAILED'||(!preview.bridgeEvidence&&!preview.truncated)){if(legacyBudget){markLegacyCompleted(item.url);await recordLegacyProgressCheckpoint(remainingLegacyUrls(0,0,msgIdx+1));}continue;}if(legacyBudget&&(legacyPagesInspected>=legacyBudget.maxPages||Date.now()>=legacyBudget.deadlineAt)){markLegacyDeferred(item.url);acquisitionOutcomes.push({requestedUrl:item.url,wrapperUrl:item.wrapperUrl,surface:'CREATOR_WEBSITES',required:true,outcome:'PARTIALLY_INSPECTED',retryable:true,failureClass:'STATIC_BUDGET_GAP',detail:`Messaging rendered fallback deferred by legacy retry budget (pages=${legacyPagesInspected}/${legacyBudget.maxPages}, deadlineExceeded=${Date.now()>=legacyBudget.deadlineAt}).`,observedAt:now,telemetry:staticCrawlerTelemetry({pagesInspected:0,redirectsFollowed:0})});step5Logs.push(`[Legacy retry budget] skipped rendered fallback for messaging URL ${item.url} (pages=${legacyPagesInspected}/${legacyBudget.maxPages}, deadlineExceeded=${Date.now()>=legacyBudget.deadlineAt}).`);await recordLegacyProgressCheckpoint(remainingLegacyUrls(0,0,msgIdx+1));continue;}const {crawlRenderedCommunitySurface:renderMessagingSurface,wasRenderedResultProcessed}=await import('./browserCommunityFallback');const rendered=await (channelData.renderedFallback||renderMessagingSurface)(item.url,{admissionLane:channelData.renderedAdmissionLane,maxGateWaitMs:channelData.renderedFallbackMaxWaitMs,clickOffset:renderedClickOffsetForSeed(item.url),resolveHost:channelData.destinationResolver,creatorCanonical:undefined,...(legacyBudget?{maxPages:Math.max(1,legacyBudget.maxPages-legacyPagesInspected),totalTimeoutMs:Math.max(1,legacyBudget.deadlineAt-Date.now())}:{})}).catch((error:any)=>isolatedRenderedFallback(item.url,error));const renderedProcessed=wasRenderedResultProcessed(rendered);const renderedCandidates=normalizedRenderedCandidates(rendered,'CREATOR_WEBSITES',item.url);if(legacyBudget)legacyPagesInspected+=Math.max(0,Number(rendered.inspectedPages)||0);websiteCandidates.push(...withSeedProvenance(renderedCandidates,item));const renderedResult=renderedAcquisitionOutcome(rendered,renderedProcessed,renderedCandidates,requiredGapFromRendered(rendered)),renderedOutcome:ExternalAcquisitionStatus=renderedResult.outcome;acquisitionOutcomes.push({requestedUrl:item.url,finalUrl:rendered.foundLocation,wrapperUrl:item.wrapperUrl,surface:'CREATOR_WEBSITES',required:true,outcome:renderedOutcome,retryable:renderedResult.failureClass==='SSRF_BLOCKED'?false:(renderedResult.gapRetryable!==undefined?renderedResult.gapRetryable:(rendered.retryable||!renderedProcessed)),failureClass:renderedResult.failureClass,retryAt:rendered.retryAt,detail:rendered.detail,observedAt:now,telemetry:renderedCrawlerTelemetry({inspectedPages:rendered.inspectedPages,clicks:rendered.clicks,complete:rendered.complete,timedOut:rendered.timedOut,telemetry:{...(rendered.telemetry||{}),tierTrail:[staticTierTrailEntry(preview.observations,preview.outcome,item.url),...((rendered.telemetry?.tierTrail as TierTrailEntry[]|undefined)||[])]},scrollsUsed:rendered.scrolls||0,dropReasons:rendered.dropReasons})});step5Logs.push(renderedCandidates.length?`Messaging rendered fallback retained ${renderedCandidates.length} candidate(s).`:rendered.detail);if(legacyBudget){markLegacyCompleted(item.url);await recordLegacyProgressCheckpoint(remainingLegacyUrls(0,0,msgIdx+1));}}}
   if(websiteUrls.length||messagingUrls.length){step5Logs.push(`Crawling ${websiteUrls.length} website URLs${messagingUrls.length?` (plus ${messagingUrls.length} messaging preview(s) inspected above)`:''}; discovery continues after a first invite.`);
   // R6 relevance pre-pass (flag-gated, fail-open): classify each website seed
   // from stored pre-acquisition signals only (no fetch). BLOCKED seeds skip
@@ -2568,20 +2778,32 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
           decision = classifyUrlRelevance({ url: item.url, source: '', contextMatches: false });
         }
         relevanceDecisions.set(item.url, decision);
-        return { item, index, demoted: decision.tier === 'DEMOTE' ? 1 : 0 };
+        return { item, index, demoted: decision.tier === 'DEMOTE' ? 1 : 0, rank: legacyBudget ? legacyRank(item.url) : 0 };
       });
-      scored.sort((a, b) => a.demoted - b.demoted || a.index - b.index);
+      scored.sort((a, b) => a.demoted - b.demoted || a.rank - b.rank || a.index - b.index);
       websiteUrls = scored.map(s => s.item);
     } catch { /* ordering never breaks inspection */ }
+  } else if (legacyBudget && websiteUrls.length > 1) {
+    websiteUrls = websiteUrls
+      .map((item, index) => ({ item, index, rank: legacyRank(item.url) }))
+      .sort((a, b) => a.rank - b.rank || a.index - b.index)
+      .map(entry => entry.item);
   }
   if (debugLog && !Array.isArray((debugLog as { relevanceDecisions?: unknown }).relevanceDecisions)) {
     (debugLog as { relevanceDecisions?: unknown[] }).relevanceDecisions = [];
   }
-  for(const item of websiteUrls){
+  for(let webIdx=0;webIdx<websiteUrls.length;webIdx++){const item=websiteUrls[webIdx];
+  if(legacyBudget){
+    const legacySeedKey=normalizeVisitUrl(item.url);
+    if(legacySeedKey&&legacyCompletedKeys.has(legacySeedKey)){
+      step5Logs.push(`[Legacy retry budget] skipped already-completed URL from prior slice: ${item.url}.`);
+      continue;
+    }
+  }
   // R6 admission boundary (shared, defense-in-depth for non-collection seeds
   // such as sitemap nominations): rejected candidates never reach scoring or
   // crawling. Collection-time admission already filters observed links.
-  const seedAdmissionCheck=assessCrawlAdmission(item.url);if(!seedAdmissionCheck.eligible){step5Logs.push(`Admission rejected (${seedAdmissionCheck.reasonCode}): ${item.url}; not crawled.`);continue;}
+  const seedAdmissionCheck=assessCrawlAdmission(item.url);if(!seedAdmissionCheck.eligible){step5Logs.push(`Admission rejected (${seedAdmissionCheck.reasonCode}): ${item.url}; not crawled.`);markLegacyCompleted(item.url);continue;}
   // R6 relevance enforcement (flag-gated, fail-open, audit-preserving):
   // BLOCKED URLs are logged with classification/reason/signals/source/
   // channel/URL/timestamp, discovery evidence stays recorded via
@@ -2641,6 +2863,7 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
           if ((item as { source?: string }).source === 'LEDGER_SLICE') {
             acquisitionOutcomes.push({ requestedUrl: item.url, wrapperUrl: item.wrapperUrl, surface: 'CREATOR_WEBSITES', required: true, outcome: 'ACQUISITION_FAILED', retryable: false, failureClass: 'RELEVANCE_REJECTED', detail: `Admission route rejected seed (${route.reason}); terminal, no retry ownership.`, observedAt: now });
           }
+          markLegacyCompleted(item.url);
           continue;
         }
       } catch { /* routing never breaks inspection (fail-open) */ }
@@ -2655,6 +2878,7 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
           observedAt: new Date().toISOString(), policyVersion: seedRelevance.policyVersion,
         });
       } catch { /* audit never breaks inspection */ }
+      markLegacyCompleted(item.url);
       continue;
     }
     if (seedRelevance && seedRelevance.tier === 'DEMOTE') {
@@ -2676,7 +2900,7 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
     }
   }
   const seedOutcomeStart=acquisitionOutcomes.length,seedCandidateStart=websiteCandidates.length,seedIntentStart=communityIntentEvidence.length;let seedRenderedCovered=false;
-  const repeatSkipWeb=repeatSkipLine(item.url);if(repeatSkipWeb){step5Logs.push(repeatSkipWeb);continue;}
+  const repeatSkipWeb=repeatSkipLine(item.url);if(repeatSkipWeb){step5Logs.push(repeatSkipWeb);markLegacyCompleted(item.url);continue;}
   const seedSiteIdentity=siteIdentityByUrl.get(item.url);
   // One-hop redirect-alias resolution: alias rows carry no facts, only the
   // observed requested-URL -> destination-identity redirect. Resolve to the
@@ -2760,6 +2984,7 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
         && !(channelData.bypassBorrowedCoverage && isIncompleteSiteInspection(seedCachedRow!));
       if (canBorrowRecovered) {
         acquisitionOutcomes.push(...borrowed.observations as unknown as ExternalAcquisitionObservation[]);
+        markLegacyCompleted(item.url);
         continue;
       }
     }
@@ -2794,12 +3019,16 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
       }
     }
     acquisitionOutcomes.push(...borrowed.observations as unknown as ExternalAcquisitionObservation[]);
+    markLegacyCompleted(item.url);
     continue;
   }
   if(seedCachedRow&&seedReusable&&seedCovered){
     step5Logs.push(`[Site cache] ${item.url} bypasses borrowed coverage for retry-owned reacquisition of incomplete coverage; re-crawling.`);
   }
-  step5Logs.push(`[Crawling] ${item.url} (Priority Score: ${scoreCommunitySurface(item)}, Context Match: ${item.contextMatches}, Source: ${item.source})`);const crawlRes=(await safeCrawlStatic(item.url,debugLog,channelData.externalFetchImpl||fetch,'CREATOR_WEBSITES',item.wrapperUrl,ladderOn,frontierOptsFor(item.url),ladderOn?ladderSeedAdmission:undefined,evaluateDomainWeights,{visitedKeys:[...sharedStaticVisited,...sharedRenderedEvidence.keys()],roots:sharedStaticRoots},{ loginSemantics, partialStaticRetry },channelData.destinationResolver)).crawlRes;retainCommunityIntent(crawlRes.communityIntent);for(const raw of crawlRes.visitedUrls||[]){const key=normalizeVisitUrl(raw);if(key)sharedStaticVisited.add(key);}feedSharedStaticRoot(item.url,crawlRes);
+  if(legacyBudget&&(legacySeedsAttempted>=legacyBudget.maxUrls||legacyPagesInspected>=legacyBudget.maxPages||Date.now()>=legacyBudget.deadlineAt)){markLegacyDeferred(item.url);step5Logs.push(`[Legacy retry budget] deferred ${item.url} (seeds=${legacySeedsAttempted}/${legacyBudget.maxUrls}, pages=${legacyPagesInspected}/${legacyBudget.maxPages}, deadlineExceeded=${Date.now()>=legacyBudget.deadlineAt}).`);continue;}
+  const seedSliceBudget=legacyBudget?{maxPages:Math.max(0,legacyBudget.maxPages-legacyPagesInspected),deadlineAt:legacyBudget.deadlineAt}:undefined;
+  if(legacyBudget)legacySeedsAttempted++;
+  step5Logs.push(`[Crawling] ${item.url} (Priority Score: ${scoreCommunitySurface(item)}, Context Match: ${item.contextMatches}, Source: ${item.source})`);const runStaticCrawl=()=>safeCrawlStatic(item.url,debugLog,channelData.externalFetchImpl||fetch,'CREATOR_WEBSITES',item.wrapperUrl,ladderOn,frontierOptsFor(item.url),ladderOn?ladderSeedAdmission:undefined,evaluateDomainWeights,{visitedKeys:[...sharedStaticVisited,...sharedRenderedEvidence.keys()],roots:sharedStaticRoots},{ loginSemantics, partialStaticRetry },channelData.destinationResolver,seedSliceBudget);const crawlRes=(stageTimer?await stageTimer.measure('staticWebsiteMs',runStaticCrawl):await runStaticCrawl()).crawlRes;if(legacyBudget)legacyPagesInspected+=countSeedPages(crawlRes.observations);retainCommunityIntent(crawlRes.communityIntent);for(const raw of crawlRes.visitedUrls||[]){const key=normalizeVisitUrl(raw);if(key)sharedStaticVisited.add(key);}feedSharedStaticRoot(item.url,crawlRes);
   // Relevance telemetry (additive, no semantics): tag static observations with
   // tier/reason so retry ownership, outcome collapse, and audit can determine
   // eligibility without changing legacy behavior when disabled (ELIGIBLE).
@@ -2911,7 +3140,8 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
     }
     const externalBlockEscalation=isExternalBlockEscalation(crawlRes,item.url);
     if(externalBlockEscalation&&!creatorLikelyTrading)step5Logs.push(`[External block] ${item.url} static acquisition was blocked (${crawlRes.observations.map(o=>o.failureClass||o.httpStatus).filter(Boolean).join(', ')}); rendered escalation justified.`);
-    if(!staticTerminalBarrier && !demoteSkipsRender && (creatorLikelyTrading||externalBlockEscalation)&&(crawlRes.outcome!=='FOUND'||!hasCreatorOwned)){const {crawlRenderedCommunitySurface,wasRenderedResultProcessed}=await import('./browserCommunityFallback');const ladderDecision=resolveRenderEscalation({staticOutcome:crawlRes.outcome,creatorLikelyTrading:true,surface:'CREATOR_WEBSITES',hasCreatorOwnedEvidence:crawlRes.outcome==='FOUND'&&hasCreatorOwned,...(relevanceEnforcement?{url:item.url,contextMatches:routingContextMatches((item as {source?:string}).source,seedRouteSignals?.contextMatches===true),creatorCanonical:seedRouteSignals?.creatorCanonical===true,communityHint:seedRouteSignals?.communityHint===true,wrapperPresent:seedRouteSignals?.wrapperPresent===true,priority:routingPriorityForAdmission(item)}:{})});if(ladderOn)step5Logs.push(`[Ladder] render decision for ${item.url}: ${ladderDecision.justification} (${ACQUISITION_LADDER_POLICY_VERSION}).`);const shouldRendered=ladderDecision.escalate;if(shouldRendered){const sharedHit=findRenderedShare(item.url);if(sharedHit){acquisitionOutcomes.push({requestedUrl:item.url,finalUrl:item.url,wrapperUrl:item.wrapperUrl,surface:'CREATOR_WEBSITES',required:false,outcome:sharedHit.candidatesFound>0?'FOUND':'INSPECTED_NO_MATCH',retryable:false,httpStatus:200,detail:`Shared rendered evidence from ${sharedHit.bySeed} (terminal success, no refetch).`,observedAt:now,sharedEvidenceFrom:sharedHit.bySeed,telemetry:renderedCrawlerTelemetry({inspectedPages:1,clicks:0,complete:true})});step5Logs.push(`[Shared evidence] ${item.url} reuses rendered inspection from ${sharedHit.bySeed}; no refetch.`);await captureSeedSiteInspection(item,seedOutcomeStart,seedCandidateStart,false,seedIntentStart);continue;}const rendered=await (channelData.renderedFallback||crawlRenderedCommunitySurface)(item.url,{admissionLane:channelData.renderedAdmissionLane,maxGateWaitMs:channelData.renderedFallbackMaxWaitMs,alreadyVisited:[...sharedRenderedEvidence.keys()],clickOffset:renderedClickOffsetForSeed(item.url),resolveHost:channelData.destinationResolver,creatorCanonical:relevanceEnforcement?seedRouteSignals?.creatorCanonical===true:undefined}).catch((error:any)=>isolatedRenderedFallback(item.url,error)),renderedProcessed=wasRenderedResultProcessed(rendered),renderedCandidates=normalizedRenderedCandidates(rendered,'CREATOR_WEBSITES',item.url);websiteCandidates.push(...withSeedProvenance(renderedCandidates,item));const renderedResult=renderedAcquisitionOutcome(rendered,renderedProcessed,renderedCandidates,requiredGapFromRendered(rendered)),renderedOutcome:ExternalAcquisitionStatus=renderedResult.outcome;acquisitionOutcomes.push({requestedUrl:item.url,finalUrl:rendered.foundLocation,wrapperUrl:item.wrapperUrl,surface:'CREATOR_WEBSITES',required:true,outcome:renderedOutcome,retryable:renderedResult.failureClass==='SSRF_BLOCKED'?false:(renderedResult.gapRetryable!==undefined?renderedResult.gapRetryable:(rendered.retryable||!renderedProcessed)),failureClass:renderedResult.failureClass,retryAt:rendered.retryAt,detail:rendered.detail,observedAt:now,telemetry:renderedCrawlerTelemetry({inspectedPages:rendered.inspectedPages,clicks:rendered.clicks,complete:rendered.complete,timedOut:rendered.timedOut,telemetry:{...(rendered.telemetry||{}),tierTrail:[staticTierTrailEntry(crawlRes.observations,crawlRes.outcome,item.url),...((rendered.telemetry?.tierTrail as TierTrailEntry[]|undefined)||[])]},scrollsUsed:rendered.scrolls||0,dropReasons:rendered.dropReasons,experimentAttribution:ladderRenderAttribution})});if(renderedCandidates.length&&renderedResult.gapRetryable!==undefined&&!isAuxiliaryForOutcome(item.url))foundGapSeeds.push({url:item.url,retryable:renderedResult.gapRetryable});recordRenderedEvidence(item.url,rendered,renderedCandidates);step5Logs.push(renderedCandidates.length?`Rendered fallback retained ${renderedCandidates.length} candidate(s).`:rendered.detail);seedRenderedCovered=isSufficientRenderedCoverage({complete:rendered.complete,timedOut:rendered.timedOut,interactionGap:rendered.interactionGap,coverageReason:rendered.telemetry?.coverageReason},renderedProcessed);}}
+    let seedDeferredByLegacyBudget=false;let seedRenderedFound=false;
+    if(!staticTerminalBarrier && !demoteSkipsRender && (creatorLikelyTrading||externalBlockEscalation)&&(crawlRes.outcome!=='FOUND'||!hasCreatorOwned)){const {crawlRenderedCommunitySurface,wasRenderedResultProcessed}=await import('./browserCommunityFallback');const ladderDecision=resolveRenderEscalation({staticOutcome:crawlRes.outcome,creatorLikelyTrading:true,surface:'CREATOR_WEBSITES',hasCreatorOwnedEvidence:crawlRes.outcome==='FOUND'&&hasCreatorOwned,...(relevanceEnforcement?{url:item.url,contextMatches:routingContextMatches((item as {source?:string}).source,seedRouteSignals?.contextMatches===true),creatorCanonical:seedRouteSignals?.creatorCanonical===true,communityHint:seedRouteSignals?.communityHint===true,wrapperPresent:seedRouteSignals?.wrapperPresent===true,priority:routingPriorityForAdmission(item)}:{})});if(ladderOn)step5Logs.push(`[Ladder] render decision for ${item.url}: ${ladderDecision.justification} (${ACQUISITION_LADDER_POLICY_VERSION}).`);const shouldRendered=ladderDecision.escalate;if(shouldRendered){const sharedHit=findRenderedShare(item.url);if(sharedHit){acquisitionOutcomes.push({requestedUrl:item.url,finalUrl:item.url,wrapperUrl:item.wrapperUrl,surface:'CREATOR_WEBSITES',required:false,outcome:sharedHit.candidatesFound>0?'FOUND':'INSPECTED_NO_MATCH',retryable:false,httpStatus:200,detail:`Shared rendered evidence from ${sharedHit.bySeed} (terminal success, no refetch).`,observedAt:now,sharedEvidenceFrom:sharedHit.bySeed,telemetry:renderedCrawlerTelemetry({inspectedPages:1,clicks:0,complete:true})});step5Logs.push(`[Shared evidence] ${item.url} reuses rendered inspection from ${sharedHit.bySeed}; no refetch.`);await captureSeedSiteInspection(item,seedOutcomeStart,seedCandidateStart,false,seedIntentStart);if(legacyBudget){markLegacyCompleted(item.url);await recordLegacyProgressCheckpoint(remainingLegacyUrls(webIdx+1,0));}continue;}if(legacyBudget&&(Date.now()>=legacyBudget.deadlineAt||legacyPagesInspected>=legacyBudget.maxPages||crawlRes.budgetCut===true)){seedDeferredByLegacyBudget=true;acquisitionOutcomes.push({requestedUrl:item.url,wrapperUrl:item.wrapperUrl,surface:'CREATOR_WEBSITES',required:true,outcome:'PARTIALLY_INSPECTED',retryable:true,failureClass:'STATIC_BUDGET_GAP',detail:`Rendered fallback deferred by legacy retry budget (pages=${legacyPagesInspected}/${legacyBudget.maxPages}, deadlineExceeded=${Date.now()>=legacyBudget.deadlineAt}, staticBudgetCut=${crawlRes.budgetCut===true}).`,observedAt:now,telemetry:staticCrawlerTelemetry({pagesInspected:0,redirectsFollowed:0})});step5Logs.push(`[Legacy retry budget] skipped rendered fallback for ${item.url} (pages=${legacyPagesInspected}/${legacyBudget.maxPages}, deadlineExceeded=${Date.now()>=legacyBudget.deadlineAt}, staticBudgetCut=${crawlRes.budgetCut===true}); deferred for next slice.`);}else{const rendered=await (channelData.renderedFallback||crawlRenderedCommunitySurface)(item.url,{admissionLane:channelData.renderedAdmissionLane,maxGateWaitMs:channelData.renderedFallbackMaxWaitMs,alreadyVisited:[...sharedRenderedEvidence.keys()],clickOffset:renderedClickOffsetForSeed(item.url),resolveHost:channelData.destinationResolver,creatorCanonical:relevanceEnforcement?seedRouteSignals?.creatorCanonical===true:undefined,...(legacyBudget?{maxPages:Math.max(1,legacyBudget.maxPages-legacyPagesInspected),totalTimeoutMs:Math.max(1,legacyBudget.deadlineAt-Date.now())}:{})}).catch((error:any)=>isolatedRenderedFallback(item.url,error)),renderedProcessed=wasRenderedResultProcessed(rendered),renderedCandidates=normalizedRenderedCandidates(rendered,'CREATOR_WEBSITES',item.url);if(legacyBudget)legacyPagesInspected+=Math.max(0,Number(rendered.inspectedPages)||0);websiteCandidates.push(...withSeedProvenance(renderedCandidates,item));const renderedResult=renderedAcquisitionOutcome(rendered,renderedProcessed,renderedCandidates,requiredGapFromRendered(rendered)),renderedOutcome:ExternalAcquisitionStatus=renderedResult.outcome;if(renderedOutcome==='FOUND')seedRenderedFound=true;acquisitionOutcomes.push({requestedUrl:item.url,finalUrl:rendered.foundLocation,wrapperUrl:item.wrapperUrl,surface:'CREATOR_WEBSITES',required:true,outcome:renderedOutcome,retryable:renderedResult.failureClass==='SSRF_BLOCKED'?false:(renderedResult.gapRetryable!==undefined?renderedResult.gapRetryable:(rendered.retryable||!renderedProcessed)),failureClass:renderedResult.failureClass,retryAt:rendered.retryAt,detail:rendered.detail,observedAt:now,telemetry:renderedCrawlerTelemetry({inspectedPages:rendered.inspectedPages,clicks:rendered.clicks,complete:rendered.complete,timedOut:rendered.timedOut,telemetry:{...(rendered.telemetry||{}),tierTrail:[staticTierTrailEntry(crawlRes.observations,crawlRes.outcome,item.url),...((rendered.telemetry?.tierTrail as TierTrailEntry[]|undefined)||[])]},scrollsUsed:rendered.scrolls||0,dropReasons:rendered.dropReasons,experimentAttribution:ladderRenderAttribution})});if(renderedCandidates.length&&renderedResult.gapRetryable!==undefined&&!isAuxiliaryForOutcome(item.url))foundGapSeeds.push({url:item.url,retryable:renderedResult.gapRetryable});recordRenderedEvidence(item.url,rendered,renderedCandidates);step5Logs.push(renderedCandidates.length?`Rendered fallback retained ${renderedCandidates.length} candidate(s).`:rendered.detail);seedRenderedCovered=isSufficientRenderedCoverage({complete:rendered.complete,timedOut:rendered.timedOut,interactionGap:rendered.interactionGap,coverageReason:rendered.telemetry?.coverageReason},renderedProcessed);}}}
     // Seed-slice relevance tagging (flag-gated): covers rendered + shared-hit
     // observations pushed above so DEMOTE seeds stay non-owning through every
     // acquisition path. Static observations were tagged identically earlier.
@@ -2921,7 +3151,7 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
         (acquisitionOutcomes[tagIndex] as unknown as Record<string, unknown>).relevanceReason = seedRelevance.reason;
       }
     }
-    await captureSeedSiteInspection(item,seedOutcomeStart,seedCandidateStart,seedRenderedCovered,seedIntentStart);}if(admissionRejections>0)step5Logs.push(`[AdmissionRoute] ${admissionRejections} website seed(s) skipped by admission routing (no crawl, no retry ownership; discovery evidence preserved).`);if(repeatSkippedCount>0)step5Logs.push(`Skipped ${repeatSkippedCount} repeatedly-failing website URL(s) under the repeat-failure cap; remaining surfaces inspected normally.`);retainCandidates(websiteCandidates);const mergedWebsite=mergeDiscordCandidates(websiteCandidates,ownershipInput),websiteOutcomes=effectiveAcquisitionOutcomes(acquisitionOutcomes.filter(item=>item.surface==='CREATOR_WEBSITES'&&isMeaningfulWebsiteObservation(item)&&isCommunityRelevantObservation(item as {rootUrl?:string;requestedUrl:string})));if(mergedWebsite.length){const inviteCodes=mergedWebsite.map(candidate=>candidate.nativeInviteCode!).filter(Boolean);step5Logs.push(`Linked website acquisition retained ${mergedWebsite.length} distinct Discord candidate(s).`);step5Logs.push(`Retained invite code${inviteCodes.length===1?'':'s'}: ${inviteCodes.join(', ')}`);const foundRetryableGap=foundGapSeeds.filter(s=>s.retryable).length,foundExhaustedGap=foundGapSeeds.length-foundRetryableGap;if(foundRetryableGap>0)step5Logs.push(`${foundRetryableGap} retained invite surface(s) still have outstanding required evidence with bounded recovery.`);if(foundExhaustedGap>0)step5Logs.push(`${foundExhaustedGap} retained invite surface(s) have exhausted/permanent required gaps (no further retry).`);step5Logs.push(formatLinkedWebsiteAcquisitionSummary(summarizeEffectiveLinkedWebsiteAcquisition(acquisitionOutcomes)));addStep('CUSTOM_DOMAINS','Step 4 — Linked Websites','FOUND',step5Logs,mergedWebsite[0].nativeInviteCode||null,'CUSTOM_DOMAIN',inviteCodes);}else{const websiteSkippedOnly=repeatSkippedRelevantCount>0&&!mergedWebsite.length,failedCount=websiteOutcomes.filter(item=>item.outcome==='ACQUISITION_FAILED').length,inspectedCount=websiteOutcomes.filter(item=>item.outcome==='INSPECTED_NO_MATCH'&&hasProcessedAcquisitionEvidence(item)).length,partialCount=websiteOutcomes.filter(item=>item.outcome==='PARTIALLY_INSPECTED').length,unevidencedCount=websiteOutcomes.filter(item=>item.outcome==='INSPECTED_NO_MATCH'&&!hasProcessedAcquisitionEvidence(item)).length,failed=failedCount>0,inspected=inspectedCount>0,partial=partialCount>0||unevidencedCount>0;const acquisitionSummary=summarizeEffectiveLinkedWebsiteAcquisition(acquisitionOutcomes);step5Logs.push(formatLinkedWebsiteAcquisitionSummary(acquisitionSummary));step5Logs.push(failed&&inspected?`Effective outcome across unique URLs: ${inspectedCount} inspected successfully; ${failedCount} unavailable after fallback.`:failed?`Effective outcome across unique URLs: ${failedCount} unavailable after fallback; absence is not confirmed.`:(failed||inspected)&&partial?`${partialCount} linked website surface(s) were only partially inspected (rendered coverage incomplete: budget, policy, or context gap); absence is not confirmed.`:partialCount>0?`${partialCount} linked website surface(s) were only partially inspected (rendered coverage incomplete: budget, policy, or context gap); absence is not confirmed.`:unevidencedCount>0?`${unevidencedCount} linked website surface(s) produced no inspection evidence (zero pages/requests processed); absence is not confirmed.`:'No Discord invite found in successfully inspected linked websites.');addStep('CUSTOM_DOMAINS','Step 4 — Linked Websites',failed?(inspected||partial?'PARTIAL':'ERROR'):partial||websiteSkippedOnly?'PARTIAL':'NOT_FOUND',step5Logs);}}else addStep('CUSTOM_DOMAINS','Step 4 — Linked Websites','SKIPPED',[...admissionRejectionLogs,...admissionRecoveryLogs,...admissionTruncationSignals,'No website or messaging URLs to crawl.']);
+    await captureSeedSiteInspection(item,seedOutcomeStart,seedCandidateStart,seedRenderedCovered,seedIntentStart);if(legacyBudget){if(seedDeferredByLegacyBudget||(crawlRes.budgetCut&&crawlRes.outcome!=='FOUND'&&!seedRenderedFound)){markLegacyDeferred(item.url);}else{if(crawlRes.budgetCut)legacyBudgetHit=true;markLegacyCompleted(item.url);}await recordLegacyProgressCheckpoint(remainingLegacyUrls(webIdx+1,0));}}if(admissionRejections>0)step5Logs.push(`[AdmissionRoute] ${admissionRejections} website seed(s) skipped by admission routing (no crawl, no retry ownership; discovery evidence preserved).`);if(repeatSkippedCount>0)step5Logs.push(`Skipped ${repeatSkippedCount} repeatedly-failing website URL(s) under the repeat-failure cap; remaining surfaces inspected normally.`);retainCandidates(websiteCandidates);const mergedWebsite=mergeDiscordCandidates(websiteCandidates,ownershipInput),websiteOutcomes=effectiveAcquisitionOutcomes(acquisitionOutcomes.filter(item=>item.surface==='CREATOR_WEBSITES'&&isMeaningfulWebsiteObservation(item)&&isCommunityRelevantObservation(item as {rootUrl?:string;requestedUrl:string})));if(mergedWebsite.length){const inviteCodes=mergedWebsite.map(candidate=>candidate.nativeInviteCode!).filter(Boolean);step5Logs.push(`Linked website acquisition retained ${mergedWebsite.length} distinct Discord candidate(s).`);step5Logs.push(`Retained invite code${inviteCodes.length===1?'':'s'}: ${inviteCodes.join(', ')}`);const foundRetryableGap=foundGapSeeds.filter(s=>s.retryable).length,foundExhaustedGap=foundGapSeeds.length-foundRetryableGap;if(foundRetryableGap>0)step5Logs.push(`${foundRetryableGap} retained invite surface(s) still have outstanding required evidence with bounded recovery.`);if(foundExhaustedGap>0)step5Logs.push(`${foundExhaustedGap} retained invite surface(s) have exhausted/permanent required gaps (no further retry).`);step5Logs.push(formatLinkedWebsiteAcquisitionSummary(summarizeEffectiveLinkedWebsiteAcquisition(acquisitionOutcomes)));addStep('CUSTOM_DOMAINS','Step 4 — Linked Websites','FOUND',step5Logs,mergedWebsite[0].nativeInviteCode||null,'CUSTOM_DOMAIN',inviteCodes);}else{const websiteSkippedOnly=repeatSkippedRelevantCount>0&&!mergedWebsite.length,failedCount=websiteOutcomes.filter(item=>item.outcome==='ACQUISITION_FAILED').length,inspectedCount=websiteOutcomes.filter(item=>item.outcome==='INSPECTED_NO_MATCH'&&hasProcessedAcquisitionEvidence(item)).length,partialCount=websiteOutcomes.filter(item=>item.outcome==='PARTIALLY_INSPECTED').length,unevidencedCount=websiteOutcomes.filter(item=>item.outcome==='INSPECTED_NO_MATCH'&&!hasProcessedAcquisitionEvidence(item)).length,failed=failedCount>0,inspected=inspectedCount>0,partial=partialCount>0||unevidencedCount>0;const acquisitionSummary=summarizeEffectiveLinkedWebsiteAcquisition(acquisitionOutcomes);step5Logs.push(formatLinkedWebsiteAcquisitionSummary(acquisitionSummary));step5Logs.push(failed&&inspected?`Effective outcome across unique URLs: ${inspectedCount} inspected successfully; ${failedCount} unavailable after fallback.`:failed?`Effective outcome across unique URLs: ${failedCount} unavailable after fallback; absence is not confirmed.`:(failed||inspected)&&partial?`${partialCount} linked website surface(s) were only partially inspected (rendered coverage incomplete: budget, policy, or context gap); absence is not confirmed.`:partialCount>0?`${partialCount} linked website surface(s) were only partially inspected (rendered coverage incomplete: budget, policy, or context gap); absence is not confirmed.`:unevidencedCount>0?`${unevidencedCount} linked website surface(s) produced no inspection evidence (zero pages/requests processed); absence is not confirmed.`:'No Discord invite found in successfully inspected linked websites.');addStep('CUSTOM_DOMAINS','Step 4 — Linked Websites',failed?(inspected||partial?'PARTIAL':'ERROR'):partial||websiteSkippedOnly?'PARTIAL':'NOT_FOUND',step5Logs);}}else addStep('CUSTOM_DOMAINS','Step 4 — Linked Websites','SKIPPED',[...admissionRejectionLogs,...admissionRecoveryLogs,...admissionTruncationSignals,'No website or messaging URLs to crawl.']);
 
   const step6Logs:string[]=[];const socialCandidates:DiscordCandidate[]=[];
   const repeatSkippedWebsites=repeatSkippedCount;const repeatSkippedRelevantWebsites=repeatSkippedRelevantCount;if(socialBioUrls.length){step6Logs.push(`Crawling ${socialBioUrls.length} social profile URLs; discovery continues after a first invite.`);
@@ -2930,7 +3160,7 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
   let socialLoginSemantics = true, socialPartialRetry = true;
   try { socialLoginSemantics = await isLoginBlockSemanticsEnabled(); } catch { socialLoginSemantics = true; }
   try { socialPartialRetry = await isPartialStaticRetryEnabled(); } catch { socialPartialRetry = true; }
-  const socialBatchEnforcement=await isRelevanceEnforcementEnabled().catch(()=>false);for(const item of socialBioUrls){const socialAdmissionCheck=assessCrawlAdmission(item.url);if(!socialAdmissionCheck.eligible){step6Logs.push(`Admission rejected (${socialAdmissionCheck.reasonCode}): ${item.url}; not crawled.`);continue;}const socialRelevanceEnforcement=socialBatchEnforcement;const socialRouteSignals=socialRelevanceEnforcement?extractRelevanceSignals({url:item.url,source:(item as {source?:string}).source||'',contextMatches:(item as {contextMatches?:boolean}).contextMatches===true,wrapperUrl:(item as {wrapperUrl?:string}).wrapperUrl,creatorCanonicalHosts:(()=>{try{return creatorWebsiteHostsFromLinks(links||[]);}catch{return [] as string[];}})()}):null;if(socialRelevanceEnforcement&&socialRouteSignals){const sr=classifyAdmissionRoute({url:item.url,contextMatches:routingContextMatches((item as {source?:string}).source,socialRouteSignals.contextMatches),creatorCanonical:socialRouteSignals.creatorCanonical,communityHint:socialRouteSignals.communityHint,wrapperPresent:socialRouteSignals.wrapperPresent,priority:routingPriorityForAdmission(item)});if(sr.route==='REJECT_CLEARLY_UNRELATED'){step6Logs.push(`[AdmissionRoute REJECTED] ${item.url} (${sr.reason}); not crawled.`);continue;}}const repeatSkipSoc=repeatSkipLine(item.url);if(repeatSkipSoc){step6Logs.push(repeatSkipSoc);continue;}step6Logs.push(`[Crawling] ${item.url} (Priority Score: ${scoreCommunitySurface(item)}, Source: ${item.source})`);const crawlRes=(await safeCrawlStatic(item.url,debugLog,channelData.externalFetchImpl||fetch,'SOCIAL_PROFILES',item.wrapperUrl,ladderOn,frontierOptsFor(item.url),undefined,evaluateDomainWeights,undefined,{ loginSemantics: socialLoginSemantics, partialStaticRetry: socialPartialRetry },channelData.destinationResolver)).crawlRes;retainCommunityIntent(crawlRes.communityIntent);acquisitionOutcomes.push(...crawlRes.observations);attachStaticTierTrail(crawlRes.observations,crawlRes.outcome,item.url);for(const shadow of crawlRes.domainWeightShadows||[])step6Logs.push(`[DomainWeightShadow] site=${shadow.siteIdentity} weights=${shadow.weightsVersion} routes=${shadow.routeCount} baseline=${shadow.baselineTopUrl} shadow=${shadow.shadowPickUrl} agreement=${shadow.agreement}.`);socialCandidates.push(...withSeedProvenance(crawlRes.candidates,item));const staticMerged=mergeDiscordCandidates(crawlRes.candidates,ownershipInput),hasCreatorOwned=staticMerged.some(c=>c.ownershipStatus==='CREATOR_OWNED');
+  const socialBatchEnforcement=await isRelevanceEnforcementEnabled().catch(()=>false);for(let socIdx=0;socIdx<socialBioUrls.length;socIdx++){const item=socialBioUrls[socIdx];if(legacyBudget){const legacySocKey=normalizeVisitUrl(item.url);if(legacySocKey&&legacyCompletedKeys.has(legacySocKey)){step6Logs.push(`[Legacy retry budget] skipped already-completed social URL from prior slice: ${item.url}.`);continue;}}const socialAdmissionCheck=assessCrawlAdmission(item.url);if(!socialAdmissionCheck.eligible){step6Logs.push(`Admission rejected (${socialAdmissionCheck.reasonCode}): ${item.url}; not crawled.`);markLegacyCompleted(item.url);continue;}const socialRelevanceEnforcement=socialBatchEnforcement;const socialRouteSignals=socialRelevanceEnforcement?extractRelevanceSignals({url:item.url,source:(item as {source?:string}).source||'',contextMatches:(item as {contextMatches?:boolean}).contextMatches===true,wrapperUrl:(item as {wrapperUrl?:string}).wrapperUrl,creatorCanonicalHosts:(()=>{try{return creatorWebsiteHostsFromLinks(links||[]);}catch{return [] as string[];}})()}):null;if(socialRelevanceEnforcement&&socialRouteSignals){const sr=classifyAdmissionRoute({url:item.url,contextMatches:routingContextMatches((item as {source?:string}).source,socialRouteSignals.contextMatches),creatorCanonical:socialRouteSignals.creatorCanonical,communityHint:socialRouteSignals.communityHint,wrapperPresent:socialRouteSignals.wrapperPresent,priority:routingPriorityForAdmission(item)});if(sr.route==='REJECT_CLEARLY_UNRELATED'){step6Logs.push(`[AdmissionRoute REJECTED] ${item.url} (${sr.reason}); not crawled.`);markLegacyCompleted(item.url);continue;}}const repeatSkipSoc=repeatSkipLine(item.url);if(repeatSkipSoc){step6Logs.push(repeatSkipSoc);markLegacyCompleted(item.url);continue;}if(legacyBudget&&(legacySeedsAttempted>=legacyBudget.maxUrls||legacyPagesInspected>=legacyBudget.maxPages||Date.now()>=legacyBudget.deadlineAt)){markLegacyDeferred(item.url);step6Logs.push(`[Legacy retry budget] deferred social URL ${item.url} (seeds=${legacySeedsAttempted}/${legacyBudget.maxUrls}, pages=${legacyPagesInspected}/${legacyBudget.maxPages}, deadlineExceeded=${Date.now()>=legacyBudget.deadlineAt}).`);continue;}const socSliceBudget=legacyBudget?{maxPages:Math.max(0,legacyBudget.maxPages-legacyPagesInspected),deadlineAt:legacyBudget.deadlineAt}:undefined;if(legacyBudget)legacySeedsAttempted++;step6Logs.push(`[Crawling] ${item.url} (Priority Score: ${scoreCommunitySurface(item)}, Source: ${item.source})`);const runSocialStatic=()=>safeCrawlStatic(item.url,debugLog,channelData.externalFetchImpl||fetch,'SOCIAL_PROFILES',item.wrapperUrl,ladderOn,frontierOptsFor(item.url),undefined,evaluateDomainWeights,undefined,{ loginSemantics: socialLoginSemantics, partialStaticRetry: socialPartialRetry },channelData.destinationResolver,socSliceBudget);const crawlRes=(stageTimer?await stageTimer.measure('staticWebsiteMs',runSocialStatic):await runSocialStatic()).crawlRes;if(legacyBudget)legacyPagesInspected+=countSeedPages(crawlRes.observations);retainCommunityIntent(crawlRes.communityIntent);acquisitionOutcomes.push(...crawlRes.observations);attachStaticTierTrail(crawlRes.observations,crawlRes.outcome,item.url);for(const shadow of crawlRes.domainWeightShadows||[])step6Logs.push(`[DomainWeightShadow] site=${shadow.siteIdentity} weights=${shadow.weightsVersion} routes=${shadow.routeCount} baseline=${shadow.baselineTopUrl} shadow=${shadow.shadowPickUrl} agreement=${shadow.agreement}.`);socialCandidates.push(...withSeedProvenance(crawlRes.candidates,item));const staticMerged=mergeDiscordCandidates(crawlRes.candidates,ownershipInput),hasCreatorOwned=staticMerged.some(c=>c.ownershipStatus==='CREATOR_OWNED');
     // Conclusive static terminal barrier: same no-escalation rule as website
     // seeds — a terminal LOGIN_WALL/PAYWALL_WALL/PERMANENT_ACCESS_BLOCK must
     // stay visible and non-retryable, never replaced by rendered work.
@@ -2969,7 +3199,8 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
     }
     const socialExternalBlockEscalation=isExternalBlockEscalation(crawlRes,item.url);
     if(socialExternalBlockEscalation&&!creatorLikelyTrading)step6Logs.push(`[External block] ${item.url} static acquisition was blocked (${crawlRes.observations.map(o=>o.failureClass||o.httpStatus).filter(Boolean).join(', ')}); rendered escalation justified.`);
-    if(!socialTerminalBarrier && (creatorLikelyTrading||socialExternalBlockEscalation)&&(crawlRes.outcome!=='FOUND'||!hasCreatorOwned)){const {crawlRenderedCommunitySurface,wasRenderedResultProcessed}=await import('./browserCommunityFallback');const ladderDecision=resolveRenderEscalation({staticOutcome:crawlRes.outcome,creatorLikelyTrading:true,surface:'SOCIAL_PROFILES',hasCreatorOwnedEvidence:crawlRes.outcome==='FOUND'&&hasCreatorOwned,...(socialRelevanceEnforcement?{url:item.url,contextMatches:routingContextMatches((item as {source?:string}).source,socialRouteSignals?.contextMatches===true),creatorCanonical:socialRouteSignals?.creatorCanonical===true,communityHint:socialRouteSignals?.communityHint===true,wrapperPresent:socialRouteSignals?.wrapperPresent===true,priority:routingPriorityForAdmission(item)}:{})});if(ladderOn)step6Logs.push(`[Ladder] render decision for ${item.url}: ${ladderDecision.justification} (${ACQUISITION_LADDER_POLICY_VERSION}).`);const shouldRendered=ladderDecision.escalate;if(shouldRendered){const rendered=await (channelData.renderedFallback||crawlRenderedCommunitySurface)(item.url,{admissionLane:channelData.renderedAdmissionLane,maxGateWaitMs:channelData.renderedFallbackMaxWaitMs,clickOffset:renderedClickOffsetForSeed(item.url),resolveHost:channelData.destinationResolver,creatorCanonical:socialRelevanceEnforcement?socialRouteSignals?.creatorCanonical===true:undefined}).catch((error:any)=>isolatedRenderedFallback(item.url,error)),renderedProcessed=wasRenderedResultProcessed(rendered),renderedCandidates=normalizedRenderedCandidates(rendered,'SOCIAL_PROFILES',item.url);socialCandidates.push(...withSeedProvenance(renderedCandidates,item));const renderedResult=renderedAcquisitionOutcome(rendered,renderedProcessed,renderedCandidates,requiredGapFromRendered(rendered)),renderedOutcome:ExternalAcquisitionStatus=renderedResult.outcome;acquisitionOutcomes.push({requestedUrl:item.url,finalUrl:rendered.foundLocation,wrapperUrl:item.wrapperUrl,surface:'SOCIAL_PROFILES',required:true,outcome:renderedOutcome,retryable:renderedResult.failureClass==='SSRF_BLOCKED'?false:(renderedResult.gapRetryable!==undefined?renderedResult.gapRetryable:(rendered.retryable||!renderedProcessed)),failureClass:renderedResult.failureClass,retryAt:rendered.retryAt,detail:rendered.detail,observedAt:now,telemetry:renderedCrawlerTelemetry({inspectedPages:rendered.inspectedPages,clicks:rendered.clicks,complete:rendered.complete,timedOut:rendered.timedOut,telemetry:{...(rendered.telemetry||{}),tierTrail:[staticTierTrailEntry(crawlRes.observations,crawlRes.outcome,item.url),...((rendered.telemetry?.tierTrail as TierTrailEntry[]|undefined)||[])]},scrollsUsed:rendered.scrolls||0,dropReasons:rendered.dropReasons,experimentAttribution:ladderRenderAttribution})});}}}if(repeatSkippedCount>repeatSkippedWebsites)step6Logs.push(`Skipped ${repeatSkippedCount-repeatSkippedWebsites} repeatedly-failing social URL(s) under the repeat-failure cap; remaining surfaces inspected normally.`);retainCandidates(socialCandidates);const mergedSocial=mergeDiscordCandidates(socialCandidates,ownershipInput),socialOutcomes=effectiveAcquisitionOutcomes(acquisitionOutcomes.filter(item=>item.surface==='SOCIAL_PROFILES'));if(mergedSocial.length){const inviteCodes=mergedSocial.map(candidate=>candidate.nativeInviteCode!).filter(Boolean);step6Logs.push(`Social acquisition retained ${mergedSocial.length} distinct Discord candidate(s).`);step6Logs.push(`Retained invite code${inviteCodes.length===1?'':'s'}: ${inviteCodes.join(', ')}`);addStep('SOCIAL_BIO','Step 5 — Social Profile Bios','FOUND',step6Logs,mergedSocial[0].nativeInviteCode||null,'SOCIAL_BIO',inviteCodes);}else{const socialSkippedOnly=(repeatSkippedRelevantCount-repeatSkippedRelevantWebsites)>0&&!mergedSocial.length,failedCount=socialOutcomes.filter(item=>item.outcome==='ACQUISITION_FAILED').length,inspectedCount=socialOutcomes.filter(item=>item.outcome==='INSPECTED_NO_MATCH'&&hasProcessedAcquisitionEvidence(item)).length,partialCount=socialOutcomes.filter(item=>item.outcome==='PARTIALLY_INSPECTED').length,unevidencedCount=socialOutcomes.filter(item=>item.outcome==='INSPECTED_NO_MATCH'&&!hasProcessedAcquisitionEvidence(item)).length,failed=failedCount>0,inspected=inspectedCount>0,partial=partialCount>0||unevidencedCount>0;step6Logs.push(failed&&inspected?`${inspectedCount} social profile surface(s) were inspected; ${failedCount} remained unavailable after rendered fallback.`:failed?'Social profile acquisition remained incomplete after rendered fallback; absence is not confirmed.':partialCount>0?'Social profile acquisition was only partially inspected (rendered coverage incomplete: budget, policy, or context gap); absence is not confirmed.':unevidencedCount>0?'Social profile acquisition produced no inspection evidence (zero pages/requests processed); absence is not confirmed.':'No Discord invite found in inspected social profile bios.');addStep('SOCIAL_BIO','Step 5 — Social Profile Bios',failed?(inspected||partial?'PARTIAL':'ERROR'):partial||socialSkippedOnly?'PARTIAL':'NOT_FOUND',step6Logs);}}else addStep('SOCIAL_BIO','Step 5 — Social Profile Bios','SKIPPED',['No social profile URLs to crawl.']);
+    let socialDeferredByLegacyBudget=false;let socialRenderedFound=false;
+    if(!socialTerminalBarrier && (creatorLikelyTrading||socialExternalBlockEscalation)&&(crawlRes.outcome!=='FOUND'||!hasCreatorOwned)){const {crawlRenderedCommunitySurface,wasRenderedResultProcessed}=await import('./browserCommunityFallback');const ladderDecision=resolveRenderEscalation({staticOutcome:crawlRes.outcome,creatorLikelyTrading:true,surface:'SOCIAL_PROFILES',hasCreatorOwnedEvidence:crawlRes.outcome==='FOUND'&&hasCreatorOwned,...(socialRelevanceEnforcement?{url:item.url,contextMatches:routingContextMatches((item as {source?:string}).source,socialRouteSignals?.contextMatches===true),creatorCanonical:socialRouteSignals?.creatorCanonical===true,communityHint:socialRouteSignals?.communityHint===true,wrapperPresent:socialRouteSignals?.wrapperPresent===true,priority:routingPriorityForAdmission(item)}:{})});if(ladderOn)step6Logs.push(`[Ladder] render decision for ${item.url}: ${ladderDecision.justification} (${ACQUISITION_LADDER_POLICY_VERSION}).`);const shouldRendered=ladderDecision.escalate;if(shouldRendered){if(legacyBudget&&(Date.now()>=legacyBudget.deadlineAt||legacyPagesInspected>=legacyBudget.maxPages||crawlRes.budgetCut===true)){socialDeferredByLegacyBudget=true;acquisitionOutcomes.push({requestedUrl:item.url,wrapperUrl:item.wrapperUrl,surface:'SOCIAL_PROFILES',required:true,outcome:'PARTIALLY_INSPECTED',retryable:true,failureClass:'STATIC_BUDGET_GAP',detail:`Social rendered fallback deferred by legacy retry budget (pages=${legacyPagesInspected}/${legacyBudget.maxPages}, deadlineExceeded=${Date.now()>=legacyBudget.deadlineAt}, staticBudgetCut=${crawlRes.budgetCut===true}).`,observedAt:now,telemetry:staticCrawlerTelemetry({pagesInspected:0,redirectsFollowed:0})});step6Logs.push(`[Legacy retry budget] skipped rendered fallback for social URL ${item.url} (pages=${legacyPagesInspected}/${legacyBudget.maxPages}, deadlineExceeded=${Date.now()>=legacyBudget.deadlineAt}, staticBudgetCut=${crawlRes.budgetCut===true}); deferred for next slice.`);}else{const rendered=await (channelData.renderedFallback||crawlRenderedCommunitySurface)(item.url,{admissionLane:channelData.renderedAdmissionLane,maxGateWaitMs:channelData.renderedFallbackMaxWaitMs,clickOffset:renderedClickOffsetForSeed(item.url),resolveHost:channelData.destinationResolver,creatorCanonical:socialRelevanceEnforcement?socialRouteSignals?.creatorCanonical===true:undefined,...(legacyBudget?{maxPages:Math.max(1,legacyBudget.maxPages-legacyPagesInspected),totalTimeoutMs:Math.max(1,legacyBudget.deadlineAt-Date.now())}:{})}).catch((error:any)=>isolatedRenderedFallback(item.url,error)),renderedProcessed=wasRenderedResultProcessed(rendered),renderedCandidates=normalizedRenderedCandidates(rendered,'SOCIAL_PROFILES',item.url);if(legacyBudget)legacyPagesInspected+=Math.max(0,Number(rendered.inspectedPages)||0);socialCandidates.push(...withSeedProvenance(renderedCandidates,item));const renderedResult=renderedAcquisitionOutcome(rendered,renderedProcessed,renderedCandidates,requiredGapFromRendered(rendered)),renderedOutcome:ExternalAcquisitionStatus=renderedResult.outcome;if(renderedOutcome==='FOUND')socialRenderedFound=true;acquisitionOutcomes.push({requestedUrl:item.url,finalUrl:rendered.foundLocation,wrapperUrl:item.wrapperUrl,surface:'SOCIAL_PROFILES',required:true,outcome:renderedOutcome,retryable:renderedResult.failureClass==='SSRF_BLOCKED'?false:(renderedResult.gapRetryable!==undefined?renderedResult.gapRetryable:(rendered.retryable||!renderedProcessed)),failureClass:renderedResult.failureClass,retryAt:rendered.retryAt,detail:rendered.detail,observedAt:now,telemetry:renderedCrawlerTelemetry({inspectedPages:rendered.inspectedPages,clicks:rendered.clicks,complete:rendered.complete,timedOut:rendered.timedOut,telemetry:{...(rendered.telemetry||{}),tierTrail:[staticTierTrailEntry(crawlRes.observations,crawlRes.outcome,item.url),...((rendered.telemetry?.tierTrail as TierTrailEntry[]|undefined)||[])]},scrollsUsed:rendered.scrolls||0,dropReasons:rendered.dropReasons,experimentAttribution:ladderRenderAttribution})});}}}if(legacyBudget){if(socialDeferredByLegacyBudget||(crawlRes.budgetCut&&crawlRes.outcome!=='FOUND'&&!socialRenderedFound)){markLegacyDeferred(item.url);}else{if(crawlRes.budgetCut)legacyBudgetHit=true;markLegacyCompleted(item.url);}await recordLegacyProgressCheckpoint(remainingLegacyUrls(websiteUrls.length,socIdx+1));}}if(repeatSkippedCount>repeatSkippedWebsites)step6Logs.push(`Skipped ${repeatSkippedCount-repeatSkippedWebsites} repeatedly-failing social URL(s) under the repeat-failure cap; remaining surfaces inspected normally.`);retainCandidates(socialCandidates);const mergedSocial=mergeDiscordCandidates(socialCandidates,ownershipInput),socialOutcomes=effectiveAcquisitionOutcomes(acquisitionOutcomes.filter(item=>item.surface==='SOCIAL_PROFILES'));if(mergedSocial.length){const inviteCodes=mergedSocial.map(candidate=>candidate.nativeInviteCode!).filter(Boolean);step6Logs.push(`Social acquisition retained ${mergedSocial.length} distinct Discord candidate(s).`);step6Logs.push(`Retained invite code${inviteCodes.length===1?'':'s'}: ${inviteCodes.join(', ')}`);addStep('SOCIAL_BIO','Step 5 — Social Profile Bios','FOUND',step6Logs,mergedSocial[0].nativeInviteCode||null,'SOCIAL_BIO',inviteCodes);}else{const socialSkippedOnly=(repeatSkippedRelevantCount-repeatSkippedRelevantWebsites)>0&&!mergedSocial.length,failedCount=socialOutcomes.filter(item=>item.outcome==='ACQUISITION_FAILED').length,inspectedCount=socialOutcomes.filter(item=>item.outcome==='INSPECTED_NO_MATCH'&&hasProcessedAcquisitionEvidence(item)).length,partialCount=socialOutcomes.filter(item=>item.outcome==='PARTIALLY_INSPECTED').length,unevidencedCount=socialOutcomes.filter(item=>item.outcome==='INSPECTED_NO_MATCH'&&!hasProcessedAcquisitionEvidence(item)).length,failed=failedCount>0,inspected=inspectedCount>0,partial=partialCount>0||unevidencedCount>0;step6Logs.push(failed&&inspected?`${inspectedCount} social profile surface(s) were inspected; ${failedCount} remained unavailable after rendered fallback.`:failed?'Social profile acquisition remained incomplete after rendered fallback; absence is not confirmed.':partialCount>0?'Social profile acquisition was only partially inspected (rendered coverage incomplete: budget, policy, or context gap); absence is not confirmed.':unevidencedCount>0?'Social profile acquisition produced no inspection evidence (zero pages/requests processed); absence is not confirmed.':'No Discord invite found in inspected social profile bios.');addStep('SOCIAL_BIO','Step 5 — Social Profile Bios',failed?(inspected||partial?'PARTIAL':'ERROR'):partial||socialSkippedOnly?'PARTIAL':'NOT_FOUND',step6Logs);}}else addStep('SOCIAL_BIO','Step 5 — Social Profile Bios','SKIPPED',['No social profile URLs to crawl.']);
 
   if(debugLog&&!debugLog.failureStep)debugLog.failureStep='ALL_EXHAUSTED';
   // H2: a community-relevant optional surface that failed, was partial, or
@@ -3027,5 +3258,26 @@ export async function runChannelInspection(channelData:{enableDebug?:boolean;cha
     const claim=claims.find(entry=>canonicalCommunityWorkSurface(entry.surface)===outcomeSurface)||claims[0];
     return {...outcome,surface:claim.surface as AcquisitionSurface,...(claim.leaseToken?{workLeaseToken:claim.leaseToken}:{})};
   });
-  return {foundInvite:mergedCandidates[0]?.nativeInviteCode||null,foundLocation:mergedCandidates[0]?.sourceUrl?.match(/VIDEO_\d+_DESCRIPTION/)?.[0]||mergedCandidates[0]?.sourceSurface,steps,extractedThumbnailUrl,debugLog,observedAboutBio:bio,observedChannelLinks:links,observedVideoDescriptions:channelSampledDescs().slice(0,MAX_INSPECTED_VIDEO_DESCRIPTIONS),observedVideoDescriptionsAuthoritative:channelSampled.length>0,acquisitionStatus:mergedCandidates.length?'FOUND':acquisitionStatus,acquisitionOutcomes:ledgerBoundOutcomes,retryDirective:communityAcquisitionRetryDirective([...communityRequired,...staticGapExtras],consecutiveTimeoutSuppressed)||(optionalCommunityIncomplete.length?{attemptFree:false,code:COMMUNITY_ACQUISITION_REQUIRED,reason:`Optional community surface was not inspected: ${optionalCommunityIncomplete.map(item=>item.failureClass||item.outcome||'UNKNOWN').join(', ')}`,retryReason:COMMUNITY_RETRY_REASON.COMMUNITY_REQUIRED_ACQUISITION_FAILURE}:undefined),retrySuppressedUrls:[...consecutiveTimeoutSuppressed],discordCandidates:mergedCandidates,communityIntent:communityIntentEvidence.length?communityIntentEvidence:undefined,nextClickOffsets:nextRenderedClickOffsets(channelData.clickOffsets,acquisitionOutcomes)};
+  const legacyRetryProgress:LegacyRetryProgress|undefined=legacyBudget?{
+    completedUrls:[...legacyCompletedThisSlice],
+    deferredUrls:[...legacyDeferredThisSlice],
+    seedsAttempted:legacySeedsAttempted,
+    pagesInspected:legacyPagesInspected,
+    budgetHit:legacyBudgetHit,
+  }:undefined;
+  if(stageTimer&&legacyRetryProgress){
+    stageTimer.recordCounts({
+      seedsAttempted:legacyRetryProgress.seedsAttempted,
+      seedsDeferred:legacyRetryProgress.deferredUrls.length,
+      pagesInspected:legacyRetryProgress.pagesInspected,
+      budgetHit:legacyRetryProgress.budgetHit,
+    });
+  }
+  const legacyDeferredDirective=legacyBudgetHit&&legacyDeferredThisSlice.length>0?{
+    attemptFree:false,
+    code:COMMUNITY_ACQUISITION_REQUIRED,
+    reason:`Legacy retry slice deferred ${legacyDeferredThisSlice.length} URL(s) after hitting attempt budget`,
+    retryReason:COMMUNITY_RETRY_REASON.COMMUNITY_REQUIRED_ACQUISITION_FAILURE,
+  }:undefined;
+  return {foundInvite:mergedCandidates[0]?.nativeInviteCode||null,foundLocation:mergedCandidates[0]?.sourceUrl?.match(/VIDEO_\d+_DESCRIPTION/)?.[0]||mergedCandidates[0]?.sourceSurface,steps,extractedThumbnailUrl,debugLog,observedAboutBio:bio,observedChannelLinks:links,observedVideoDescriptions:channelSampledDescs().slice(0,MAX_INSPECTED_VIDEO_DESCRIPTIONS),observedVideoDescriptionsAuthoritative:channelSampled.length>0,acquisitionStatus:mergedCandidates.length?'FOUND':acquisitionStatus,acquisitionOutcomes:ledgerBoundOutcomes,retryDirective:communityAcquisitionRetryDirective([...communityRequired,...staticGapExtras],consecutiveTimeoutSuppressed)||(optionalCommunityIncomplete.length?{attemptFree:false,code:COMMUNITY_ACQUISITION_REQUIRED,reason:`Optional community surface was not inspected: ${optionalCommunityIncomplete.map(item=>item.failureClass||item.outcome||'UNKNOWN').join(', ')}`,retryReason:COMMUNITY_RETRY_REASON.COMMUNITY_REQUIRED_ACQUISITION_FAILURE}:undefined)||legacyDeferredDirective,retrySuppressedUrls:[...consecutiveTimeoutSuppressed],discordCandidates:mergedCandidates,communityIntent:communityIntentEvidence.length?communityIntentEvidence:undefined,nextClickOffsets:nextRenderedClickOffsets(channelData.clickOffsets,acquisitionOutcomes),...(legacyRetryProgress?{legacyRetryProgress}:{})};
 }

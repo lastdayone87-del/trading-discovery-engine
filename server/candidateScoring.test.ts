@@ -38,7 +38,7 @@ test('scoring continues through a durable bounded cursor without consuming attem
   assert.match(source,/SCORING_PAUSED/);
   assert.match(source,/rescheduleJob\(job\.id/);
   const db=readFileSync(new URL('./dbCore.ts',import.meta.url),'utf8');
-  assert.match(db,/payload=COALESCE\(\$7::jsonb,payload\)/);
+  assert.match(db,/payload=CASE\s+WHEN \$8::jsonb IS NOT NULL THEN COALESCE\(\$7::jsonb,payload\) \|\| \$8::jsonb\s+ELSE COALESCE\(\$7::jsonb,payload\)/);
 });
 
 
