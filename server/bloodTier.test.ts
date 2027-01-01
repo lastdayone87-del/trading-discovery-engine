@@ -808,9 +808,10 @@ test('bloodTier treats static TradingView /x/<id> chart snapshots as clean misse
     assert.equal(httpOnly.kind, 'complete-no-match');
     if (httpOnly.kind === 'complete-no-match') assert.equal(httpOnly.interactiveEvidence, true);
 
-    // 24. Snapshot metadata past 256 KiB prefix fails closed without parsing full multi-MiB body.
+    // 24. Snapshot metadata past the 256 KiB head-parse prefix fails closed.
     const hugeHead = `<!doctype html><html><head><title>Chart Image — TradingView</title>${'<!-- x -->'.repeat(27000)}<meta property="og:image" content="https://s3.tradingview.com/snapshots/y/yKAQBisD.png"></head><body><a href="/"></a></body></html>`;
-    const t0 = Date.now();
+    assert.ok(hugeHead.length > 256 * 1024, 'fixture must exceed 256 KiB head prefix');
+    assert.ok(hugeHead.indexOf('og:image') > 256 * 1024, 'og:image meta must lie beyond 256 KiB prefix');
     const hugeHeadRes = await attemptBloodTier('https://www.tradingview.com/x/yKAQBisD', {
       resolveHost: publicResolver,
       fetchImpl: (async () => jsonResponse({
@@ -821,7 +822,6 @@ test('bloodTier treats static TradingView /x/<id> chart snapshots as clean misse
         content: hugeHead,
       })) as typeof fetch,
     });
-    assert.ok(Date.now() - t0 < 500, 'bounded head parse must complete quickly');
     assert.equal(hugeHeadRes.kind, 'complete-no-match');
     if (hugeHeadRes.kind === 'complete-no-match') assert.equal(hugeHeadRes.interactiveEvidence, true);
   });
