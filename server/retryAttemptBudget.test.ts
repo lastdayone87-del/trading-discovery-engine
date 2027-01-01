@@ -547,6 +547,40 @@ test('runChannelInspection blocks renderedFallback when legacyBudget.maxPages is
     false,
     'zero-progress slice must NOT defer attempt-free',
   );
+
+  // Also exercise the socialBioUrls loop directly so regressions in social
+  // page-budget exhaustion or renderedFallback gating fail this test.
+  let socialRenderedCalls = 0;
+  const resSoc = await runChannelInspection({
+    channelId: 'UCmaxPagesSoc',
+    channelName: 'MaxPages Social Trader',
+    channelBio: 'https://www.instagram.com/maxpagessoc',
+    channelLinks: ['https://www.instagram.com/maxpagessoc'],
+    videoDescriptions: Array.from({ length: 8 }, (_, i) => `Video ${i + 1} desc.`),
+    videoDescriptionsAuthoritative: true,
+    aboutEvidenceAuthoritative: true,
+    aboutEvidenceObservedAt: new Date().toISOString(),
+    youtubeUrl: 'https://www.youtube.com/channel/UCmaxPagesSoc',
+    creatorLikelyTrading: true,
+    destinationResolver: PUBLIC_RESOLVER,
+    externalFetchImpl: fetchImpl,
+    renderedFallback: async (seedUrl: string) => {
+      socialRenderedCalls++;
+      return { foundInvite: null, foundLocation: seedUrl, candidates: [], inspectedPages: 1, scrolls: 0, clicks: 0, complete: true, retryable: false, timedOut: false, detail: 'rendered' };
+    },
+    legacyRetryBudget: {
+      maxUrls: 6,
+      maxPages: 1,
+      wallClockMs: 60_000,
+      deadlineAt: Date.now() + 60_000,
+      maxSlices: 10,
+      state: { completedUrls: [], deferredUrls: [], sliceCount: 0 },
+    },
+  });
+  assert.equal(socialRenderedCalls, 0, 'social renderedFallback must not run when maxPages=1 is already spent');
+  assert.ok(resSoc.legacyRetryProgress?.budgetHit, 'social loop must report budgetHit when maxPages is exhausted');
+  assert.ok(resSoc.legacyRetryProgress?.deferredUrls.some(u => u.includes('instagram.com/maxpagessoc')), 'social URL must be deferred when its renderedFallback is budget-gated');
+  assert.ok(resSoc.steps.some(s => s.step === 'SOCIAL_BIO' && s.details.includes('skipped rendered fallback for social URL')), 'must explicitly execute the social loop renderedFallback guard');
 });
 
 test('runChannelInspection clears previously deferred URLs skipped by admission boundary and bounds messagingUrls', async () => {
