@@ -412,18 +412,35 @@ export async function hasCommunityWorkRows(channelId: string, db?: CommunityWork
   return result.rows.length > 0;
 }
 
+export const BROWSER_UNAVAILABLE_PARK_REASONS = [
+  'REMOTE_BROWSER_UNAVAILABLE',
+  'RENDERED_FALLBACK_SATURATED',
+  'BROWSER_RUNTIME_UNAVAILABLE',
+  'BROWSER_GATE_SATURATION',
+] as const;
+
+export const REMOTE_BROWSER_ONLY_PARK_REASONS = [
+  'REMOTE_BROWSER_UNAVAILABLE',
+  'BROWSER_RUNTIME_UNAVAILABLE',
+] as const;
+
 /** Promote bounded parked rows whose backoff has elapsed. */
 export async function promoteDueCommunityWork(
   db?: CommunityWorkDb,
   limit = 100,
+  options: { skipBrowserParked?: boolean; skipParkReasons?: readonly string[] } = {},
 ): Promise<number> {
   const databaseClient = await database(db);
+  const excludedReasons = options.skipParkReasons
+    ? [...options.skipParkReasons]
+    : (options.skipBrowserParked === true ? [...BROWSER_UNAVAILABLE_PARK_REASONS] : []);
   const result = await databaseClient.query(
     `WITH due AS (
        SELECT work_key
          FROM community_acquisition_url_state
         WHERE state IN ('PARKED_INFRA','PARKED_EXTERNAL')
           AND next_eligible_at <= now()
+          ${excludedReasons.length > 0 ? `AND COALESCE(terminal_reason, '') <> ALL($2::text[])` : ''}
         ORDER BY next_eligible_at, first_observed_at, work_key
         LIMIT $1
         FOR UPDATE SKIP LOCKED
@@ -433,7 +450,9 @@ export async function promoteDueCommunityWork(
        FROM due
       WHERE s.work_key=due.work_key
       RETURNING s.work_key`,
-    [Math.max(1, Math.floor(limit))],
+    excludedReasons.length > 0
+      ? [Math.max(1, Math.floor(limit)), excludedReasons]
+      : [Math.max(1, Math.floor(limit))],
   );
   return result.rowCount || 0;
 }

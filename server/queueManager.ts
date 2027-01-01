@@ -238,9 +238,7 @@ import {
   completeCommunityWorkSlice,
   hasCommunityWorkRows,
   materializeCommunityWorkForChannel,
-  promoteDueCommunityWork,
   releaseCommunityWorkSlice,
-  resetStaleCommunityWork,
   retireTerminalChannelCommunityWork,
   retireUnusableCommunityWork,
 } from './communityAcquisitionWorkStore';
@@ -2101,10 +2099,8 @@ async function runCommunityLedgerRetrySlice(
     await completeJob(job.id);
     return true;
   }
-  await resetStaleCommunityWork(db);
   await materializeCommunityWorkForChannel(channel.channel_id, { db });
   await retireUnusableCommunityWork(channel.channel_id, db);
-  await promoteDueCommunityWork(db, 200);
   if (!(await hasCommunityWorkRows(channel.channel_id, db))) return false;
 
   const slice = await claimCommunityWorkSlice(channel.channel_id, db, 8);

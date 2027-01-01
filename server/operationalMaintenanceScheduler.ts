@@ -20,6 +20,14 @@ import { reconcileQueryArmOutcomes } from './queryDiscoveryArms';
 import { supersedeConfirmedReviewDebt } from './reviewStore';
 import { runQwenProjectorSweep } from './qwenLane/projector';
 import { drainSemanticPrefilterOutcomes, requeueSemanticPrefilterOutcomes } from './semanticPrefilter';
+import {
+  BROWSER_UNAVAILABLE_PARK_REASONS,
+  REMOTE_BROWSER_ONLY_PARK_REASONS,
+  promoteDueCommunityWork,
+  resetStaleCommunityWork,
+} from './communityAcquisitionWorkStore';
+import { browserCapabilityIsUnavailable } from './browserCapability';
+import { localChromiumFallbackEnabled, remoteBrowserTierConfigFromEnv } from './remoteBrowserTier';
 
 /**
  * Non-claim-critical maintenance cadence. Worker pools still tick every second
@@ -27,6 +35,7 @@ import { drainSemanticPrefilterOutcomes, requeueSemanticPrefilterOutcomes } from
  * run ahead of every claim on every pool.
  */
 export const OPERATIONAL_MAINTENANCE_INTERVAL_MS = 10_000;
+export const COMMUNITY_WORK_MAINTENANCE_INTERVAL_MS = 60_000;
 export const CLASSIFICATION_RESOLUTION_SWEEP_INTERVAL_MS = 60_000;
 export const QUERY_SATURATION_SWEEP_INTERVAL_MS = 60 * 60_000;
 export const QUERY_SATURATION_SWEEP_INITIAL_DELAY_MS = 10 * 60_000;
@@ -54,6 +63,10 @@ export interface OperationalMaintenanceDependencies {
   resumeOrphanedAutonomousPages(): Promise<unknown>;
   /** Delayed repair of pending classification sightings; runs at minute scale. */
   reconcileStaleClassificationSightings(): Promise<unknown>;
+  /** Reset stale RUNNING leases in community_acquisition_url_state (off hot path). */
+  resetStaleCommunityWork?(): Promise<unknown>;
+  /** Promote bounded PARKED_INFRA/PARKED_EXTERNAL community work rows (off hot path). */
+  promoteDueCommunityWork?(): Promise<unknown>;
   /** Mature creator-only saturation evidence; applies reversible next_eligible_at dormancy. */
   sweepQuerySaturation?(): Promise<unknown>;
   /** Refresh arm novelty contributions for runs whose classifications resolved later. */
@@ -90,6 +103,8 @@ export interface OperationalMaintenanceSchedulerOptions {
   now?: () => number;
   setTimer?: (callback: () => void, delayMs: number) => unknown;
   clearTimer?: (timer: unknown) => void;
+  /** Interval for resetting stale ledger leases and promoting due parked rows. */
+  communityWorkMaintenanceIntervalMs?: number;
   /** Interval for the delayed classification-sighting sweep. */
   classificationSightingSweepIntervalMs?: number;
   /** Interval for the classification-resolution sweep. */
@@ -170,6 +185,7 @@ export function createOperationalMaintenanceScheduler(
   options: OperationalMaintenanceSchedulerOptions = {}
 ): OperationalMaintenanceScheduler {
   const intervalMs = options.intervalMs ?? OPERATIONAL_MAINTENANCE_INTERVAL_MS;
+  const communityWorkMaintenanceIntervalMs = options.communityWorkMaintenanceIntervalMs ?? COMMUNITY_WORK_MAINTENANCE_INTERVAL_MS;
   const classificationResolutionSweepIntervalMs = options.classificationResolutionSweepIntervalMs ?? CLASSIFICATION_RESOLUTION_SWEEP_INTERVAL_MS;
   const querySaturationSweepIntervalMs = options.querySaturationSweepIntervalMs ?? QUERY_SATURATION_SWEEP_INTERVAL_MS;
   const rawSaturationInitialDelay = options.querySaturationSweepInitialDelayMs ?? QUERY_SATURATION_SWEEP_INITIAL_DELAY_MS;
@@ -200,6 +216,7 @@ export function createOperationalMaintenanceScheduler(
   let watchdogTimer: unknown = null;
   let runStartedAtMs: number | null = null;
   let lastStaleChannelLockRecoveryMs: number | null = null;
+  let lastCommunityWorkMaintenanceMs: number | null = null;
   let lastClassificationSightingSweepMs: number | null = null;
   let lastClassificationResolutionSweepMs: number | null = null;
   let querySaturationFirstDueMs: number | null = null;
@@ -290,6 +307,23 @@ export function createOperationalMaintenanceScheduler(
     await isolate('orphan_investigation_reconciliation', () => dependencies.reconcileOrphanInvestigations());
     await isolate('community_acquisition_recovery', () => dependencies.reconcileCommunityAcquisitionRecovery());
     await isolate('legacy_community_retry_ownership', () => dependencies.reconcileLegacyCommunityRetryOwnership());
+    if ((dependencies.resetStaleCommunityWork || dependencies.promoteDueCommunityWork)
+      && (lastCommunityWorkMaintenanceMs === null
+        || nowMs - lastCommunityWorkMaintenanceMs >= communityWorkMaintenanceIntervalMs)) {
+      lastCommunityWorkMaintenanceMs = nowMs;
+      if (dependencies.resetStaleCommunityWork) {
+        await isolate('community_work_reset_stale', async () => {
+          const reset = Number(await dependencies.resetStaleCommunityWork!() || 0);
+          if (reset > 0) console.info(`[Operational Maintenance] reset ${reset} stale community work lease(s).`);
+        });
+      }
+      if (dependencies.promoteDueCommunityWork) {
+        await isolate('community_work_promote_due', async () => {
+          const promoted = Number(await dependencies.promoteDueCommunityWork!() || 0);
+          if (promoted > 0) console.info(`[Operational Maintenance] promoted ${promoted} due parked community work row(s).`);
+        });
+      }
+    }
     await isolate('provider_deferred_projection', () => dependencies.projectProviderDeferredEnrichment());
     await isolate('operational_enrichment_recovery', () => dependencies.reconcileOperationalEnrichmentRecovery());
     if (lastClassificationResolutionSweepMs === null
@@ -502,6 +536,15 @@ export function createDefaultDependencies(): OperationalMaintenanceDependencies 
     triggerPhaseBObservationReconciliation: () => triggerPhaseBObservationReconciliation(),
     resumeOrphanedAutonomousPages: () => resumeOrphanedAutonomousPages(),
     reconcileStaleClassificationSightings: () => reconcileStaleClassificationSightings(200),
+    resetStaleCommunityWork: async () => resetStaleCommunityWork(await getDb()),
+    promoteDueCommunityWork: async () => {
+      const skipParkReasons = browserCapabilityIsUnavailable()
+        ? BROWSER_UNAVAILABLE_PARK_REASONS
+        : (!remoteBrowserTierConfigFromEnv().enabled && !localChromiumFallbackEnabled()
+          ? REMOTE_BROWSER_ONLY_PARK_REASONS
+          : []);
+      return promoteDueCommunityWork(await getDb(), 200, { skipParkReasons });
+    },
     sweepQuerySaturation: async () => {
       const result = await runQuerySaturationSweep({ db: await getDb(), setSetting: setAppSetting });
       if (result.dormant > 0) {
