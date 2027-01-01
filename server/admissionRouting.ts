@@ -25,12 +25,16 @@
  *      than text extraction, and measured rendering yields zero links.
  *   2. Measured-zero-yield social hosts are STATIC_ONLY even when
  *      creator-linked.
- *   3. Positive signals (creator-canonical host, community path/host hint,
- *      trusted context match, redirect wrapper, link-hub / community-
- *      platform / broker families) force BROWSER_ELIGIBLE and override
- *      REJECT/STATIC_ONLY below. A creator site linking TO an unrelated
- *      destination never taints the creator site itself: routing is
- *      strictly per-URL.
+ *   3. Explicit caller positive signals (creator-canonical host, community
+ *      path/host hint, trusted context match, redirect wrapper) force
+ *      BROWSER_ELIGIBLE and override auth/payment, REJECT, and STATIC_ONLY
+ *      below. A creator site linking TO an unrelated destination never
+ *      taints the creator site itself: routing is strictly per-URL.
+ *   3b. Structural auth/SSO and payment/checkout surfaces are STATIC_ONLY
+ *      even on community/broker host families (e.g. whop.com/checkout/* vs
+ *      whop.com/<group>, sso.ftmo.com/auth/...).
+ *   3c. Host-family guards (link-hub / community-platform / broker families)
+ *      force BROWSER_ELIGIBLE and override REJECT/STATIC_ONLY below.
  *   4. REJECT only for the deterministic unrelated families with no
  *      positive signal. Generic shopping/gaming/unknown domains are never
  *      rejected on URL shape alone (cannot be determined pre-fetch).
@@ -169,7 +173,7 @@ function isBrokerHost(host: string): boolean {
 }
 
 function isFormSurface(host: string, pathname: string): boolean {
-  if (host === 'docs.google.com') return pathname.startsWith('/forms/');
+  if (host === 'docs.google.com') return pathname === '/forms' || pathname.startsWith('/forms/');
   return FORM_HOSTS.has(host) || hostMatchesFamily(host, new Set(['forms.gle', 'typeform.com']));
 }
 
@@ -194,8 +198,14 @@ export function classifyAdmissionRoute(input: AdmissionRouteInput): AdmissionRou
     if (STATIC_ONLY_SOCIAL_HOSTS.has(fullHost) || STATIC_ONLY_SOCIAL_HOSTS.has(host)) {
       return decision('STATIC_ONLY', 'social-profile-host:static-only-measured-zero-yield');
     }
-    // 2b. Structural auth/SSO and payment/checkout surfaces: static-only even on
-    // broker/community hosts (e.g. whop.com/checkout/plan_* vs whop.com/<group>,
+    // 3. Explicit caller positive signals force eligibility and override
+    // auth/payment, REJECT, and STATIC_ONLY below.
+    if (input.creatorCanonical) return decision('BROWSER_ELIGIBLE', 'creator-canonical:guard');
+    if (input.communityHint) return decision('BROWSER_ELIGIBLE', 'community-hint:guard');
+    if (input.contextMatches) return decision('BROWSER_ELIGIBLE', 'context-match:guard');
+    if (input.wrapperPresent) return decision('BROWSER_ELIGIBLE', 'redirect-wrapper:needs-acquisition');
+    // 3b. Structural auth/SSO and payment/checkout surfaces: static-only even on
+    // broker/community host families (e.g. whop.com/checkout/plan_* vs whop.com/<group>,
     // sso.ftmo.com/auth/...). Non-auth/non-checkout community paths stay eligible.
     if (AUTH_HOST_PREFIX_RE.test(host) || AUTH_PATH_RE.test(parsed.pathname)) {
       return decision('STATIC_ONLY', 'auth-sso:static-only');
@@ -205,11 +215,7 @@ export function classifyAdmissionRoute(input: AdmissionRouteInput): AdmissionRou
       || PAYMENT_PATH_RE.test(parsed.pathname)) {
       return decision('STATIC_ONLY', 'payment-checkout:static-only');
     }
-    // 3. Positive signals force eligibility (guard precedence).
-    if (input.creatorCanonical) return decision('BROWSER_ELIGIBLE', 'creator-canonical:guard');
-    if (input.communityHint) return decision('BROWSER_ELIGIBLE', 'community-hint:guard');
-    if (input.contextMatches) return decision('BROWSER_ELIGIBLE', 'context-match:guard');
-    if (input.wrapperPresent) return decision('BROWSER_ELIGIBLE', 'redirect-wrapper:needs-acquisition');
+    // 3c. Host-family guards override REJECT/STATIC_ONLY below.
     if (hostMatchesFamily(host, LINK_HUB_HOSTS) || hostMatchesFamily(fullHost, LINK_HUB_HOSTS)) {
       return decision('BROWSER_ELIGIBLE', 'link-hub-family:guard');
     }
@@ -231,7 +237,7 @@ export function classifyAdmissionRoute(input: AdmissionRouteInput): AdmissionRou
     if (SHORTENER_HOST_RE.test(host)) {
       return decision('STATIC_ONLY', 'shortener:static-redirect-resolution-only');
     }
-    if (NEWS_ARTICLE_PATH.test(parsed.pathname) && !/^\/hc\/[^/]+\/articles\//i.test(parsed.pathname)) {
+    if (NEWS_ARTICLE_PATH.test(parsed.pathname) && !/\/hc\/[^/]+\/articles(?:\/|$)/i.test(parsed.pathname)) {
       return decision('STATIC_ONLY', 'news-article-path:static-only');
     }
     if (typeof input.priority === 'number' && Number.isFinite(input.priority)

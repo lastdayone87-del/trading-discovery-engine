@@ -6,6 +6,7 @@
  * Never mutates eligible domains, transient network/rate-limit failures, or
  * STATIC_ONLY URLs that have not yet received a completed static inspection.
  */
+import { pathToFileURL } from 'node:url';
 import { getDb } from '../server/db';
 import { classifyLedgerRowPolicy } from '../server/communityAcquisitionWorkStore';
 import { canonicalSiteIdentity } from '../server/siteIdentity';
@@ -33,7 +34,56 @@ export interface ReconciliationSummary {
   }>>;
 }
 
-function toCachedInspection(row: any): CachedSiteInspection {
+function parseJsonObject(value: unknown): Record<string, unknown> | undefined {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  if (typeof value === 'string' && value.trim()) {
+    try {
+      const parsed = JSON.parse(value);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+function parseJsonArray(value: unknown): any[] {
+  if (Array.isArray(value)) return value;
+  if (typeof value === 'string' && value.trim()) {
+    try {
+      const parsed = JSON.parse(value);
+      if (Array.isArray(parsed)) return parsed;
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+function parseIsoDate(value: unknown): string | null {
+  if (!value) return null;
+  const parsed = new Date(value as string | number | Date);
+  return Number.isFinite(parsed.getTime()) ? parsed.toISOString() : null;
+}
+
+export function parseReconcileLimit(rawLimit: string | undefined): number | undefined {
+  if (rawLimit === undefined) return undefined;
+  const trimmed = rawLimit.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`Invalid --limit value "${rawLimit}": expected a positive integer.`);
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    throw new Error(`Invalid --limit value "${rawLimit}": expected a positive integer.`);
+  }
+  return parsed;
+}
+
+export function toCachedInspection(row: any): CachedSiteInspection {
   return {
     siteIdentity: String(row.site_identity),
     identityTier: String(row.identity_tier || ''),
@@ -45,24 +95,28 @@ function toCachedInspection(row: any): CachedSiteInspection {
     failureClass: String(row.failure_class || ''),
     detail: String(row.detail || ''),
     payloadChecksum: row.payload_checksum ? String(row.payload_checksum) : null,
-    candidates: Array.isArray(row.candidates) ? row.candidates : [],
-    observations: Array.isArray(row.observations) ? row.observations : [],
+    candidates: parseJsonArray(row.candidates),
+    observations: parseJsonArray(row.observations),
     renderedCovered: row.rendered_covered === true,
-    lastObservedAt: row.last_observed_at ? new Date(row.last_observed_at).toISOString() : null,
+    lastObservedAt: parseIsoDate(row.last_observed_at),
     sourceChannelId: row.source_channel_id ? String(row.source_channel_id) : null,
     claimStatus: row.claim_status ? String(row.claim_status) : null,
-    pendingClaims: row.pending_claims && typeof row.pending_claims === 'object' ? row.pending_claims : undefined,
-    provenance: row.provenance && typeof row.provenance === 'object' ? row.provenance : undefined,
+    pendingClaims: parseJsonObject(row.pending_claims) as CachedSiteInspection['pendingClaims'],
+    provenance: parseJsonObject(row.provenance),
   };
 }
 
 export async function runLedgerAdmissionRoutingReconciliation(options: {
   apply?: boolean;
   limit?: number;
+  nowMs?: number;
   db?: { query: (sql: string, params?: unknown[]) => Promise<{ rows: any[]; rowCount?: number | null }> };
 } = {}): Promise<ReconciliationSummary> {
   const apply = options.apply === true;
-  const maxRows = options.limit && options.limit > 0 ? Math.floor(options.limit) : Number.POSITIVE_INFINITY;
+  if (options.limit !== undefined && (!Number.isSafeInteger(options.limit) || options.limit <= 0)) {
+    throw new Error(`Invalid limit value "${String(options.limit)}": expected a positive integer.`);
+  }
+  const maxRows = options.limit ?? Number.POSITIVE_INFINITY;
   const db = options.db || await getDb();
 
   const summary: ReconciliationSummary = {
@@ -117,6 +171,24 @@ export async function runLedgerAdmissionRoutingReconciliation(options: {
       }
     }
 
+    const toResolve: Array<{
+      work_key: string;
+      state: string;
+      terminal_reason: string;
+      patch: Record<string, unknown>;
+      last_outcome: string | null;
+      last_failure_class: string | null;
+      attempts: number;
+      priority: number;
+      never_executed: boolean;
+      cache_site_identity: string | null;
+      cache_outcome: string | null;
+      cache_observed_at: string | null;
+      channelId: string;
+      url: string;
+      admissionReason: string;
+    }> = [];
+
     for (const row of rows) {
       summary.scanned += 1;
       const url = String(row.url || '');
@@ -128,8 +200,9 @@ export async function runLedgerAdmissionRoutingReconciliation(options: {
         neverExecuted: row.never_executed === true,
         lastOutcome: row.last_outcome ? String(row.last_outcome) : null,
         lastFailureClass: row.last_failure_class ? String(row.last_failure_class) : null,
-        terminalEvidence: row.terminal_evidence && typeof row.terminal_evidence === 'object' ? row.terminal_evidence : {},
+        terminalEvidence: parseJsonObject(row.terminal_evidence) || {},
         siteInspection: cached,
+        nowMs: options.nowMs,
       });
 
       summary.byAdmissionReason[decision.admissionReason] = (summary.byAdmissionReason[decision.admissionReason] || 0) + 1;
@@ -140,50 +213,122 @@ export async function runLedgerAdmissionRoutingReconciliation(options: {
         continue;
       }
 
-      summary.wouldResolve += 1;
-      summary.byTerminalReason[decision.terminalReason] = (summary.byTerminalReason[decision.terminalReason] || 0) + 1;
-      const bucket = summary.samples[decision.terminalReason] || (summary.samples[decision.terminalReason] = []);
-      if (bucket.length < SAMPLES_PER_REASON) {
-        bucket.push({
-          channelId: String(row.channel_id || ''),
-          url,
-          attempts: Number(row.attempts ?? 0),
-          lastFailureClass: row.last_failure_class ? String(row.last_failure_class) : null,
-          lastOutcome: row.last_outcome ? String(row.last_outcome) : null,
-          admissionReason: decision.admissionReason,
-        });
-      }
+      const usedCache = Boolean(
+        cached
+        && (decision.terminalReason === 'CROSS_CHANNEL_NO_MATCH'
+          || decision.terminalReason === 'LOGIN_WALL'
+          || decision.terminalReason === 'PAYWALL_WALL'
+          || decision.terminalReason === 'PERMANENT_ACCESS_BLOCK'),
+      );
 
-      if (apply) {
-        // Optimistic guard ensures reruns and concurrent slice updates cannot
-        // accidentally terminalize eligible or newly changed rows.
-        const updated = await db.query(
-          `UPDATE community_acquisition_url_state
-              SET state='RESOLVED',
-                  terminal_reason=$2,
-                  terminal_evidence=terminal_evidence || $3::jsonb,
-                  retryable=FALSE,
-                  updated_at=now()
-            WHERE work_key=$1
-              AND state='PENDING'
-              AND last_outcome IS NOT DISTINCT FROM $4
-              AND last_failure_class IS NOT DISTINCT FROM $5
-              AND attempts=$6`,
-          [
-            String(row.work_key),
-            decision.terminalReason,
-            JSON.stringify({
-              admissionRoute: decision.admissionRoute,
-              admissionReason: decision.admissionReason,
-              policyVersion: decision.policyVersion,
-              retiredBy: 'reconcileLedgerAdmissionRouting',
-            }),
-            row.last_outcome ?? null,
-            row.last_failure_class ?? null,
-            Number(row.attempts ?? 0),
-          ],
-        );
-        summary.resolved += updated.rowCount || 0;
+      toResolve.push({
+        work_key: String(row.work_key),
+        state: 'PENDING',
+        terminal_reason: decision.terminalReason,
+        patch: {
+          admissionRoute: decision.admissionRoute,
+          admissionReason: decision.admissionReason,
+          policyVersion: decision.policyVersion,
+          retiredBy: 'reconcileLedgerAdmissionRouting',
+        },
+        last_outcome: row.last_outcome ?? null,
+        last_failure_class: row.last_failure_class ?? null,
+        attempts: Number(row.attempts ?? 0),
+        priority: Number(row.priority ?? 100),
+        never_executed: row.never_executed === true,
+        cache_site_identity: usedCache && cached ? cached.siteIdentity : null,
+        cache_outcome: usedCache && cached ? cached.outcome : null,
+        cache_observed_at: usedCache && cached ? cached.lastObservedAt : null,
+        channelId: String(row.channel_id || ''),
+        url,
+        admissionReason: decision.admissionReason,
+      });
+    }
+
+    if (apply && toResolve.length > 0) {
+      // Batched optimistic guard ensures reruns, concurrent slice updates,
+      // priority/execution changes, and concurrent site_inspections mutations
+      // (e.g. a no-match replaced with FOUND) cannot discard fresh work.
+      const updated = await db.query(
+        `UPDATE community_acquisition_url_state AS t
+            SET state='RESOLVED',
+                terminal_reason=x.terminal_reason,
+                terminal_evidence=t.terminal_evidence || x.patch,
+                retryable=FALSE,
+                updated_at=now()
+           FROM jsonb_to_recordset($1::jsonb) AS x(
+             work_key text,
+             state text,
+             terminal_reason text,
+             patch jsonb,
+             last_outcome text,
+             last_failure_class text,
+             attempts integer,
+             priority integer,
+             never_executed boolean,
+             cache_site_identity text,
+             cache_outcome text,
+             cache_observed_at text
+           )
+          WHERE t.work_key=x.work_key
+            AND t.state=x.state
+            AND t.last_outcome IS NOT DISTINCT FROM x.last_outcome
+            AND t.last_failure_class IS NOT DISTINCT FROM x.last_failure_class
+            AND t.attempts=x.attempts
+            AND t.priority IS NOT DISTINCT FROM x.priority
+            AND t.never_executed IS NOT DISTINCT FROM x.never_executed
+            AND (
+              x.cache_site_identity IS NULL
+              OR EXISTS (
+                SELECT 1
+                  FROM site_inspections si
+                 WHERE si.site_identity = x.cache_site_identity
+                   AND si.outcome = x.cache_outcome
+                   AND si.last_observed_at IS NOT DISTINCT FROM x.cache_observed_at::timestamptz
+                   AND (x.cache_outcome <> 'INSPECTED_NO_MATCH' OR si.retryable IS NOT TRUE)
+              )
+            )
+          RETURNING t.work_key`,
+        [JSON.stringify(toResolve.map(({ channelId: _c, url: _u, admissionReason: _r, ...dbRow }) => dbRow))],
+      );
+      const updatedRows = Array.isArray(updated.rows) ? updated.rows : [];
+      const hasReturning = updatedRows.length > 0 || (updated.rowCount ?? 0) === 0;
+      const updatedKeys = hasReturning
+        ? new Set(updatedRows.map(r => String(r.work_key)))
+        : null;
+      const appliedCount = updatedKeys ? updatedKeys.size : (updated.rowCount || 0);
+      summary.resolved += appliedCount;
+      summary.wouldResolve += toResolve.length;
+      for (const item of toResolve) {
+        if (updatedKeys && !updatedKeys.has(item.work_key)) continue;
+        summary.byTerminalReason[item.terminal_reason] = (summary.byTerminalReason[item.terminal_reason] || 0) + 1;
+        const bucket = summary.samples[item.terminal_reason] || (summary.samples[item.terminal_reason] = []);
+        if (bucket.length < SAMPLES_PER_REASON) {
+          bucket.push({
+            channelId: item.channelId,
+            url: item.url,
+            attempts: item.attempts,
+            lastFailureClass: item.last_failure_class,
+            lastOutcome: item.last_outcome,
+            admissionReason: item.admissionReason,
+          });
+        }
+      }
+    } else {
+      summary.wouldResolve += toResolve.length;
+      for (const item of toResolve) {
+        summary.byTerminalReason[item.terminal_reason] = (summary.byTerminalReason[item.terminal_reason] || 0) + 1;
+        const bucket = summary.samples[item.terminal_reason] || (summary.samples[item.terminal_reason] = []);
+        if (bucket.length < SAMPLES_PER_REASON) {
+          bucket.push({
+            channelId: item.channelId,
+            url: item.url,
+            attempts: item.attempts,
+            lastFailureClass: item.last_failure_class,
+            lastOutcome: item.last_outcome,
+            admissionReason: item.admissionReason,
+          });
+        }
       }
     }
 
@@ -193,10 +338,16 @@ export async function runLedgerAdmissionRoutingReconciliation(options: {
   return summary;
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const apply = process.argv.includes('--apply');
   const limitArg = process.argv.find(arg => arg.startsWith('--limit='));
-  const limit = limitArg ? Number.parseInt(limitArg.slice('--limit='.length), 10) : undefined;
+  let limit: number | undefined;
+  try {
+    limit = limitArg ? parseReconcileLimit(limitArg.slice('--limit='.length)) : undefined;
+  } catch (err) {
+    console.error('[reconcileLedgerAdmissionRouting]', err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  }
   runLedgerAdmissionRoutingReconciliation({ apply, limit })
     .then(summary => {
       console.log(JSON.stringify(summary, null, 2));

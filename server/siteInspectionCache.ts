@@ -360,7 +360,7 @@ function normalizeCoverageKey(raw: string): string | null {
 export function siteInspectionCoversRequest(
   row: Pick<CachedSiteInspection, 'outcome' | 'canonicalUrl' | 'finalUrl' | 'observations' | 'candidates'>,
   requestedUrl: string,
-  options?: { strictFoundCoverage?: boolean },
+  options?: { strictFoundCoverage?: boolean; nowMs?: number },
 ): boolean {
   // Path-aware FOUND borrowing (R6 follow-up, explicit opt-in by caller):
   // legacy borrows FOUND regardless of path (registrable-domain-only),
@@ -384,7 +384,7 @@ export function siteInspectionCoversRequest(
       if (key) covered.add(key);
     }
   }
-  const nowMs = Date.now();
+  const nowMs = options?.nowMs ?? Date.now();
   for (const item of row.observations || []) {
     const source = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
     if (typeof source.observedAt === 'string') {

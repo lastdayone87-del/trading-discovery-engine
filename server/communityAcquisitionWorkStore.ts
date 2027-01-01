@@ -45,6 +45,8 @@ import {
   observationOwnsRetry,
   projectCommunityAcquisitionWork,
   selectEffectiveInspectionObservation,
+  sharedEvidenceSource,
+  telemetryFactsFromProvenance,
   type CommunityWorkObservation,
   type CommunityWorkProjectionRow,
   type CommunityWorkState,
@@ -154,18 +156,27 @@ export interface LedgerRowPolicyDecision {
   eligibleForFinalStaticPass: boolean;
 }
 
+export function hasStaticPageInspectionEvidence(observation: CommunityWorkObservation): boolean {
+  if (sharedEvidenceSource(observation)) return false;
+  if (hasBrowserExecution(observation)) return false;
+  return telemetryFactsFromProvenance(observation.provenance).pagesInspected > 0;
+}
+
 /**
  * Single policy seam connecting existing pure URL classifiers (`admissionRouting`,
  * `communitySurfacePolicy`, `siteInspectionCache`) to the community retry ledger.
  * Pure, fail-open, and idempotent: never blanket-rejects unknown domains,
  * support, shopping, social, or trading/community platforms.
+ *
+ * Ledger rows do not persist caller context flags (`creatorCanonical`,
+ * `communityHint`, `contextMatches`, `wrapperPresent`), and multi-invite recall
+ * rows legitimately carry `priority: 10`. Therefore `classifyLedgerRowPolicy`
+ * classifies purely by URL surface/policy and intentionally omits `priority`
+ * when calling `classifyAdmissionRoute`.
  */
 export function classifyLedgerRowPolicy(input: LedgerRowPolicyInput): LedgerRowPolicyDecision {
   const url = String(input.url || '').trim();
-  const route = classifyAdmissionRoute({
-    url,
-    priority: typeof input.priority === 'number' && Number.isFinite(input.priority) ? input.priority : undefined,
-  });
+  const route = classifyAdmissionRoute({ url });
   const keep = (eligibleForFinalStaticPass = false): LedgerRowPolicyDecision => ({
     action: 'KEEP_PENDING',
     terminalReason: null,
@@ -184,8 +195,10 @@ export function classifyLedgerRowPolicy(input: LedgerRowPolicyInput): LedgerRowP
   });
 
   if (!url) return resolve('UNUSABLE_URL');
-  // Direct Discord invite URLs must stay claimable until validation settles them.
+  // Direct Discord invite URLs and retry-owning FOUND rows must stay claimable
+  // until their validation / outstanding gap settles.
   if (isDirectDiscordInviteUrl(url)) return keep(false);
+  if (String(input.lastOutcome || '').toUpperCase() === 'FOUND') return keep(false);
 
   const admission = assessCrawlAdmission(url);
   if (!admission.eligible) return resolve('UNUSABLE_URL');
@@ -196,13 +209,15 @@ export function classifyLedgerRowPolicy(input: LedgerRowPolicyInput): LedgerRowP
 
   // Cross-channel reuse from site_inspections (conservative: requires reusable
   // coverage + either rendered coverage, STATIC_ONLY route, or exact barrier page).
+  const nowMs = input.nowMs ?? Date.now();
   const cached = input.siteInspection;
-  if (cached && isSiteInspectionReusable(cached, input.nowMs ?? Date.now()) && siteInspectionCoversRequest(cached, url)) {
+  if (cached && isSiteInspectionReusable(cached, nowMs) && siteInspectionCoversRequest(cached, url, { nowMs })) {
+    const cachedOutcome = String(cached.outcome || '').toUpperCase();
     const cachedFailure = String(cached.failureClass || '').toUpperCase();
-    if (BARRIER_FAILURE_CLASSES.has(cachedFailure) && isExactBarrierPageCover(cached, url)) {
+    if (cachedOutcome !== 'FOUND' && BARRIER_FAILURE_CLASSES.has(cachedFailure) && isExactBarrierPageCover(cached, url)) {
       return resolve(cachedFailure);
     }
-    if (cached.outcome === 'INSPECTED_NO_MATCH'
+    if (cachedOutcome === 'INSPECTED_NO_MATCH'
       && cached.retryable !== true
       && (cached.renderedCovered === true || route.route === 'STATIC_ONLY')) {
       return resolve('CROSS_CHANNEL_NO_MATCH');
@@ -214,9 +229,10 @@ export function classifyLedgerRowPolicy(input: LedgerRowPolicyInput): LedgerRowP
       return resolve('UNUSABLE_URL');
     }
     const evidence = asRecord(input.terminalEvidence);
-    const hasStaticEvidence = input.neverExecuted === false
-      || evidence.directProcessed === true
-      || evidence.processed === true;
+    // Require explicit direct static evidence; never credit borrowed `processed`
+    // evidence or `neverExecuted === false` (which may come from a failed attempt).
+    const hasStaticEvidence = evidence.staticPageInspected === true
+      || (evidence.directProcessed === true && evidence.staticPageInspected !== false);
     const outcome = String(input.lastOutcome || '').toUpperCase();
     const failureClass = String(input.lastFailureClass || '').toUpperCase();
 
@@ -356,9 +372,11 @@ export async function materializeCommunityWorkForChannel(
   const requiredRows = projection.rows.map(row => {
     const classified = initialLedgerState(row);
     const keyObservations = observationsByKey.get(row.workKey) || [];
+    const latest = selectEffectiveInspectionObservation(latestInspectionObservations(keyObservations));
     const attempts = Math.min(MAX_GENUINE_INSPECTION_ATTEMPTS, billableInspectionAttempts(keyObservations));
-    const processed = keyObservations.some(hasProcessedAcquisitionEvidence);
-    const directProcessed = keyObservations.some(hasDirectProcessedAcquisitionEvidence);
+    const processed = latest ? hasProcessedAcquisitionEvidence(latest) : false;
+    const directProcessed = latest ? hasDirectProcessedAcquisitionEvidence(latest) : false;
+    const staticPageInspected = latest ? hasStaticPageInspectionEvidence(latest) : false;
     const state = (classified.state === 'PENDING' || classified.state === 'PARKED_INFRA') && attempts >= MAX_GENUINE_INSPECTION_ATTEMPTS && !isSaturationFailureClass(row.lastFailureClass) ? 'EXHAUSTED' : classified.state;
     return {
       work_key: row.workKey,
@@ -391,6 +409,7 @@ export async function materializeCommunityWorkForChannel(
         latestFailureClass: row.lastFailureClass,
         processed,
         directProcessed,
+        staticPageInspected,
         retryOwned: row.retryOwned,
         observations: row.observations,
       },
@@ -428,6 +447,7 @@ export async function materializeCommunityWorkForChannel(
     const terminal = terminalFor(latest);
     const processed = hasProcessedAcquisitionEvidence(latest);
     const directProcessed = hasDirectProcessedAcquisitionEvidence(latest);
+    const staticPageInspected = hasStaticPageInspectionEvidence(latest);
     const browserExecuted = hasBrowserExecution(latest);
     const infra = isInfrastructureFailureClass(latest.failureClass);
     const historicalAttempts = billableInspectionAttempts(group.observations);
@@ -476,6 +496,7 @@ export async function materializeCommunityWorkForChannel(
         latestFailureClass: latest.failureClass || null,
         processed,
         directProcessed,
+        staticPageInspected,
         observations: group.observations.length,
       },
     };
@@ -881,6 +902,7 @@ export async function completeCommunityWorkSlice(
 
     const processed = hasProcessedAcquisitionEvidence(latest);
     const directProcessed = hasDirectProcessedAcquisitionEvidence(latest);
+    const staticPageInspected = hasStaticPageInspectionEvidence(latest);
     const browserExecuted = hasBrowserExecution(latest);
     const infra = isInfrastructureFailureClass(latest.failureClass);
     const terminal = terminalFor(latest);
@@ -961,6 +983,7 @@ export async function completeCommunityWorkSlice(
           failureClass: latest.failureClass || null,
           processed,
           directProcessed,
+          staticPageInspected,
           browserExecuted: latest.outcome === 'FOUND' ? true : browserExecuted,
           attempts,
           retryOwned: observationOwnsRetry(latest),
@@ -1093,6 +1116,84 @@ export async function retireTerminalChannelCommunityWork(
  * resolved. This is deliberately conservative: malformed/non-HTTP URLs and
  * asset/JS/CSS/PDF-style destinations only. Affiliate and redirect URLs stay.
  */
+const RETIRE_SCAN_LIMIT = 500;
+
+function parseCacheJsonObject(value: unknown): Record<string, unknown> | undefined {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  if (typeof value === 'string' && value.trim()) {
+    try {
+      const parsed = JSON.parse(value);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+function parseCacheJsonArray(value: unknown): any[] {
+  if (Array.isArray(value)) return value;
+  if (typeof value === 'string' && value.trim()) {
+    try {
+      const parsed = JSON.parse(value);
+      if (Array.isArray(parsed)) return parsed;
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+async function loadSiteInspectionsByIdentity(
+  databaseClient: CommunityWorkDb,
+  urls: string[],
+): Promise<Map<string, CachedSiteInspection>> {
+  const identities = Array.from(new Set(
+    urls
+      .map(url => canonicalSiteIdentity(url)?.siteIdentity)
+      .filter((id): id is string => Boolean(id)),
+  ));
+  const map = new Map<string, CachedSiteInspection>();
+  if (identities.length === 0) return map;
+  const cachedRes = await databaseClient.query(
+    `SELECT site_identity, identity_tier, canonical_url, final_url, outcome,
+            retryable, http_status, failure_class, detail, payload_checksum,
+            candidates, observations, rendered_covered, last_observed_at,
+            source_channel_id, claim_status, pending_claims, provenance
+       FROM site_inspections
+      WHERE site_identity = ANY($1::text[])`,
+    [identities],
+  );
+  for (const row of Array.isArray(cachedRes.rows) ? cachedRes.rows : []) {
+    const mapped: CachedSiteInspection = {
+      siteIdentity: String(row.site_identity),
+      identityTier: String(row.identity_tier || ''),
+      canonicalUrl: String(row.canonical_url || ''),
+      finalUrl: row.final_url ? String(row.final_url) : null,
+      outcome: String(row.outcome || ''),
+      retryable: row.retryable === true,
+      httpStatus: row.http_status === null || row.http_status === undefined ? null : Number(row.http_status),
+      failureClass: String(row.failure_class || ''),
+      detail: String(row.detail || ''),
+      payloadChecksum: row.payload_checksum ? String(row.payload_checksum) : null,
+      candidates: parseCacheJsonArray(row.candidates),
+      observations: parseCacheJsonArray(row.observations),
+      renderedCovered: row.rendered_covered === true,
+      lastObservedAt: iso(row.last_observed_at),
+      sourceChannelId: row.source_channel_id ? String(row.source_channel_id) : null,
+      claimStatus: row.claim_status ? String(row.claim_status) : null,
+      pendingClaims: parseCacheJsonObject(row.pending_claims) as CachedSiteInspection['pendingClaims'],
+      provenance: parseCacheJsonObject(row.provenance),
+    };
+    map.set(mapped.siteIdentity, mapped);
+  }
+  return map;
+}
+
 export async function retireUnusableCommunityWork(
   channelId: string,
   db?: CommunityWorkDb,
@@ -1107,7 +1208,7 @@ export async function retireUnusableCommunityWork(
             retryable=FALSE,
             updated_at=now()
       WHERE channel_id=$1
-        AND state='PENDING'
+        AND state IN ('PENDING', 'PARKED_INFRA')
         AND (
           url !~* '^https?://'
           OR url ~* '\\.(pdf|zip|rar|7z|png|jpe?g|gif|webp|svg|ico|bmp|tiff|mp4|m4v|mov|avi|mkv|webm|mp3|wav|ogg|flac|woff2?|ttf|otf|eot|css|js|map|json|xml|rss)([?#].*)?$'
@@ -1119,19 +1220,38 @@ export async function retireUnusableCommunityWork(
   let retired = syntactic.rowCount || 0;
 
   const pendingResult = await databaseClient.query(
-    `SELECT work_key, url, priority, never_executed, attempts, last_outcome, last_failure_class, terminal_evidence
+    `SELECT work_key, state, url, priority, never_executed, attempts, last_outcome, last_failure_class, terminal_evidence
        FROM community_acquisition_url_state
       WHERE channel_id=$1
-        AND state='PENDING'`,
-    [channelId],
+        AND state IN ('PENDING', 'PARKED_INFRA')
+      ORDER BY updated_at ASC
+      LIMIT $2`,
+    [channelId, RETIRE_SCAN_LIMIT],
   );
   const pendingRows = Array.isArray(pendingResult.rows) ? pendingResult.rows : [];
+  if (pendingRows.length === 0) return retired;
+
+  const inspectionMap = options.siteInspectionsByIdentity
+    ?? await loadSiteInspectionsByIdentity(databaseClient, pendingRows.map(row => String(row.url || '')));
+
+  const toResolve: Array<{
+    work_key: string;
+    state: string;
+    terminal_reason: string;
+    patch: Record<string, unknown>;
+    last_outcome: string | null;
+    last_failure_class: string | null;
+    attempts: number;
+    priority: number;
+    never_executed: boolean;
+    cache_site_identity: string | null;
+    cache_outcome: string | null;
+    cache_observed_at: string | null;
+  }> = [];
   for (const row of pendingRows) {
     const url = String(row.url || '');
     const identity = canonicalSiteIdentity(url)?.siteIdentity;
-    const cached = identity && options.siteInspectionsByIdentity
-      ? options.siteInspectionsByIdentity.get(identity) ?? null
-      : null;
+    const cached = identity ? inspectionMap.get(identity) ?? null : null;
     const decision = classifyLedgerRowPolicy({
       url,
       priority: Number(row.priority ?? 100),
@@ -1143,33 +1263,75 @@ export async function retireUnusableCommunityWork(
       nowMs: options.nowMs,
     });
     if (decision.action !== 'RESOLVE' || !decision.terminalReason) continue;
-    // Optimistic state guard ensures concurrent slice updates (e.g. a new
-    // observation or attempt) cannot be silently overwritten.
+    const usedCache = Boolean(
+      cached
+      && (decision.terminalReason === 'CROSS_CHANNEL_NO_MATCH'
+        || BARRIER_FAILURE_CLASSES.has(decision.terminalReason)),
+    );
+    toResolve.push({
+      work_key: String(row.work_key),
+      state: String(row.state || 'PENDING'),
+      terminal_reason: decision.terminalReason,
+      patch: {
+        admissionRoute: decision.admissionRoute,
+        admissionReason: decision.admissionReason,
+        policyVersion: decision.policyVersion,
+        retiredBy: 'retireUnusableCommunityWork',
+      },
+      last_outcome: row.last_outcome ?? null,
+      last_failure_class: row.last_failure_class ?? null,
+      attempts: Number(row.attempts ?? 0),
+      priority: Number(row.priority ?? 100),
+      never_executed: row.never_executed === true,
+      cache_site_identity: usedCache && cached ? cached.siteIdentity : null,
+      cache_outcome: usedCache && cached ? cached.outcome : null,
+      cache_observed_at: usedCache && cached ? cached.lastObservedAt : null,
+    });
+  }
+  if (toResolve.length > 0) {
+    // Batched optimistic state guard ensures concurrent slice updates,
+    // priority/execution changes, or concurrent site_inspections mutations
+    // cannot be silently overwritten.
     const updated = await databaseClient.query(
-      `UPDATE community_acquisition_url_state
+      `UPDATE community_acquisition_url_state AS t
           SET state='RESOLVED',
-              terminal_reason=$2,
-              terminal_evidence=terminal_evidence || $3::jsonb,
+              terminal_reason=x.terminal_reason,
+              terminal_evidence=t.terminal_evidence || x.patch,
               retryable=FALSE,
               updated_at=now()
-        WHERE work_key=$1
-          AND state='PENDING'
-          AND last_outcome IS NOT DISTINCT FROM $4
-          AND last_failure_class IS NOT DISTINCT FROM $5
-          AND attempts=$6`,
-      [
-        String(row.work_key),
-        decision.terminalReason,
-        JSON.stringify({
-          admissionRoute: decision.admissionRoute,
-          admissionReason: decision.admissionReason,
-          policyVersion: decision.policyVersion,
-          retiredBy: 'retireUnusableCommunityWork',
-        }),
-        row.last_outcome ?? null,
-        row.last_failure_class ?? null,
-        Number(row.attempts ?? 0),
-      ],
+         FROM jsonb_to_recordset($1::jsonb) AS x(
+           work_key text,
+           state text,
+           terminal_reason text,
+           patch jsonb,
+           last_outcome text,
+           last_failure_class text,
+           attempts integer,
+           priority integer,
+           never_executed boolean,
+           cache_site_identity text,
+           cache_outcome text,
+           cache_observed_at text
+         )
+        WHERE t.work_key=x.work_key
+          AND t.state=x.state
+          AND t.last_outcome IS NOT DISTINCT FROM x.last_outcome
+          AND t.last_failure_class IS NOT DISTINCT FROM x.last_failure_class
+          AND t.attempts=x.attempts
+          AND t.priority IS NOT DISTINCT FROM x.priority
+          AND t.never_executed IS NOT DISTINCT FROM x.never_executed
+          AND (
+            x.cache_site_identity IS NULL
+            OR EXISTS (
+              SELECT 1
+                FROM site_inspections si
+               WHERE si.site_identity = x.cache_site_identity
+                 AND si.outcome = x.cache_outcome
+                 AND si.last_observed_at IS NOT DISTINCT FROM x.cache_observed_at::timestamptz
+                 AND (x.cache_outcome <> 'INSPECTED_NO_MATCH' OR si.retryable IS NOT TRUE)
+            )
+          )`,
+      [JSON.stringify(toResolve)],
     );
     retired += updated.rowCount || 0;
   }

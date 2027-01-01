@@ -58,7 +58,7 @@ export function isNonTradingReferenceOrApplicationUrl(raw: string): boolean {
   const host = parsed.hostname.toLowerCase().replace(/^www\./, '').replace(/\.+$/, '');
   if (!host) return false;
   // Google Forms are creator/business evidence, unlike Google Docs.
-  if (host === 'docs.google.com') return !parsed.pathname.startsWith('/forms/');
+  if (host === 'docs.google.com') return !(parsed.pathname === '/forms' || parsed.pathname.startsWith('/forms/'));
   if (REFERENCE_OR_APPLICATION_HOSTS.has(host)) return true;
   if (REFERENCE_SUFFIX_HOSTS.some(suffix => host === suffix || host.endsWith(`.${suffix}`))) return true;
   const firstLabel = host.split('.')[0];
