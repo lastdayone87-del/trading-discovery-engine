@@ -16,6 +16,7 @@
  *
  * Kill-switch / single-step rollback: `BLOOD_ENABLED=false`.
  */
+import * as cheerio from 'cheerio';
 import { assessPublicDestination, type DnsResolver } from './publicDestination';
 import { extractDiscordCandidates } from './discordCandidates';
 import { hasCommunityLinkEvidence } from './multilingualCommunityLexicon';
@@ -208,8 +209,9 @@ function hasInteractiveCommunityControl(html: string): boolean {
  * Recognizes legitimate static TradingView chart-image share pages (`/x/<id>`),
  * which intentionally render only 1 anchor (`/`), Copy link, and Launch chart.
  * Requires HTTP 200, a TradingView host and `/x/<id>` path, `TradingView` in the
- * title, and a matching `<meta property="og:image">` snapshot URL on
- * `s3.tradingview.com/snapshots/<c>/<id>.<ext>`.
+ * title, explicit `<head>` boundaries, and a direct `<head> > <meta property="og:image">`
+ * element pointing to `https://s3.tradingview.com/snapshots/<c>/<id>.<ext>` with
+ * exact directory character case matching `id[0]` and a lowercase extension.
  */
 function isStaticTradingViewChartSnapshot(
   finalUrl: string,
@@ -224,45 +226,40 @@ function isStaticTradingViewChartSnapshot(
   } catch {
     return false;
   }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
   const host = parsed.hostname.toLowerCase();
   if (host !== 'tradingview.com' && !host.endsWith('.tradingview.com')) return false;
   const pathMatch = /^\/x\/([A-Za-z0-9_-]{4,32})\/?$/.exec(parsed.pathname);
   if (!pathMatch) return false;
   const snapshotId = pathMatch[1];
 
-  const lower = html.toLowerCase();
-  const headOpenMatch = /<head(?:\s|>)/.exec(lower);
-  if (!headOpenMatch) return false;
-  const headStart = headOpenMatch.index;
-  const headSlice = lower.slice(headStart);
-  const headCloseMatch = /<\/head\s*>/.exec(headSlice);
-  const bodyOpenMatch = /<body(?:\s|>)/.exec(headSlice);
-  if (!headCloseMatch && !bodyOpenMatch) return false;
-  const scanLimit = headStart + Math.min(
-    headCloseMatch ? headCloseMatch.index : Number.POSITIVE_INFINITY,
-    bodyOpenMatch ? bodyOpenMatch.index : Number.POSITIVE_INFINITY,
-  );
-  let pos = headStart;
-  let scanned = 0;
-  while (pos < scanLimit && scanned < 200) {
-    const start = lower.indexOf('<meta', pos);
-    if (start < 0 || start >= scanLimit) break;
-    const nextChar = lower[start + 5];
-    if (!nextChar || !/[\s>]/.test(nextChar)) { pos = start + 5; continue; }
-    const end = html.indexOf('>', start + 5);
-    if (end < 0) break;
-    pos = end + 1;
-    if (end - start > MAX_TAG_SCAN_LEN) continue;
-    scanned++;
-    const tag = html.slice(start, end + 1);
-    const prop = (readHtmlAttr(tag, 'property') || '').trim().toLowerCase();
+  const $ = cheerio.load(html, { sourceCodeLocationInfo: true });
+  const headEl = $('head').get(0);
+  const bodyEl = $('body').get(0);
+  const headLoc = headEl?.sourceCodeLocation;
+  const bodyLoc = bodyEl?.sourceCodeLocation;
+  // Fail closed when explicit <head> start or explicit </head> / <body> end boundary is missing.
+  if (!headLoc?.startTag || (!headLoc.endTag && !bodyLoc?.startTag)) return false;
+
+  const metaEls = $('head > meta').toArray();
+  for (const el of metaEls) {
+    const prop = (el.attribs?.property || '').trim().toLowerCase();
     if (prop !== 'og:image') continue;
-    const content = (readHtmlAttr(tag, 'content') || '').trim();
+    const content = (el.attribs?.content || '').trim();
+    if (!content) continue;
     try {
       const imgUrl = new URL(content);
-      if (imgUrl.protocol !== 'https:' || imgUrl.hostname.toLowerCase() !== 's3.tradingview.com') continue;
-      const imgMatch = /^\/snapshots\/([a-z0-9])\/([A-Za-z0-9_-]+)\.(?:png|jpe?g|webp)$/i.exec(imgUrl.pathname);
-      if (imgMatch && imgMatch[1].toLowerCase() === snapshotId[0].toLowerCase() && imgMatch[2] === snapshotId) {
+      if (
+        imgUrl.protocol !== 'https:'
+        || imgUrl.hostname.toLowerCase() !== 's3.tradingview.com'
+        || imgUrl.username
+        || imgUrl.password
+        || imgUrl.port
+      ) {
+        continue;
+      }
+      const imgMatch = /^\/snapshots\/([A-Za-z0-9])\/([A-Za-z0-9_-]+)\.(?:png|jpe?g|webp)$/.exec(imgUrl.pathname);
+      if (imgMatch && imgMatch[1] === snapshotId[0] && imgMatch[2] === snapshotId) {
         return true;
       }
     } catch {

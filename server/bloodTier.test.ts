@@ -569,6 +569,131 @@ test('bloodTier treats static TradingView /x/<id> chart snapshots as clean misse
     });
     assert.equal(variantHeadClose.kind, 'complete-no-match');
     if (variantHeadClose.kind === 'complete-no-match') assert.equal(variantHeadClose.interactiveEvidence, true);
+
+    // 9. Non-200 HTTP status (201, 302) must still escalate (qgp).
+    for (const status of [201, 302]) {
+      const non200 = await attemptBloodTier('https://www.tradingview.com/x/yKAQBisD', {
+        resolveHost: publicResolver,
+        fetchImpl: (async () => jsonResponse({
+          url: 'https://www.tradingview.com/x/yKAQBisD',
+          status,
+          title: 'COINBASE:LTCUSD Chart Image by Critique-al-Thinker — TradingView',
+          content_type: 'text/html',
+          content: tvSnapshotHtml(),
+        })) as typeof fetch,
+      });
+      assert.equal(non200.kind, 'complete-no-match', `status ${status} must return complete-no-match`);
+      if (non200.kind === 'complete-no-match') assert.equal(non200.interactiveEvidence, true, `status ${status} must escalate`);
+    }
+
+    // 10. Title that does not identify TradingView must still escalate (qgp).
+    const nonTvTitle = await attemptBloodTier('https://www.tradingview.com/x/yKAQBisD', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://www.tradingview.com/x/yKAQBisD',
+        status: 200,
+        title: 'Loading...',
+        content_type: 'text/html',
+        content: tvSnapshotHtml('', 'https://s3.tradingview.com/snapshots/y/yKAQBisD.png', 'Loading...'),
+      })) as typeof fetch,
+    });
+    assert.equal(nonTvTitle.kind, 'complete-no-match');
+    if (nonTvTitle.kind === 'complete-no-match') assert.equal(nonTvTitle.interactiveEvidence, true);
+
+    // 11. Spoofed <meta> inside HTML comment in <head> must still escalate (qgx).
+    const commentMeta = await attemptBloodTier('https://www.tradingview.com/x/yKAQBisD', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://www.tradingview.com/x/yKAQBisD',
+        status: 200,
+        title: 'Chart Image — TradingView',
+        content_type: 'text/html',
+        content: `<!doctype html><html><head><title>Chart Image — TradingView</title><!-- <meta property="og:image" content="https://s3.tradingview.com/snapshots/y/yKAQBisD.png"> --></head><body><a href="/"></a>${'<!-- pad -->'.repeat(80)}</body></html>`,
+      })) as typeof fetch,
+    });
+    assert.equal(commentMeta.kind, 'complete-no-match');
+    if (commentMeta.kind === 'complete-no-match') assert.equal(commentMeta.interactiveEvidence, true);
+
+    // 12. Spoofed <meta> inside <script> in <head> must still escalate (qgx).
+    const scriptMeta = await attemptBloodTier('https://www.tradingview.com/x/yKAQBisD', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://www.tradingview.com/x/yKAQBisD',
+        status: 200,
+        title: 'Chart Image — TradingView',
+        content_type: 'text/html',
+        content: `<!doctype html><html><head><title>Chart Image — TradingView</title><script>const x = '<meta property="og:image" content="https://s3.tradingview.com/snapshots/y/yKAQBisD.png">';</script></head><body><a href="/"></a>${'<!-- pad -->'.repeat(80)}</body></html>`,
+      })) as typeof fetch,
+    });
+    assert.equal(scriptMeta.kind, 'complete-no-match');
+    if (scriptMeta.kind === 'complete-no-match') assert.equal(scriptMeta.interactiveEvidence, true);
+
+    // 13. Spoofed <meta> inside quoted attribute in <head> must still escalate (qgx).
+    const attrMeta = await attemptBloodTier('https://www.tradingview.com/x/yKAQBisD', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://www.tradingview.com/x/yKAQBisD',
+        status: 200,
+        title: 'Chart Image — TradingView',
+        content_type: 'text/html',
+        content: `<!doctype html><html><head><title>Chart Image — TradingView</title><link data-raw="<meta property='og:image' content='https://s3.tradingview.com/snapshots/y/yKAQBisD.png'>"></head><body><a href="/"></a>${'<!-- pad -->'.repeat(80)}</body></html>`,
+      })) as typeof fetch,
+    });
+    assert.equal(attrMeta.kind, 'complete-no-match');
+    if (attrMeta.kind === 'complete-no-match') assert.equal(attrMeta.interactiveEvidence, true);
+
+    // 14. Missing <head> open tag or missing both </head> and <body> must fail closed (qgx).
+    for (const [label, html] of [
+      ['no-head', `<!doctype html><html><title>Chart Image — TradingView</title><meta property="og:image" content="https://s3.tradingview.com/snapshots/y/yKAQBisD.png"><body><a href="/"></a>${'<!-- pad -->'.repeat(80)}</body></html>`],
+      ['unclosed-head', `<!doctype html><html><head><title>Chart Image — TradingView</title><meta property="og:image" content="https://s3.tradingview.com/snapshots/y/yKAQBisD.png"><a href="/"></a>${'<!-- pad -->'.repeat(80)}`],
+    ]) {
+      const missingBoundary = await attemptBloodTier('https://www.tradingview.com/x/yKAQBisD', {
+        resolveHost: publicResolver,
+        fetchImpl: (async () => jsonResponse({
+          url: 'https://www.tradingview.com/x/yKAQBisD',
+          status: 200,
+          title: 'Chart Image — TradingView',
+          content_type: 'text/html',
+          content: html,
+        })) as typeof fetch,
+      });
+      assert.equal(missingBoundary.kind, 'complete-no-match', label);
+      if (missingBoundary.kind === 'complete-no-match') assert.equal(missingBoundary.interactiveEvidence, true, `${label} must fail closed`);
+    }
+
+    // 15. Wrong directory char case and uppercase extension must still escalate (qgy).
+    for (const [label, badOg] of [
+      ['wrong-dir-case', 'https://s3.tradingview.com/snapshots/Y/yKAQBisD.png'],
+      ['uppercase-ext', 'https://s3.tradingview.com/snapshots/y/yKAQBisD.PNG'],
+      ['mixed-ext', 'https://s3.tradingview.com/snapshots/y/yKAQBisD.Png'],
+    ]) {
+      const badCanon = await attemptBloodTier('https://www.tradingview.com/x/yKAQBisD', {
+        resolveHost: publicResolver,
+        fetchImpl: (async () => jsonResponse({
+          url: 'https://www.tradingview.com/x/yKAQBisD',
+          status: 200,
+          title: 'Chart Image — TradingView',
+          content_type: 'text/html',
+          content: tvSnapshotHtml('', badOg),
+        })) as typeof fetch,
+      });
+      assert.equal(badCanon.kind, 'complete-no-match', label);
+      if (badCanon.kind === 'complete-no-match') assert.equal(badCanon.interactiveEvidence, true, `${label} must escalate`);
+    }
+
+    // 16. Exact uppercase directory char matching uppercase ID first char succeeds (qgy).
+    const upperMatch = await attemptBloodTier('https://www.tradingview.com/x/YKAQBisD', {
+      resolveHost: publicResolver,
+      fetchImpl: (async () => jsonResponse({
+        url: 'https://www.tradingview.com/x/YKAQBisD',
+        status: 200,
+        title: 'Chart Image — TradingView',
+        content_type: 'text/html',
+        content: tvSnapshotHtml('', 'https://s3.tradingview.com/snapshots/Y/YKAQBisD.png'),
+      })) as typeof fetch,
+    });
+    assert.equal(upperMatch.kind, 'complete-no-match');
+    if (upperMatch.kind === 'complete-no-match') assert.equal(upperMatch.interactiveEvidence, false);
   });
 });
 
