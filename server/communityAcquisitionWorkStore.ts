@@ -197,6 +197,22 @@ function hasClaimStaticPageInspectionEvidence(
 }
 
 /**
+ * Track claim-level FOUND evidence independently of effective-outcome selection:
+ * a static FOUND paired with a rendered saturation deferral intentionally selects
+ * saturation for attempt accounting, but must still prevent terminal resolution.
+ */
+function hasClaimFoundEvidence(
+  observations: CommunityWorkObservation[],
+  latest: CommunityWorkObservation | null | undefined,
+): boolean {
+  if (!latest) return false;
+  const claimObservations = latest.workLeaseToken
+    ? observations.filter(obs => obs.workLeaseToken === latest.workLeaseToken)
+    : latestInspectionObservations(observations);
+  return claimObservations.some(obs => String(obs.outcome || '').toUpperCase() === 'FOUND');
+}
+
+/**
  * Single policy seam connecting existing pure URL classifiers (`admissionRouting`,
  * `communitySurfacePolicy`, `siteInspectionCache`) to the community retry ledger.
  * Pure, fail-open, and idempotent: never blanket-rejects unknown domains,
@@ -242,10 +258,11 @@ export function classifyLedgerRowPolicy(input: LedgerRowPolicyInput): LedgerRowP
   });
 
   if (!url) return resolve('UNUSABLE_URL');
-  // Direct Discord invite URLs and retry-owning FOUND rows must stay claimable
+  // Direct Discord invite URLs and retry-owning FOUND rows (including sibling
+  // FOUND observations paired with rendered saturation) must stay claimable
   // until their validation / outstanding gap settles.
   if (isDirectDiscordInviteUrl(url)) return keep(false);
-  if (String(input.lastOutcome || '').toUpperCase() === 'FOUND') return keep(false);
+  if (String(input.lastOutcome || '').toUpperCase() === 'FOUND' || evidence.claimHasFound === true) return keep(false);
 
   const admission = assessCrawlAdmission(url);
   if (!admission.eligible) return resolve('UNUSABLE_URL');
@@ -265,8 +282,10 @@ export function classifyLedgerRowPolicy(input: LedgerRowPolicyInput): LedgerRowP
       return resolve(cachedFailure);
     }
     const structurallyStaticOnly = route.route === 'STATIC_ONLY' && UNAMBIGUOUS_STATIC_ONLY_REASONS.has(route.reason);
+    const hasCachedCommunityIntents = Array.isArray(cached.communityIntents) && cached.communityIntents.length > 0;
     if (cachedOutcome === 'INSPECTED_NO_MATCH'
       && cached.retryable !== true
+      && !hasCachedCommunityIntents
       && (cached.renderedCovered === true || structurallyStaticOnly)) {
       return resolve('CROSS_CHANNEL_NO_MATCH');
     }
@@ -445,6 +464,7 @@ export async function materializeCommunityWorkForChannel(
     const processed = latest ? hasProcessedAcquisitionEvidence(latest) : false;
     const directProcessed = latest ? hasDirectProcessedAcquisitionEvidence(latest) : false;
     const staticPageInspected = hasClaimStaticPageInspectionEvidence(keyObservations, latest);
+    const claimHasFound = hasClaimFoundEvidence(keyObservations, latest);
     const state = (classified.state === 'PENDING' || classified.state === 'PARKED_INFRA') && attempts >= MAX_GENUINE_INSPECTION_ATTEMPTS && !isSaturationFailureClass(row.lastFailureClass) ? 'EXHAUSTED' : classified.state;
     return {
       work_key: row.workKey,
@@ -478,6 +498,7 @@ export async function materializeCommunityWorkForChannel(
         processed,
         directProcessed,
         staticPageInspected,
+        claimHasFound,
         retryOwned: row.retryOwned,
         observations: row.observations,
       },
@@ -516,6 +537,7 @@ export async function materializeCommunityWorkForChannel(
     const processed = hasProcessedAcquisitionEvidence(latest);
     const directProcessed = hasDirectProcessedAcquisitionEvidence(latest);
     const staticPageInspected = hasClaimStaticPageInspectionEvidence(group.observations, latest);
+    const claimHasFound = hasClaimFoundEvidence(group.observations, latest);
     const browserExecuted = hasBrowserExecution(latest);
     const infra = isInfrastructureFailureClass(latest.failureClass);
     const historicalAttempts = billableInspectionAttempts(group.observations);
@@ -565,6 +587,7 @@ export async function materializeCommunityWorkForChannel(
         processed,
         directProcessed,
         staticPageInspected,
+        claimHasFound,
         observations: group.observations.length,
       },
     };
@@ -972,6 +995,7 @@ export async function completeCommunityWorkSlice(
     const processed = hasProcessedAcquisitionEvidence(latest);
     const directProcessed = hasDirectProcessedAcquisitionEvidence(latest);
     const staticPageInspected = freshGroup.some(hasStaticPageInspectionEvidence);
+    const claimHasFound = freshGroup.some(obs => String(obs.outcome || '').toUpperCase() === 'FOUND');
     const browserExecuted = hasBrowserExecution(latest);
     const infra = isInfrastructureFailureClass(latest.failureClass);
     const terminal = terminalFor(latest);
@@ -1053,6 +1077,7 @@ export async function completeCommunityWorkSlice(
           processed,
           directProcessed,
           staticPageInspected,
+          claimHasFound,
           browserExecuted: latest.outcome === 'FOUND' ? true : browserExecuted,
           attempts,
           retryOwned: observationOwnsRetry(latest),
@@ -1238,7 +1263,7 @@ async function loadSiteInspectionsByIdentity(
     cachedRes = await databaseClient.query(
       `SELECT site_identity, identity_tier, canonical_url, final_url, outcome,
               retryable, http_status, failure_class, detail, payload_checksum,
-              candidates, observations, rendered_covered, last_observed_at,
+              candidates, observations, community_intents, rendered_covered, last_observed_at,
               last_observed_at::text AS last_observed_at_raw,
               source_channel_id, claim_status, pending_claims, provenance
          FROM site_inspections
@@ -1267,6 +1292,7 @@ async function loadSiteInspectionsByIdentity(
       payloadChecksum: row.payload_checksum ? String(row.payload_checksum) : null,
       candidates: parseCacheJsonArray(row.candidates),
       observations: parseCacheJsonArray(row.observations),
+      communityIntents: parseCacheJsonArray(row.community_intents),
       renderedCovered: row.rendered_covered === true,
       lastObservedAt: iso(row.last_observed_at),
       sourceChannelId: row.source_channel_id ? String(row.source_channel_id) : null,

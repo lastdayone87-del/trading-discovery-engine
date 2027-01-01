@@ -98,6 +98,7 @@ export function toCachedInspection(row: any): CachedSiteInspection {
     payloadChecksum: row.payload_checksum ? String(row.payload_checksum) : null,
     candidates: parseJsonArray(row.candidates),
     observations: parseJsonArray(row.observations),
+    communityIntents: parseJsonArray(row.community_intents),
     renderedCovered: row.rendered_covered === true,
     lastObservedAt: parseIsoDate(row.last_observed_at),
     sourceChannelId: row.source_channel_id ? String(row.source_channel_id) : null,
@@ -161,6 +162,12 @@ export async function runLedgerAdmissionRoutingReconciliation(options: {
       samples: {},
     };
 
+    let siteInspectionsAvailable = true;
+    if (readClient) {
+      const regRes = await readClient.query(`SELECT to_regclass('public.site_inspections') IS NOT NULL AS exists`);
+      siteInspectionsAvailable = regRes.rows[0]?.exists === true;
+    }
+
     let cursor = '';
     while (summary.scanned < maxRows) {
       const batchLimit = Math.min(BATCH_SIZE, maxRows - summary.scanned);
@@ -187,13 +194,13 @@ export async function runLedgerAdmissionRoutingReconciliation(options: {
           .filter((id): id is string => Boolean(id)),
       ));
       const inspectionByIdentity = new Map<string, { cached: CachedSiteInspection; rawObservedAt: string | null }>();
-      if (identities.length > 0) {
+      if (siteInspectionsAvailable && identities.length > 0) {
         let cachedRows: any[] = [];
         try {
           const cachedRes = await db.query(
             `SELECT site_identity, identity_tier, canonical_url, final_url, outcome,
                     retryable, http_status, failure_class, detail, payload_checksum,
-                    candidates, observations, rendered_covered, last_observed_at,
+                    candidates, observations, community_intents, rendered_covered, last_observed_at,
                     last_observed_at::text AS last_observed_at_raw,
                     source_channel_id, claim_status, pending_claims, provenance
                FROM site_inspections
@@ -203,6 +210,7 @@ export async function runLedgerAdmissionRoutingReconciliation(options: {
           cachedRows = Array.isArray(cachedRes.rows) ? cachedRes.rows : [];
         } catch (error) {
           if ((error as { code?: unknown } | null)?.code !== '42P01') throw error;
+          siteInspectionsAvailable = false;
         }
         for (const cachedRow of cachedRows) {
           const mapped = toCachedInspection(cachedRow);

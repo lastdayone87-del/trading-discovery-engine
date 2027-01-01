@@ -1180,3 +1180,108 @@ test('42P01 missing site_inspections table is handled gracefully in both retire 
   assert.equal(applied.resolved, 1);
 });
 
+test('cached communityIntents prevent CROSS_CHANNEL_NO_MATCH and sibling FOUND prevents STATIC_ONLY_NO_RETRY', async () => {
+  const freshNow = new Date().toISOString();
+  const withIntents = classifyLedgerRowPolicy({
+    url: 'https://intents-trader.example/',
+    siteInspection: cachedInspection({
+      siteIdentity: 'intents-trader.example',
+      canonicalUrl: 'https://intents-trader.example/',
+      finalUrl: 'https://intents-trader.example/',
+      outcome: 'INSPECTED_NO_MATCH',
+      renderedCovered: true,
+      retryable: false,
+      lastObservedAt: freshNow,
+      observations: [{ requestedUrl: 'https://intents-trader.example/', observedAt: freshNow }],
+      communityIntents: [{ platform: 'whop', url: 'https://whop.com/intents-trader' }],
+    }),
+  });
+  assert.equal(withIntents.action, 'KEEP_PENDING', 'cached communityIntents must stay pending for normal borrow replay');
+
+  const obs = [
+    {
+      id: 'f1',
+      channel_id: 'UC-found-sat',
+      requested_url: 'https://www.instagram.com/found_then_sat',
+      outcome: 'FOUND',
+      retryable: false,
+      failure_class: null,
+      observed_at: '2026-12-30T00:00:00.000Z',
+      provenance: { surface: 'CREATOR_WEBSITES', required: true, crawlerTelemetry: { mode: 'STATIC', pagesInspected: 1 } },
+    },
+    {
+      id: 'f2',
+      channel_id: 'UC-found-sat',
+      requested_url: 'https://www.instagram.com/found_then_sat',
+      outcome: 'ACQUISITION_FAILED',
+      retryable: true,
+      failure_class: 'RENDERED_FALLBACK_SATURATED',
+      observed_at: '2026-12-30T00:01:00.000Z',
+      provenance: { surface: 'CREATOR_WEBSITES', required: true, crawlerTelemetry: { mode: 'RENDERED', pagesInspected: 0 } },
+    },
+  ];
+  const inserted: any[] = [];
+  const matDb = {
+    async query(sql: string, params?: unknown[]) {
+      if (sql.includes('FROM external_acquisition_observations')) return { rows: obs };
+      if (sql.includes('INSERT INTO community_acquisition_url_state')) {
+        inserted.push(...JSON.parse(String(params?.[0] || '[]')));
+        return { rows: [], rowCount: inserted.length };
+      }
+      throw new Error(`unexpected SQL: ${sql.slice(0, 80)}`);
+    },
+  };
+  await materializeCommunityWorkForChannel('UC-found-sat', { db: matDb, relevanceEnforcementEnabled: true });
+  assert.equal(inserted.length, 1);
+  assert.equal(inserted[0].terminal_evidence.staticPageInspected, true);
+  assert.equal(inserted[0].terminal_evidence.claimHasFound, true);
+  assert.notEqual(inserted[0].state, 'RESOLVED', 'sibling FOUND paired with rendered saturation must stay claimable');
+
+  let updatedEvidence: Record<string, unknown> | null = null;
+  const compDb = {
+    async query(sql: string, params?: unknown[]) {
+      if (sql.includes('FROM external_acquisition_observations')) return { rows: obs };
+      if (sql.includes('UPDATE community_acquisition_url_state') && sql.includes('terminal_evidence=$11')) {
+        updatedEvidence = JSON.parse(String(params?.[10] || '{}'));
+        return { rows: [{ work_key: inserted[0].work_key }], rowCount: 1 };
+      }
+      throw new Error(`unexpected SQL: ${sql.slice(0, 80)}`);
+    },
+  };
+  await completeCommunityWorkSlice(
+    'UC-found-sat',
+    [{
+      workKey: inserted[0].work_key,
+      channelId: 'UC-found-sat',
+      url: 'https://www.instagram.com/found_then_sat',
+      normalizedUrl: 'https://www.instagram.com/found_then_sat',
+      surface: 'CREATOR_WEBSITES',
+      state: 'RUNNING',
+      leaseToken: null,
+      required: true,
+      recall: false,
+      priority: 100,
+      neverExecuted: false,
+      neverBrowserExecuted: true,
+      attempts: 1,
+      maxAttempts: 5,
+      firstObservedAt: '2026-12-30T00:00:00.000Z',
+      lastAttemptAt: '2026-12-29T23:59:00.000Z',
+      nextEligibleAt: '2026-12-30T00:00:00.000Z',
+      lastOutcome: 'ACQUISITION_FAILED',
+      lastFailureClass: 'RENDERED_FALLBACK_SATURATED',
+      terminalReason: null,
+      terminalEvidence: {},
+    }],
+    { db: compDb },
+  );
+  assert.equal((updatedEvidence as any)?.claimHasFound, true);
+  assert.equal(classifyLedgerRowPolicy({
+    url: 'https://www.instagram.com/found_then_sat',
+    lastOutcome: 'ACQUISITION_FAILED',
+    lastFailureClass: 'RENDERED_FALLBACK_SATURATED',
+    terminalEvidence: updatedEvidence!,
+  }).action, 'KEEP_PENDING');
+});
+
+
