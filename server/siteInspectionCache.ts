@@ -384,7 +384,7 @@ export function siteInspectionCoversRequest(
       if (key) covered.add(key);
     }
   }
-  const nowMs = options?.nowMs ?? Date.now();
+  const nowMs = typeof options?.nowMs === 'number' && Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
   for (const item of row.observations || []) {
     const source = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
     if (typeof source.observedAt === 'string') {

@@ -7,8 +7,8 @@
  * STATIC_ONLY URLs that have not yet received a completed static inspection.
  */
 import { pathToFileURL } from 'node:url';
-import { getDb } from '../server/db';
-import { classifyLedgerRowPolicy } from '../server/communityAcquisitionWorkStore';
+import { createOperatorWriteDbPool, createReadOnlyDbPool } from '../server/dbCore';
+import { classifyLedgerRowPolicy, readRelevanceEnforcementEnabled } from '../server/communityAcquisitionWorkStore';
 import { canonicalSiteIdentity } from '../server/siteIdentity';
 import type { CachedSiteInspection } from '../server/siteInspectionCache';
 
@@ -22,6 +22,7 @@ export interface ReconciliationSummary {
   resolved: number;
   keptPending: number;
   keptForFinalStaticPass: number;
+  relevanceEnforcementEnabled: boolean;
   byTerminalReason: Record<string, number>;
   byAdmissionReason: Record<string, number>;
   samples: Record<string, Array<{
@@ -120,6 +121,7 @@ export async function runLedgerAdmissionRoutingReconciliation(options: {
   apply?: boolean;
   limit?: number;
   nowMs?: number;
+  relevanceEnforcementEnabled?: boolean;
   db?: { query: (sql: string, params?: unknown[]) => Promise<{ rows: any[]; rowCount?: number | null }> };
 } = {}): Promise<ReconciliationSummary> {
   const apply = options.apply === true;
@@ -127,237 +129,273 @@ export async function runLedgerAdmissionRoutingReconciliation(options: {
     throw new Error(`Invalid limit value "${String(options.limit)}": expected a positive integer.`);
   }
   const maxRows = options.limit ?? Number.POSITIVE_INFINITY;
-  const db = options.db || await getDb();
+  // Never use getDb(): it runs migrations and seeds defaults even for dry-run reports.
+  const ownedPool = options.db
+    ? null
+    : (apply
+      ? createOperatorWriteDbPool('ledger-admission-routing-apply')
+      : createReadOnlyDbPool('ledger-admission-routing-dry-run'));
+  const db = options.db || ownedPool!;
 
-  const summary: ReconciliationSummary = {
-    mode: apply ? 'apply' : 'dry-run',
-    scanned: 0,
-    wouldResolve: 0,
-    resolved: 0,
-    keptPending: 0,
-    keptForFinalStaticPass: 0,
-    byTerminalReason: {},
-    byAdmissionReason: {},
-    samples: {},
-  };
+  try {
+    const relevanceEnforcementEnabled = options.relevanceEnforcementEnabled !== undefined
+      ? options.relevanceEnforcementEnabled
+      : await readRelevanceEnforcementEnabled(db);
 
-  let cursor = '';
-  while (summary.scanned < maxRows) {
-    const batchLimit = Math.min(BATCH_SIZE, maxRows - summary.scanned);
-    const res = await db.query(
-      `SELECT work_key, state, channel_id, url, priority, never_executed, attempts,
-              last_outcome, last_failure_class, terminal_evidence
-         FROM community_acquisition_url_state
-        WHERE state IN ('PENDING', 'PARKED_INFRA')
-          AND work_key > $1
-        ORDER BY work_key ASC
-        LIMIT $2`,
-      [cursor, batchLimit],
-    );
-    const rows = Array.isArray(res.rows) ? res.rows : [];
-    if (rows.length === 0) break;
-    cursor = String(rows[rows.length - 1].work_key);
+    const summary: ReconciliationSummary = {
+      mode: apply ? 'apply' : 'dry-run',
+      scanned: 0,
+      wouldResolve: 0,
+      resolved: 0,
+      keptPending: 0,
+      keptForFinalStaticPass: 0,
+      relevanceEnforcementEnabled,
+      byTerminalReason: {},
+      byAdmissionReason: {},
+      samples: {},
+    };
 
-    // Load matching site_inspections once per batch for conservative cross-channel reuse.
-    // Select last_observed_at::text to preserve Postgres microsecond precision in the
-    // EXISTS race guard (JS Date.toISOString truncates to milliseconds).
-    const identities = Array.from(new Set(
-      rows
-        .map(row => canonicalSiteIdentity(String(row.url || ''))?.siteIdentity)
-        .filter((id): id is string => Boolean(id)),
-    ));
-    const inspectionByIdentity = new Map<string, { cached: CachedSiteInspection; rawObservedAt: string | null }>();
-    if (identities.length > 0) {
-      const cachedRes = await db.query(
-        `SELECT site_identity, identity_tier, canonical_url, final_url, outcome,
-                retryable, http_status, failure_class, detail, payload_checksum,
-                candidates, observations, rendered_covered, last_observed_at,
-                last_observed_at::text AS last_observed_at_raw,
-                source_channel_id, claim_status, pending_claims, provenance
-           FROM site_inspections
-          WHERE site_identity = ANY($1::text[])`,
-        [identities],
+    let cursor = '';
+    while (summary.scanned < maxRows) {
+      const batchLimit = Math.min(BATCH_SIZE, maxRows - summary.scanned);
+      const res = await db.query(
+        `SELECT work_key, state, channel_id, url, priority, never_executed, attempts,
+                last_outcome, last_failure_class, terminal_evidence
+           FROM community_acquisition_url_state
+          WHERE state IN ('PENDING', 'PARKED_INFRA')
+            AND work_key > $1
+          ORDER BY work_key ASC
+          LIMIT $2`,
+        [cursor, batchLimit],
       );
-      for (const cachedRow of Array.isArray(cachedRes.rows) ? cachedRes.rows : []) {
-        const mapped = toCachedInspection(cachedRow);
-        inspectionByIdentity.set(mapped.siteIdentity, {
-          cached: mapped,
-          rawObservedAt: rawTimestampKey(cachedRow),
+      const rows = Array.isArray(res.rows) ? res.rows : [];
+      if (rows.length === 0) break;
+      cursor = String(rows[rows.length - 1].work_key);
+
+      // Load matching site_inspections once per batch for conservative cross-channel reuse.
+      // Select last_observed_at::text to preserve Postgres microsecond precision in the
+      // EXISTS race guard (JS Date.toISOString truncates to milliseconds).
+      const identities = Array.from(new Set(
+        rows
+          .map(row => canonicalSiteIdentity(String(row.url || ''))?.siteIdentity)
+          .filter((id): id is string => Boolean(id)),
+      ));
+      const inspectionByIdentity = new Map<string, { cached: CachedSiteInspection; rawObservedAt: string | null }>();
+      if (identities.length > 0) {
+        let cachedRows: any[] = [];
+        try {
+          const cachedRes = await db.query(
+            `SELECT site_identity, identity_tier, canonical_url, final_url, outcome,
+                    retryable, http_status, failure_class, detail, payload_checksum,
+                    candidates, observations, rendered_covered, last_observed_at,
+                    last_observed_at::text AS last_observed_at_raw,
+                    source_channel_id, claim_status, pending_claims, provenance
+               FROM site_inspections
+              WHERE site_identity = ANY($1::text[])`,
+            [identities],
+          );
+          cachedRows = Array.isArray(cachedRes.rows) ? cachedRes.rows : [];
+        } catch (error) {
+          if ((error as { code?: unknown } | null)?.code !== '42P01') throw error;
+        }
+        for (const cachedRow of cachedRows) {
+          const mapped = toCachedInspection(cachedRow);
+          inspectionByIdentity.set(mapped.siteIdentity, {
+            cached: mapped,
+            rawObservedAt: rawTimestampKey(cachedRow),
+          });
+        }
+      }
+
+      const toResolve: Array<{
+        work_key: string;
+        state: string;
+        terminal_reason: string;
+        patch: Record<string, unknown>;
+        last_outcome: string | null;
+        last_failure_class: string | null;
+        attempts: number;
+        priority: number;
+        never_executed: boolean;
+        expected_terminal_evidence: Record<string, unknown>;
+        cache_site_identity: string | null;
+        cache_outcome: string | null;
+        cache_observed_at: string | null;
+        cache_failure_class: string | null;
+        channelId: string;
+        url: string;
+        admissionReason: string;
+      }> = [];
+
+      for (const row of rows) {
+        summary.scanned += 1;
+        const url = String(row.url || '');
+        const identity = canonicalSiteIdentity(url)?.siteIdentity;
+        const cacheEntry = identity ? inspectionByIdentity.get(identity) ?? null : null;
+        const cached = cacheEntry ? cacheEntry.cached : null;
+        const rowEvidence = parseJsonObject(row.terminal_evidence) || {};
+        const decision = classifyLedgerRowPolicy({
+          url,
+          priority: Number(row.priority ?? 100),
+          neverExecuted: row.never_executed === true,
+          lastOutcome: row.last_outcome ? String(row.last_outcome) : null,
+          lastFailureClass: row.last_failure_class ? String(row.last_failure_class) : null,
+          terminalEvidence: rowEvidence,
+          siteInspection: cached,
+          nowMs: options.nowMs,
+          relevanceEnforcementEnabled,
+        });
+
+        summary.byAdmissionReason[decision.admissionReason] = (summary.byAdmissionReason[decision.admissionReason] || 0) + 1;
+
+        if (decision.action !== 'RESOLVE' || !decision.terminalReason) {
+          summary.keptPending += 1;
+          if (decision.eligibleForFinalStaticPass) summary.keptForFinalStaticPass += 1;
+          continue;
+        }
+
+        const isBarrier = decision.terminalReason === 'LOGIN_WALL'
+          || decision.terminalReason === 'PAYWALL_WALL'
+          || decision.terminalReason === 'PERMANENT_ACCESS_BLOCK';
+        const usedCache = Boolean(
+          cacheEntry && (decision.terminalReason === 'CROSS_CHANNEL_NO_MATCH' || isBarrier),
+        );
+
+        toResolve.push({
+          work_key: String(row.work_key),
+          state: String(row.state || 'PENDING'),
+          terminal_reason: decision.terminalReason,
+          patch: {
+            admissionRoute: decision.admissionRoute,
+            admissionReason: decision.admissionReason,
+            policyVersion: decision.policyVersion,
+            retiredBy: 'reconcileLedgerAdmissionRouting',
+          },
+          last_outcome: row.last_outcome ?? null,
+          last_failure_class: row.last_failure_class ?? null,
+          attempts: Number(row.attempts ?? 0),
+          priority: Number(row.priority ?? 100),
+          never_executed: row.never_executed === true,
+          expected_terminal_evidence: rowEvidence,
+          cache_site_identity: usedCache && cacheEntry ? cacheEntry.cached.siteIdentity : null,
+          cache_outcome: usedCache && cacheEntry ? cacheEntry.cached.outcome : null,
+          cache_observed_at: usedCache && cacheEntry ? cacheEntry.rawObservedAt : null,
+          cache_failure_class: usedCache && isBarrier && cacheEntry ? String(cacheEntry.cached.failureClass || '').toUpperCase() : null,
+          channelId: String(row.channel_id || ''),
+          url,
+          admissionReason: decision.admissionReason,
         });
       }
-    }
 
-    const toResolve: Array<{
-      work_key: string;
-      state: string;
-      terminal_reason: string;
-      patch: Record<string, unknown>;
-      last_outcome: string | null;
-      last_failure_class: string | null;
-      attempts: number;
-      priority: number;
-      never_executed: boolean;
-      cache_site_identity: string | null;
-      cache_outcome: string | null;
-      cache_observed_at: string | null;
-      cache_failure_class: string | null;
-      channelId: string;
-      url: string;
-      admissionReason: string;
-    }> = [];
-
-    for (const row of rows) {
-      summary.scanned += 1;
-      const url = String(row.url || '');
-      const identity = canonicalSiteIdentity(url)?.siteIdentity;
-      const cacheEntry = identity ? inspectionByIdentity.get(identity) ?? null : null;
-      const cached = cacheEntry ? cacheEntry.cached : null;
-      const decision = classifyLedgerRowPolicy({
-        url,
-        priority: Number(row.priority ?? 100),
-        neverExecuted: row.never_executed === true,
-        lastOutcome: row.last_outcome ? String(row.last_outcome) : null,
-        lastFailureClass: row.last_failure_class ? String(row.last_failure_class) : null,
-        terminalEvidence: parseJsonObject(row.terminal_evidence) || {},
-        siteInspection: cached,
-        nowMs: options.nowMs,
-      });
-
-      summary.byAdmissionReason[decision.admissionReason] = (summary.byAdmissionReason[decision.admissionReason] || 0) + 1;
-
-      if (decision.action !== 'RESOLVE' || !decision.terminalReason) {
-        summary.keptPending += 1;
-        if (decision.eligibleForFinalStaticPass) summary.keptForFinalStaticPass += 1;
-        continue;
-      }
-
-      const isBarrier = decision.terminalReason === 'LOGIN_WALL'
-        || decision.terminalReason === 'PAYWALL_WALL'
-        || decision.terminalReason === 'PERMANENT_ACCESS_BLOCK';
-      const usedCache = Boolean(
-        cacheEntry && (decision.terminalReason === 'CROSS_CHANNEL_NO_MATCH' || isBarrier),
-      );
-
-      toResolve.push({
-        work_key: String(row.work_key),
-        state: String(row.state || 'PENDING'),
-        terminal_reason: decision.terminalReason,
-        patch: {
-          admissionRoute: decision.admissionRoute,
-          admissionReason: decision.admissionReason,
-          policyVersion: decision.policyVersion,
-          retiredBy: 'reconcileLedgerAdmissionRouting',
-        },
-        last_outcome: row.last_outcome ?? null,
-        last_failure_class: row.last_failure_class ?? null,
-        attempts: Number(row.attempts ?? 0),
-        priority: Number(row.priority ?? 100),
-        never_executed: row.never_executed === true,
-        cache_site_identity: usedCache && cacheEntry ? cacheEntry.cached.siteIdentity : null,
-        cache_outcome: usedCache && cacheEntry ? cacheEntry.cached.outcome : null,
-        cache_observed_at: usedCache && cacheEntry ? cacheEntry.rawObservedAt : null,
-        cache_failure_class: usedCache && isBarrier && cacheEntry ? String(cacheEntry.cached.failureClass || '').toUpperCase() : null,
-        channelId: String(row.channel_id || ''),
-        url,
-        admissionReason: decision.admissionReason,
-      });
-    }
-
-    if (apply && toResolve.length > 0) {
-      // Batched optimistic guard ensures reruns, concurrent slice updates,
-      // priority/execution changes, and concurrent site_inspections mutations
-      // (including microsecond-accurate timestamp equality) cannot discard fresh work.
-      const updated = await db.query(
-        `UPDATE community_acquisition_url_state AS t
-            SET state='RESOLVED',
-                terminal_reason=x.terminal_reason,
-                terminal_evidence=t.terminal_evidence || x.patch,
-                retryable=FALSE,
-                updated_at=now()
-           FROM jsonb_to_recordset($1::jsonb) AS x(
-             work_key text,
-             state text,
-             terminal_reason text,
-             patch jsonb,
-             last_outcome text,
-             last_failure_class text,
-             attempts integer,
-             priority integer,
-             never_executed boolean,
-             cache_site_identity text,
-             cache_outcome text,
-             cache_observed_at text,
-             cache_failure_class text
-           )
-          WHERE t.work_key=x.work_key
-            AND t.state=x.state
-            AND t.last_outcome IS NOT DISTINCT FROM x.last_outcome
-            AND t.last_failure_class IS NOT DISTINCT FROM x.last_failure_class
-            AND t.attempts=x.attempts
-            AND t.priority IS NOT DISTINCT FROM x.priority
-            AND t.never_executed IS NOT DISTINCT FROM x.never_executed
-            AND (
-              x.cache_site_identity IS NULL
-              OR EXISTS (
-                SELECT 1
-                  FROM site_inspections si
-                 WHERE si.site_identity = x.cache_site_identity
-                   AND si.outcome = x.cache_outcome
-                   AND si.last_observed_at IS NOT DISTINCT FROM x.cache_observed_at::timestamptz
-                   AND si.claim_status IS DISTINCT FROM 'PENDING'
-                   AND COALESCE(si.provenance->>'coverageBorrowable','') <> 'false'
-                   AND (x.cache_outcome <> 'INSPECTED_NO_MATCH' OR si.retryable IS NOT TRUE)
-                   AND (x.cache_failure_class IS NULL OR UPPER(COALESCE(si.failure_class,'')) = x.cache_failure_class)
+      if (apply && toResolve.length > 0) {
+        // Batched optimistic guard ensures reruns, concurrent slice updates,
+        // terminal_evidence swaps, priority/execution changes, and concurrent
+        // site_inspections mutations (including microsecond-accurate timestamp
+        // equality) cannot discard fresh work.
+        const updated = await db.query(
+          `UPDATE community_acquisition_url_state AS t
+              SET state='RESOLVED',
+                  terminal_reason=x.terminal_reason,
+                  terminal_evidence=t.terminal_evidence || x.patch,
+                  retryable=FALSE,
+                  updated_at=now()
+             FROM jsonb_to_recordset($1::jsonb) AS x(
+               work_key text,
+               state text,
+               terminal_reason text,
+               patch jsonb,
+               last_outcome text,
+               last_failure_class text,
+               attempts integer,
+               priority integer,
+               never_executed boolean,
+               expected_terminal_evidence jsonb,
+               cache_site_identity text,
+               cache_outcome text,
+               cache_observed_at text,
+               cache_failure_class text
+             )
+            WHERE t.work_key=x.work_key
+              AND t.state=x.state
+              AND t.last_outcome IS NOT DISTINCT FROM x.last_outcome
+              AND t.last_failure_class IS NOT DISTINCT FROM x.last_failure_class
+              AND t.attempts=x.attempts
+              AND t.priority IS NOT DISTINCT FROM x.priority
+              AND t.never_executed IS NOT DISTINCT FROM x.never_executed
+              AND t.terminal_evidence IS NOT DISTINCT FROM x.expected_terminal_evidence
+              AND (
+                x.cache_site_identity IS NULL
+                OR EXISTS (
+                  SELECT 1
+                    FROM site_inspections si
+                   WHERE si.site_identity = x.cache_site_identity
+                     AND si.outcome = x.cache_outcome
+                     AND si.last_observed_at IS NOT DISTINCT FROM x.cache_observed_at::timestamptz
+                     AND si.claim_status IS DISTINCT FROM 'PENDING'
+                     AND COALESCE(si.provenance->>'coverageBorrowable','') <> 'false'
+                     AND (x.cache_outcome <> 'INSPECTED_NO_MATCH' OR si.retryable IS NOT TRUE)
+                     AND (x.cache_failure_class IS NULL OR UPPER(COALESCE(si.failure_class,'')) = x.cache_failure_class)
+                )
               )
-            )
-          RETURNING t.work_key`,
-        [JSON.stringify(toResolve.map(({ channelId: _c, url: _u, admissionReason: _r, ...dbRow }) => dbRow))],
-      );
-      const updatedRows = Array.isArray(updated.rows) ? updated.rows : [];
-      const hasReturning = updatedRows.length > 0 || (updated.rowCount ?? 0) === 0;
-      const updatedKeys = hasReturning
-        ? new Set(updatedRows.map(r => String(r.work_key)))
-        : null;
-      const appliedCount = updatedKeys ? updatedKeys.size : (updated.rowCount || 0);
-      summary.resolved += appliedCount;
-      summary.wouldResolve += toResolve.length;
-      for (const item of toResolve) {
-        if (updatedKeys && !updatedKeys.has(item.work_key)) continue;
-        summary.byTerminalReason[item.terminal_reason] = (summary.byTerminalReason[item.terminal_reason] || 0) + 1;
-        const bucket = summary.samples[item.terminal_reason] || (summary.samples[item.terminal_reason] = []);
-        if (bucket.length < SAMPLES_PER_REASON) {
-          bucket.push({
-            channelId: item.channelId,
-            url: item.url,
-            attempts: item.attempts,
-            lastFailureClass: item.last_failure_class,
-            lastOutcome: item.last_outcome,
-            admissionReason: item.admissionReason,
-          });
+            RETURNING t.work_key`,
+          [JSON.stringify(toResolve.map(({ channelId: _c, url: _u, admissionReason: _r, ...dbRow }) => dbRow))],
+        );
+        const updatedRows = Array.isArray(updated.rows) ? updated.rows : [];
+        const hasReturning = updatedRows.length > 0 || (updated.rowCount ?? 0) === 0;
+        const updatedKeys = hasReturning
+          ? new Set(updatedRows.map(r => String(r.work_key)))
+          : null;
+        const appliedCount = updatedKeys ? updatedKeys.size : (updated.rowCount || 0);
+        summary.resolved += appliedCount;
+        summary.wouldResolve += toResolve.length;
+        for (const item of toResolve) {
+          if (updatedKeys && !updatedKeys.has(item.work_key)) continue;
+          summary.byTerminalReason[item.terminal_reason] = (summary.byTerminalReason[item.terminal_reason] || 0) + 1;
+          const bucket = summary.samples[item.terminal_reason] || (summary.samples[item.terminal_reason] = []);
+          if (bucket.length < SAMPLES_PER_REASON) {
+            bucket.push({
+              channelId: item.channelId,
+              url: item.url,
+              attempts: item.attempts,
+              lastFailureClass: item.last_failure_class,
+              lastOutcome: item.last_outcome,
+              admissionReason: item.admissionReason,
+            });
+          }
+        }
+      } else {
+        summary.wouldResolve += toResolve.length;
+        for (const item of toResolve) {
+          summary.byTerminalReason[item.terminal_reason] = (summary.byTerminalReason[item.terminal_reason] || 0) + 1;
+          const bucket = summary.samples[item.terminal_reason] || (summary.samples[item.terminal_reason] = []);
+          if (bucket.length < SAMPLES_PER_REASON) {
+            bucket.push({
+              channelId: item.channelId,
+              url: item.url,
+              attempts: item.attempts,
+              lastFailureClass: item.last_failure_class,
+              lastOutcome: item.last_outcome,
+              admissionReason: item.admissionReason,
+            });
+          }
         }
       }
-    } else {
-      summary.wouldResolve += toResolve.length;
-      for (const item of toResolve) {
-        summary.byTerminalReason[item.terminal_reason] = (summary.byTerminalReason[item.terminal_reason] || 0) + 1;
-        const bucket = summary.samples[item.terminal_reason] || (summary.samples[item.terminal_reason] = []);
-        if (bucket.length < SAMPLES_PER_REASON) {
-          bucket.push({
-            channelId: item.channelId,
-            url: item.url,
-            attempts: item.attempts,
-            lastFailureClass: item.last_failure_class,
-            lastOutcome: item.last_outcome,
-            admissionReason: item.admissionReason,
-          });
-        }
-      }
+
+      if (rows.length < batchLimit) break;
     }
 
-    if (rows.length < batchLimit) break;
+    return summary;
+  } finally {
+    if (ownedPool) {
+      await ownedPool.end().catch(() => undefined);
+    }
   }
+}
 
-  return summary;
+export function writeOutputAndExit(payload: string, code: number): void {
+  process.stdout.write(payload, () => {
+    process.exitCode = code;
+  });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
@@ -368,15 +406,17 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     limit = limitArg ? parseReconcileLimit(limitArg.slice('--limit='.length)) : undefined;
   } catch (err) {
     console.error('[reconcileLedgerAdmissionRouting]', err instanceof Error ? err.message : String(err));
-    process.exit(1);
+    process.exitCode = 1;
+    limit = Number.NaN;
   }
-  runLedgerAdmissionRoutingReconciliation({ apply, limit })
-    .then(summary => {
-      console.log(JSON.stringify(summary, null, 2));
-      process.exit(0);
-    })
-    .catch(err => {
-      console.error('[reconcileLedgerAdmissionRouting] failed:', err);
-      process.exit(1);
-    });
+  if (!Number.isNaN(limit)) {
+    runLedgerAdmissionRoutingReconciliation({ apply, limit })
+      .then(summary => {
+        writeOutputAndExit(`${JSON.stringify(summary, null, 2)}\n`, 0);
+      })
+      .catch(err => {
+        console.error('[reconcileLedgerAdmissionRouting] failed:', err);
+        process.exitCode = 1;
+      });
+  }
 }

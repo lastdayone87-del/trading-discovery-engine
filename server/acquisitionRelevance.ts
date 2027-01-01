@@ -136,7 +136,7 @@ const APP_STORE_HOSTS = new Set([
   'apps.apple.com', 'itunes.apple.com', 'play.google.com', 'apps.microsoft.com',
 ]);
 const UTILITY_SCHEDULING_HOSTS = new Set(['calendly.com', 'cal.com']);
-export const FORM_HOSTS = new Set(['forms.gle', 'typeform.com', 'docs.google.com']);
+export const FORM_HOSTS: ReadonlySet<string> = new Set(['forms.gle', 'typeform.com', 'docs.google.com']);
 const SHORTENER_SINGLE_PURPOSE = new Set(['amzn.to', 'sjv.io']);
 
 function hostOf(raw: string): string {
