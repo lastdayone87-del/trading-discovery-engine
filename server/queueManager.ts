@@ -2344,13 +2344,14 @@ export async function processNextSearchJob(
   ]);
   const releaseUnusedCapacityProbe = async (
     jobType?: string,
-    options?: { jobPayload?: unknown; admissionModeActive?: boolean; glmOperational?: boolean },
+    options?: { jobPayload?: unknown; admissionModeActive?: boolean; glmOperational?: boolean; alreadyConfirmedTrading?: boolean },
   ): Promise<void> => {
     if (!takenCapacityProbe) return;
-    const isNonAiClassification = jobType === CLASSIFICATION_JOB_TYPE
+    const isNonAiClassification = (jobType === CLASSIFICATION_JOB_TYPE || jobType === 'PROCESS_DISCOVERED_CHANNEL')
       && isNonAiClassificationJob(options?.jobPayload, {
         admissionModeActive: options?.admissionModeActive === true,
         glmOperational: options?.glmOperational === true,
+        alreadyConfirmedTrading: options?.alreadyConfirmedTrading === true,
       });
     if (jobType && semanticJobTypes.has(jobType) && !isNonAiClassification) return;
     const probe = takenCapacityProbe;
@@ -2409,23 +2410,18 @@ export async function processNextSearchJob(
     }
     // Classification and process lanes are separate from ENRICH backfill, so
     // their own overrides must be accepted outside the ENRICH-only block.
-    // Option A (deterministic-first, local-before-cloud): keep Stage 2
-    // claimable during semantic cooldowns, but enforce a per-job SQL filter
-    // restricting claims strictly to verified non-AI handoffs (DETERMINISTIC,
-    // CLASSIFIER_V13, CLASSIFIER_V12, Stage-1 QWEN, checksum-bearing GLM, and
-    // glmCascadeDirect). Raw NONE rows remain blocked during cooldown even
-    // when an eligible handoff is pending.
-    if (claimableOverride?.includes(CLASSIFICATION_JOB_TYPE)) {
+    // Option A (deterministic-first, local-before-cloud): keep BOTH Stage 2
+    // classification and discovery-overflow processing claimable during
+    // semantic cooldowns, enforcing the per-job SQL filter so verified non-AI
+    // handoffs AND channels already persisted as TRADING_CONFIRMED (by any
+    // admitting provider) continue crawling immediately without waiting on AI.
+    const wantsClassify = Boolean(claimableOverride?.includes(CLASSIFICATION_JOB_TYPE));
+    const wantsProcess = Boolean(claimableOverride?.includes('PROCESS_DISCOVERED_CHANNEL'));
+    if (wantsClassify || wantsProcess) {
       const classificationSemanticHealthy = !(await semanticRoutesCooling()) && await semanticCapacity();
       classificationCooldownNonAiOnly = !classificationSemanticHealthy;
-      claimableTypes.push(CLASSIFICATION_JOB_TYPE);
-    }
-    // Dedicated process lane: separate worker capacity removes classification
-    // starvation, while the same semantic-availability gate prevents a defer
-    // storm. This must sit outside the ENRICH_CHANNEL-only block above so a
-    // process-only override can claim its job type.
-    if (claimableOverride?.includes('PROCESS_DISCOVERED_CHANNEL') && !(await semanticRoutesCooling()) && await semanticCapacity()) {
-      claimableTypes.push('PROCESS_DISCOVERED_CHANNEL');
+      if (wantsClassify) claimableTypes.push(CLASSIFICATION_JOB_TYPE);
+      if (wantsProcess) claimableTypes.push('PROCESS_DISCOVERED_CHANNEL');
     }
   }
   // Fix #1 (admission resilience): VERIFY jobs are claimable whenever
@@ -2486,7 +2482,16 @@ export async function processNextSearchJob(
   // A probe is permission for semantic work only. If this tick claimed a
   // search/enrichment job or a non-AI classification handoff instead, release
   // the lease immediately.
-  await releaseUnusedCapacityProbe(job.type, { jobPayload: job.payload, admissionModeActive, glmOperational });
+  let claimedAlreadyConfirmed = false;
+  if (takenCapacityProbe && (job.type === CLASSIFICATION_JOB_TYPE || job.type === 'PROCESS_DISCOVERED_CHANNEL')) {
+    const p = job.payload as Record<string, any> | undefined;
+    const claimedChannelId = String(p?.candidate?.channelId || p?.raw?.channelId || p?.channelId || '');
+    if (claimedChannelId) {
+      const existingClaimed = await getChannelById(claimedChannelId).catch(() => null);
+      claimedAlreadyConfirmed = existingClaimed?.trading_status === 'TRADING_CONFIRMED';
+    }
+  }
+  await releaseUnusedCapacityProbe(job.type, { jobPayload: job.payload, admissionModeActive, glmOperational, alreadyConfirmedTrading: claimedAlreadyConfirmed });
   const investigationId=String(job.payload?.investigationId||''),investigationStepId=String(job.payload?.investigationStepId||'');
   const traceId=String(job.payload?.traceId||'');
   return withExecutionTrace(traceId, async()=>{
@@ -2679,6 +2684,18 @@ export async function processNextSearchJob(
       const channelId=String(p.channelId||p.raw?.channelId||p.candidate?.channelId||'');
       const targetCountry=String(p.targetCountry||'');
       await assertCountryAllowed(targetCountry, `discovery_overflow_worker:${job.id}`);
+      if (await maybeRouteConfirmedChannelToGate3Crawl({
+        channelId,
+        candidate: p.raw || p.candidate,
+        source: p.source as DiscoverySource,
+        queryRunId: typeof p.queryRunId === 'string' ? p.queryRunId : undefined,
+        pageNumber: typeof p.pageNumber === 'number' ? p.pageNumber : undefined,
+        admissionDecisionId: typeof p.admissionDecisionId === 'string' ? p.admissionDecisionId : undefined,
+        nonAiCooldown: classificationCooldownNonAiOnly,
+      })) {
+        await completeJob(job.id);
+        return true;
+      }
       const outcome=await processDiscoveredChannelContained(p.raw || p.candidate, targetCountry, p.source as DiscoverySource, {
         admissionBypass: true,
         forceExtraction: p.forceExtraction === true || isRepairEligibleRetry(job),
@@ -2770,7 +2787,7 @@ export async function processNextSearchJob(
       return true;
     }
     if (job.type === CLASSIFICATION_JOB_TYPE) {
-      await processClassificationJob(job);
+      await processClassificationJob(job, { nonAiCooldown: classificationCooldownNonAiOnly });
       await completeJob(job.id);
       return true;
     }
@@ -5263,11 +5280,89 @@ async function reconcileClassificationResult(input: {
  * provisional row written by the search worker guarantees quota provenance;
  * the pipeline remains the only writer of semantic outcomes.
  */
-export async function processClassificationJob(job: DurableJob): Promise<void> {
+/**
+ * During AI cooldowns, channels already persisted as TRADING_CONFIRMED (by any
+ * admitting provider: Gemini, GLM, Deterministic, V13/V12, Qwen, or Human) must
+ * proceed directly to crawling and Discord discovery via the idempotent,
+ * AI-independent RETRY_COMMUNITY_ACQUISITION Gate 3 lane rather than waiting on
+ * AI or risking an UNCERTAIN overwrite on checksum drift.
+ */
+export async function maybeRouteConfirmedChannelToGate3Crawl(
+  input: {
+    channelId: string;
+    candidate: DiscoveredChannelRaw | undefined;
+    source: DiscoverySource;
+    queryRunId?: string;
+    pageNumber?: number;
+    admissionDecisionId?: string;
+    nonAiCooldown: boolean;
+  },
+  deps?: {
+    getChannelById?: typeof getChannelById;
+    enqueuePostAdmissionGate3Crawl?: (args: {
+      channelId: string;
+      candidate: DiscoveredChannelRaw;
+      source: DiscoverySource;
+      queryRunId?: string;
+      pageNumber?: number;
+      admissionDecisionId: string;
+    }) => Promise<boolean>;
+  },
+): Promise<boolean> {
+  if (!input.nonAiCooldown || !input.channelId) return false;
+  const loadChannel = deps?.getChannelById ?? getChannelById;
+  const existing = await loadChannel(input.channelId);
+  if (!existing || existing.trading_status !== 'TRADING_CONFIRMED') return false;
+  if (isTerminalState(existing)) return false;
+  const scanStatus = String(existing.scan_status || '');
+  if (scanStatus === 'COMPLETED' || scanStatus === 'LOCKED' || scanStatus === 'FAILED_PERMANENT' || scanStatus.startsWith('SKIPPED_')) return false;
+  const candidate: DiscoveredChannelRaw = input.candidate
+    ? {
+        ...input.candidate,
+        channelId: input.candidate.channelId || existing.channel_id,
+        channelName: input.candidate.channelName || existing.channel_name,
+        youtubeUrl: input.candidate.youtubeUrl || existing.youtube_url,
+      }
+    : {
+        channelId: existing.channel_id,
+        channelName: existing.channel_name,
+        youtubeUrl: existing.youtube_url,
+        description: '',
+        videoTitles: [],
+        videoDescriptions: [],
+        channelLinks: [],
+      };
+  const enqueueGate3 = deps?.enqueuePostAdmissionGate3Crawl
+    ?? (await import('./channelAdmission/index')).enqueuePostAdmissionGate3Crawl;
+  return enqueueGate3({
+    channelId: existing.channel_id,
+    candidate,
+    source: (input.source || existing.discovery_source || 'automated_query') as DiscoverySource,
+    queryRunId: input.queryRunId,
+    pageNumber: input.pageNumber,
+    admissionDecisionId: input.admissionDecisionId || existing.admission_decision_id || 'confirmed-crawl-bypass',
+  });
+}
+
+export async function processClassificationJob(
+  job: DurableJob,
+  options?: { nonAiCooldown?: boolean },
+): Promise<void> {
   const payload = job.payload as ClassificationJobPayload;
   const channelId = String(payload?.channelId || '');
   if (!channelId || !payload?.candidate) return;
   await assertCountryAllowed(String(payload.targetCountry || ''), `classification_worker:${job.id}`);
+  if (await maybeRouteConfirmedChannelToGate3Crawl({
+    channelId,
+    candidate: payload.candidate,
+    source: payload.source,
+    queryRunId: payload.queryRunId,
+    pageNumber: payload.candidate.queryPageNumber,
+    admissionDecisionId: payload.candidate.admissionDecisionId,
+    nonAiCooldown: options?.nonAiCooldown === true,
+  })) {
+    return;
+  }
   // Let the pipeline apply its terminal-preservation branch. It still performs
   // the confirmed-country Gate-1 revalidation and clears abandoned enrichment
   // markers while refusing to reclassify a confirmed trading decision.

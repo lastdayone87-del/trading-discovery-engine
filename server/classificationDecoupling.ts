@@ -91,10 +91,22 @@ function nonEmptyTrimmed(value: unknown): boolean {
  * Untyped/plain `NONE` payloads (including `qwenLane/worker.ts` untagged
  * handoffs that can also be cloud fallbacks) return `false`.
  */
+export const ALREADY_CONFIRMED_CHANNEL_SQL_GUARD = `EXISTS (
+  SELECT 1 FROM channels c
+  WHERE c.channel_id = NULLIF(btrim(COALESCE(
+    payload->'candidate'->>'channelId',
+    payload->'raw'->>'channelId',
+    payload->>'channelId',
+    ''
+  )), '')
+    AND c.trading_status = 'TRADING_CONFIRMED'
+)`;
+
 export function isNonAiClassificationJob(
   payload: unknown,
-  options: { admissionModeActive: boolean; glmOperational?: boolean },
+  options: { admissionModeActive: boolean; glmOperational?: boolean; alreadyConfirmedTrading?: boolean },
 ): boolean {
+  if (options.alreadyConfirmedTrading === true) return true;
   if (!payload || typeof payload !== 'object') return false;
   const record = payload as Record<string, unknown>;
   if (
@@ -137,8 +149,9 @@ export function classificationHandoffPriority(
 }
 
 /**
- * SQL boolean predicate matching `isNonAiClassificationJob` for per-job
- * cooldown claim filtering inside `claimNextJob`.
+ * SQL boolean predicate matching `isNonAiClassificationJob` (plus already
+ * `TRADING_CONFIRMED` rows in `channels`, regardless of admitting provider)
+ * for per-job cooldown claim filtering inside `claimNextJob`.
  */
 export function nonAiClassificationEligibilitySql(
   admissionModeParam: string,
@@ -147,7 +160,8 @@ export function nonAiClassificationEligibilitySql(
   const sourceList = NON_AI_ADMISSION_SOURCES.map((source) => `'${source}'`).join(',');
   const unifiedSourceList = UNIFIED_VERIFIED_ADMISSION_SOURCES.map((source) => `'${source}'`).join(',');
   return `(
-    (
+    ${ALREADY_CONFIRMED_CHANNEL_SQL_GUARD}
+    OR (
       ${admissionModeParam}::boolean
       AND COALESCE(payload->'candidate'->>'admissionConfirmedTrading','') = 'true'
       AND NULLIF(btrim(COALESCE(payload->'candidate'->>'admissionDecisionId','')),'') IS NOT NULL

@@ -17,7 +17,8 @@ test('semantic claim gate and provider circuit are wired', () => {
   assert.doesNotMatch(verifyLine, /semanticRoutesCooling|semanticCapacity/, 'VERIFY claim condition must not consult semantic health');
   assert.match(queue, /claimableOverride\.includes\('ENRICH_CHANNEL'\)/);
   assert.match(queue, /releaseUnusedCapacityProbe\(\)/);
-  assert.match(queue, /claimableOverride\?\.includes\('PROCESS_DISCOVERED_CHANNEL'\) && !\(await semanticRoutesCooling\(\)\) && await semanticCapacity\(\)/);
+  assert.match(queue, /const wantsProcess = Boolean\(claimableOverride\?\.includes\('PROCESS_DISCOVERED_CHANNEL'\)\);/);
+  assert.match(queue, /if \(wantsProcess\) claimableTypes\.push\('PROCESS_DISCOVERED_CHANNEL'\);/);
   assert.match(queue, /scopeKey: geminiRouteOrg\(route\)/);
   assert.match(dbCore, /providerCapacityExhausted/);
   assert.match(dbCore, /RETRYING_WITHOUT_ATTEMPT/);

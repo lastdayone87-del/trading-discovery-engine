@@ -196,21 +196,21 @@ test('queueManager uses per-job cooldown filtering, leaves PROCESS untouched, re
   assert.match(queueSource, /classificationCooldownNonAiOnly = !classificationSemanticHealthy;/);
   assert.match(queueSource, /classificationCooldownNonAiOnly \? \{ nonAiOnly: true, admissionModeActive, glmOperational \} : undefined/);
 
-  assert.match(queueSource, /const isNonAiClassification = jobType === CLASSIFICATION_JOB_TYPE\s+&& isNonAiClassificationJob\(options\?\.jobPayload, \{/);
+  assert.match(queueSource, /const isNonAiClassification = \(jobType === CLASSIFICATION_JOB_TYPE \|\| jobType === 'PROCESS_DISCOVERED_CHANNEL'\)\s+&& isNonAiClassificationJob\(options\?\.jobPayload, \{/);
   assert.match(queueSource, /if \(jobType && semanticJobTypes\.has\(jobType\) && !isNonAiClassification\) return;/);
   assert.match(queueSource, /try \{\s*job = await claimNextJob\(/);
   assert.match(queueSource, /catch \(error\) \{\s*await releaseUnusedCapacityProbe\(\);\s*throw error;\s*\}/);
-  assert.match(queueSource, /await releaseUnusedCapacityProbe\(job\.type, \{ jobPayload: job\.payload, admissionModeActive, glmOperational \}\);/);
+  assert.match(queueSource, /await releaseUnusedCapacityProbe\(job\.type, \{ jobPayload: job\.payload, admissionModeActive, glmOperational, alreadyConfirmedTrading: claimedAlreadyConfirmed \}\);/);
 
   assert.match(queueSource, /Country, deterministic, Qwen-row and v13/);
   assert.ok(!queueSource.includes('Qwen-row and v12'));
-  assert.match(queueSource, /claimableOverride\?\.includes\('PROCESS_DISCOVERED_CHANNEL'\) && !\(await semanticRoutesCooling\(\)\) && await semanticCapacity\(\)/);
+  assert.match(queueSource, /if \(wantsProcess\) claimableTypes\.push\('PROCESS_DISCOVERED_CHANNEL'\);/);
 
   const claimHelpers = dbCoreSource.slice(
     dbCoreSource.indexOf('function claimJobEligibilityPredicatesSql('),
     dbCoreSource.indexOf('export async function claimNextJob('),
   );
-  assert.match(claimHelpers, /\(NOT \$6::boolean OR type <> '\$\{CLASSIFICATION_JOB_TYPE\}' OR \$\{nonAiSql\}\)/);
+  assert.match(claimHelpers, /\(NOT \$6::boolean OR type NOT IN \('\$\{CLASSIFICATION_JOB_TYPE\}','PROCESS_DISCOVERED_CHANNEL'\) OR \$\{nonAiSql\}\)/);
   assert.equal(
     (claimHelpers.match(/const eligibility = claimJobEligibilityPredicatesSql\(nonAiSql\);/g) || []).length,
     3,

@@ -1438,17 +1438,22 @@ export async function resolveAdmissionReview(input: {
     candidate.admissionCitations = Array.isArray(row.semantic_output?.citations) ? row.semantic_output.citations : [];
     candidate.admissionEvidenceHash = row.evidence_hash || undefined;
     candidate.admissionCategory = 'General Trading';
-    const queued = await enqueueClassificationAfterAdmission({
+    const currentChannel = await getChannelById(row.channel_id);
+    const direct = await confirmAdmittedChannelDirectly({
+      evidence,
       candidate,
+      existing: currentChannel || null,
+      decisionId,
       targetCountry,
       source,
       queryRunId: row.query_run_id || undefined,
       queryId: row.query_id || undefined,
       discoveryJobId: row.job_id || undefined,
       pageNumber: row.page_number || undefined,
-      admissionDecisionId: decisionId,
     });
-    if (!queued) throw new Error('ADMISSION_CLASSIFICATION_ENQUEUE_FAILED');
+    if (!direct.queued && !direct.skippedForRejectedCountry) {
+      throw new Error('ADMISSION_DIRECT_CRAWL_ENQUEUE_FAILED');
+    }
     return { status };
   } catch (error) {
     // The ledger decision is already durable. Reopen the candidate rather than
