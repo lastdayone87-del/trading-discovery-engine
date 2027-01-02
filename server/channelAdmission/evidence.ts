@@ -221,6 +221,7 @@ async function fetchAdmissionEvidenceUnbounded(input: AdmissionEvidenceInput, de
       undefined,
       'enrichment',
       'admission',
+      deadlineAtMs,
     );
     if (Date.now() >= deadlineAtMs) return evidenceTimeoutResult(input);
     const ids = (enriched.videos || []).map(video => String(video.id || '')).filter(Boolean);
@@ -291,12 +292,17 @@ async function fetchAdmissionEvidenceUnbounded(input: AdmissionEvidenceInput, de
         fetchPublicAboutEvidence(
           `https://www.youtube.com/channel/${input.candidate.channelId}`,
           fetch,
-          { callerClass: 'admission' },
+          { callerClass: 'admission', deadlineAt: deadlineAtMs },
         )
           .then(res => {
             if (
               res?.status === 'AUTHORITATIVE_EMPTY'
-              || (res?.status === 'AVAILABLE' && res.about?.truncated !== true && res.about?.externalLinksIncomplete !== true)
+              || (
+                res?.status === 'AVAILABLE'
+                && res.about?.truncated !== true
+                && res.about?.externalLinksIncomplete !== true
+                && res.about?.rootSkippedByDeadline !== true
+              )
             ) {
               publicAboutObservedAt = new Date().toISOString();
             }

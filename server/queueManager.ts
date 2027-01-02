@@ -5127,8 +5127,12 @@ export async function persistCommunityRetryAboutCache(
     aboutEvidenceAuthoritative: true,
     aboutEvidenceObservedAt: bounded.aboutEvidenceObservedAt,
   };
-  if (typeof bounded.description === 'string') patch.description = bounded.description;
-  if (Array.isArray(bounded.channelLinks)) patch.channelLinks = bounded.channelLinks;
+  if (about.description !== undefined) {
+    patch.description = typeof bounded.description === 'string' ? bounded.description : '';
+  }
+  if (about.channelLinks !== undefined) {
+    patch.channelLinks = Array.isArray(bounded.channelLinks) ? bounded.channelLinks : [];
+  }
   if (bounded.channelThumbnailUrl) patch.channelThumbnailUrl = bounded.channelThumbnailUrl;
   const db = clientOverride || await getDb();
   const params: unknown[] = [jobId, JSON.stringify(patch)];
@@ -5145,9 +5149,10 @@ export async function persistCommunityRetryAboutCache(
     params.push(claim.generation);
     fence.push(`COALESCE(reopen_generation,0)=$${params.length}`);
   }
+  const freshnessGuard = `AND (jsonb_typeof(payload->'cachedMetadata') IS DISTINCT FROM 'object' OR COALESCE(payload->'cachedMetadata'->>'aboutEvidenceAuthoritative','') <> 'true' OR COALESCE(payload->'cachedMetadata'->>'aboutEvidenceObservedAt','') !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$' OR (payload->'cachedMetadata'->>'aboutEvidenceObservedAt')::timestamptz < ($2::jsonb->>'aboutEvidenceObservedAt')::timestamptz)`;
   const fenceSql = fence.length ? ` AND ${fence.join(' AND ')}` : '';
   await db.query(
-    `UPDATE jobs SET payload=(payload - 'cachedMetadata') || jsonb_build_object('cachedMetadata',CASE WHEN jsonb_typeof(payload->'cachedMetadata')='object' THEN payload->'cachedMetadata' ELSE '{}'::jsonb END || $2::jsonb),updated_at=now() WHERE id=$1 AND status='PROCESSING'${fenceSql}`,
+    `UPDATE jobs SET payload=(payload - 'cachedMetadata') || jsonb_build_object('cachedMetadata',CASE WHEN jsonb_typeof(payload->'cachedMetadata')='object' THEN payload->'cachedMetadata' ELSE '{}'::jsonb END || $2::jsonb),updated_at=now() WHERE id=$1 AND status='PROCESSING'${fenceSql} ${freshnessGuard}`,
     params,
   );
 }
@@ -5948,17 +5953,11 @@ export async function inspectAndValidateChannel(
       &&inspection.observedAboutEvidenceObservedAt
       &&inspection.observedAboutEvidenceObservedAt!==rawDetails?.aboutEvidenceObservedAt
     ){
-      const bioToPersist=inspection.observedAboutBioAuthoritative?.trim()
-        ?inspection.observedAboutBioAuthoritative
-        :(!rawDetails?.description?.trim()?'':undefined);
-      const linksToPersist=inspection.observedAboutLinksAuthoritative?.length
-        ?inspection.observedAboutLinksAuthoritative
-        :(!rawDetails?.channelLinks?.length?[]:undefined);
       await persistCommunityRetryAboutCache(
         executionMarker.jobId,
         {
-          ...(bioToPersist!==undefined?{description:bioToPersist}:{}),
-          ...(linksToPersist!==undefined?{channelLinks:linksToPersist}:{}),
+          ...(inspection.observedAboutBioAuthoritative!==undefined?{description:inspection.observedAboutBioAuthoritative}:{}),
+          ...(inspection.observedAboutLinksAuthoritative!==undefined?{channelLinks:inspection.observedAboutLinksAuthoritative}:{}),
           aboutEvidenceAuthoritative:true,
           aboutEvidenceObservedAt:inspection.observedAboutEvidenceObservedAt,
           ...(inspection.extractedThumbnailUrl?{channelThumbnailUrl:inspection.extractedThumbnailUrl}:{}),

@@ -4731,7 +4731,12 @@ export async function attemptMoliTier(
   const plan = moliBudgetPlan(config, options, spent);
   if (plan.gotoTimeoutMs <= 3000) return first;
   const second = await attemptMoliOnce(seedUrl, options, tierStartedAt, true);
-  return second.kind === 'transient-failure' ? first : second;
+  const secondNotStarted = second.kind === 'incomplete'
+    && (second.reason === 'semaphore-timeout'
+      || second.reason === 'budget-exhausted'
+      || second.reason === 'egress-proxy-unavailable'
+      || second.reason === 'disabled');
+  return second.kind === 'transient-failure' || secondNotStarted ? first : second;
 }
 
 async function attemptMoliOnce(
@@ -5355,10 +5360,18 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
       limits.totalTimeoutMs = Math.max(0, limits.totalTimeoutMs - Math.max(0, Date.now() - startedAt - 2000));
     };
     const NOT_STARTED_TIER_REASONS = new Set(['disabled', 'semaphore-timeout', 'egress-proxy-unavailable', 'budget-exhausted']);
+    const PRE_RENDER_NOT_STARTED_REASONS = new Set(['disabled', 'semaphore-timeout', 'egress-proxy-unavailable']);
     const isNotStartedTierOutcome = (oc: { kind: string; reason?: string } | null | undefined): boolean => {
       if (!oc) return false;
       const reason = String(oc.reason || '');
       return (oc.kind === 'incomplete' && NOT_STARTED_TIER_REASONS.has(reason))
+        || oc.kind === 'deferred'
+        || (oc.kind === 'transient-failure' && reason === 'cooldown');
+    };
+    const isPreRenderNotStartedOutcome = (oc: { kind: string; reason?: string } | null | undefined): boolean => {
+      if (!oc) return false;
+      const reason = String(oc.reason || '');
+      return (oc.kind === 'incomplete' && PRE_RENDER_NOT_STARTED_REASONS.has(reason))
         || oc.kind === 'deferred'
         || (oc.kind === 'transient-failure' && reason === 'cooldown');
     };
@@ -5552,7 +5565,7 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
         const kind = result?.kind || 'error';
         const reason = String(result?.reason || '');
         const isDeferred = kind === 'deferred';
-        if (isDeferred || isNotStartedTierOutcome(result)) {
+        if (isDeferred || isPreRenderNotStartedOutcome(result)) {
           abandonBrowserRender({ windowId: renderStart.windowId, deferred: isDeferred });
           return result;
         }

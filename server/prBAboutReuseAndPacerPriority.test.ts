@@ -8,6 +8,7 @@ import {
 import { runChannelInspection } from './inspector';
 import { persistCommunityRetryAboutCache } from './queueManager';
 import {
+  fetchLiveYouTubeChannelData,
   fetchPublicAboutEvidence,
   fetchPublicYouTubePageDetailed,
   publicAboutPacerTelemetrySnapshot,
@@ -38,6 +39,10 @@ test('ADMISSION_ABOUT_EVIDENCE_MAX_AGE_MS is 30 days (29d accepted, 31d rejected
 
 test('runChannelInspection exposes authoritative About bio/links only on complete live fetch and does not duplicate preloaded bio', async () => {
   const ytUrl = 'https://www.youtube.com/channel/UCprbabout0000000000001';
+  const eightDescriptions = Array.from({ length: 8 }, (_, i) => ({
+    videoId: `vid-prb-${i + 1}`,
+    description: `Daily NQ futures chart walkthrough #${i + 1}.`,
+  }));
   const complete = await runChannelInspection({
     channelId: 'UCprbabout0000000000001',
     channelName: 'Alpha Tape',
@@ -50,8 +55,9 @@ test('runChannelInspection exposes authoritative About bio/links only on complet
     liveChannelDataLoader: async () => ({
       bio: 'Institutional orderflow education.',
       channelLinks: ['https://example.com/hub', 'https://example.com/hub'],
+      aboutSurfaceComplete: true,
     }),
-    recentVideoDescriptionsLoader: async () => [],
+    recentVideoDescriptionsLoader: async () => eightDescriptions,
   });
   assert.equal(complete.observedAboutEvidenceAuthoritative, true);
   assert.ok(complete.observedAboutEvidenceObservedAt);
@@ -60,9 +66,10 @@ test('runChannelInspection exposes authoritative About bio/links only on complet
   assert.equal(complete.observedAboutBio, 'Alpha Tape Institutional orderflow education.');
 
   const incompleteCases: Array<{ name: string; loader: () => Promise<any> }> = [
-    { name: 'truncated', loader: async () => ({ bio: 'Partial', channelLinks: ['https://example.com/a'], truncated: true }) },
-    { name: 'externalLinksIncomplete', loader: async () => ({ bio: 'Partial', channelLinks: ['https://example.com/a'], externalLinksIncomplete: true }) },
-    { name: 'rootSkippedByDeadline', loader: async () => ({ bio: 'Partial', channelLinks: ['https://example.com/a'], rootSkippedByDeadline: true }) },
+    { name: 'missing aboutSurfaceComplete', loader: async () => ({ bio: 'Partial', channelLinks: ['https://example.com/a'] }) },
+    { name: 'truncated', loader: async () => ({ bio: 'Partial', channelLinks: ['https://example.com/a'], truncated: true, aboutSurfaceComplete: true }) },
+    { name: 'externalLinksIncomplete', loader: async () => ({ bio: 'Partial', channelLinks: ['https://example.com/a'], externalLinksIncomplete: true, aboutSurfaceComplete: true }) },
+    { name: 'rootSkippedByDeadline', loader: async () => ({ bio: 'Partial', channelLinks: ['https://example.com/a'], rootSkippedByDeadline: true, aboutSurfaceComplete: true }) },
     { name: 'aboutDefinitiveNotFound', loader: async () => ({ aboutDefinitiveNotFound: true }) },
     { name: 'null failure', loader: async () => null },
   ];
@@ -77,7 +84,7 @@ test('runChannelInspection exposes authoritative About bio/links only on complet
       creatorLikelyTrading: true,
       forceLiveFetch: true,
       liveChannelDataLoader: tc.loader,
-      recentVideoDescriptionsLoader: async () => [],
+      recentVideoDescriptionsLoader: async () => eightDescriptions,
     });
     assert.equal(res.observedAboutEvidenceAuthoritative, undefined, `${tc.name} must not mark authoritative`);
     assert.equal(res.observedAboutEvidenceObservedAt, undefined, `${tc.name} must not emit observedAt`);
@@ -88,6 +95,10 @@ test('runChannelInspection exposes authoritative About bio/links only on complet
 
 test('runChannelInspection reuses 29-day-old authoritative About without live fetch and keeps original timestamp', async () => {
   const twentyNineDaysAgo = new Date(Date.now() - 29 * 24 * 60 * 60 * 1000).toISOString();
+  const eightDescriptions = Array.from({ length: 8 }, (_, i) => ({
+    videoId: `vid-prb-reuse-${i + 1}`,
+    description: `Swing trade journal #${i + 1}.`,
+  }));
   let liveCalls = 0;
   const res = await runChannelInspection({
     channelId: 'UCprbabout0000000000003',
@@ -103,7 +114,7 @@ test('runChannelInspection reuses 29-day-old authoritative About without live fe
       liveCalls += 1;
       return { bio: 'Should not fetch', channelLinks: [] };
     },
-    recentVideoDescriptionsLoader: async () => [],
+    recentVideoDescriptionsLoader: async () => eightDescriptions,
   });
   assert.equal(liveCalls, 0);
   assert.equal(res.observedAboutEvidenceAuthoritative, true);
@@ -324,11 +335,11 @@ test('fetchPublicAboutEvidence sets externalLinksIncomplete when root is skipped
   }
 });
 
-test('browserCommunityFallback excludes pre-render not-started outcomes from failed/entered counts', () => {
+test('browserCommunityFallback excludes pre-render not-started outcomes from failed/entered counts while keeping budget-exhausted timeouts', () => {
   const src = fs.readFileSync(new URL('./browserCommunityFallback.ts', import.meta.url), 'utf8');
-  assert.match(src, /const NOT_STARTED_TIER_REASONS = new Set\(\['disabled', 'semaphore-timeout', 'egress-proxy-unavailable', 'budget-exhausted'\]\)/);
+  assert.match(src, /const PRE_RENDER_NOT_STARTED_REASONS = new Set\(\['disabled', 'semaphore-timeout', 'egress-proxy-unavailable'\]\)/);
   assert.match(src, /oc\.kind === 'transient-failure' && reason === 'cooldown'/);
-  assert.match(src, /if \(isDeferred \|\| isNotStartedTierOutcome\(result\)\) \{\s*abandonBrowserRender\(\{ windowId: renderStart\.windowId, deferred: isDeferred \}\);/);
+  assert.match(src, /if \(isDeferred \|\| isPreRenderNotStartedOutcome\(result\)\) \{\s*abandonBrowserRender\(\{ windowId: renderStart\.windowId, deferred: isDeferred \}\);/);
 
   resetCrawlBrowserTelemetryForTests();
   try {
@@ -345,5 +356,184 @@ test('browserCommunityFallback excludes pre-render not-started outcomes from fai
     assert.equal(snap.pagesDeferred, 1);
   } finally {
     resetCrawlBrowserTelemetryForTests();
+  }
+});
+
+test('fetchLiveYouTubeChannelData sets aboutSurfaceComplete only when both /about and root are conclusive and untruncated', async () => {
+  resetPublicAboutPacingForTests();
+  try {
+    const htmlWithLink = '<html><head><meta name="description" content="Futures trading education."></head><body><script>var ytInitialData = {"metadata":{"channelMetadataRenderer":{"description":"Futures trading education."}},"contents":{"channelExternalLinkViewModel":{"link":{"content":"https://example.com/root-link"}}}};</script></body></html>';
+    const htmlOk = '<html><head><meta name="description" content="Futures trading education."></head><body></body></html>';
+
+    // /about returns 500 while root has a link -> partial, NOT aboutSurfaceComplete
+    const about500RootOk: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith('/about')) return new Response('server error', { status: 500, headers: { 'content-type': 'text/plain' } });
+      return new Response(htmlWithLink, { status: 200, headers: { 'content-type': 'text/html' } });
+    };
+    const r1 = await fetchLiveYouTubeChannelData('https://www.youtube.com/channel/UCabout500', false, about500RootOk);
+    assert.ok(r1);
+    assert.deepEqual(r1.channelLinks, ['https://example.com/root-link']);
+    assert.equal(r1.aboutSurfaceComplete, undefined);
+
+    // /about OK while root returns 500 -> partial, NOT aboutSurfaceComplete
+    const aboutOkRoot500: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith('/about')) return new Response(htmlWithLink, { status: 200, headers: { 'content-type': 'text/html' } });
+      return new Response('server error', { status: 500, headers: { 'content-type': 'text/plain' } });
+    };
+    const r2 = await fetchLiveYouTubeChannelData('https://www.youtube.com/channel/UCroot500', false, aboutOkRoot500);
+    assert.ok(r2);
+    assert.equal(r2.aboutSurfaceComplete, undefined);
+
+    // Both /about and root OK -> aboutSurfaceComplete = true
+    const bothOk: typeof fetch = async () => new Response(htmlOk, { status: 200, headers: { 'content-type': 'text/html' } });
+    const r3 = await fetchLiveYouTubeChannelData('https://www.youtube.com/channel/UCbothok', false, bothOk);
+    assert.ok(r3);
+    assert.equal(r3.aboutSurfaceComplete, true);
+  } finally {
+    resetPublicAboutPacingForTests();
+  }
+});
+
+test('fetchPublicAboutEvidence marks externalLinksIncomplete when root is skipped even if About supplied a link, and preserves DEADLINE_EXCEEDED on empty About', async () => {
+  resetPublicAboutPacingForTests();
+  try {
+    // About has a link + root skipped by deadline -> externalLinksIncomplete MUST be true
+    const aboutWithLink = '<html><head><meta name="description" content="Trading setup."></head><body><script>var ytInitialData = {"metadata":{"channelMetadataRenderer":{"description":"Trading setup."}},"contents":{"channelExternalLinkViewModel":{"link":{"content":"https://example.com/about-link"}}}};</script></body></html>';
+    const r1 = await fetchPublicAboutEvidence(
+      'https://www.youtube.com/channel/UClinkrootdead',
+      async () => {
+        await new Promise(resolve => setTimeout(resolve, 250));
+        return new Response(aboutWithLink, { status: 200, headers: { 'content-type': 'text/html' } });
+      },
+      { callerClass: 'admission', deadlineAt: Date.now() + 200 },
+    );
+    assert.equal(r1.status, 'AVAILABLE');
+    assert.equal(r1.about?.externalLinksIncomplete, true);
+    assert.equal(r1.about?.rootSkippedByDeadline, true);
+
+    resetPublicAboutPacingForTests();
+    // Empty About returns quickly, but root pacer slot (~1000ms) misses deadline (400ms) -> DEADLINE_EXCEEDED
+    const r2 = await fetchPublicAboutEvidence(
+      'https://www.youtube.com/channel/UCemptypacerdead',
+      async () => new Response('<html><body></body></html>', { status: 200, headers: { 'content-type': 'text/html' } }),
+      { callerClass: 'retry', deadlineAt: Date.now() + 400 },
+    );
+    assert.equal(r2.status, 'TEMPORARY_FAILURE');
+    assert.equal(r2.reason, 'DEADLINE_EXCEEDED');
+  } finally {
+    resetPublicAboutPacingForTests();
+  }
+});
+
+test('persistCommunityRetryAboutCache writes explicit empty fields and enforces freshness guard against older overwrites', async () => {
+  const queries: Array<{ sql: string; params?: unknown[] }> = [];
+  const db = {
+    async query(sql: string, params?: unknown[]) {
+      queries.push({ sql, params });
+      return { rows: [], rowCount: 1 };
+    },
+  };
+  await persistCommunityRetryAboutCache(
+    'job-empty',
+    {
+      description: '',
+      channelLinks: [],
+      aboutEvidenceAuthoritative: true,
+      aboutEvidenceObservedAt: '2027-01-02T00:00:00.000Z',
+    },
+    db,
+  );
+  assert.equal(queries.length, 1);
+  const patch = JSON.parse(String(queries[0].params?.[1]));
+  assert.equal(patch.description, '');
+  assert.deepEqual(patch.channelLinks, []);
+  assert.match(queries[0].sql, /aboutEvidenceObservedAt'\)::timestamptz < \(\$2::jsonb->>'aboutEvidenceObservedAt'\)::timestamptz/);
+});
+
+test('pacer normal lane fails fast behind queued high-priority waiters and purges expired waiters cleanly', async () => {
+  resetPublicAboutPacingForTests();
+  try {
+    const fakeFetch: typeof fetch = async () => new Response('<html><body>ok</body></html>', {
+      status: 200,
+      headers: { 'content-type': 'text/html' },
+    });
+
+    // Consume immediate slot (next slot at +1000ms).
+    await fetchPublicYouTubePageDetailed('https://www.youtube.com/channel/UCseed2/about', 0, fakeFetch, 5_000, undefined, { callerClass: 'retry' });
+
+    // Queue 2 high-priority waiters with generous deadlines (take +1000ms and +2000ms).
+    const h1 = fetchPublicYouTubePageDetailed('https://www.youtube.com/channel/UChigh1/about', 0, fakeFetch, 5_000, Date.now() + 5_000, { callerClass: 'admission' });
+    const h2 = fetchPublicYouTubePageDetailed('https://www.youtube.com/channel/UChigh2/about', 0, fakeFetch, 5_000, Date.now() + 5_000, { callerClass: 'search' });
+
+    // Normal request with deadline +1500ms would sit behind both high waiters (earliest start ~+3000ms) -> immediate fail-fast!
+    const startedAt = Date.now();
+    const normal = await fetchPublicYouTubePageDetailed(
+      'https://www.youtube.com/channel/UCnormfast/about',
+      0,
+      fakeFetch,
+      5_000,
+      Date.now() + 1_500,
+      { callerClass: 'retry' },
+    );
+    const elapsedMs = Date.now() - startedAt;
+    assert.equal(normal.status, 'TEMPORARY_FAILURE');
+    assert.equal(normal.reason, 'DEADLINE_EXCEEDED');
+    assert.ok(elapsedMs < 250, `expected normal lane fail-fast behind high queue, took ${elapsedMs}ms`);
+
+    const [r1, r2] = await Promise.all([h1, h2]);
+    assert.equal(r1.status, 'AVAILABLE');
+    assert.equal(r2.status, 'AVAILABLE');
+
+    // Also verify admission evidence source propagates deadlineAtMs and excludes rootSkippedByDeadline
+    const evidenceSrc = fs.readFileSync(new URL('./channelAdmission/evidence.ts', import.meta.url), 'utf8');
+    assert.match(evidenceSrc, /'admission',\s*deadlineAtMs,/);
+    assert.match(evidenceSrc, /\{ callerClass: 'admission', deadlineAt: deadlineAtMs \}/);
+    assert.match(evidenceSrc, /res\.about\?\.rootSkippedByDeadline !== true/);
+  } finally {
+    resetPublicAboutPacingForTests();
+  }
+});
+
+test('pacer purges stale expired waiters before estimating start and clears idle slot timer when last waiter expires', async () => {
+  resetPublicAboutPacingForTests();
+  const realNow = Date.now;
+  try {
+    let fakeNow = realNow();
+    Date.now = () => fakeNow;
+    const fakeFetch: typeof fetch = async () => new Response('<html><body>ok</body></html>', {
+      status: 200,
+      headers: { 'content-type': 'text/html' },
+    });
+
+    // Consume slot 0 (next slot at fakeNow + 1000).
+    await fetchPublicYouTubePageDetailed('https://www.youtube.com/channel/UCp0/about', 0, fakeFetch, 5_000, undefined, { callerClass: 'retry' });
+    // Queue a waiter whose deadline is fakeNow + 500ms (will expire before next slot +1000ms).
+    const expiring = fetchPublicYouTubePageDetailed(
+      'https://www.youtube.com/channel/UCexp/about',
+      0,
+      fakeFetch,
+      5_000,
+      fakeNow + 500,
+      { callerClass: 'retry' },
+    );
+    // Advance virtual clock past expiry and past slot without waiting for callback.
+    fakeNow += 1_200;
+    const viable = await fetchPublicYouTubePageDetailed(
+      'https://www.youtube.com/channel/UCviable/about',
+      0,
+      fakeFetch,
+      5_000,
+      fakeNow + 200,
+      { callerClass: 'retry' },
+    );
+    assert.equal(viable.status, 'AVAILABLE');
+    const expRes = await expiring;
+    assert.equal(expRes.status, 'TEMPORARY_FAILURE');
+    assert.equal(expRes.reason, 'DEADLINE_EXCEEDED');
+  } finally {
+    Date.now = realNow;
+    resetPublicAboutPacingForTests();
   }
 });
