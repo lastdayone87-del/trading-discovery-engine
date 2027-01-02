@@ -12,11 +12,14 @@ import {
 } from './communityRetryLanePolicy';
 import { createRetryStageTimer } from './retryAttemptBudget';
 import {
+  fetchPublicAboutEvidence,
   fetchPublicYouTubePageDetailed,
+  maybeEmitPublicAboutPacerTelemetry,
   publicAboutPacerTelemetrySnapshot,
   resetPublicAboutPacingForTests,
 } from './youtubePublicAbout';
 import {
+  abandonBrowserRender,
   crawlBrowserTelemetrySnapshot,
   maybeEmitCrawlBrowserTelemetry,
   recordBrowserEscalation,
@@ -118,8 +121,15 @@ test('lane claiming uses atomic reserve(), avoids negative cache overwrite, and 
     dbCore.indexOf('export async function claimNextJob('),
     dbCore.indexOf('export async function completeJob('),
   );
+  const ageHelperBody = dbCore.slice(
+    dbCore.indexOf('async function resolveCachedOldestFreshAgeMs('),
+    dbCore.indexOf('function claimJobEligibilityPredicatesSql('),
+  );
   assert.match(claimBody, /communityRetryLaneScheduler\.reserve\(oldestFreshAgeMs\)/);
   assert.doesNotMatch(claimBody, /oldestEnqueuedAtMs:\s*null/);
+  assert.doesNotMatch(ageHelperBody, /oldestEnqueuedAtMs:\s*null/);
+  assert.match(ageHelperBody, /communityRetryOldestFreshCache\.delete\(cacheKey\)/);
+  assert.match(ageHelperBody, /hasDeniedIds/);
   assert.match(claimBody, /const lanesToTry: CommunityRetryLane\[\] = lanePlan\.fallback \? \[lanePlan\.primary, lanePlan\.fallback\] : \[lanePlan\.primary\];/);
   assert.match(claimBody, /SET status='PROCESSING',locked_by=\$1,locked_at=now\(\),attempts=attempts\+1,updated_at=now\(\) WHERE id=\$2 RETURNING \*/);
   assert.match(claimBody, /INSERT INTO job_attempts\(job_id,attempt_number,generation,status\)/);
@@ -187,16 +197,29 @@ test('youtubePublicAbout pacer keeps 1000ms interval, tracks completedCount, and
   const snap429 = publicAboutPacerTelemetrySnapshot();
   assert.equal(snap429.byCallerClass.retry.rateLimitedCount, 1);
   assert.equal(snap429.byCallerClass.retry.cooldownBlockedCount, 1);
+
+  // Rotate window, then verify a cooldown-only window still emits telemetry via fetchPublicAboutEvidence outer guard.
+  const t1 = Date.now() + 61_000;
+  const firstEmit = maybeEmitPublicAboutPacerTelemetry(t1, 60_000);
+  assert.ok(firstEmit !== null);
+  await fetchPublicAboutEvidence('https://www.youtube.com/channel/UC5', fakeFetch, { callerClass: 'admission' });
+  const cooldownOnlyEmit = maybeEmitPublicAboutPacerTelemetry(t1 + 61_000, 60_000);
+  assert.ok(cooldownOnlyEmit !== null, 'cooldown-only window must emit telemetry');
+  assert.equal(cooldownOnlyEmit!.byCallerClass.admission.cooldownBlockedCount, 1);
+  assert.equal(cooldownOnlyEmit!.byCallerClass.admission.requestsGranted, 0);
   resetPublicAboutPacingForTests();
 });
 
-test('crawlBrowserTelemetry records real durations, nearest-rank p90, and preserves activeRenders across rotation', () => {
+test('crawlBrowserTelemetry records real durations, nearest-rank p90, abandons deferred exits, and preserves activeRenders across rotation', () => {
   const baseNow = Date.now();
   resetCrawlBrowserTelemetryForTests(baseNow);
   const s1 = recordBrowserRenderStart();
   recordBrowserRenderFinish({ startedAtMs: s1, ok: true, nowMs: s1 + 120 });
   const s2 = recordBrowserRenderStart();
   recordBrowserRenderFinish({ startedAtMs: s2, ok: false, timedOut: true, failureClass: 'TIMEOUT', nowMs: s2 + 350 });
+  // Deferred exit must cancel pagesEntered/activeRenders without adding completion or duration sample.
+  recordBrowserRenderStart();
+  abandonBrowserRender({ deferred: true, nowMs: s2 + 360 });
   // Start an in-flight render before rotating window.
   const sInFlight = recordBrowserRenderStart();
   recordStaticExtractionOutcome(true, s2 + 400);
@@ -208,6 +231,7 @@ test('crawlBrowserTelemetry records real durations, nearest-rank p90, and preser
   assert.equal(preRotate.pagesCompleted, 1);
   assert.equal(preRotate.pagesFailed, 1);
   assert.equal(preRotate.pagesTimedOut, 1);
+  assert.equal(preRotate.pagesDeferred, 1);
   assert.equal(preRotate.activeRenders, 1);
   assert.equal(preRotate.totalRenderBusyMs, 470);
   // Nearest-rank p90 over [120, 350]: ceil(2 * 0.9) - 1 = index 1 => 350
@@ -219,11 +243,12 @@ test('crawlBrowserTelemetry records real durations, nearest-rank p90, and preser
   assert.equal(preRotate.failureByClass.TIMEOUT, 1);
   assert.ok(preRotate.rssMb > 0);
 
-  // Rotate window while 1 render is still in flight; activeRenders must survive.
+  // Rotate window while 1 render is still in flight; activeRenders and inFlightAtWindowStart must survive.
   const emitted = maybeEmitCrawlBrowserTelemetry(baseNow + 61_000, 60_000);
   assert.ok(emitted !== null);
   const postRotate = crawlBrowserTelemetrySnapshot(baseNow + 61_500);
   assert.equal(postRotate.activeRenders, 1);
+  assert.equal(postRotate.inFlightAtWindowStart, 1);
   recordBrowserRenderFinish({ startedAtMs: sInFlight, ok: true, nowMs: sInFlight + 200 });
   assert.equal(crawlBrowserTelemetrySnapshot(baseNow + 62_000).activeRenders, 0);
   resetCrawlBrowserTelemetryForTests();

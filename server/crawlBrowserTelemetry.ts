@@ -9,10 +9,12 @@ const DEFAULT_EMIT_INTERVAL_MS = 60_000;
 interface BrowserTelemetryState {
   windowStartedAtMs: number;
   lastEmittedAtMs: number;
+  inFlightAtWindowStart: number;
   pagesEntered: number;
   pagesCompleted: number;
   pagesFailed: number;
   pagesTimedOut: number;
+  pagesDeferred: number;
   activeRenders: number;
   totalRenderBusyMs: number;
   failureByClass: Record<string, number>;
@@ -28,10 +30,12 @@ function newState(nowMs: number = Date.now()): BrowserTelemetryState {
   return {
     windowStartedAtMs: nowMs,
     lastEmittedAtMs: nowMs,
+    inFlightAtWindowStart: 0,
     pagesEntered: 0,
     pagesCompleted: 0,
     pagesFailed: 0,
     pagesTimedOut: 0,
+    pagesDeferred: 0,
     activeRenders: 0,
     totalRenderBusyMs: 0,
     failureByClass: {},
@@ -62,6 +66,7 @@ function rotateWindow(nowMs: number = Date.now()): void {
   const inFlight = state.activeRenders;
   state = newState(nowMs);
   state.activeRenders = inFlight;
+  state.inFlightAtWindowStart = inFlight;
 }
 
 export function resetCrawlBrowserTelemetryForTests(nowMs: number = Date.now()): void {
@@ -72,6 +77,18 @@ export function recordBrowserRenderStart(): number {
   state.pagesEntered += 1;
   state.activeRenders += 1;
   return Date.now();
+}
+
+/**
+ * Cancel a previously started render slot when a tier exits before opening a
+ * page (e.g. capacity deferral). Preserves activeRenders accounting without
+ * inflating pagesEntered, pagesCompleted, or render duration percentiles.
+ */
+export function abandonBrowserRender(options?: { deferred?: boolean; nowMs?: number }): void {
+  state.activeRenders = Math.max(0, state.activeRenders - 1);
+  state.pagesEntered = Math.max(0, state.pagesEntered - 1);
+  if (options?.deferred) state.pagesDeferred += 1;
+  maybeEmitCrawlBrowserTelemetry(options?.nowMs ?? Date.now());
 }
 
 export function recordBrowserRenderFinish(input: {
@@ -114,10 +131,12 @@ export function recordBrowserEscalation(reason: string, nowMs: number = Date.now
 export interface CrawlBrowserTelemetrySnapshot {
   event: 'crawl_browser_telemetry';
   windowMs: number;
+  inFlightAtWindowStart: number;
   pagesEntered: number;
   pagesCompleted: number;
   pagesFailed: number;
   pagesTimedOut: number;
+  pagesDeferred: number;
   activeRenders: number;
   totalRenderBusyMs: number;
   renderMsMin: number;
@@ -142,10 +161,12 @@ export function crawlBrowserTelemetrySnapshot(nowMs: number = Date.now()): Crawl
   return {
     event: 'crawl_browser_telemetry',
     windowMs: Math.max(0, nowMs - state.windowStartedAtMs),
+    inFlightAtWindowStart: state.inFlightAtWindowStart,
     pagesEntered: state.pagesEntered,
     pagesCompleted: state.pagesCompleted,
     pagesFailed: state.pagesFailed,
     pagesTimedOut: state.pagesTimedOut,
+    pagesDeferred: state.pagesDeferred,
     activeRenders: state.activeRenders,
     totalRenderBusyMs: Math.round(state.totalRenderBusyMs),
     renderMsMin: sorted.length ? Math.round(sorted[0]) : 0,
@@ -172,6 +193,7 @@ export function maybeEmitCrawlBrowserTelemetry(
   const hasActivity = state.pagesEntered > 0
     || state.pagesCompleted > 0
     || state.pagesFailed > 0
+    || state.pagesDeferred > 0
     || state.staticSuccessCount > 0
     || state.staticFailedCount > 0
     || state.escalationCount > 0;

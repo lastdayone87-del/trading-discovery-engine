@@ -5026,10 +5026,13 @@ export function buildCommunityRetryLaneSelectSql(lane: CommunityRetryLane, nonAi
 
 async function resolveCachedOldestFreshAgeMs(client: any, nonAiSql: string, params: unknown[]): Promise<number | null> {
   const nowMs = Date.now();
+  const hasDeniedIds = Array.isArray(params[3]) && params[3].length > 0;
   const cacheKey = JSON.stringify([params[1] ?? null, params[2] ?? null]);
-  const cached = communityRetryOldestFreshCache.get(cacheKey);
-  if (cached && (nowMs - cached.cachedAtMs) < COMMUNITY_RETRY_FRESH_AGE_CACHE_TTL_MS) {
-    return Math.max(0, nowMs - cached.oldestEnqueuedAtMs);
+  if (!hasDeniedIds) {
+    const cached = communityRetryOldestFreshCache.get(cacheKey);
+    if (cached && (nowMs - cached.cachedAtMs) < COMMUNITY_RETRY_FRESH_AGE_CACHE_TTL_MS) {
+      return Math.max(0, nowMs - cached.oldestEnqueuedAtMs);
+    }
   }
   const eligibility = claimJobEligibilityPredicatesSql(nonAiSql);
   const freshPredicate = communityRetryFreshExistsSql('jobs');
@@ -5040,13 +5043,15 @@ async function resolveCachedOldestFreshAgeMs(client: any, nonAiSql: string, para
   if (!Number.isFinite(parsedMs)) {
     // Never cache negative results: newly enqueued fresh jobs or looser-filter
     // callers must see fresh work immediately on the next poll.
-    communityRetryOldestFreshCache.delete(cacheKey);
+    if (!hasDeniedIds) communityRetryOldestFreshCache.delete(cacheKey);
     return null;
   }
-  if (communityRetryOldestFreshCache.size >= COMMUNITY_RETRY_FRESH_AGE_CACHE_MAX_KEYS) {
-    communityRetryOldestFreshCache.clear();
+  if (!hasDeniedIds) {
+    if (communityRetryOldestFreshCache.size >= COMMUNITY_RETRY_FRESH_AGE_CACHE_MAX_KEYS) {
+      communityRetryOldestFreshCache.clear();
+    }
+    communityRetryOldestFreshCache.set(cacheKey, { cachedAtMs: nowMs, oldestEnqueuedAtMs: parsedMs });
   }
-  communityRetryOldestFreshCache.set(cacheKey, { cachedAtMs: nowMs, oldestEnqueuedAtMs: parsedMs });
   return Math.max(0, nowMs - parsedMs);
 }
 

@@ -14,7 +14,7 @@ import { chromium } from 'playwright';
 import { attemptBloodTier, bloodTierConfigFromEnv } from './bloodTier';
 import { attemptLightpandaTier, lightpandaTierConfigFromEnv } from './lightpandaTier';
 import type { TierTrailEntry } from './crawlerTelemetry';
-import { recordBrowserRenderFinish, recordBrowserRenderStart } from './crawlBrowserTelemetry';
+import { abandonBrowserRender, recordBrowserRenderFinish, recordBrowserRenderStart } from './crawlBrowserTelemetry';
 import { attemptRemoteBrowserTier, localChromiumFallbackEnabled, remoteBrowserEndpointConfigured, remoteBrowserTierConfigFromEnv } from './remoteBrowserTier';
 import type {
   RenderedLifecycleStage,
@@ -5547,12 +5547,16 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
         const kind = result?.kind || 'error';
         const reason = String(result?.reason || '');
         const isDeferred = kind === 'deferred';
-        const ok = kind === 'hit' || kind === 'complete-no-match' || isDeferred;
-        const timedOut = /timeout/i.test(kind) || /timeout/i.test(reason);
+        if (isDeferred) {
+          abandonBrowserRender({ deferred: true });
+          return result;
+        }
+        const ok = kind === 'hit' || kind === 'complete-no-match';
+        const timedOut = /timeout|budget-exhausted/i.test(kind) || /timeout|budget-exhausted/i.test(reason);
         recordBrowserRenderFinish({
           startedAtMs: renderStart,
           ok,
-          timedOut: !isDeferred && timedOut,
+          timedOut,
           failureClass: ok ? undefined : `${tierName.toUpperCase()}_${(reason || kind).toUpperCase().replace(/[^A-Z0-9_]/g, '_')}`,
         });
         return result;
@@ -7534,15 +7538,16 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
     })(), limits.admissionLane || 'UNKNOWN', { isWorkStarted: renderedCrawlStarted, maxWaitMs: limits.maxGateWaitMs });
     if (browserTelemetryStart !== null) {
       const failClass = browserResult.failureClass;
+      const incompleteNoInvite = !browserResult.complete && !browserResult.foundInvite;
       const failedOutcome = Boolean(failClass)
         || browserResult.timedOut === true
-        || !browserResult.complete
+        || incompleteNoInvite
         || (browserResult.inspectedPages === 0 && !browserResult.foundInvite);
       recordBrowserRenderFinish({
         startedAtMs: browserTelemetryStart,
         ok: !failedOutcome,
         timedOut: browserResult.timedOut === true || failClass === 'RENDERED_TIMEOUT',
-        failureClass: failedOutcome ? (failClass || (browserResult.timedOut ? 'RENDERED_TIMEOUT' : !browserResult.complete ? 'INCOMPLETE_COVERAGE' : 'NO_PAGE_PROCESSED')) : undefined,
+        failureClass: failedOutcome ? (failClass || (browserResult.timedOut ? 'RENDERED_TIMEOUT' : incompleteNoInvite ? 'INCOMPLETE_COVERAGE' : 'NO_PAGE_PROCESSED')) : undefined,
       });
     }
     return browserResult;

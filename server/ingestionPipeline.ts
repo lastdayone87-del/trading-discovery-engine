@@ -467,6 +467,7 @@ export interface ConfirmedCountryRevalidationResult {
 }
 
 export interface ConfirmedCountryRevalidationDeps {
+  aboutCallerClass?: 'search' | 'enrichment';
   hydrate?: (
     candidate: IngestionCandidate,
     existing: ChannelRecord,
@@ -494,7 +495,7 @@ export async function revalidateConfirmedCountryForPreservedRow(
     // decision; only trading classification is skipped.
     const hydrate = deps.hydrate
       || ((input: IngestionCandidate, row: ChannelRecord, country: string, at: string) =>
-        validateCountryWithHydration(input, row, country, at, { includeAudience: false, aboutCallerClass: 'enrichment' }));
+        validateCountryWithHydration(input, row, country, at, { includeAudience: false, aboutCallerClass: deps.aboutCallerClass ?? 'enrichment' }));
     const countryCheck = await hydrate(candidate, existing, targetCountry, now);
     applyCandidateObservability(existing, candidate);
     if (countryCheck.status === 'REJECTED' && countryCheck.detectedCreatorCountry) {
@@ -979,7 +980,13 @@ async function processChannelThroughPipelineInContext(
         }
       };
       if (countryRevalidation) {
-        const revalidation = await revalidateConfirmedCountryForPreservedRow(candidate, existing, targetCountry, now);
+        const revalidation = await revalidateConfirmedCountryForPreservedRow(
+          candidate,
+          existing,
+          targetCountry,
+          now,
+          { aboutCallerClass: isEnrichmentPass ? 'enrichment' : 'search' },
+        );
         confirmedCountryChecked = revalidation.countryChecked;
         if (revalidation.rejectionApplied) {
           await persistPreservedRow();
@@ -1304,7 +1311,7 @@ async function processChannelThroughPipelineInContext(
     existing,
     targetCountry,
     now,
-    { includeAudience: true, aboutCallerClass: existing ? 'enrichment' : 'search' },
+    { includeAudience: true, aboutCallerClass: isEnrichmentPass ? 'enrichment' : 'search' },
   );
 
   // ABSOLUTE INVARIANT:

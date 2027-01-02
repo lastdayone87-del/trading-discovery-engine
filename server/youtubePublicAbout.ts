@@ -177,7 +177,9 @@ export function maybeEmitPublicAboutPacerTelemetry(
 ): PublicAboutPacerTelemetrySnapshot | null {
   if (nowMs - pacerTelemetry.lastEmittedAtMs < emitIntervalMs) return null;
   const hasActivity = PACER_CALLER_CLASSES.some(
-    cls => pacerTelemetry.byClass[cls].requestsGranted > 0 || pacerTelemetry.byClass[cls].requestsDeadlineRejected > 0,
+    cls => pacerTelemetry.byClass[cls].requestsGranted > 0
+      || pacerTelemetry.byClass[cls].requestsDeadlineRejected > 0
+      || pacerTelemetry.byClass[cls].cooldownBlockedCount > 0,
   );
   if (!hasActivity) {
     pacerTelemetry.lastEmittedAtMs = nowMs;
@@ -238,7 +240,8 @@ async function pacePublicAboutRequest(
     return { allowed: false, waitMs: 0 };
   }
   if (nextPublicAboutRequestAtMs > 0 && now > nextPublicAboutRequestAtMs) {
-    pacerTelemetry.unusedSlotMsTotal += now - nextPublicAboutRequestAtMs;
+    const idleFloor = Math.max(nextPublicAboutRequestAtMs, pacerTelemetry.windowStartedAtMs);
+    if (now > idleFloor) pacerTelemetry.unusedSlotMsTotal += now - idleFloor;
   }
   nextPublicAboutRequestAtMs = scheduled + PUBLIC_ABOUT_MIN_INTERVAL_MS;
   const waitMs = Math.max(0, scheduled - now);
