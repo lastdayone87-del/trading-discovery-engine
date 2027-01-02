@@ -109,11 +109,12 @@ test('buildCommunityRetryLaneSelectSql uses exact complement predicates, untouch
   assert.match(freshUntouchedSql, /first_enqueued_at >= now\(\) - interval '24 hours'/);
   assert.ok(freshUntouchedSql.includes(existsSql), 'fresh_untouched SQL must verify channels.admitted_at >= now() - 24h');
   assert.match(freshUntouchedSql, /capacity_deferrals = 0 AND attempts = 0/);
+  assert.match(freshUntouchedSql, /NOT EXISTS \(SELECT 1 FROM job_attempts ja WHERE ja\.job_id = jobs\.id AND ja\.generation = COALESCE\(jobs\.reopen_generation, 0\)\)/);
   assert.match(freshUntouchedSql, /ORDER BY priority DESC,first_enqueued_at ASC,id ASC LIMIT 1 FOR UPDATE SKIP LOCKED/);
 
   assert.match(freshSql, /first_enqueued_at >= now\(\) - interval '24 hours'/);
   assert.ok(freshSql.includes(existsSql), 'fresh SQL must verify channels.admitted_at >= now() - 24h');
-  assert.match(freshSql, /\(capacity_deferrals > 0 OR attempts > 0\)/);
+  assert.match(freshSql, /\(capacity_deferrals > 0 OR attempts > 0 OR updated_at > COALESCE\(first_enqueued_at, '-infinity'::timestamptz\)\)/);
   assert.match(freshSql, /ORDER BY priority DESC,updated_at ASC,id ASC LIMIT 1 FOR UPDATE SKIP LOCKED/);
 
   assert.ok(
@@ -138,7 +139,8 @@ test('lane claiming uses atomic reserve(), avoids negative cache overwrite, and 
   assert.doesNotMatch(ageHelperBody, /oldestEnqueuedAtMs:\s*null/);
   assert.match(ageHelperBody, /communityRetryOldestFreshCache\.delete\(cacheKey\)/);
   assert.match(ageHelperBody, /hasDeniedIds/);
-  assert.match(claimBody, /orderedLanes\.flatMap\(l => \(l === 'fresh' \? \['fresh_untouched', 'fresh'\] as const : \[l\]\)\)/);
+  assert.match(claimBody, /lanePlan\.preferFreshRetry/);
+  assert.match(claimBody, /orderedLanes\.flatMap\(l => \(l === 'fresh' \? freshOrder : \[l\]\)\)/);
   assert.match(claimBody, /SET status='PROCESSING',locked_by=\$1,locked_at=now\(\),attempts=attempts\+1,updated_at=now\(\) WHERE id=\$2 RETURNING \*/);
   assert.match(claimBody, /INSERT INTO job_attempts\(job_id,attempt_number,generation,status\)/);
   assert.match(dbCore, /export async function recoverStaleJobs\(/);
@@ -284,27 +286,33 @@ test('scheduler.release() preserves distinct failed backlog turns (capped at 5) 
   const p2 = sched.reserve(age);
   const p3 = sched.reserve(age);
   assert.equal(p1.primary, 'fresh');
+  assert.equal(p1.preferFreshRetry, false);
   assert.equal(p2.primary, 'fresh');
+  assert.equal(p2.preferFreshRetry, true);
   assert.equal(p3.primary, 'fresh');
+  assert.equal(p3.preferFreshRetry, false);
   // Releasing a fresh turn keeps backlog slot intact.
   sched.release(p3);
   const p3Retry = sched.reserve(age);
   assert.equal(p3Retry.primary, 'fresh');
-  const b1 = sched.reserve(age);
-  assert.equal(b1.primary, 'backlog');
-  assert.equal(b1.reservedBacklogTurn, true);
-  // Advance another cycle to obtain a second distinct backlog reservation.
-  sched.reserve(age);
-  sched.reserve(age);
-  sched.reserve(age);
-  const b2 = sched.reserve(age);
-  assert.equal(b2.primary, 'backlog');
-  // Duplicate release on the same plan is ignored; two distinct plans preserve 2 backlog turns.
-  sched.release(b1);
-  sched.release(b1);
-  sched.release(b2);
-  assert.equal(sched.reserve(age).primary, 'backlog');
-  assert.equal(sched.reserve(age).primary, 'backlog');
+  const backlogPlans = [sched.reserve(age)];
+  assert.equal(backlogPlans[0].primary, 'backlog');
+  assert.equal(backlogPlans[0].reservedBacklogTurn, true);
+  // Obtain 5 more distinct backlog reservations (6 total).
+  for (let i = 0; i < 5; i += 1) {
+    sched.reserve(age);
+    sched.reserve(age);
+    sched.reserve(age);
+    const bp = sched.reserve(age);
+    assert.equal(bp.primary, 'backlog');
+    backlogPlans.push(bp);
+  }
+  // Duplicate release on the same plan is ignored; 6 distinct releases cap debt at exactly 5.
+  sched.release(backlogPlans[0]);
+  for (const bp of backlogPlans) sched.release(bp);
+  for (let i = 0; i < 5; i += 1) {
+    assert.equal(sched.reserve(age).primary, 'backlog', `expected replayed backlog turn ${i + 1}/5`);
+  }
   assert.equal(sched.reserve(age).primary, 'fresh');
 });
 

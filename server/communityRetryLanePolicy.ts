@@ -29,6 +29,7 @@ export interface CommunityRetryLanePlan {
   fallback: CommunityRetryLane | null;
   backlogInterval: number | null;
   reservedBacklogTurn: boolean;
+  preferFreshRetry?: boolean;
 }
 
 /**
@@ -47,7 +48,9 @@ export function resolveBacklogIntervalForFreshAge(oldestFreshAgeMs: number | nul
  * Computes the ordered primary/fallback lanes for the next retry claim.
  * `claimSeq` is the zero-based count of previously succeeded retry claims, so
  * across every N claims `(claimSeq + 1) % N === 0` yields exactly 1 backlog
- * turn and N-1 fresh turns.
+ * turn and N-1 fresh turns. On 1-in-4 non-backlog turns (`seq % 4 === 1`),
+ * `preferFreshRetry` lets attempted/deferred fresh jobs advance even under
+ * sustained untouched arrivals.
  */
 export function chooseCommunityRetryLane(input: {
   oldestFreshAgeMs: number | null;
@@ -64,9 +67,16 @@ export function chooseCommunityRetryLane(input: {
   }
   const seq = Number.isFinite(input.claimSeq) && input.claimSeq >= 0 ? Math.floor(input.claimSeq) : 0;
   const reservedBacklogTurn = ((seq + 1) % backlogInterval) === 0;
-  return reservedBacklogTurn
-    ? { primary: 'backlog', fallback: 'fresh', backlogInterval, reservedBacklogTurn: true }
-    : { primary: 'fresh', fallback: 'backlog', backlogInterval, reservedBacklogTurn: false };
+  if (reservedBacklogTurn) {
+    return { primary: 'backlog', fallback: 'fresh', backlogInterval, reservedBacklogTurn: true, preferFreshRetry: false };
+  }
+  return {
+    primary: 'fresh',
+    fallback: 'backlog',
+    backlogInterval,
+    reservedBacklogTurn: false,
+    preferFreshRetry: (seq % 4) === 1,
+  };
 }
 
 export interface CommunityRetryLaneScheduler {

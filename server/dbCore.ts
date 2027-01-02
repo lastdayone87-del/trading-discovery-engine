@@ -5019,15 +5019,16 @@ export function buildCommunityRetryLaneSelectSql(lane: CommunityRetryLane | 'fre
   const freshPredicate = communityRetryFreshExistsSql('jobs');
   const freshWindowPredicate = `first_enqueued_at >= now() - interval '${COMMUNITY_RETRY_FRESH_WINDOW_HOURS} hours' AND ${freshPredicate}`;
   if (lane === 'fresh_untouched') {
-    // Hits idx_jobs_pending_type_priority_clock (<0.5ms on prod EXPLAIN ANALYZE)
-    // and guarantees capacity-deferred/attempted fresh jobs never precede
-    // untouched fresh jobs.
-    return `SELECT * FROM jobs WHERE status='PENDING' AND run_after<=now() AND type=$1::text AND ${freshWindowPredicate} AND capacity_deferrals = 0 AND attempts = 0 AND ${eligibility} AND NOT (id = ANY($4::uuid[])) ORDER BY priority DESC,first_enqueued_at ASC,id ASC LIMIT 1 FOR UPDATE SKIP LOCKED`;
+    // Uses idx_jobs_pending_type_priority_clock + idx_job_attempts_job_started
+    // (13ms cold / <1ms warm on prod EXPLAIN ANALYZE) so rescheduled slices whose
+    // attempts/deferrals were reset cannot jump ahead of never-claimed fresh jobs.
+    return `SELECT * FROM jobs WHERE status='PENDING' AND run_after<=now() AND type=$1::text AND ${freshWindowPredicate} AND capacity_deferrals = 0 AND attempts = 0 AND NOT EXISTS (SELECT 1 FROM job_attempts ja WHERE ja.job_id = jobs.id AND ja.generation = COALESCE(jobs.reopen_generation, 0)) AND ${eligibility} AND NOT (id = ANY($4::uuid[])) ORDER BY priority DESC,first_enqueued_at ASC,id ASC LIMIT 1 FOR UPDATE SKIP LOCKED`;
   }
   if (lane === 'fresh') {
-    // Fair rotation for fresh jobs that have already been attempted or deferred
-    // so repeated deferrals yield to other fresh rows.
-    return `SELECT * FROM jobs WHERE status='PENDING' AND run_after<=now() AND type=$1::text AND ${freshWindowPredicate} AND (capacity_deferrals > 0 OR attempts > 0) AND ${eligibility} AND NOT (id = ANY($4::uuid[])) ORDER BY priority DESC,updated_at ASC,id ASC LIMIT 1 FOR UPDATE SKIP LOCKED`;
+    // Fair rotation for fresh jobs that have already been attempted, deferred, or
+    // rescheduled (updated_at > first_enqueued_at avoids a 1.2s job_attempts SubPlan
+    // scan across 2.3k untouched rows while still catching rescheduled slices).
+    return `SELECT * FROM jobs WHERE status='PENDING' AND run_after<=now() AND type=$1::text AND ${freshWindowPredicate} AND (capacity_deferrals > 0 OR attempts > 0 OR updated_at > COALESCE(first_enqueued_at, '-infinity'::timestamptz)) AND ${eligibility} AND NOT (id = ANY($4::uuid[])) ORDER BY priority DESC,updated_at ASC,id ASC LIMIT 1 FOR UPDATE SKIP LOCKED`;
   }
   return `SELECT * FROM jobs WHERE status='PENDING' AND run_after<=now() AND type=$1::text AND NOT (COALESCE(first_enqueued_at, '-infinity'::timestamptz) >= now() - interval '${COMMUNITY_RETRY_FRESH_WINDOW_HOURS} hours' AND ${freshPredicate}) AND ${eligibility} AND NOT (id = ANY($4::uuid[])) ORDER BY priority DESC,updated_at ASC,id ASC LIMIT 1 FOR UPDATE SKIP LOCKED`;
 }
@@ -5136,7 +5137,10 @@ export async function claimNextJob(workerId:string,types?:string[],excludedError
         const lanePlan = communityRetryLaneScheduler.reserve(oldestFreshAgeMs);
         activeRetryLanePlan = lanePlan;
         const orderedLanes: CommunityRetryLane[] = lanePlan.fallback ? [lanePlan.primary, lanePlan.fallback] : [lanePlan.primary];
-        const lanesToTry: Array<CommunityRetryLane | 'fresh_untouched'> = orderedLanes.flatMap(l => (l === 'fresh' ? ['fresh_untouched', 'fresh'] as const : [l]));
+        const freshOrder = lanePlan.preferFreshRetry
+          ? (['fresh', 'fresh_untouched'] as const)
+          : (['fresh_untouched', 'fresh'] as const);
+        const lanesToTry: Array<CommunityRetryLane | 'fresh_untouched'> = orderedLanes.flatMap(l => (l === 'fresh' ? freshOrder : [l]));
         for (const lane of lanesToTry) {
           const laneSql = buildCommunityRetryLaneSelectSql(lane, nonAiSql);
           const res = await client.query(laneSql, retryParams);

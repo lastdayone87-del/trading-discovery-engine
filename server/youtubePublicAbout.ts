@@ -127,21 +127,31 @@ const PUBLIC_ABOUT_MIN_INTERVAL_MS = 1_000;
 const PUBLIC_ABOUT_RATE_LIMIT_COOLDOWN_MS = 60_000;
 const PUBLIC_ABOUT_CONSENT_COOLDOWN_MS = 5 * 60_000;
 
-let pacerEmitTimer: ReturnType<typeof setInterval> | null = null;
+let pacerEmitTimer: ReturnType<typeof setTimeout> | null = null;
 
-function ensurePacerEmitTimer(): void {
-  if (pacerEmitTimer) return;
-  pacerEmitTimer = setInterval(() => {
+function clearPacerEmitTimer(): void {
+  if (pacerEmitTimer) {
+    clearTimeout(pacerEmitTimer);
+    pacerEmitTimer = null;
+  }
+}
+
+function scheduleNextPacerEmit(): void {
+  clearPacerEmitTimer();
+  pacerEmitTimer = setTimeout(() => {
+    pacerEmitTimer = null;
     maybeEmitPublicAboutPacerTelemetry(Date.now(), PACER_EMIT_INTERVAL_MS, true);
   }, PACER_EMIT_INTERVAL_MS);
   if (typeof pacerEmitTimer.unref === 'function') pacerEmitTimer.unref();
 }
 
+function ensurePacerEmitTimer(): void {
+  if (pacerEmitTimer) return;
+  scheduleNextPacerEmit();
+}
+
 export function resetPublicAboutPacingForTests(): void {
-  if (pacerEmitTimer) {
-    clearInterval(pacerEmitTimer);
-    pacerEmitTimer = null;
-  }
+  clearPacerEmitTimer();
   publicAboutCooldownUntilMs = 0;
   nextPublicAboutRequestAtMs = 0;
   pacerTelemetry = createPacerTelemetryState();
@@ -203,6 +213,7 @@ export function maybeEmitPublicAboutPacerTelemetry(
   flushUnusedSlotMs(nowMs);
   const snapshot = publicAboutPacerTelemetrySnapshot(nowMs);
   pacerTelemetry = createPacerTelemetryState(nowMs);
+  scheduleNextPacerEmit();
   try {
     console.log(JSON.stringify(snapshot));
   } catch {

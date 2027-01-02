@@ -66,28 +66,39 @@ function percentile(sorted: number[], p: number): number {
   return Math.round(sorted[idx]);
 }
 
-function rotateWindow(nowMs: number = Date.now()): void {
-  const inFlight = state.activeRenders;
-  state = newState(nowMs);
-  state.activeRenders = inFlight;
-  state.inFlightAtWindowStart = inFlight;
+let periodicEmitTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearPeriodicEmitTimer(): void {
+  if (periodicEmitTimer) {
+    clearTimeout(periodicEmitTimer);
+    periodicEmitTimer = null;
+  }
 }
 
-let periodicEmitTimer: ReturnType<typeof setInterval> | null = null;
-
-function ensurePeriodicEmitTimer(): void {
-  if (periodicEmitTimer) return;
-  periodicEmitTimer = setInterval(() => {
+function scheduleNextPeriodicEmit(): void {
+  clearPeriodicEmitTimer();
+  periodicEmitTimer = setTimeout(() => {
+    periodicEmitTimer = null;
     maybeEmitCrawlBrowserTelemetry(Date.now(), DEFAULT_EMIT_INTERVAL_MS, true);
   }, DEFAULT_EMIT_INTERVAL_MS);
   if (typeof periodicEmitTimer.unref === 'function') periodicEmitTimer.unref();
 }
 
+function ensurePeriodicEmitTimer(): void {
+  if (periodicEmitTimer) return;
+  scheduleNextPeriodicEmit();
+}
+
+function rotateWindow(nowMs: number = Date.now()): void {
+  const inFlight = state.activeRenders;
+  state = newState(nowMs);
+  state.activeRenders = inFlight;
+  state.inFlightAtWindowStart = inFlight;
+  scheduleNextPeriodicEmit();
+}
+
 export function resetCrawlBrowserTelemetryForTests(nowMs: number = Date.now()): void {
-  if (periodicEmitTimer) {
-    clearInterval(periodicEmitTimer);
-    periodicEmitTimer = null;
-  }
+  clearPeriodicEmitTimer();
   state = newState(nowMs);
 }
 
