@@ -988,7 +988,7 @@ export async function fetchLiveYouTubeChannelData(
       && rootSurfaceConclusive
       && !truncated
       && !rootSkippedByDeadline
-      && !externalLinksIncomplete;
+      && (aboutFetch.status === 'NOT_FOUND' || !externalLinksIncomplete);
     return {
       ...(bio?.trim() ? { bio } : {}),
       ...(channelLinks.length ? { channelLinks } : {}),
@@ -1083,11 +1083,20 @@ export async function fetchPublicAboutEvidence(
   if (truncated && !hasUsableMetadata) {
     return { status: 'INCOMPLETE_RESPONSE', reason: 'TRUNCATED_WITHOUT_EVIDENCE' };
   }
+  const externalLinksIncomplete = Boolean(failureStatus) || truncated || rootSkippedByDeadline;
+  const aboutSurfaceConclusive = aboutPage?.status === 'AVAILABLE' || aboutPage?.status === 'NOT_FOUND';
+  const rootSurfaceConclusive = rootPage === null || rootPage.status === 'AVAILABLE' || rootPage.status === 'NOT_FOUND';
+  const aboutSurfaceComplete = aboutSurfaceConclusive
+    && rootSurfaceConclusive
+    && !truncated
+    && !rootSkippedByDeadline
+    && (aboutPage?.status === 'NOT_FOUND' || !externalLinksIncomplete);
   const about: PublicYouTubeChannelAbout = {
     ...(bio?.trim() ? { bio } : {}),
     ...(channelLinks.length ? { channelLinks } : {}),
-    ...(((failureStatus || truncated) && channelLinks.length === 0) || rootSkippedByDeadline ? { externalLinksIncomplete: true } : {}),
+    ...(externalLinksIncomplete ? { externalLinksIncomplete: true } : {}),
     ...(rootSkippedByDeadline ? { rootSkippedByDeadline: true } : {}),
+    ...(aboutSurfaceComplete ? { aboutSurfaceComplete: true } : {}),
     thumbnailUrl: aboutParsed?.thumbnailUrl || rootParsed?.thumbnailUrl,
     ...(subscriberCountText ? { subscriberCountText } : {}),
     ...(truncated ? { truncated: true } : {}),

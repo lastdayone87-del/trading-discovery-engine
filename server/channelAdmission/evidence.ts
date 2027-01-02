@@ -299,6 +299,7 @@ async function fetchAdmissionEvidenceUnbounded(input: AdmissionEvidenceInput, de
               res?.status === 'AUTHORITATIVE_EMPTY'
               || (
                 res?.status === 'AVAILABLE'
+                && res.about?.aboutSurfaceComplete === true
                 && res.about?.truncated !== true
                 && res.about?.externalLinksIncomplete !== true
                 && res.about?.rootSkippedByDeadline !== true

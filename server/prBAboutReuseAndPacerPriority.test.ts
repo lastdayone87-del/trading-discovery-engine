@@ -285,10 +285,10 @@ test('fetchPublicAboutEvidence returns TEMPORARY_FAILURE instead of AUTHORITATIV
   resetPublicAboutPacingForTests();
   try {
     let calls = 0;
-    const deadlineAt = Date.now() + 250;
-    const slowEmptyFetch: typeof fetch = async () => {
+    const deadlineAt = Date.now() + 400;
+    const fastEmptyFetch: typeof fetch = async () => {
       calls += 1;
-      await new Promise(resolve => setTimeout(resolve, 300));
+      await new Promise(resolve => setTimeout(resolve, 50));
       return new Response('<html><body></body></html>', {
         status: 200,
         headers: { 'content-type': 'text/html' },
@@ -296,7 +296,7 @@ test('fetchPublicAboutEvidence returns TEMPORARY_FAILURE instead of AUTHORITATIV
     };
     const res = await fetchPublicAboutEvidence(
       'https://www.youtube.com/channel/UCemptyroot',
-      slowEmptyFetch,
+      fastEmptyFetch,
       { callerClass: 'admission', deadlineAt },
     );
     assert.equal(calls, 1);
@@ -311,10 +311,10 @@ test('fetchPublicAboutEvidence sets externalLinksIncomplete when root is skipped
   resetPublicAboutPacingForTests();
   try {
     let calls = 0;
-    const deadlineAt = Date.now() + 250;
-    const slowBioOnlyFetch: typeof fetch = async () => {
+    const deadlineAt = Date.now() + 400;
+    const fastBioOnlyFetch: typeof fetch = async () => {
       calls += 1;
-      await new Promise(resolve => setTimeout(resolve, 300));
+      await new Promise(resolve => setTimeout(resolve, 50));
       const html = '<html><head><meta name="description" content="Futures trading education channel."></head><body></body></html>';
       return new Response(html, {
         status: 200,
@@ -323,7 +323,7 @@ test('fetchPublicAboutEvidence sets externalLinksIncomplete when root is skipped
     };
     const res = await fetchPublicAboutEvidence(
       'https://www.youtube.com/channel/UCbioonly',
-      slowBioOnlyFetch,
+      fastBioOnlyFetch,
       { callerClass: 'admission', deadlineAt },
     );
     assert.equal(calls, 1);
@@ -391,6 +391,26 @@ test('fetchLiveYouTubeChannelData sets aboutSurfaceComplete only when both /abou
     const r3 = await fetchLiveYouTubeChannelData('https://www.youtube.com/channel/UCbothok', false, bothOk);
     assert.ok(r3);
     assert.equal(r3.aboutSurfaceComplete, true);
+
+    // Definitive /about 404 + OK root (even with zero links) -> aboutSurfaceComplete = true
+    const about404RootOk: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith('/about')) return new Response('not found', { status: 404, headers: { 'content-type': 'text/plain' } });
+      return new Response(htmlOk, { status: 200, headers: { 'content-type': 'text/html' } });
+    };
+    const r4 = await fetchLiveYouTubeChannelData('https://www.youtube.com/channel/UCabout404', false, about404RootOk);
+    assert.ok(r4);
+    assert.equal(r4.aboutSurfaceComplete, true);
+
+    // Also verify fetchPublicAboutEvidence sets aboutSurfaceComplete on conclusive /about 404 + OK root
+    const e4 = await fetchPublicAboutEvidence('https://www.youtube.com/channel/UCevabout404', about404RootOk, { callerClass: 'admission' });
+    assert.equal(e4.status, 'AVAILABLE');
+    assert.equal(e4.about?.aboutSurfaceComplete, true);
+
+    // And fetchPublicAboutEvidence does NOT set aboutSurfaceComplete when /about succeeds with link and root returns 500
+    const ePartial = await fetchPublicAboutEvidence('https://www.youtube.com/channel/UCevpartial', aboutOkRoot500, { callerClass: 'admission' });
+    assert.equal(ePartial.status, 'AVAILABLE');
+    assert.equal(ePartial.about?.aboutSurfaceComplete, undefined);
   } finally {
     resetPublicAboutPacingForTests();
   }
@@ -399,19 +419,20 @@ test('fetchLiveYouTubeChannelData sets aboutSurfaceComplete only when both /abou
 test('fetchPublicAboutEvidence marks externalLinksIncomplete when root is skipped even if About supplied a link, and preserves DEADLINE_EXCEEDED on empty About', async () => {
   resetPublicAboutPacingForTests();
   try {
-    // About has a link + root skipped by deadline -> externalLinksIncomplete MUST be true
+    // About returns before the deadline (50ms < 400ms), then root hits the pacer deadline (~1000ms > 400ms).
     const aboutWithLink = '<html><head><meta name="description" content="Trading setup."></head><body><script>var ytInitialData = {"metadata":{"channelMetadataRenderer":{"description":"Trading setup."}},"contents":{"channelExternalLinkViewModel":{"link":{"content":"https://example.com/about-link"}}}};</script></body></html>';
     const r1 = await fetchPublicAboutEvidence(
       'https://www.youtube.com/channel/UClinkrootdead',
       async () => {
-        await new Promise(resolve => setTimeout(resolve, 250));
+        await new Promise(resolve => setTimeout(resolve, 50));
         return new Response(aboutWithLink, { status: 200, headers: { 'content-type': 'text/html' } });
       },
-      { callerClass: 'admission', deadlineAt: Date.now() + 200 },
+      { callerClass: 'admission', deadlineAt: Date.now() + 400 },
     );
     assert.equal(r1.status, 'AVAILABLE');
     assert.equal(r1.about?.externalLinksIncomplete, true);
     assert.equal(r1.about?.rootSkippedByDeadline, true);
+    assert.equal(r1.about?.aboutSurfaceComplete, undefined);
 
     resetPublicAboutPacingForTests();
     // Empty About returns quickly, but root pacer slot (~1000ms) misses deadline (400ms) -> DEADLINE_EXCEEDED
@@ -428,13 +449,31 @@ test('fetchPublicAboutEvidence marks externalLinksIncomplete when root is skippe
 });
 
 test('persistCommunityRetryAboutCache writes explicit empty fields and enforces freshness guard against older overwrites', async () => {
-  const queries: Array<{ sql: string; params?: unknown[] }> = [];
+  // Simulate the jobs table row to exercise both stale (updated) and newer (rejected) snapshots.
+  const store = new Map<string, Record<string, any>>([
+    ['job-empty', { description: 'Old bio', channelLinks: ['https://old.example'], videoDescriptions: ['keep me'], aboutEvidenceAuthoritative: true, aboutEvidenceObservedAt: '2027-01-01T00:00:00.000Z' }],
+    ['job-newer', { description: 'Newer admission bio', channelLinks: ['https://new.example'], aboutEvidenceAuthoritative: true, aboutEvidenceObservedAt: '2027-01-03T00:00:00.000Z' }],
+  ]);
   const db = {
     async query(sql: string, params?: unknown[]) {
-      queries.push({ sql, params });
+      const id = String(params?.[0] || '');
+      const patch = JSON.parse(String(params?.[1] || '{}'));
+      const current = store.get(id);
+      if (!current) return { rows: [], rowCount: 0 };
+      const hasTsGuard = sql.includes("aboutEvidenceObservedAt')::timestamptz < ($2::jsonb->>'aboutEvidenceObservedAt')::timestamptz");
+      assert.ok(hasTsGuard, 'UPDATE must include atomic timestamptz freshness guard');
+      const curAuth = current.aboutEvidenceAuthoritative === true;
+      const curMs = Date.parse(String(current.aboutEvidenceObservedAt || ''));
+      const nextMs = Date.parse(String(patch.aboutEvidenceObservedAt || ''));
+      if (curAuth && Number.isFinite(curMs) && !(curMs < nextMs)) {
+        return { rows: [], rowCount: 0 };
+      }
+      store.set(id, { ...current, ...patch });
       return { rows: [], rowCount: 1 };
     },
   };
+
+  // Newer authoritative empty refresh replaces stale values while preserving sibling metadata.
   await persistCommunityRetryAboutCache(
     'job-empty',
     {
@@ -445,11 +484,25 @@ test('persistCommunityRetryAboutCache writes explicit empty fields and enforces 
     },
     db,
   );
-  assert.equal(queries.length, 1);
-  const patch = JSON.parse(String(queries[0].params?.[1]));
-  assert.equal(patch.description, '');
-  assert.deepEqual(patch.channelLinks, []);
-  assert.match(queries[0].sql, /aboutEvidenceObservedAt'\)::timestamptz < \(\$2::jsonb->>'aboutEvidenceObservedAt'\)::timestamptz/);
+  assert.equal(store.get('job-empty')?.description, '');
+  assert.deepEqual(store.get('job-empty')?.channelLinks, []);
+  assert.deepEqual(store.get('job-empty')?.videoDescriptions, ['keep me']);
+  assert.equal(store.get('job-empty')?.aboutEvidenceObservedAt, '2027-01-02T00:00:00.000Z');
+
+  // Older retry refresh must NOT overwrite a newer admission snapshot.
+  await persistCommunityRetryAboutCache(
+    'job-newer',
+    {
+      description: 'Stale retry bio',
+      channelLinks: ['https://stale.example'],
+      aboutEvidenceAuthoritative: true,
+      aboutEvidenceObservedAt: '2027-01-02T00:00:00.000Z',
+    },
+    db,
+  );
+  assert.equal(store.get('job-newer')?.description, 'Newer admission bio');
+  assert.deepEqual(store.get('job-newer')?.channelLinks, ['https://new.example']);
+  assert.equal(store.get('job-newer')?.aboutEvidenceObservedAt, '2027-01-03T00:00:00.000Z');
 });
 
 test('pacer normal lane fails fast behind queued high-priority waiters and purges expired waiters cleanly', async () => {
@@ -486,10 +539,11 @@ test('pacer normal lane fails fast behind queued high-priority waiters and purge
     assert.equal(r1.status, 'AVAILABLE');
     assert.equal(r2.status, 'AVAILABLE');
 
-    // Also verify admission evidence source propagates deadlineAtMs and excludes rootSkippedByDeadline
+    // Also verify admission evidence source propagates deadlineAtMs and requires aboutSurfaceComplete
     const evidenceSrc = fs.readFileSync(new URL('./channelAdmission/evidence.ts', import.meta.url), 'utf8');
     assert.match(evidenceSrc, /'admission',\s*deadlineAtMs,/);
     assert.match(evidenceSrc, /\{ callerClass: 'admission', deadlineAt: deadlineAtMs \}/);
+    assert.match(evidenceSrc, /res\.about\?\.aboutSurfaceComplete === true/);
     assert.match(evidenceSrc, /res\.about\?\.rootSkippedByDeadline !== true/);
   } finally {
     resetPublicAboutPacingForTests();
@@ -509,16 +563,18 @@ test('pacer purges stale expired waiters before estimating start and clears idle
 
     // Consume slot 0 (next slot at fakeNow + 1000).
     await fetchPublicYouTubePageDetailed('https://www.youtube.com/channel/UCp0/about', 0, fakeFetch, 5_000, undefined, { callerClass: 'retry' });
-    // Queue a waiter whose deadline is fakeNow + 500ms (will expire before next slot +1000ms).
+    // Queue a waiter whose deadline is fakeNow + 1_100 (AFTER slot +1_000 so it truly queues, BEFORE jump +1_200 so it expires).
     const expiring = fetchPublicYouTubePageDetailed(
       'https://www.youtube.com/channel/UCexp/about',
       0,
       fakeFetch,
       5_000,
-      fakeNow + 500,
+      fakeNow + 1_100,
       { callerClass: 'retry' },
     );
-    // Advance virtual clock past expiry and past slot without waiting for callback.
+    // Must genuinely queue (not fail fast) before clock advances.
+    assert.equal(publicAboutPacerTelemetrySnapshot(fakeNow).byCallerClass.retry.requestsDeadlineRejected, 0);
+    // Advance virtual clock past expiry and past slot before the callback fires.
     fakeNow += 1_200;
     const viable = await fetchPublicYouTubePageDetailed(
       'https://www.youtube.com/channel/UCviable/about',
@@ -532,6 +588,7 @@ test('pacer purges stale expired waiters before estimating start and clears idle
     const expRes = await expiring;
     assert.equal(expRes.status, 'TEMPORARY_FAILURE');
     assert.equal(expRes.reason, 'DEADLINE_EXCEEDED');
+    assert.equal(publicAboutPacerTelemetrySnapshot(fakeNow).byCallerClass.retry.requestsDeadlineRejected, 1);
   } finally {
     Date.now = realNow;
     resetPublicAboutPacingForTests();

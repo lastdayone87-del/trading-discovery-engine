@@ -2759,6 +2759,7 @@ export async function fetchYouTubeChannelEnrichment(
     if (
       publicAboutCheckpoint?.status === 'AUTHORITATIVE_EMPTY'
       || (publicAboutCheckpoint?.status === 'AVAILABLE'
+        && publicAboutCheckpoint.about?.aboutSurfaceComplete === true
         && publicAboutCheckpoint.about?.truncated !== true
         && publicAboutCheckpoint.about?.externalLinksIncomplete !== true
         && publicAboutCheckpoint.about?.rootSkippedByDeadline !== true)
