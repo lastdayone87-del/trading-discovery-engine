@@ -25,11 +25,26 @@ const LICENSED_RELATIONS = new Set([
   'INSTRUMENT_INDEX',
 ]);
 
+export interface SemanticQuerySignature {
+  readonly key: string;
+  readonly tokens: readonly string[];
+  readonly tokenSet: ReadonlySet<string>;
+}
+
+/** Caller-scoped cache for repeated semantic-duplicate checks (e.g. one selector pool pass). */
+export type SemanticQueryCache = Map<string, SemanticQuerySignature>;
+
+export function createSemanticQueryCache(): SemanticQueryCache {
+  return new Map();
+}
+
 export interface CompositionContext {
   profile?: CountryMarketProfile;
   attestations?: TermAttestation[];
   /** Existing queries used for duplicate suppression, with their country. */
   history?: Array<{ query: string; country: string; aliasOf?: string }>;
+  /** Optional caller-scoped cache to avoid re-normalizing repeated query strings across a batch. */
+  semanticCache?: SemanticQueryCache;
   policyVersions?: Record<string, string>;
   now?: string;
   /**
@@ -40,34 +55,107 @@ export interface CompositionContext {
   scopeAuthorized?: boolean;
 }
 
+const WHITESPACE_SPLIT = /\s+/u;
+const TRIM_NON_ALNUM_EDGES = /^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu;
+const EMPTY_TOKENS: readonly string[] = Object.freeze([]);
+const EMPTY_TOKEN_SET: ReadonlySet<string> = new Set();
+const MODULE_SEMANTIC_CACHE_LIMIT = 2048;
+const MODULE_SEMANTIC_CACHE_MAX_KEY_LENGTH = 256;
+const MODULE_SEMANTIC_CACHE: SemanticQueryCache = new Map();
+
 export function normalizeCompositionTerm(term: string): string {
   return term.normalize('NFKC').trim().replace(/\s+/gu, ' ').toLocaleLowerCase('und');
 }
 
+function splitNormalizedTokens(normalized: string): string[] {
+  if (!normalized) return [];
+  return normalized.split(WHITESPACE_SPLIT).filter(Boolean);
+}
+
 export function queryCompositionTokens(query: string): string[] {
-  return normalizeCompositionTerm(query).split(/\s+/u).filter(Boolean);
+  return splitNormalizedTokens(normalizeCompositionTerm(query));
+}
+
+function buildSemanticSignature(query: string): SemanticQuerySignature {
+  const normalized = normalizeCompositionTerm(query);
+  if (!normalized) {
+    return { key: '', tokens: EMPTY_TOKENS, tokenSet: EMPTY_TOKEN_SET };
+  }
+  const unique = new Set<string>();
+  for (const rawToken of splitNormalizedTokens(normalized)) {
+    const stripped = rawToken.replace(TRIM_NON_ALNUM_EDGES, '');
+    if (stripped) unique.add(stripped);
+  }
+  if (unique.size === 0) {
+    return { key: '', tokens: EMPTY_TOKENS, tokenSet: EMPTY_TOKEN_SET };
+  }
+  const tokens = [...unique].sort();
+  return {
+    key: tokens.join(' '),
+    tokens,
+    tokenSet: unique,
+  };
+}
+
+function getSemanticSignature(query: string, cache?: SemanticQueryCache): SemanticQuerySignature {
+  if (cache) {
+    const cached = cache.get(query);
+    if (cached) return cached;
+    const signature = MODULE_SEMANTIC_CACHE.get(query) ?? buildSemanticSignature(query);
+    cache.set(query, signature);
+    return signature;
+  }
+  if (query.length <= MODULE_SEMANTIC_CACHE_MAX_KEY_LENGTH) {
+    const cached = MODULE_SEMANTIC_CACHE.get(query);
+    if (cached) return cached;
+    const signature = buildSemanticSignature(query);
+    if (MODULE_SEMANTIC_CACHE.size >= MODULE_SEMANTIC_CACHE_LIMIT) {
+      const oldestKey = MODULE_SEMANTIC_CACHE.keys().next().value;
+      if (oldestKey !== undefined) MODULE_SEMANTIC_CACHE.delete(oldestKey);
+    }
+    MODULE_SEMANTIC_CACHE.set(query, signature);
+    return signature;
+  }
+  return buildSemanticSignature(query);
 }
 
 /** Reorder-insensitive key; aliases/handles/trailing punctuation collapse. */
 export function semanticQueryKey(query: string): string {
-  return [...new Set(queryCompositionTokens(query).map(token => token.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '')))].filter(Boolean).sort().join(' ');
+  return getSemanticSignature(query).key;
 }
 
-function jaccard(a: string, b: string): number {
-  const left = new Set(queryCompositionTokens(a));
-  const right = new Set(queryCompositionTokens(b));
-  if (!left.size && !right.size) return 1;
+function jaccardSignatures(left: SemanticQuerySignature, right: SemanticQuerySignature): number {
+  const leftSize = left.tokenSet.size;
+  const rightSize = right.tokenSet.size;
+  if (!leftSize && !rightSize) return 1;
+  if (!leftSize || !rightSize) return 0;
+  // Upper bound: intersection <= min, union >= max, so jaccard <= min / max.
+  const minSize = leftSize <= rightSize ? leftSize : rightSize;
+  const maxSize = leftSize <= rightSize ? rightSize : leftSize;
+  if (minSize / maxSize < 0.8) return 0;
+  const smaller = leftSize <= rightSize ? left.tokenSet : right.tokenSet;
+  const larger = leftSize <= rightSize ? right.tokenSet : left.tokenSet;
   let intersection = 0;
-  for (const token of left) if (right.has(token)) intersection++;
-  return intersection / (left.size + right.size - intersection);
+  for (const token of smaller) if (larger.has(token)) intersection++;
+  return intersection / (leftSize + rightSize - intersection);
 }
 
-export function isSemanticDuplicate(query: string, history: Array<{ query: string; country: string; aliasOf?: string }> = [], country?: string): boolean {
-  const key = semanticQueryKey(query);
+function isSignatureDuplicate(target: SemanticQuerySignature, other: SemanticQuerySignature): boolean {
+  return other.key === target.key || jaccardSignatures(target, other) >= 0.8;
+}
+
+export function isSemanticDuplicate(
+  query: string,
+  history: Array<{ query: string; country: string; aliasOf?: string }> = [],
+  country?: string,
+  cache?: SemanticQueryCache,
+): boolean {
+  const effectiveCache = cache ?? (history.length > 1 ? createSemanticQueryCache() : undefined);
+  const target = getSemanticSignature(query, effectiveCache);
   return history.some(item => {
     if (country && item.country !== country) return false;
-    const other = semanticQueryKey(item.aliasOf || item.query);
-    return other === key || jaccard(key, other) >= 0.8;
+    const other = getSemanticSignature(item.aliasOf || item.query, effectiveCache);
+    return isSignatureDuplicate(target, other);
   });
 }
 
@@ -91,17 +179,22 @@ export interface SelectionHistoryRecord {
 export function selectionHistoryFor(
   query: SelectionHistoryRecord,
   all: SelectionHistoryRecord[],
+  cache?: SemanticQueryCache,
 ): Array<{ query: string; country: string; aliasOf?: string }> {
+  const effectiveCache = cache ?? (all.length > 1 ? createSemanticQueryCache() : undefined);
+  const target = getSemanticSignature(query.query, effectiveCache);
   const history: Array<{ query: string; country: string; aliasOf?: string }> = [];
   for (const other of all) {
     if (other.id === query.id) continue;
-    const entry = {
+    if (other.id > query.id && (!query.country || other.country === query.country)) {
+      const otherSig = getSemanticSignature(other.aliasOf || other.query, effectiveCache);
+      if (isSignatureDuplicate(target, otherSig)) continue;
+    }
+    history.push({
       query: other.query,
       country: other.country,
       ...(other.aliasOf ? { aliasOf: other.aliasOf } : {}),
-    };
-    if (other.id > query.id && isSemanticDuplicate(query.query, [entry], query.country)) continue;
-    history.push(entry);
+    });
   }
   return history;
 }
@@ -299,7 +392,7 @@ export function evaluateQueryComposition(candidate: QueryCandidate, context: Com
   const profile = context.profile || getCountryMarketProfile(candidate.country);
   const reasons: string[] = [];
   const normalized = normalizeCompositionTerm(candidate.query);
-  const tokens = queryCompositionTokens(normalized);
+  const tokens = splitNormalizedTokens(normalized);
   // The legacy bridge is exactly one whole-query atom. A mixed candidate that
   // happens to carry a marked atom must not inherit the extended limit.
   const legacyCompatibility = candidate.atoms.length === 1
@@ -357,7 +450,7 @@ export function evaluateQueryComposition(candidate: QueryCandidate, context: Com
   }
   if (candidate.relation && !LICENSED_RELATIONS.has(candidate.relation.toUpperCase())) reasons.push('UNLICENSED_RELATION');
 
-  if (context.history && isSemanticDuplicate(candidate.query, context.history, candidate.country)) reasons.push('SEMANTIC_DUPLICATE');
+  if (context.history && isSemanticDuplicate(candidate.query, context.history, candidate.country, context.semanticCache)) reasons.push('SEMANTIC_DUPLICATE');
 
   const resolvedTier = resolveCompositionTier(candidate, { ...context, profile });
   if (resolvedTier === 'SPECULATIVE') reasons.push('SPECULATIVE_EVIDENCE_ONLY');
