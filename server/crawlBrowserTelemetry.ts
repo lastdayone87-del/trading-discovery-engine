@@ -83,10 +83,18 @@ export function recordBrowserRenderStart(): number {
  * Cancel a previously started render slot when a tier exits before opening a
  * page (e.g. capacity deferral). Preserves activeRenders accounting without
  * inflating pagesEntered, pagesCompleted, or render duration percentiles.
+ * Only decrements pagesEntered when the abandoned slot started in the active
+ * telemetry window so cross-rotation deferrals never subtract a newer entry.
  */
-export function abandonBrowserRender(options?: { deferred?: boolean; nowMs?: number }): void {
+export function abandonBrowserRender(options?: { startedAtMs?: number; deferred?: boolean; nowMs?: number }): void {
   state.activeRenders = Math.max(0, state.activeRenders - 1);
-  state.pagesEntered = Math.max(0, state.pagesEntered - 1);
+  const startedAtMs = options?.startedAtMs;
+  const startedInActiveWindow = typeof startedAtMs === 'number'
+    && (startedAtMs > state.windowStartedAtMs
+      || (startedAtMs === state.windowStartedAtMs && state.inFlightAtWindowStart === 0));
+  if (startedInActiveWindow) {
+    state.pagesEntered = Math.max(0, state.pagesEntered - 1);
+  }
   if (options?.deferred) state.pagesDeferred += 1;
   maybeEmitCrawlBrowserTelemetry(options?.nowMs ?? Date.now());
 }

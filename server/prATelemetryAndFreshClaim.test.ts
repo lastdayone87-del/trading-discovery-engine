@@ -207,6 +207,7 @@ test('youtubePublicAbout pacer keeps 1000ms interval, tracks completedCount, and
   assert.ok(cooldownOnlyEmit !== null, 'cooldown-only window must emit telemetry');
   assert.equal(cooldownOnlyEmit!.byCallerClass.admission.cooldownBlockedCount, 1);
   assert.equal(cooldownOnlyEmit!.byCallerClass.admission.requestsGranted, 0);
+  assert.ok(cooldownOnlyEmit!.unusedSlotsApprox >= 50, `expected cooldown-only window to account idle slots, got ${cooldownOnlyEmit!.unusedSlotsApprox}`);
   resetPublicAboutPacingForTests();
 });
 
@@ -217,9 +218,9 @@ test('crawlBrowserTelemetry records real durations, nearest-rank p90, abandons d
   recordBrowserRenderFinish({ startedAtMs: s1, ok: true, nowMs: s1 + 120 });
   const s2 = recordBrowserRenderStart();
   recordBrowserRenderFinish({ startedAtMs: s2, ok: false, timedOut: true, failureClass: 'TIMEOUT', nowMs: s2 + 350 });
-  // Deferred exit must cancel pagesEntered/activeRenders without adding completion or duration sample.
-  recordBrowserRenderStart();
-  abandonBrowserRender({ deferred: true, nowMs: s2 + 360 });
+  // Deferred exit in the same window must cancel pagesEntered/activeRenders without adding completion or duration sample.
+  const sDeferred = recordBrowserRenderStart();
+  abandonBrowserRender({ startedAtMs: sDeferred, deferred: true, nowMs: s2 + 360 });
   // Start an in-flight render before rotating window.
   const sInFlight = recordBrowserRenderStart();
   recordStaticExtractionOutcome(true, s2 + 400);
@@ -249,7 +250,14 @@ test('crawlBrowserTelemetry records real durations, nearest-rank p90, abandons d
   const postRotate = crawlBrowserTelemetrySnapshot(baseNow + 61_500);
   assert.equal(postRotate.activeRenders, 1);
   assert.equal(postRotate.inFlightAtWindowStart, 1);
-  recordBrowserRenderFinish({ startedAtMs: sInFlight, ok: true, nowMs: sInFlight + 200 });
+  // Abandoning the pre-rotation render must NOT decrement the newer window's pagesEntered.
+  const sNew = recordBrowserRenderStart();
+  abandonBrowserRender({ startedAtMs: sInFlight, deferred: true, nowMs: baseNow + 61_600 });
+  const afterCrossAbandon = crawlBrowserTelemetrySnapshot(baseNow + 61_700);
+  assert.equal(afterCrossAbandon.activeRenders, 1);
+  assert.equal(afterCrossAbandon.pagesEntered, 1);
+  assert.equal(afterCrossAbandon.pagesDeferred, 1);
+  recordBrowserRenderFinish({ startedAtMs: sNew, ok: true, nowMs: sNew + 200 });
   assert.equal(crawlBrowserTelemetrySnapshot(baseNow + 62_000).activeRenders, 0);
   resetCrawlBrowserTelemetryForTests();
 });

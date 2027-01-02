@@ -185,6 +185,7 @@ export function maybeEmitPublicAboutPacerTelemetry(
     pacerTelemetry.lastEmittedAtMs = nowMs;
     return null;
   }
+  flushUnusedSlotMs(nowMs);
   const snapshot = publicAboutPacerTelemetrySnapshot(nowMs);
   pacerTelemetry = createPacerTelemetryState(nowMs);
   try {
@@ -193,6 +194,14 @@ export function maybeEmitPublicAboutPacerTelemetry(
     // Telemetry must never interrupt fetch execution.
   }
   return snapshot;
+}
+
+function flushUnusedSlotMs(nowMs: number): void {
+  if (nextPublicAboutRequestAtMs <= 0) return;
+  const idleFloor = Math.max(nextPublicAboutRequestAtMs, pacerTelemetry.windowStartedAtMs);
+  if (nowMs > idleFloor) {
+    pacerTelemetry.unusedSlotMsTotal += nowMs - idleFloor;
+  }
 }
 
 function recordPacerOutcome(
@@ -239,10 +248,7 @@ async function pacePublicAboutRequest(
     recordPacerDeadlineRejected(callerClass, now);
     return { allowed: false, waitMs: 0 };
   }
-  if (nextPublicAboutRequestAtMs > 0 && now > nextPublicAboutRequestAtMs) {
-    const idleFloor = Math.max(nextPublicAboutRequestAtMs, pacerTelemetry.windowStartedAtMs);
-    if (now > idleFloor) pacerTelemetry.unusedSlotMsTotal += now - idleFloor;
-  }
+  flushUnusedSlotMs(now);
   nextPublicAboutRequestAtMs = scheduled + PUBLIC_ABOUT_MIN_INTERVAL_MS;
   const waitMs = Math.max(0, scheduled - now);
   if (waitMs > 0) await new Promise(resolve => setTimeout(resolve, waitMs));

@@ -5548,7 +5548,7 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
         const reason = String(result?.reason || '');
         const isDeferred = kind === 'deferred';
         if (isDeferred) {
-          abandonBrowserRender({ deferred: true });
+          abandonBrowserRender({ startedAtMs: renderStart, deferred: true });
           return result;
         }
         const ok = kind === 'hit' || kind === 'complete-no-match';
