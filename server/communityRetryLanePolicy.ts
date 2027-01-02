@@ -72,6 +72,7 @@ export function chooseCommunityRetryLane(input: {
 export interface CommunityRetryLaneScheduler {
   plan(oldestFreshAgeMs: number | null): CommunityRetryLanePlan;
   reserve(oldestFreshAgeMs: number | null): CommunityRetryLanePlan;
+  release(plan: CommunityRetryLanePlan): void;
   recordClaim(): void;
   getClaimSeq(): number;
   reset(): void;
@@ -79,18 +80,41 @@ export interface CommunityRetryLaneScheduler {
 
 export function createCommunityRetryLaneScheduler(): CommunityRetryLaneScheduler {
   let claimSeq = 0;
+  let pendingBacklogDebt = 0;
   return {
     plan(oldestFreshAgeMs) {
+      const backlogInterval = resolveBacklogIntervalForFreshAge(oldestFreshAgeMs);
+      if (backlogInterval !== null && pendingBacklogDebt > 0) {
+        return { primary: 'backlog', fallback: 'fresh', backlogInterval, reservedBacklogTurn: true };
+      }
       return chooseCommunityRetryLane({ oldestFreshAgeMs, claimSeq });
     },
     reserve(oldestFreshAgeMs) {
-      const decision = chooseCommunityRetryLane({ oldestFreshAgeMs, claimSeq });
+      const backlogInterval = resolveBacklogIntervalForFreshAge(oldestFreshAgeMs);
+      if (backlogInterval === null) {
+        return { primary: 'backlog', fallback: null, backlogInterval: null, reservedBacklogTurn: false };
+      }
+      if (pendingBacklogDebt > 0) {
+        pendingBacklogDebt -= 1;
+        return { primary: 'backlog', fallback: 'fresh', backlogInterval, reservedBacklogTurn: true };
+      }
       // Advance synchronously before any awaited DB work so concurrent workers
       // receive distinct turns and preserve the 1-in-N allocation.
-      if (decision.backlogInterval !== null) {
-        claimSeq += 1;
-      }
+      const decision = chooseCommunityRetryLane({ oldestFreshAgeMs, claimSeq });
+      claimSeq += 1;
       return decision;
+    },
+    release(plan) {
+      if (plan.backlogInterval === null) return;
+      if (plan.reservedBacklogTurn) {
+        // Cap debt at 1 so an empty queue cannot accumulate unbounded retries.
+        pendingBacklogDebt = 1;
+        return;
+      }
+      // Only step back non-backlog turns so releasing never skips a backlog slot.
+      if (claimSeq > 0 && (claimSeq % plan.backlogInterval) !== 0) {
+        claimSeq -= 1;
+      }
     },
     recordClaim() {
       claimSeq += 1;
@@ -100,6 +124,7 @@ export function createCommunityRetryLaneScheduler(): CommunityRetryLaneScheduler
     },
     reset() {
       claimSeq = 0;
+      pendingBacklogDebt = 0;
     },
   };
 }

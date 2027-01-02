@@ -14,7 +14,7 @@ import { chromium } from 'playwright';
 import { attemptBloodTier, bloodTierConfigFromEnv } from './bloodTier';
 import { attemptLightpandaTier, lightpandaTierConfigFromEnv } from './lightpandaTier';
 import type { TierTrailEntry } from './crawlerTelemetry';
-import { abandonBrowserRender, recordBrowserRenderFinish, recordBrowserRenderStart } from './crawlBrowserTelemetry';
+import { abandonBrowserRender, recordBrowserRenderFinish, recordBrowserRenderStart, startBrowserRender } from './crawlBrowserTelemetry';
 import { attemptRemoteBrowserTier, localChromiumFallbackEnabled, remoteBrowserEndpointConfigured, remoteBrowserTierConfigFromEnv } from './remoteBrowserTier';
 import type {
   RenderedLifecycleStage,
@@ -5541,20 +5541,20 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
       tierName: string,
       run: () => Promise<T>,
     ): Promise<T> => {
-      const renderStart = recordBrowserRenderStart();
+      const renderStart = startBrowserRender();
       try {
         const result = await run();
         const kind = result?.kind || 'error';
         const reason = String(result?.reason || '');
         const isDeferred = kind === 'deferred';
         if (isDeferred) {
-          abandonBrowserRender({ startedAtMs: renderStart, deferred: true });
+          abandonBrowserRender({ windowId: renderStart.windowId, deferred: true });
           return result;
         }
         const ok = kind === 'hit' || kind === 'complete-no-match';
         const timedOut = /timeout|budget-exhausted/i.test(kind) || /timeout|budget-exhausted/i.test(reason);
         recordBrowserRenderFinish({
-          startedAtMs: renderStart,
+          startedAtMs: renderStart.startedAtMs,
           ok,
           timedOut,
           failureClass: ok ? undefined : `${tierName.toUpperCase()}_${(reason || kind).toUpperCase().replace(/[^A-Z0-9_]/g, '_')}`,
@@ -5562,7 +5562,7 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
         return result;
       } catch (err) {
         recordBrowserRenderFinish({
-          startedAtMs: renderStart,
+          startedAtMs: renderStart.startedAtMs,
           ok: false,
           timedOut: /timeout|abort/i.test(String(err)),
           failureClass: `${tierName.toUpperCase()}_ERROR`,

@@ -7,6 +7,7 @@ const MAX_RENDER_SAMPLES = 200;
 const DEFAULT_EMIT_INTERVAL_MS = 60_000;
 
 interface BrowserTelemetryState {
+  windowId: number;
   windowStartedAtMs: number;
   lastEmittedAtMs: number;
   inFlightAtWindowStart: number;
@@ -26,8 +27,11 @@ interface BrowserTelemetryState {
   lastCpuUsage: NodeJS.CpuUsage;
 }
 
+let nextWindowId = 1;
+
 function newState(nowMs: number = Date.now()): BrowserTelemetryState {
   return {
+    windowId: nextWindowId++,
     windowStartedAtMs: nowMs,
     lastEmittedAtMs: nowMs,
     inFlightAtWindowStart: 0,
@@ -73,25 +77,34 @@ export function resetCrawlBrowserTelemetryForTests(nowMs: number = Date.now()): 
   state = newState(nowMs);
 }
 
-export function recordBrowserRenderStart(): number {
+export function startBrowserRender(): { startedAtMs: number; windowId: number } {
   state.pagesEntered += 1;
   state.activeRenders += 1;
-  return Date.now();
+  return { startedAtMs: Date.now(), windowId: state.windowId };
+}
+
+export function recordBrowserRenderStart(): number {
+  return startBrowserRender().startedAtMs;
 }
 
 /**
  * Cancel a previously started render slot when a tier exits before opening a
  * page (e.g. capacity deferral). Preserves activeRenders accounting without
  * inflating pagesEntered, pagesCompleted, or render duration percentiles.
- * Only decrements pagesEntered when the abandoned slot started in the active
- * telemetry window so cross-rotation deferrals never subtract a newer entry.
+ * Only decrements pagesEntered when the abandoned slot belongs to the active
+ * telemetry window (by exact windowId, immune to same-ms rotation races).
  */
-export function abandonBrowserRender(options?: { startedAtMs?: number; deferred?: boolean; nowMs?: number }): void {
+export function abandonBrowserRender(options?: {
+  startedAtMs?: number;
+  windowId?: number;
+  deferred?: boolean;
+  nowMs?: number;
+}): void {
   state.activeRenders = Math.max(0, state.activeRenders - 1);
-  const startedAtMs = options?.startedAtMs;
-  const startedInActiveWindow = typeof startedAtMs === 'number'
-    && (startedAtMs > state.windowStartedAtMs
-      || (startedAtMs === state.windowStartedAtMs && state.inFlightAtWindowStart === 0));
+  const startedInActiveWindow = typeof options?.windowId === 'number'
+    ? options.windowId === state.windowId
+    : typeof options?.startedAtMs === 'number'
+      && options.startedAtMs > state.windowStartedAtMs;
   if (startedInActiveWindow) {
     state.pagesEntered = Math.max(0, state.pagesEntered - 1);
   }

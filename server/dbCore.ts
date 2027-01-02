@@ -5104,7 +5104,7 @@ export function buildClaimJobLockByIdSql(nonAiSql: string): string {
   return `SELECT * FROM jobs WHERE id=$1::uuid AND type=ANY($9::text[]) AND status='PENDING' AND run_after<=now() AND ${eligibility} AND NOT (id = ANY($4::uuid[])) FOR UPDATE SKIP LOCKED`;
 }
 
-export async function claimNextJob(workerId:string,types?:string[],excludedErrorPatterns?:string[],excludedReconciliationStatuses?:string[],budgetGuards:ClaimBudgetGuard[]=[],enrichProbeOnly=false,classificationCooldownOptions?:{nonAiOnly:boolean;admissionModeActive:boolean;glmOperational?:boolean}):Promise<DurableJob|null>{const db=await getDb(); const client=await db.connect(); const claimOrder=claimOrderByClause(process.env,{communityRetryFairness:isCommunityRetryOnlyClaim(types)}); const nonAiClassificationOnly=classificationCooldownOptions?.nonAiOnly===true; const admissionModeActive=classificationCooldownOptions?.admissionModeActive===true; const glmOperational=classificationCooldownOptions?.glmOperational===true; const nonAiSql=nonAiClassificationEligibilitySql('$7','$8'); let claimed:DurableJob|null=null;try{await client.query('BEGIN');
+export async function claimNextJob(workerId:string,types?:string[],excludedErrorPatterns?:string[],excludedReconciliationStatuses?:string[],budgetGuards:ClaimBudgetGuard[]=[],enrichProbeOnly=false,classificationCooldownOptions?:{nonAiOnly:boolean;admissionModeActive:boolean;glmOperational?:boolean}):Promise<DurableJob|null>{const db=await getDb(); const client=await db.connect(); const claimOrder=claimOrderByClause(process.env,{communityRetryFairness:isCommunityRetryOnlyClaim(types)}); const nonAiClassificationOnly=classificationCooldownOptions?.nonAiOnly===true; const admissionModeActive=classificationCooldownOptions?.admissionModeActive===true; const glmOperational=classificationCooldownOptions?.glmOperational===true; const nonAiSql=nonAiClassificationEligibilitySql('$7','$8'); let claimed:DurableJob|null=null; let activeRetryLanePlan: ReturnType<typeof communityRetryLaneScheduler.reserve> | null = null; try{await client.query('BEGIN');
     // Single priority-preserving claim loop: always consider the globally
     // highest-priority pending candidate first. Unguarded candidates claim
     // immediately; guarded candidates evaluate their budget guard atomically
@@ -5126,6 +5126,7 @@ export async function claimNextJob(workerId:string,types?:string[],excludedError
         const retryParams = [effectiveTypes![0], excludedErrorPatterns||null, excludedReconciliationStatuses||null, deniedIds, enrichProbeOnly, nonAiClassificationOnly, admissionModeActive, glmOperational];
         const oldestFreshAgeMs = await resolveCachedOldestFreshAgeMs(client, nonAiSql, retryParams);
         const lanePlan = communityRetryLaneScheduler.reserve(oldestFreshAgeMs);
+        activeRetryLanePlan = lanePlan;
         const lanesToTry: CommunityRetryLane[] = lanePlan.fallback ? [lanePlan.primary, lanePlan.fallback] : [lanePlan.primary];
         for (const lane of lanesToTry) {
           const laneSql = buildCommunityRetryLaneSelectSql(lane, nonAiSql);
@@ -5160,13 +5161,18 @@ export async function claimNextJob(workerId:string,types?:string[],excludedError
       const candidate = { id: String(row.id), payload: parseJson(row.payload,{}) };
       const verdict = await evaluateClaimGuard(client, guard, candidate);
       if (verdict.admitted) { claimedRow = row; break; }
+      if (activeRetryLanePlan) {
+        communityRetryLaneScheduler.release(activeRetryLanePlan);
+        activeRetryLanePlan = null;
+      }
       deniedIds.push(candidate.id);
       if (verdict.exhausted && effectiveTypes) effectiveTypes = effectiveTypes.filter(t => !guard.types.includes(t));
       if (effectiveTypes !== null && !effectiveTypes.length) break;
     }
+    if (!claimedRow && activeRetryLanePlan) { communityRetryLaneScheduler.release(activeRetryLanePlan); activeRetryLanePlan = null; }
     if (!claimedRow) { await client.query('COMMIT'); return null; }
-    const job=claimedRow;const upd=await client.query(`UPDATE jobs SET status='PROCESSING',locked_by=$1,locked_at=now(),attempts=attempts+1,updated_at=now() WHERE id=$2 RETURNING *`,[workerId,job.id]);await client.query(`INSERT INTO job_attempts(job_id,attempt_number,generation,status) VALUES($1,$2,$3,'PROCESSING')`,[job.id,upd.rows[0].attempts,Number(upd.rows[0].reopen_generation||0)]); await client.query('COMMIT');claimed=rowToJob(upd.rows[0]);
-    }catch(e){await client.query('ROLLBACK'); throw e;}finally{client.release();}
+    const job=claimedRow;const upd=await client.query(`UPDATE jobs SET status='PROCESSING',locked_by=$1,locked_at=now(),attempts=attempts+1,updated_at=now() WHERE id=$2 RETURNING *`,[workerId,job.id]);await client.query(`INSERT INTO job_attempts(job_id,attempt_number,generation,status) VALUES($1,$2,$3,'PROCESSING')`,[job.id,upd.rows[0].attempts,Number(upd.rows[0].reopen_generation||0)]); await client.query('COMMIT');activeRetryLanePlan=null;claimed=rowToJob(upd.rows[0]);
+    }catch(e){if(activeRetryLanePlan){communityRetryLaneScheduler.release(activeRetryLanePlan);activeRetryLanePlan=null;}await client.query('ROLLBACK'); throw e;}finally{client.release();}
   // Trace persistence is deliberately outside the claim transaction. The old
   // implementation inserted diagnostic rows before COMMIT, so any trace-only
   // failure rolled back the PROCESSING transition and the worker could never

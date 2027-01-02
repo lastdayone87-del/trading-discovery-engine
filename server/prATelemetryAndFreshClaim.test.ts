@@ -27,6 +27,7 @@ import {
   recordBrowserRenderStart,
   recordStaticExtractionOutcome,
   resetCrawlBrowserTelemetryForTests,
+  startBrowserRender,
 } from './crawlBrowserTelemetry';
 import { buildCommunityRetryLaneSelectSql } from './dbCore';
 import { nonAiClassificationEligibilitySql } from './classificationDecoupling';
@@ -219,10 +220,10 @@ test('crawlBrowserTelemetry records real durations, nearest-rank p90, abandons d
   const s2 = recordBrowserRenderStart();
   recordBrowserRenderFinish({ startedAtMs: s2, ok: false, timedOut: true, failureClass: 'TIMEOUT', nowMs: s2 + 350 });
   // Deferred exit in the same window must cancel pagesEntered/activeRenders without adding completion or duration sample.
-  const sDeferred = recordBrowserRenderStart();
-  abandonBrowserRender({ startedAtMs: sDeferred, deferred: true, nowMs: s2 + 360 });
+  const sDeferred = startBrowserRender();
+  abandonBrowserRender({ windowId: sDeferred.windowId, deferred: true, nowMs: s2 + 360 });
   // Start an in-flight render before rotating window.
-  const sInFlight = recordBrowserRenderStart();
+  const sInFlightToken = startBrowserRender();
   recordStaticExtractionOutcome(true, s2 + 400);
   recordStaticExtractionOutcome(false, s2 + 450);
   recordBrowserEscalation('WEBSITE_STATIC_INSUFFICIENT', s2 + 500);
@@ -251,13 +252,54 @@ test('crawlBrowserTelemetry records real durations, nearest-rank p90, abandons d
   assert.equal(postRotate.activeRenders, 1);
   assert.equal(postRotate.inFlightAtWindowStart, 1);
   // Abandoning the pre-rotation render must NOT decrement the newer window's pagesEntered.
-  const sNew = recordBrowserRenderStart();
-  abandonBrowserRender({ startedAtMs: sInFlight, deferred: true, nowMs: baseNow + 61_600 });
+  const sNew = startBrowserRender();
+  abandonBrowserRender({ windowId: sInFlightToken.windowId, deferred: true, nowMs: baseNow + 61_600 });
   const afterCrossAbandon = crawlBrowserTelemetrySnapshot(baseNow + 61_700);
   assert.equal(afterCrossAbandon.activeRenders, 1);
   assert.equal(afterCrossAbandon.pagesEntered, 1);
   assert.equal(afterCrossAbandon.pagesDeferred, 1);
-  recordBrowserRenderFinish({ startedAtMs: sNew, ok: true, nowMs: sNew + 200 });
+  // Abandoning a new-window render (even with carried-over in-flight render and same timestamp) MUST decrement pagesEntered.
+  const sSameMsDeferred = startBrowserRender();
+  abandonBrowserRender({ windowId: sSameMsDeferred.windowId, deferred: true, nowMs: baseNow + 61_750 });
+  const afterSameWindowAbandon = crawlBrowserTelemetrySnapshot(baseNow + 61_800);
+  assert.equal(afterSameWindowAbandon.activeRenders, 1);
+  assert.equal(afterSameWindowAbandon.pagesEntered, 1);
+  assert.equal(afterSameWindowAbandon.pagesDeferred, 2);
+  recordBrowserRenderFinish({ startedAtMs: sNew.startedAtMs, ok: true, nowMs: sNew.startedAtMs + 200 });
   assert.equal(crawlBrowserTelemetrySnapshot(baseNow + 62_000).activeRenders, 0);
   resetCrawlBrowserTelemetryForTests();
+});
+
+test('scheduler.release() preserves reserved backlog turns on failed/denied/empty claims', () => {
+  const sched = createCommunityRetryLaneScheduler();
+  const age = 30 * 60_000; // <2h => 1-in-4
+  const p1 = sched.reserve(age);
+  const p2 = sched.reserve(age);
+  const p3 = sched.reserve(age);
+  assert.equal(p1.primary, 'fresh');
+  assert.equal(p2.primary, 'fresh');
+  assert.equal(p3.primary, 'fresh');
+  // Releasing a fresh turn keeps backlog slot intact.
+  sched.release(p3);
+  const p3Retry = sched.reserve(age);
+  assert.equal(p3Retry.primary, 'fresh');
+  const p4 = sched.reserve(age);
+  assert.equal(p4.primary, 'backlog');
+  assert.equal(p4.reservedBacklogTurn, true);
+  // Releasing a failed/denied backlog reservation preserves it for the very next claim (capped at 1).
+  sched.release(p4);
+  sched.release(p4);
+  const pNext = sched.reserve(age);
+  assert.equal(pNext.primary, 'backlog');
+  assert.equal(pNext.reservedBacklogTurn, true);
+  const pAfter = sched.reserve(age);
+  assert.equal(pAfter.primary, 'fresh');
+});
+
+test('inspector forwards fetch and aboutOpts to liveChannelDataLoader', () => {
+  const inspector = readFileSync(new URL('./inspector.ts', import.meta.url), 'utf8');
+  assert.match(
+    inspector,
+    /channelData\.liveChannelDataLoader\(channelData\.youtubeUrl!,channelData\.enableDebug,fetch,aboutOpts\)/,
+  );
 });
