@@ -381,7 +381,7 @@ async function validateCountryWithHydration(
   existing: ChannelRecord | null,
   targetCountry: string,
   now: string,
-  options: { includeAudience?: boolean } = {},
+  options: { includeAudience?: boolean; aboutCallerClass?: 'search' | 'enrichment' } = {},
 ): Promise<ValidationResult> {
   const build = () => validateChannelCountry({
     channelName: candidate.channelName,
@@ -436,7 +436,12 @@ async function validateCountryWithHydration(
     (candidate as any).publicAboutCheckedAt = now;
     candidate.countryMetadataCheckedAt = now;
     try {
-      const liveAbout = await fetchLiveYouTubeChannelData(candidate.youtubeUrl);
+      const liveAbout = await fetchLiveYouTubeChannelData(
+        candidate.youtubeUrl,
+        undefined,
+        fetch,
+        { callerClass: options.aboutCallerClass ?? 'search' },
+      );
       if (applyPublicAboutToCandidate(candidate, liveAbout)) {
         (candidate as any).publicAboutStatus = 'ATTEMPTED_SUCCEEDED';
         const afterLinks = candidate.channelLinks || [];
@@ -462,6 +467,7 @@ export interface ConfirmedCountryRevalidationResult {
 }
 
 export interface ConfirmedCountryRevalidationDeps {
+  aboutCallerClass?: 'search' | 'enrichment';
   hydrate?: (
     candidate: IngestionCandidate,
     existing: ChannelRecord,
@@ -489,7 +495,7 @@ export async function revalidateConfirmedCountryForPreservedRow(
     // decision; only trading classification is skipped.
     const hydrate = deps.hydrate
       || ((input: IngestionCandidate, row: ChannelRecord, country: string, at: string) =>
-        validateCountryWithHydration(input, row, country, at, { includeAudience: false }));
+        validateCountryWithHydration(input, row, country, at, { includeAudience: false, aboutCallerClass: deps.aboutCallerClass ?? 'enrichment' }));
     const countryCheck = await hydrate(candidate, existing, targetCountry, now);
     applyCandidateObservability(existing, candidate);
     if (countryCheck.status === 'REJECTED' && countryCheck.detectedCreatorCountry) {
@@ -974,7 +980,13 @@ async function processChannelThroughPipelineInContext(
         }
       };
       if (countryRevalidation) {
-        const revalidation = await revalidateConfirmedCountryForPreservedRow(candidate, existing, targetCountry, now);
+        const revalidation = await revalidateConfirmedCountryForPreservedRow(
+          candidate,
+          existing,
+          targetCountry,
+          now,
+          { aboutCallerClass: isEnrichmentPass ? 'enrichment' : 'search' },
+        );
         confirmedCountryChecked = revalidation.countryChecked;
         if (revalidation.rejectionApplied) {
           await persistPreservedRow();
@@ -1294,7 +1306,13 @@ async function processChannelThroughPipelineInContext(
   // channel-metadata concerns. Hydrate them together with one channels.list
   // request before semantic AI, enrichment, or Discord, then fall back to the
   // keyless public page when country evidence is still sparse.
-  const countryVal = await validateCountryWithHydration(candidate, existing, targetCountry, now, { includeAudience: true });
+  const countryVal = await validateCountryWithHydration(
+    candidate,
+    existing,
+    targetCountry,
+    now,
+    { includeAudience: true, aboutCallerClass: isEnrichmentPass ? 'enrichment' : 'search' },
+  );
 
   // ABSOLUTE INVARIANT:
   // creatorCountry represents creator-level evidence ONLY. It is null if no creator evidence exists.
