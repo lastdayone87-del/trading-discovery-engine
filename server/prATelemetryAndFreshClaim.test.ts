@@ -99,15 +99,22 @@ test('no claimable fresh rows routes 100% of claims to the backlog lane without 
   assert.equal(scheduler.getClaimSeq(), 0);
 });
 
-test('buildCommunityRetryLaneSelectSql uses exact complement predicates and preserves SKIP LOCKED', () => {
+test('buildCommunityRetryLaneSelectSql uses exact complement predicates, untouched-first fresh order, and preserves SKIP LOCKED', () => {
   const nonAi = nonAiClassificationEligibilitySql('$7', '$8');
+  const freshUntouchedSql = buildCommunityRetryLaneSelectSql('fresh_untouched', nonAi);
   const freshSql = buildCommunityRetryLaneSelectSql('fresh', nonAi);
   const backlogSql = buildCommunityRetryLaneSelectSql('backlog', nonAi);
   const existsSql = communityRetryFreshExistsSql('jobs');
 
+  assert.match(freshUntouchedSql, /first_enqueued_at >= now\(\) - interval '24 hours'/);
+  assert.ok(freshUntouchedSql.includes(existsSql), 'fresh_untouched SQL must verify channels.admitted_at >= now() - 24h');
+  assert.match(freshUntouchedSql, /capacity_deferrals = 0 AND attempts = 0/);
+  assert.match(freshUntouchedSql, /ORDER BY priority DESC,first_enqueued_at ASC,id ASC LIMIT 1 FOR UPDATE SKIP LOCKED/);
+
   assert.match(freshSql, /first_enqueued_at >= now\(\) - interval '24 hours'/);
   assert.ok(freshSql.includes(existsSql), 'fresh SQL must verify channels.admitted_at >= now() - 24h');
-  assert.match(freshSql, /ORDER BY priority DESC,first_enqueued_at ASC,id ASC LIMIT 1 FOR UPDATE SKIP LOCKED/);
+  assert.match(freshSql, /\(capacity_deferrals > 0 OR attempts > 0\)/);
+  assert.match(freshSql, /ORDER BY priority DESC,updated_at ASC,id ASC LIMIT 1 FOR UPDATE SKIP LOCKED/);
 
   assert.ok(
     backlogSql.includes(`NOT (COALESCE(first_enqueued_at, '-infinity'::timestamptz) >= now() - interval '24 hours' AND ${existsSql})`),
@@ -131,7 +138,7 @@ test('lane claiming uses atomic reserve(), avoids negative cache overwrite, and 
   assert.doesNotMatch(ageHelperBody, /oldestEnqueuedAtMs:\s*null/);
   assert.match(ageHelperBody, /communityRetryOldestFreshCache\.delete\(cacheKey\)/);
   assert.match(ageHelperBody, /hasDeniedIds/);
-  assert.match(claimBody, /const lanesToTry: CommunityRetryLane\[\] = lanePlan\.fallback \? \[lanePlan\.primary, lanePlan\.fallback\] : \[lanePlan\.primary\];/);
+  assert.match(claimBody, /orderedLanes\.flatMap\(l => \(l === 'fresh' \? \['fresh_untouched', 'fresh'\] as const : \[l\]\)\)/);
   assert.match(claimBody, /SET status='PROCESSING',locked_by=\$1,locked_at=now\(\),attempts=attempts\+1,updated_at=now\(\) WHERE id=\$2 RETURNING \*/);
   assert.match(claimBody, /INSERT INTO job_attempts\(job_id,attempt_number,generation,status\)/);
   assert.match(dbCore, /export async function recoverStaleJobs\(/);
@@ -270,7 +277,7 @@ test('crawlBrowserTelemetry records real durations, nearest-rank p90, abandons d
   resetCrawlBrowserTelemetryForTests();
 });
 
-test('scheduler.release() preserves reserved backlog turns on failed/denied/empty claims', () => {
+test('scheduler.release() preserves distinct failed backlog turns (capped at 5) and is idempotent per plan', () => {
   const sched = createCommunityRetryLaneScheduler();
   const age = 30 * 60_000; // <2h => 1-in-4
   const p1 = sched.reserve(age);
@@ -283,17 +290,40 @@ test('scheduler.release() preserves reserved backlog turns on failed/denied/empt
   sched.release(p3);
   const p3Retry = sched.reserve(age);
   assert.equal(p3Retry.primary, 'fresh');
-  const p4 = sched.reserve(age);
-  assert.equal(p4.primary, 'backlog');
-  assert.equal(p4.reservedBacklogTurn, true);
-  // Releasing a failed/denied backlog reservation preserves it for the very next claim (capped at 1).
-  sched.release(p4);
-  sched.release(p4);
-  const pNext = sched.reserve(age);
-  assert.equal(pNext.primary, 'backlog');
-  assert.equal(pNext.reservedBacklogTurn, true);
-  const pAfter = sched.reserve(age);
-  assert.equal(pAfter.primary, 'fresh');
+  const b1 = sched.reserve(age);
+  assert.equal(b1.primary, 'backlog');
+  assert.equal(b1.reservedBacklogTurn, true);
+  // Advance another cycle to obtain a second distinct backlog reservation.
+  sched.reserve(age);
+  sched.reserve(age);
+  sched.reserve(age);
+  const b2 = sched.reserve(age);
+  assert.equal(b2.primary, 'backlog');
+  // Duplicate release on the same plan is ignored; two distinct plans preserve 2 backlog turns.
+  sched.release(b1);
+  sched.release(b1);
+  sched.release(b2);
+  assert.equal(sched.reserve(age).primary, 'backlog');
+  assert.equal(sched.reserve(age).primary, 'backlog');
+  assert.equal(sched.reserve(age).primary, 'fresh');
+});
+
+test('telemetry emitters close 60s windows when emitWhenIdle is true', () => {
+  const baseNow = Date.now();
+  resetCrawlBrowserTelemetryForTests(baseNow);
+  assert.equal(maybeEmitCrawlBrowserTelemetry(baseNow + 60_000, 60_000, false), null);
+  const idleBrowser = maybeEmitCrawlBrowserTelemetry(baseNow + 120_000, 60_000, true);
+  assert.ok(idleBrowser !== null);
+  assert.equal(idleBrowser!.pagesEntered, 0);
+  resetCrawlBrowserTelemetryForTests();
+
+  resetPublicAboutPacingForTests();
+  const future = Date.now() + 61_000;
+  assert.equal(maybeEmitPublicAboutPacerTelemetry(future, 60_000, false), null);
+  const idlePacer = maybeEmitPublicAboutPacerTelemetry(future + 60_000, 60_000, true);
+  assert.ok(idlePacer !== null);
+  assert.equal(idlePacer!.byCallerClass.retry.requestsGranted, 0);
+  resetPublicAboutPacingForTests();
 });
 
 test('inspector forwards fetch and aboutOpts to liveChannelDataLoader', () => {

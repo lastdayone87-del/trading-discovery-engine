@@ -78,9 +78,12 @@ export interface CommunityRetryLaneScheduler {
   reset(): void;
 }
 
+export const COMMUNITY_RETRY_MAX_BACKLOG_DEBT = 5;
+
 export function createCommunityRetryLaneScheduler(): CommunityRetryLaneScheduler {
   let claimSeq = 0;
   let pendingBacklogDebt = 0;
+  const releasedPlans = new WeakSet<CommunityRetryLanePlan>();
   return {
     plan(oldestFreshAgeMs) {
       const backlogInterval = resolveBacklogIntervalForFreshAge(oldestFreshAgeMs);
@@ -106,9 +109,12 @@ export function createCommunityRetryLaneScheduler(): CommunityRetryLaneScheduler
     },
     release(plan) {
       if (plan.backlogInterval === null) return;
+      if (releasedPlans.has(plan)) return;
+      releasedPlans.add(plan);
       if (plan.reservedBacklogTurn) {
-        // Cap debt at 1 so an empty queue cannot accumulate unbounded retries.
-        pendingBacklogDebt = 1;
+        // Bound debt to worker concurrency so overlapping rollbacks never lose a turn
+        // and an empty queue cannot trigger a long backlog burst.
+        pendingBacklogDebt = Math.min(COMMUNITY_RETRY_MAX_BACKLOG_DEBT, pendingBacklogDebt + 1);
         return;
       }
       // Only step back non-backlog turns so releasing never skips a backlog slot.

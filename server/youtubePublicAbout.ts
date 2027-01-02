@@ -127,7 +127,21 @@ const PUBLIC_ABOUT_MIN_INTERVAL_MS = 1_000;
 const PUBLIC_ABOUT_RATE_LIMIT_COOLDOWN_MS = 60_000;
 const PUBLIC_ABOUT_CONSENT_COOLDOWN_MS = 5 * 60_000;
 
+let pacerEmitTimer: ReturnType<typeof setInterval> | null = null;
+
+function ensurePacerEmitTimer(): void {
+  if (pacerEmitTimer) return;
+  pacerEmitTimer = setInterval(() => {
+    maybeEmitPublicAboutPacerTelemetry(Date.now(), PACER_EMIT_INTERVAL_MS, true);
+  }, PACER_EMIT_INTERVAL_MS);
+  if (typeof pacerEmitTimer.unref === 'function') pacerEmitTimer.unref();
+}
+
 export function resetPublicAboutPacingForTests(): void {
+  if (pacerEmitTimer) {
+    clearInterval(pacerEmitTimer);
+    pacerEmitTimer = null;
+  }
   publicAboutCooldownUntilMs = 0;
   nextPublicAboutRequestAtMs = 0;
   pacerTelemetry = createPacerTelemetryState();
@@ -174,6 +188,7 @@ export function publicAboutPacerTelemetrySnapshot(nowMs: number = Date.now()): P
 export function maybeEmitPublicAboutPacerTelemetry(
   nowMs: number = Date.now(),
   emitIntervalMs: number = PACER_EMIT_INTERVAL_MS,
+  emitWhenIdle: boolean = false,
 ): PublicAboutPacerTelemetrySnapshot | null {
   if (nowMs - pacerTelemetry.lastEmittedAtMs < emitIntervalMs) return null;
   const hasActivity = PACER_CALLER_CLASSES.some(
@@ -181,7 +196,7 @@ export function maybeEmitPublicAboutPacerTelemetry(
       || pacerTelemetry.byClass[cls].requestsDeadlineRejected > 0
       || pacerTelemetry.byClass[cls].cooldownBlockedCount > 0,
   );
-  if (!hasActivity) {
+  if (!hasActivity && !emitWhenIdle) {
     pacerTelemetry.lastEmittedAtMs = nowMs;
     return null;
   }
@@ -212,6 +227,7 @@ function recordPacerOutcome(
   nowMs: number,
   options?: { granted?: boolean; didFetch?: boolean; cooldownBlocked?: boolean },
 ): void {
+  ensurePacerEmitTimer();
   // Record grant + wait + completion atomically on the active window bucket so
   // window rotations mid-fetch never split or drop an in-flight request.
   const bucket = pacerTelemetry.byClass[callerClass];
@@ -234,6 +250,7 @@ function recordPacerOutcome(
 }
 
 function recordPacerDeadlineRejected(callerClass: PublicAboutCallerClass, nowMs: number = Date.now()): void {
+  ensurePacerEmitTimer();
   pacerTelemetry.byClass[callerClass].requestsDeadlineRejected += 1;
   maybeEmitPublicAboutPacerTelemetry(nowMs);
 }

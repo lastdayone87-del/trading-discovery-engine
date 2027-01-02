@@ -73,11 +73,26 @@ function rotateWindow(nowMs: number = Date.now()): void {
   state.inFlightAtWindowStart = inFlight;
 }
 
+let periodicEmitTimer: ReturnType<typeof setInterval> | null = null;
+
+function ensurePeriodicEmitTimer(): void {
+  if (periodicEmitTimer) return;
+  periodicEmitTimer = setInterval(() => {
+    maybeEmitCrawlBrowserTelemetry(Date.now(), DEFAULT_EMIT_INTERVAL_MS, true);
+  }, DEFAULT_EMIT_INTERVAL_MS);
+  if (typeof periodicEmitTimer.unref === 'function') periodicEmitTimer.unref();
+}
+
 export function resetCrawlBrowserTelemetryForTests(nowMs: number = Date.now()): void {
+  if (periodicEmitTimer) {
+    clearInterval(periodicEmitTimer);
+    periodicEmitTimer = null;
+  }
   state = newState(nowMs);
 }
 
 export function startBrowserRender(): { startedAtMs: number; windowId: number } {
+  ensurePeriodicEmitTimer();
   state.pagesEntered += 1;
   state.activeRenders += 1;
   return { startedAtMs: Date.now(), windowId: state.windowId };
@@ -138,12 +153,14 @@ export function recordBrowserRenderFinish(input: {
 }
 
 export function recordStaticExtractionOutcome(ok: boolean, nowMs: number = Date.now()): void {
+  ensurePeriodicEmitTimer();
   if (ok) state.staticSuccessCount += 1;
   else state.staticFailedCount += 1;
   maybeEmitCrawlBrowserTelemetry(nowMs);
 }
 
 export function recordBrowserEscalation(reason: string, nowMs: number = Date.now()): void {
+  ensurePeriodicEmitTimer();
   state.escalationCount += 1;
   incrementCounter(state.escalationReasons, reason || 'UNSPECIFIED');
   maybeEmitCrawlBrowserTelemetry(nowMs);
@@ -209,6 +226,7 @@ export function crawlBrowserTelemetrySnapshot(nowMs: number = Date.now()): Crawl
 export function maybeEmitCrawlBrowserTelemetry(
   nowMs: number = Date.now(),
   emitIntervalMs: number = DEFAULT_EMIT_INTERVAL_MS,
+  emitWhenIdle: boolean = false,
 ): CrawlBrowserTelemetrySnapshot | null {
   if (nowMs - state.lastEmittedAtMs < emitIntervalMs) return null;
   const hasActivity = state.pagesEntered > 0
@@ -218,7 +236,7 @@ export function maybeEmitCrawlBrowserTelemetry(
     || state.staticSuccessCount > 0
     || state.staticFailedCount > 0
     || state.escalationCount > 0;
-  if (!hasActivity) {
+  if (!hasActivity && !emitWhenIdle) {
     state.lastEmittedAtMs = nowMs;
     return null;
   }
