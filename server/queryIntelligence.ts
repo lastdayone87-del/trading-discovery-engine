@@ -51,7 +51,7 @@ import { parseGenerationMetadata, revalidateQueryRecordAdmission, withQueryAdmis
 import { parseQueryGenerationProvenance } from './queryGenerationProvenance';
 import { rememberQueryCandidates } from './queryGenerationMemory';
 import { isRewardEligibleQuota } from './queryQuality/accounting';
-import { selectionHistoryFor } from './queryQuality/composition';
+import { createSemanticQueryCache, selectionHistoryFor } from './queryQuality/composition';
 import {
   DECAY_HALF_LIFE_DAYS,
   MAX_SELECTION_INDEX,
@@ -2036,9 +2036,10 @@ async function buildSelectorPool(
     };
   });
   const historyEntryById = new Map(historyEntries.map(entry => [entry.id, entry]));
+  const semanticCache = createSemanticQueryCache();
   const historyFor = (query: QueryRecord) => {
     const entry = historyEntryById.get(query.id) || { id: query.id, query: query.query, country: query.country };
-    return selectionHistoryFor(entry, historyEntries);
+    return selectionHistoryFor(entry, historyEntries, semanticCache);
   };
 
   const admissions = new Map<number, QueryRecordAdmission>();
@@ -2053,7 +2054,11 @@ async function buildSelectorPool(
   const digestedById = new Map<number, QueryRecord>();
   const noveltyCooldownCutoff = options.now.getTime();
   for (const query of queries) {
-    const admissionInfo = revalidateQueryRecordAdmission(query, { now: options.nowIso, history: historyFor(query) });
+    const admissionInfo = revalidateQueryRecordAdmission(query, {
+      now: options.nowIso,
+      history: historyFor(query),
+      semanticCache,
+    });
     admissions.set(query.id, admissionInfo);
     if (query.novelty_cooldown_until && Date.parse(query.novelty_cooldown_until) > noveltyCooldownCutoff) continue;
     // Preserved frontier-only lineage rows cannot schedule through the
