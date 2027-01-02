@@ -4731,7 +4731,12 @@ export async function attemptMoliTier(
   const plan = moliBudgetPlan(config, options, spent);
   if (plan.gotoTimeoutMs <= 3000) return first;
   const second = await attemptMoliOnce(seedUrl, options, tierStartedAt, true);
-  return second.kind === 'transient-failure' ? first : second;
+  const secondNotStarted = second.kind === 'incomplete'
+    && (second.reason === 'semaphore-timeout'
+      || second.reason === 'budget-exhausted'
+      || second.reason === 'egress-proxy-unavailable'
+      || second.reason === 'disabled');
+  return second.kind === 'transient-failure' || secondNotStarted ? first : second;
 }
 
 async function attemptMoliOnce(
@@ -5354,6 +5359,22 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
     const deductTierTime = (startedAt: number) => {
       limits.totalTimeoutMs = Math.max(0, limits.totalTimeoutMs - Math.max(0, Date.now() - startedAt - 2000));
     };
+    const NOT_STARTED_TIER_REASONS = new Set(['disabled', 'semaphore-timeout', 'egress-proxy-unavailable', 'budget-exhausted']);
+    const PRE_RENDER_NOT_STARTED_REASONS = new Set(['disabled', 'semaphore-timeout', 'egress-proxy-unavailable']);
+    const isNotStartedTierOutcome = (oc: { kind: string; reason?: string } | null | undefined): boolean => {
+      if (!oc) return false;
+      const reason = String(oc.reason || '');
+      return (oc.kind === 'incomplete' && NOT_STARTED_TIER_REASONS.has(reason))
+        || oc.kind === 'deferred'
+        || (oc.kind === 'transient-failure' && reason === 'cooldown');
+    };
+    const isPreRenderNotStartedOutcome = (oc: { kind: string; reason?: string } | null | undefined): boolean => {
+      if (!oc) return false;
+      const reason = String(oc.reason || '');
+      return (oc.kind === 'incomplete' && PRE_RENDER_NOT_STARTED_REASONS.has(reason))
+        || oc.kind === 'deferred'
+        || (oc.kind === 'transient-failure' && reason === 'cooldown');
+    };
     const recordTier = (engine: string, oc: LightweightTierOutcome | null, startedAt: number) => {
       if (!oc) {
         pushTierTrail({
@@ -5366,12 +5387,9 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
         });
         return;
       }
-      const notStartedReasons = new Set(['disabled', 'semaphore-timeout', 'egress-proxy-unavailable', 'budget-exhausted']);
       const disposition: TierTrailEntry['disposition'] = oc.kind === 'hit' || oc.kind === 'complete-no-match' || oc.kind === 'bot-wall'
         ? 'inspected'
-        : (oc.kind === 'incomplete' && notStartedReasons.has(oc.reason))
-          || oc.kind === 'deferred'
-          || (oc.kind === 'transient-failure' && oc.reason === 'cooldown')
+        : isNotStartedTierOutcome(oc)
           ? 'not-started'
           : 'attempted-failed';
       pushTierTrail({
@@ -5547,8 +5565,8 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
         const kind = result?.kind || 'error';
         const reason = String(result?.reason || '');
         const isDeferred = kind === 'deferred';
-        if (isDeferred) {
-          abandonBrowserRender({ windowId: renderStart.windowId, deferred: true });
+        if (isDeferred || isPreRenderNotStartedOutcome(result)) {
+          abandonBrowserRender({ windowId: renderStart.windowId, deferred: isDeferred });
           return result;
         }
         const ok = kind === 'hit' || kind === 'complete-no-match';

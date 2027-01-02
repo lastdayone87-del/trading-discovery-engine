@@ -2697,7 +2697,8 @@ export async function fetchYouTubeChannelEnrichment(
   stage:1|2|3=1,
   onAdditionalQuota?: YouTubeAdditionalQuotaCallback,
   priority:YouTubeRequestPriority='enrichment',
-  aboutCallerClass: 'retry' | 'admission' | 'enrichment' | 'search' | 'other' = 'enrichment'
+  aboutCallerClass: 'retry' | 'admission' | 'enrichment' | 'search' | 'other' = 'enrichment',
+  deadlineAtMs?: number
 ): Promise<DiscoveredChannelRaw> {
   assertOfficialYouTubeQuotaOriginKnown('fetchYouTubeChannelEnrichment');
   const keyPool = getYouTubeKeyPool();
@@ -2749,14 +2750,19 @@ export async function fetchYouTubeChannelEnrichment(
     publicAboutCheckpoint = await fetchPublicAboutEvidence(
       `https://www.youtube.com/channel/${channelId}`,
       fetch,
-      { callerClass: aboutCallerClass },
+      {
+        callerClass: aboutCallerClass,
+        ...(typeof deadlineAtMs === 'number' && Number.isFinite(deadlineAtMs) ? { deadlineAt: deadlineAtMs } : {}),
+      },
     )
       .catch(error => ({ status: 'TEMPORARY_FAILURE', reason: error instanceof Error ? error.message : String(error) }));
     if (
       publicAboutCheckpoint?.status === 'AUTHORITATIVE_EMPTY'
       || (publicAboutCheckpoint?.status === 'AVAILABLE'
+        && publicAboutCheckpoint.about?.aboutSurfaceComplete === true
         && publicAboutCheckpoint.about?.truncated !== true
-        && publicAboutCheckpoint.about?.externalLinksIncomplete !== true)
+        && publicAboutCheckpoint.about?.externalLinksIncomplete !== true
+        && publicAboutCheckpoint.about?.rootSkippedByDeadline !== true)
     ) {
       publicAboutObservedAt = new Date().toISOString();
     }

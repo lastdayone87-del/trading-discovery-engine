@@ -8,7 +8,7 @@ import {
 } from '../communityRetryPolicy';
 import { runChannelInspection } from '../inspector';
 
-test('isFreshAuthoritativeAboutEvidence enforces authority, valid timestamp, and 24h freshness window', () => {
+test('isFreshAuthoritativeAboutEvidence enforces authority, valid timestamp, and 30d freshness window', () => {
   const nowMs = Date.parse('2026-12-26T12:00:00.000Z');
   const fresh = new Date(nowMs - 60_000).toISOString();
   const boundary = new Date(nowMs - ADMISSION_ABOUT_EVIDENCE_MAX_AGE_MS).toISOString();

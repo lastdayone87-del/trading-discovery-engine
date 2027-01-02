@@ -34,6 +34,13 @@ export interface PublicYouTubeChannelAbout {
   externalLinksIncomplete?: boolean;
   /** True when the independent root fetch was skipped because deadlineAt elapsed. */
   rootSkippedByDeadline?: boolean;
+  /**
+   * True ONLY when every required distinct surface (/about and root, unless
+   * identical URL) was conclusively acquired or definitively absent (404/410),
+   * untruncated, and not deadline-skipped. Callers must require this positive
+   * signal before persisting About evidence as authoritative.
+   */
+  aboutSurfaceComplete?: boolean;
   /** Both surfaces definitively absent (HTTP 404/410): authoritative empty. */
   aboutDefinitiveNotFound?: boolean;
 }
@@ -150,11 +157,151 @@ function ensurePacerEmitTimer(): void {
   scheduleNextPacerEmit();
 }
 
+type PacerPriorityLane = 'high' | 'normal';
+
+interface PacerWaiter {
+  lane: PacerPriorityLane;
+  callerClass: PublicAboutCallerClass;
+  enqueuedAtMs: number;
+  deadlineAt?: number;
+  settled: boolean;
+  deadlineTimer?: ReturnType<typeof setTimeout>;
+  resolve: (value: { allowed: boolean; waitMs: number }) => void;
+}
+
+const PACER_HIGH_PRIORITY_CLASSES = new Set<PublicAboutCallerClass>(['admission', 'search']);
+const PACER_MAX_CONSECUTIVE_HIGH = 4;
+
+const pacerHighQueue: PacerWaiter[] = [];
+const pacerNormalQueue: PacerWaiter[] = [];
+let pacerSlotTimer: ReturnType<typeof setTimeout> | null = null;
+let pacerConsecutiveHighGrants = 0;
+
+function pacerLaneForCaller(callerClass: PublicAboutCallerClass): PacerPriorityLane {
+  return PACER_HIGH_PRIORITY_CLASSES.has(callerClass) ? 'high' : 'normal';
+}
+
+function clearPacerQueues(): void {
+  if (pacerSlotTimer) {
+    clearTimeout(pacerSlotTimer);
+    pacerSlotTimer = null;
+  }
+  for (const queue of [pacerHighQueue, pacerNormalQueue]) {
+    while (queue.length > 0) {
+      const waiter = queue.shift()!;
+      if (waiter.deadlineTimer) clearTimeout(waiter.deadlineTimer);
+      if (!waiter.settled) {
+        waiter.settled = true;
+        waiter.resolve({ allowed: false, waitMs: 0 });
+      }
+    }
+  }
+  pacerConsecutiveHighGrants = 0;
+}
+
+function cancelPacerSlotTimerIfIdle(): void {
+  if (pacerHighQueue.length === 0 && pacerNormalQueue.length === 0 && pacerSlotTimer) {
+    clearTimeout(pacerSlotTimer);
+    pacerSlotTimer = null;
+  }
+}
+
+function purgeExpiredPacerWaiters(nowMs: number): void {
+  for (const queue of [pacerHighQueue, pacerNormalQueue]) {
+    for (let i = queue.length - 1; i >= 0; i -= 1) {
+      const w = queue[i];
+      if (w.settled || (typeof w.deadlineAt === 'number' && Number.isFinite(w.deadlineAt) && nowMs >= w.deadlineAt)) {
+        queue.splice(i, 1);
+        if (w.deadlineTimer) clearTimeout(w.deadlineTimer);
+        if (!w.settled) {
+          w.settled = true;
+          recordPacerDeadlineRejected(w.callerClass, nowMs);
+          w.resolve({ allowed: false, waitMs: Math.max(0, nowMs - w.enqueuedAtMs) });
+        }
+      }
+    }
+  }
+  cancelPacerSlotTimerIfIdle();
+}
+
+function estimateEarliestPacerStartMs(nowMs: number, targetLane: PacerPriorityLane): number {
+  const highDeadlines = pacerHighQueue.map(w => w.deadlineAt);
+  const normalDeadlines = pacerNormalQueue.map(w => w.deadlineAt);
+  let highIdx = 0;
+  let normalIdx = 0;
+  let slotMs = Math.max(nowMs, nextPublicAboutRequestAtMs);
+  let consecutiveHigh = pacerConsecutiveHighGrants;
+  const skipExpired = (arr: Array<number | undefined>, idx: number): number => {
+    while (idx < arr.length) {
+      const d = arr[idx];
+      if (typeof d === 'number' && Number.isFinite(d) && slotMs >= d) idx += 1;
+      else break;
+    }
+    return idx;
+  };
+  while (true) {
+    highIdx = skipExpired(highDeadlines, highIdx);
+    normalIdx = skipExpired(normalDeadlines, normalIdx);
+    const hasHighAhead = highIdx < highDeadlines.length;
+    const hasNormalAhead = normalIdx < normalDeadlines.length;
+    const hasHigh = hasHighAhead || targetLane === 'high';
+    const hasNormal = hasNormalAhead || targetLane === 'normal';
+    const pickHigh = hasHigh && (!hasNormal || consecutiveHigh < PACER_MAX_CONSECUTIVE_HIGH);
+    if (pickHigh) {
+      if (!hasHighAhead && targetLane === 'high') return slotMs;
+      highIdx += 1;
+      consecutiveHigh += 1;
+    } else {
+      if (!hasNormalAhead && targetLane === 'normal') return slotMs;
+      normalIdx += 1;
+      consecutiveHigh = 0;
+    }
+    slotMs += PUBLIC_ABOUT_MIN_INTERVAL_MS;
+  }
+}
+
+function pickNextPacerWaiter(): PacerWaiter | undefined {
+  const hasHigh = pacerHighQueue.length > 0;
+  const hasNormal = pacerNormalQueue.length > 0;
+  if (!hasHigh && !hasNormal) return undefined;
+  if (hasHigh && (!hasNormal || pacerConsecutiveHighGrants < PACER_MAX_CONSECUTIVE_HIGH)) {
+    pacerConsecutiveHighGrants += 1;
+    return pacerHighQueue.shift();
+  }
+  pacerConsecutiveHighGrants = 0;
+  return pacerNormalQueue.shift();
+}
+
+function schedulePacerSlotTimer(): void {
+  if (pacerSlotTimer) return;
+  if (pacerHighQueue.length === 0 && pacerNormalQueue.length === 0) return;
+  const delayMs = Math.max(0, nextPublicAboutRequestAtMs - Date.now());
+  pacerSlotTimer = setTimeout(() => {
+    pacerSlotTimer = null;
+    const now = Date.now();
+    purgeExpiredPacerWaiters(now);
+    const next = pickNextPacerWaiter();
+    if (!next) return;
+    if (next.deadlineTimer) clearTimeout(next.deadlineTimer);
+    next.settled = true;
+    flushUnusedSlotMs(now);
+    // Strict global 1 req/s spacing regardless of lane priority.
+    nextPublicAboutRequestAtMs = now + PUBLIC_ABOUT_MIN_INTERVAL_MS;
+    next.resolve({ allowed: true, waitMs: Math.max(0, now - next.enqueuedAtMs) });
+    schedulePacerSlotTimer();
+  }, delayMs);
+}
+
 export function resetPublicAboutPacingForTests(): void {
   clearPacerEmitTimer();
+  clearPacerQueues();
   publicAboutCooldownUntilMs = 0;
   nextPublicAboutRequestAtMs = 0;
   pacerTelemetry = createPacerTelemetryState();
+}
+
+export function hasActivePacerSlotTimerForTests(): boolean {
+  return pacerSlotTimer !== null;
 }
 
 export function publicAboutCooldownRemainingMs(now: number = Date.now()): number {
@@ -271,16 +418,52 @@ async function pacePublicAboutRequest(
   callerClass: PublicAboutCallerClass = 'other',
 ): Promise<{ allowed: boolean; waitMs: number }> {
   const now = Date.now();
-  const scheduled = Math.max(now, nextPublicAboutRequestAtMs);
-  if (typeof deadlineAt === 'number' && Number.isFinite(deadlineAt) && scheduled >= deadlineAt) {
+  purgeExpiredPacerWaiters(now);
+  const hasDeadline = typeof deadlineAt === 'number' && Number.isFinite(deadlineAt);
+  const lane = pacerLaneForCaller(callerClass);
+  const earliestStartMs = estimateEarliestPacerStartMs(now, lane);
+  if (hasDeadline && earliestStartMs >= deadlineAt) {
     recordPacerDeadlineRejected(callerClass, now);
     return { allowed: false, waitMs: 0 };
   }
-  flushUnusedSlotMs(now);
-  nextPublicAboutRequestAtMs = scheduled + PUBLIC_ABOUT_MIN_INTERVAL_MS;
-  const waitMs = Math.max(0, scheduled - now);
-  if (waitMs > 0) await new Promise(resolve => setTimeout(resolve, waitMs));
-  return { allowed: true, waitMs: Math.max(0, Date.now() - now) };
+  if (
+    !pacerSlotTimer
+    && pacerHighQueue.length === 0
+    && pacerNormalQueue.length === 0
+    && now >= nextPublicAboutRequestAtMs
+  ) {
+    flushUnusedSlotMs(now);
+    nextPublicAboutRequestAtMs = now + PUBLIC_ABOUT_MIN_INTERVAL_MS;
+    if (lane === 'high') pacerConsecutiveHighGrants = Math.min(PACER_MAX_CONSECUTIVE_HIGH, pacerConsecutiveHighGrants + 1);
+    else pacerConsecutiveHighGrants = 0;
+    return { allowed: true, waitMs: 0 };
+  }
+  return new Promise<{ allowed: boolean; waitMs: number }>((resolve) => {
+    const queue = lane === 'high' ? pacerHighQueue : pacerNormalQueue;
+    const waiter: PacerWaiter = {
+      lane,
+      callerClass,
+      enqueuedAtMs: now,
+      deadlineAt: hasDeadline ? deadlineAt : undefined,
+      settled: false,
+      resolve,
+    };
+    if (hasDeadline) {
+      const remainingMs = Math.max(1, deadlineAt - now);
+      waiter.deadlineTimer = setTimeout(() => {
+        if (waiter.settled) return;
+        waiter.settled = true;
+        const idx = queue.indexOf(waiter);
+        if (idx >= 0) queue.splice(idx, 1);
+        cancelPacerSlotTimerIfIdle();
+        recordPacerDeadlineRejected(callerClass, Date.now());
+        resolve({ allowed: false, waitMs: Math.max(0, Date.now() - waiter.enqueuedAtMs) });
+      }, remainingMs);
+      if (typeof waiter.deadlineTimer.unref === 'function') waiter.deadlineTimer.unref();
+    }
+    queue.push(waiter);
+    schedulePacerSlotTimer();
+  });
 }
 
 /** Match inspection short-bio threshold: treat under 20 chars as insufficient About text. */
@@ -802,12 +985,21 @@ export async function fetchLiveYouTubeChannelData(
     // a definitive empty About page: return null so callers record
     // ATTEMPTED_FAILED (retryable) instead of ATTEMPTED_EMPTY (terminal).
     if (truncated && !bio?.trim() && channelLinks.length === 0) return null;
-    const externalLinksIncomplete = ((!aboutPage || truncated) && channelLinks.length === 0) || rootSkippedByDeadline;
+    const aboutUnavailable = !aboutPage && aboutFetch.status !== 'NOT_FOUND';
+    const externalLinksIncomplete = ((aboutUnavailable || truncated) && channelLinks.length === 0) || rootSkippedByDeadline;
+    const aboutSurfaceConclusive = aboutFetch.status === 'AVAILABLE' || aboutFetch.status === 'NOT_FOUND';
+    const rootSurfaceConclusive = rootFetch === null || rootFetch.status === 'AVAILABLE' || rootFetch.status === 'NOT_FOUND';
+    const aboutSurfaceComplete = aboutSurfaceConclusive
+      && rootSurfaceConclusive
+      && !truncated
+      && !rootSkippedByDeadline
+      && !externalLinksIncomplete;
     return {
       ...(bio?.trim() ? { bio } : {}),
       ...(channelLinks.length ? { channelLinks } : {}),
       ...(externalLinksIncomplete ? { externalLinksIncomplete: true } : {}),
       ...(rootSkippedByDeadline ? { rootSkippedByDeadline: true } : {}),
+      ...(aboutSurfaceComplete ? { aboutSurfaceComplete: true } : {}),
       thumbnailUrl: aboutParsed?.thumbnailUrl || rootParsed?.thumbnailUrl,
       ...(subscriberCountText ? { subscriberCountText } : {}),
       // Debug HTML/log must describe the surface that supplied the selected
@@ -832,10 +1024,20 @@ export async function fetchLiveYouTubeChannelData(
 export async function fetchPublicAboutEvidence(
   youtubeUrl: string,
   fetchImpl: typeof fetch = fetch,
-  options?: Pick<PublicAboutRequestOptions, 'callerClass' | 'onTiming'>,
+  options?: Pick<PublicAboutRequestOptions, 'callerClass' | 'onTiming' | 'deadlineAt'>,
 ): Promise<{ status: PublicAboutAcquisitionStatus; about?: PublicYouTubeChannelAbout; reason?: string }> {
   if (!youtubeUrl || !youtubeUrl.startsWith('http')) {
     return { status: 'NOT_FOUND', reason: 'INVALID_URL' };
+  }
+  const deadlineAt = typeof options?.deadlineAt === 'number' && Number.isFinite(options.deadlineAt)
+    ? options.deadlineAt
+    : undefined;
+  const remainingTimeoutMs = (): number => deadlineAt === undefined
+    ? 20_000
+    : Math.max(1, Math.min(20_000, deadlineAt - Date.now()));
+  if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
+    recordPacerDeadlineRejected(options?.callerClass ?? 'other');
+    return { status: 'TEMPORARY_FAILURE', reason: 'DEADLINE_EXCEEDED' };
   }
   const cooldownRemaining = publicAboutCooldownRemainingMs();
   if (cooldownRemaining > 0) {
@@ -852,14 +1054,23 @@ export async function fetchPublicAboutEvidence(
   const aboutUrl = youtubeChannelAboutUrl(youtubeUrl);
   // Sequential About-then-root (see fetchLiveYouTubeChannelData): root is an
   // independent evidence surface and is always fetched, one at a time.
-  const aboutPage = await fetchPublicYouTubePageDetailed(aboutUrl, 0, fetchImpl, 20_000, undefined, pacingOpts);
-  const rootPage = aboutUrl === youtubeUrl
+  const aboutPage = await fetchPublicYouTubePageDetailed(aboutUrl, 0, fetchImpl, remainingTimeoutMs(), deadlineAt, pacingOpts);
+  const rootSkippedBeforeFetch = aboutUrl !== youtubeUrl && deadlineAt !== undefined && Date.now() >= deadlineAt;
+  const rootPage = aboutUrl === youtubeUrl || rootSkippedBeforeFetch
     ? null
-    : await fetchPublicYouTubePageDetailed(youtubeUrl, 0, fetchImpl, 20_000, undefined, pacingOpts);
+    : await fetchPublicYouTubePageDetailed(youtubeUrl, 0, fetchImpl, remainingTimeoutMs(), deadlineAt, pacingOpts);
+  const rootSkippedByDeadline = rootSkippedBeforeFetch
+    || (rootPage?.status === 'TEMPORARY_FAILURE'
+      && (rootPage.reason === 'DEADLINE_EXCEEDED'
+        || (rootPage.reason === 'TIMEOUT' && deadlineAt !== undefined && Date.now() >= deadlineAt)));
   const pageStatuses = [aboutPage?.status, rootPage?.status].filter(Boolean) as string[];
   const priority: PublicAboutAcquisitionStatus[] = ['RATE_LIMITED', 'CONSENT_BLOCKED', 'TEMPORARY_FAILURE', 'INCOMPLETE_RESPONSE', 'NOT_FOUND'];
   const failureStatus = priority.find(candidate => pageStatuses.includes(candidate) && candidate !== 'NOT_FOUND');
+  const hasIndependentHardBlock = failureStatus === 'RATE_LIMITED' || failureStatus === 'CONSENT_BLOCKED';
   if (!pageStatuses.includes('AVAILABLE')) {
+    if (rootSkippedByDeadline && !hasIndependentHardBlock) {
+      return { status: 'TEMPORARY_FAILURE', reason: 'DEADLINE_EXCEEDED' };
+    }
     return { status: failureStatus || 'NOT_FOUND', reason: pageStatuses.join(',') };
   }
   const aboutParsed = aboutPage?.status === 'AVAILABLE' && aboutPage.html
@@ -877,17 +1088,29 @@ export async function fetchPublicAboutEvidence(
   if (truncated && !hasUsableMetadata) {
     return { status: 'INCOMPLETE_RESPONSE', reason: 'TRUNCATED_WITHOUT_EVIDENCE' };
   }
+  const externalLinksIncomplete = Boolean(failureStatus) || truncated || rootSkippedByDeadline;
+  const aboutSurfaceConclusive = aboutPage?.status === 'AVAILABLE' || aboutPage?.status === 'NOT_FOUND';
+  const rootSurfaceConclusive = rootPage === null || rootPage.status === 'AVAILABLE' || rootPage.status === 'NOT_FOUND';
+  const aboutSurfaceComplete = aboutSurfaceConclusive
+    && rootSurfaceConclusive
+    && !truncated
+    && !rootSkippedByDeadline
+    && (aboutPage?.status === 'NOT_FOUND' || !externalLinksIncomplete);
   const about: PublicYouTubeChannelAbout = {
     ...(bio?.trim() ? { bio } : {}),
     ...(channelLinks.length ? { channelLinks } : {}),
-    ...((failureStatus || truncated) && channelLinks.length === 0 ? { externalLinksIncomplete: true } : {}),
+    ...(externalLinksIncomplete ? { externalLinksIncomplete: true } : {}),
+    ...(rootSkippedByDeadline ? { rootSkippedByDeadline: true } : {}),
+    ...(aboutSurfaceComplete ? { aboutSurfaceComplete: true } : {}),
     thumbnailUrl: aboutParsed?.thumbnailUrl || rootParsed?.thumbnailUrl,
     ...(subscriberCountText ? { subscriberCountText } : {}),
     ...(truncated ? { truncated: true } : {}),
   };
   if (hasUsableMetadata) return { status: 'AVAILABLE', about };
-  // A successful but empty page cannot erase a failed companion surface.
-  // Subscriber-only or link-only metadata is usable and already returned above.
+  // A successful but empty page cannot erase a failed or deadline-skipped companion surface.
+  // Preserve independent rate-limit / consent blocks ahead of the deadline reason.
+  if (hasIndependentHardBlock) return { status: failureStatus, reason: pageStatuses.join(',') };
+  if (rootSkippedByDeadline) return { status: 'TEMPORARY_FAILURE', reason: 'DEADLINE_EXCEEDED' };
   if (failureStatus) return { status: failureStatus, reason: pageStatuses.join(',') };
   return { status: 'AUTHORITATIVE_EMPTY', about };
 }

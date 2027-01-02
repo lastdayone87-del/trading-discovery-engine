@@ -227,7 +227,7 @@ import {recordAdmissionShadow} from './candidateAdmission/shadowEvaluator';
 import { bumpCommunitySaturationDeferral } from './operationsTelemetry';
 import { acquisitionEvidenceFromObservations } from './acquisitionFailureClassification';
 import { canContinueCommunityInspectionAfterDegradedManualClassification } from './manualRecheckPolicy';
-import {COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE, COMMUNITY_ACQUISITION_REQUIRED, COMMUNITY_ACQUISITION_RETRY_PRIORITY, COMMUNITY_RETRY_REASON, FOUND_GAP_RETRYABLE_FAILURE_CLASSES, buildCommunityRetryJobMetadata, communityAcquisitionRetryKey, isAttemptFreeCommunityFailure, isFreshAuthoritativeAboutEvidence, attemptFreeDiscordValidation, communityDeferralCodeForError, communityRetryDirectiveOwnsDurableWork, rawDetailsFromCommunityRetryPayload, retryAtFromUnknown, retryReasonFromError, type CommunityRetryDirective} from './communityRetryPolicy';
+import {COMMUNITY_ACQUISITION_CAPACITY_UNAVAILABLE, COMMUNITY_ACQUISITION_REQUIRED, COMMUNITY_ACQUISITION_RETRY_PRIORITY, COMMUNITY_RETRY_REASON, FOUND_GAP_RETRYABLE_FAILURE_CLASSES, boundCommunityCachedRawDetails, buildCommunityRetryJobMetadata, communityAcquisitionRetryKey, isAttemptFreeCommunityFailure, isFreshAuthoritativeAboutEvidence, attemptFreeDiscordValidation, communityDeferralCodeForError, communityRetryDirectiveOwnsDurableWork, rawDetailsFromCommunityRetryPayload, retryAtFromUnknown, retryReasonFromError, type CommunityRetryDirective} from './communityRetryPolicy';
 export { communityAcquisitionRetryKey } from './communityRetryPolicy';
 import { classifyProviderRunOutcome, type ProviderRunOutcome } from './providerCapacityDiagnostics';
 import { discordCandidateCompositeRank } from './discordOwnershipSelection';
@@ -2197,6 +2197,7 @@ async function runCommunityLedgerRetrySlice(
       false,
       {
         jobId: job.id,
+        workerId: job.locked_by || null,
         attemptNumber: job.attempts,
         generation: job.reopen_generation,
         isRetryOwnedReacquire: true,
@@ -2546,7 +2547,7 @@ export async function processNextSearchJob(
         false,
         false,
         false,
-        {jobId:job.id,attemptNumber:job.attempts,generation:job.reopen_generation,isRetryOwnedReacquire:true,clickOffsets:resolveInspectionClickOffsets(job.payload.clickOffsets)},
+        {jobId:job.id,workerId:job.locked_by||null,attemptNumber:job.attempts,generation:job.reopen_generation,isRetryOwnedReacquire:true,clickOffsets:resolveInspectionClickOffsets(job.payload.clickOffsets)},
         {lane:acquisitionLaneForJobType(job.type),jobType:job.type,jobId:job.id,slicePass:Math.max(1,legacyRetryState.sliceCount+1)},
         {
           legacyRetryBudget,
@@ -5093,6 +5094,69 @@ export async function persistCommunityRetryClickOffsets(
   );
 }
 
+/**
+ * Persist authoritative, untruncated YouTube About bio & links fetched during a
+ * RETRY_COMMUNITY_ACQUISITION attempt onto `payload.cachedMetadata` so later
+ * retries reuse them within the 30-day window instead of re-fetching About.
+ * Uses a JSONB merge guarded by status='PROCESSING' and optional claim fencing
+ * so concurrent admission/clickOffset/legacyRetryState updates are preserved.
+ */
+export async function persistCommunityRetryAboutCache(
+  jobId: string,
+  about: {
+    description?: string;
+    channelLinks?: string[];
+    aboutEvidenceAuthoritative?: boolean;
+    aboutEvidenceObservedAt?: string;
+    channelThumbnailUrl?: string;
+  },
+  clientOverride?: { query(sql: string, params?: unknown[]): Promise<unknown> },
+  claim?: { workerId?: string | null; attemptNumber?: number; generation?: number },
+): Promise<void> {
+  if (!jobId || about.aboutEvidenceAuthoritative !== true || !about.aboutEvidenceObservedAt) return;
+  const bounded = boundCommunityCachedRawDetails({
+    description: about.description,
+    channelLinks: about.channelLinks,
+    aboutEvidenceAuthoritative: true,
+    aboutEvidenceObservedAt: about.aboutEvidenceObservedAt,
+    channelThumbnailUrl: about.channelThumbnailUrl,
+  });
+  // Refuse to persist if bounding stripped authority (truncated bio/links or invalid timestamp).
+  if (bounded.aboutEvidenceAuthoritative !== true || !bounded.aboutEvidenceObservedAt) return;
+  const patch: Record<string, unknown> = {
+    aboutEvidenceAuthoritative: true,
+    aboutEvidenceObservedAt: bounded.aboutEvidenceObservedAt,
+  };
+  if (about.description !== undefined) {
+    patch.description = typeof bounded.description === 'string' ? bounded.description : '';
+  }
+  if (about.channelLinks !== undefined) {
+    patch.channelLinks = Array.isArray(bounded.channelLinks) ? bounded.channelLinks : [];
+  }
+  if (bounded.channelThumbnailUrl) patch.channelThumbnailUrl = bounded.channelThumbnailUrl;
+  const db = clientOverride || await getDb();
+  const params: unknown[] = [jobId, JSON.stringify(patch)];
+  const fence: string[] = [];
+  if (claim?.workerId) {
+    params.push(claim.workerId);
+    fence.push(`locked_by=$${params.length}`);
+  }
+  if (typeof claim?.attemptNumber === 'number' && Number.isFinite(claim.attemptNumber)) {
+    params.push(claim.attemptNumber);
+    fence.push(`attempts=$${params.length}`);
+  }
+  if (typeof claim?.generation === 'number' && Number.isFinite(claim.generation)) {
+    params.push(claim.generation);
+    fence.push(`COALESCE(reopen_generation,0)=$${params.length}`);
+  }
+  const freshnessGuard = `AND (jsonb_typeof(payload->'cachedMetadata') IS DISTINCT FROM 'object' OR COALESCE(payload->'cachedMetadata'->>'aboutEvidenceAuthoritative','') <> 'true' OR COALESCE(payload->'cachedMetadata'->>'aboutEvidenceObservedAt','') !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$' OR (payload->'cachedMetadata'->>'aboutEvidenceObservedAt')::timestamptz < ($2::jsonb->>'aboutEvidenceObservedAt')::timestamptz)`;
+  const fenceSql = fence.length ? ` AND ${fence.join(' AND ')}` : '';
+  await db.query(
+    `UPDATE jobs SET payload=(payload - 'cachedMetadata') || jsonb_build_object('cachedMetadata',CASE WHEN jsonb_typeof(payload->'cachedMetadata')='object' THEN payload->'cachedMetadata' ELSE '{}'::jsonb END || $2::jsonb),updated_at=now() WHERE id=$1 AND status='PROCESSING'${fenceSql} ${freshnessGuard}`,
+    params,
+  );
+}
+
 /** Persist Stage 1 legacy retry slice progress on the currently processing
  * retry job so worker restarts or attempt-free deferred slices resume where
  * the previous slice left off without losing unfinished URLs. */
@@ -5650,7 +5714,7 @@ export async function inspectAndValidateChannel(
   isManualScan: boolean = false,
   enableDebug: boolean = false,
   scheduleRetry: boolean = true,
-  executionMarker?: { jobId: string; attemptNumber: number; generation?: number; isRetryOwnedReacquire?: boolean; clickOffsets?: Record<string, number> },
+  executionMarker?: { jobId: string; workerId?: string | null; attemptNumber: number; generation?: number; isRetryOwnedReacquire?: boolean; clickOffsets?: Record<string, number> },
   attribution?: ChannelInspectionAttributionInput,
   inspectionScope?: { allowedUrls?: ReadonlySet<string>; seedUrls?: Array<{url:string;surface:string;leaseToken?:string|null;priority?:number}>; slicePass?: number; urlOnlyRetry?: boolean; youtubeDeadlineAt?: number; legacyRetryBudget?: LegacyRetryBudget; stageTimer?: RetryStageTimer; onLegacySeedProgress?: (progress: LegacyRetryProgress) => Promise<void> | void },
 ): Promise<{ debugLog?: any; inspection?: Awaited<ReturnType<typeof runChannelInspection>>; retryDirective?: CommunityRetryDirective; candidatePersistenceOk?: boolean } | void> {
@@ -5881,6 +5945,27 @@ export async function inspectAndValidateChannel(
     if(executionMarker?.jobId&&inspection.nextClickOffsets&&Object.keys(inspection.nextClickOffsets).length){
       await persistCommunityRetryClickOffsets(executionMarker.jobId,inspection.nextClickOffsets).catch(error=>{
         console.warn(JSON.stringify({event:'community_retry_click_offsets_persist_failed',jobId:executionMarker.jobId,channelId:channel.channel_id,error:error instanceof Error?error.message:String(error),timestamp:new Date().toISOString()}));
+      });
+    }
+    if(
+      executionMarker?.jobId
+      &&inspection.observedAboutEvidenceAuthoritative===true
+      &&inspection.observedAboutEvidenceObservedAt
+      &&inspection.observedAboutEvidenceObservedAt!==rawDetails?.aboutEvidenceObservedAt
+    ){
+      await persistCommunityRetryAboutCache(
+        executionMarker.jobId,
+        {
+          ...(inspection.observedAboutBioAuthoritative!==undefined?{description:inspection.observedAboutBioAuthoritative}:{}),
+          ...(inspection.observedAboutLinksAuthoritative!==undefined?{channelLinks:inspection.observedAboutLinksAuthoritative}:{}),
+          aboutEvidenceAuthoritative:true,
+          aboutEvidenceObservedAt:inspection.observedAboutEvidenceObservedAt,
+          ...(inspection.extractedThumbnailUrl?{channelThumbnailUrl:inspection.extractedThumbnailUrl}:{}),
+        },
+        undefined,
+        {workerId:executionMarker.workerId,attemptNumber:executionMarker.attemptNumber,generation:executionMarker.generation},
+      ).catch(error=>{
+        console.warn(JSON.stringify({event:'community_retry_about_cache_persist_failed',jobId:executionMarker.jobId,channelId:channel.channel_id,error:error instanceof Error?error.message:String(error),timestamp:new Date().toISOString()}));
       });
     }
     // Public YouTube surfaces are a separate high-yield acquisition path.
