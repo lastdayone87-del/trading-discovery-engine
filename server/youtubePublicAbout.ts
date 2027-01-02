@@ -300,6 +300,10 @@ export function resetPublicAboutPacingForTests(): void {
   pacerTelemetry = createPacerTelemetryState();
 }
 
+export function hasActivePacerSlotTimerForTests(): boolean {
+  return pacerSlotTimer !== null;
+}
+
 export function publicAboutCooldownRemainingMs(now: number = Date.now()): number {
   return Math.max(0, publicAboutCooldownUntilMs - now);
 }
@@ -981,14 +985,15 @@ export async function fetchLiveYouTubeChannelData(
     // a definitive empty About page: return null so callers record
     // ATTEMPTED_FAILED (retryable) instead of ATTEMPTED_EMPTY (terminal).
     if (truncated && !bio?.trim() && channelLinks.length === 0) return null;
-    const externalLinksIncomplete = ((!aboutPage || truncated) && channelLinks.length === 0) || rootSkippedByDeadline;
+    const aboutUnavailable = !aboutPage && aboutFetch.status !== 'NOT_FOUND';
+    const externalLinksIncomplete = ((aboutUnavailable || truncated) && channelLinks.length === 0) || rootSkippedByDeadline;
     const aboutSurfaceConclusive = aboutFetch.status === 'AVAILABLE' || aboutFetch.status === 'NOT_FOUND';
     const rootSurfaceConclusive = rootFetch === null || rootFetch.status === 'AVAILABLE' || rootFetch.status === 'NOT_FOUND';
     const aboutSurfaceComplete = aboutSurfaceConclusive
       && rootSurfaceConclusive
       && !truncated
       && !rootSkippedByDeadline
-      && (aboutFetch.status === 'NOT_FOUND' || !externalLinksIncomplete);
+      && !externalLinksIncomplete;
     return {
       ...(bio?.trim() ? { bio } : {}),
       ...(channelLinks.length ? { channelLinks } : {}),

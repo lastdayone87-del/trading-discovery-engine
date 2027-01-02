@@ -11,6 +11,7 @@ import {
   fetchLiveYouTubeChannelData,
   fetchPublicAboutEvidence,
   fetchPublicYouTubePageDetailed,
+  hasActivePacerSlotTimerForTests,
   publicAboutPacerTelemetrySnapshot,
   resetPublicAboutPacingForTests,
 } from './youtubePublicAbout';
@@ -400,11 +401,13 @@ test('fetchLiveYouTubeChannelData sets aboutSurfaceComplete only when both /abou
     };
     const r4 = await fetchLiveYouTubeChannelData('https://www.youtube.com/channel/UCabout404', false, about404RootOk);
     assert.ok(r4);
+    assert.equal(r4.externalLinksIncomplete, undefined);
     assert.equal(r4.aboutSurfaceComplete, true);
 
     // Also verify fetchPublicAboutEvidence sets aboutSurfaceComplete on conclusive /about 404 + OK root
     const e4 = await fetchPublicAboutEvidence('https://www.youtube.com/channel/UCevabout404', about404RootOk, { callerClass: 'admission' });
     assert.equal(e4.status, 'AVAILABLE');
+    assert.equal(e4.about?.externalLinksIncomplete, undefined);
     assert.equal(e4.about?.aboutSurfaceComplete, true);
 
     // And fetchPublicAboutEvidence does NOT set aboutSurfaceComplete when /about succeeds with link and root returns 500
@@ -462,6 +465,7 @@ test('persistCommunityRetryAboutCache writes explicit empty fields and enforces 
       if (!current) return { rows: [], rowCount: 0 };
       const hasTsGuard = sql.includes("aboutEvidenceObservedAt')::timestamptz < ($2::jsonb->>'aboutEvidenceObservedAt')::timestamptz");
       assert.ok(hasTsGuard, 'UPDATE must include atomic timestamptz freshness guard');
+      assert.match(sql, /CASE WHEN jsonb_typeof\(payload->'cachedMetadata'\)='object' THEN payload->'cachedMetadata' ELSE '\{\}'::jsonb END \|\| \$2::jsonb/);
       const curAuth = current.aboutEvidenceAuthoritative === true;
       const curMs = Date.parse(String(current.aboutEvidenceObservedAt || ''));
       const nextMs = Date.parse(String(patch.aboutEvidenceObservedAt || ''));
@@ -591,6 +595,50 @@ test('pacer purges stale expired waiters before estimating start and clears idle
     assert.equal(publicAboutPacerTelemetrySnapshot(fakeNow).byCallerClass.retry.requestsDeadlineRejected, 1);
   } finally {
     Date.now = realNow;
+    resetPublicAboutPacingForTests();
+  }
+});
+
+test('waiter deadlineTimer cancels idle pacerSlotTimer immediately when last queued waiter expires after high-priority grant', async () => {
+  resetPublicAboutPacingForTests();
+  try {
+    const fakeFetch: typeof fetch = async () => new Response('<html><body>ok</body></html>', {
+      status: 200,
+      headers: { 'content-type': 'text/html' },
+    });
+
+    // Consume slot 0 (next slot at +1000ms).
+    await fetchPublicYouTubePageDetailed('https://www.youtube.com/channel/UCt0/about', 0, fakeFetch, 5_000, undefined, { callerClass: 'retry' });
+    // Queue normal waiter with deadline +1400ms (viable before high-priority arrives).
+    const normalP = fetchPublicYouTubePageDetailed(
+      'https://www.youtube.com/channel/UCtnorm/about',
+      0,
+      fakeFetch,
+      5_000,
+      Date.now() + 1_400,
+      { callerClass: 'retry' },
+    );
+    // Queue high-priority waiter that steals the +1000ms slot and pushes next slot to +2000ms (past normal's +1400ms deadline).
+    const highP = fetchPublicYouTubePageDetailed(
+      'https://www.youtube.com/channel/UCthigh/about',
+      0,
+      fakeFetch,
+      5_000,
+      Date.now() + 3_000,
+      { callerClass: 'admission' },
+    );
+
+    const highRes = await highP;
+    assert.equal(highRes.status, 'AVAILABLE');
+    // Slot timer is active while normal waiter is still waiting.
+    assert.equal(hasActivePacerSlotTimerForTests(), true);
+
+    // Wait for normal waiter's own deadlineTimer to expire (NO follow-up request submitted!).
+    const normalRes = await normalP;
+    assert.equal(normalRes.status, 'TEMPORARY_FAILURE');
+    assert.equal(normalRes.reason, 'DEADLINE_EXCEEDED');
+    assert.equal(hasActivePacerSlotTimerForTests(), false);
+  } finally {
     resetPublicAboutPacingForTests();
   }
 });
