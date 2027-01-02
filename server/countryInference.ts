@@ -211,9 +211,36 @@ const COUNTRY_SIGNALS: Record<string, {
 
 const SOCIAL_HOSTS = ['instagram.com', 'x.com', 'twitter.com', 'facebook.com', 'linkedin.com', 'tiktok.com'];
 
+const NORMALIZED_COUNTRY_SIGNALS_MAP = new Map<string, string>();
+for (const country of Object.keys(COUNTRY_SIGNALS)) {
+  const normalized = normalizeCountryName(country);
+  // Preserve .find() first-match semantics if two keys ever normalize identically.
+  if (!NORMALIZED_COUNTRY_SIGNALS_MAP.has(normalized)) {
+    NORMALIZED_COUNTRY_SIGNALS_MAP.set(normalized, country);
+  }
+}
+
+const SUPPORTED_UNIVERSE_SET = new Set(
+  (SUPPORTED_PRODUCTION_COUNTRIES as readonly string[]).map(country =>
+    normalizeCountryName(country),
+  ),
+);
+
 export function canonicalCountry(value: string): string {
   const normalized = normalizeCountryName(value);
-  return COUNTRY_ALIASES[normalized] || Object.keys(COUNTRY_SIGNALS).find(country => normalizeCountryName(country) === normalized) || value.trim();
+  return COUNTRY_ALIASES[normalized] || NORMALIZED_COUNTRY_SIGNALS_MAP.get(normalized) || value.trim();
+}
+
+const ALIAS_SPELLINGS_BY_CANONICAL = new Map<string, string[]>();
+const ISO_ALIAS_BY_CANONICAL = new Map<string, string>();
+for (const [alias, target] of Object.entries(COUNTRY_ALIASES)) {
+  const canonical = canonicalCountry(target);
+  const existing = ALIAS_SPELLINGS_BY_CANONICAL.get(canonical);
+  if (existing) existing.push(alias);
+  else ALIAS_SPELLINGS_BY_CANONICAL.set(canonical, [alias]);
+  if (alias.length === 2 && !ISO_ALIAS_BY_CANONICAL.has(canonical)) {
+    ISO_ALIAS_BY_CANONICAL.set(canonical, alias.toUpperCase());
+  }
 }
 
 /** True only for aliases/canonical names in the country vocabulary. */
@@ -221,16 +248,13 @@ export function isKnownCountry(value: string): boolean {
   const normalized = normalizeCountryName(value);
   if (!normalized) return false;
   if (COUNTRY_ALIASES[normalized]) return true;
-  return Object.keys(COUNTRY_SIGNALS).some(country => normalizeCountryName(country) === normalized);
+  return NORMALIZED_COUNTRY_SIGNALS_MAP.has(normalized);
 }
 
 /** Returns the authoritative two-letter alias for a canonical country identity, when configured. */
 export function countryIsoAlias(value: string): string | null {
   const canonical = canonicalCountry(value);
-  const alias = Object.entries(COUNTRY_ALIASES).find(([key, country]) =>
-    key.length === 2 && canonicalCountry(country) === canonical
-  )?.[0];
-  return alias ? alias.toUpperCase() : null;
+  return ISO_ALIAS_BY_CANONICAL.get(canonical) || null;
 }
 
 /**
@@ -263,8 +287,8 @@ export function countryIdentityTerms(value: string): string[] {
     if (normalized.length >= minLength) terms.add(normalized);
   };
   add(country);
-  for (const [alias, target] of Object.entries(COUNTRY_ALIASES)) {
-    if (canonicalCountry(target) === country) add(alias);
+  for (const alias of ALIAS_SPELLINGS_BY_CANONICAL.get(country) || []) {
+    add(alias);
   }
   const signals = Object.hasOwn(COUNTRY_SIGNALS, country) ? COUNTRY_SIGNALS[country] : undefined;
   if (signals) {
@@ -291,8 +315,28 @@ export function supportedCountryAliasSpellings(): string[] {
   );
 }
 
+const COUNTRY_SIGNAL_ENTRIES = Object.entries(COUNTRY_SIGNALS);
+const SHORT_ACRONYM_PATTERN = /^[a-z]{2,4}$/;
+const SIGNAL_MATCHER_BY_RAW = new Map<string, { lower: string; regex: RegExp | null }>();
+for (const [, signals] of COUNTRY_SIGNAL_ENTRIES) {
+  for (const list of Object.values(signals)) {
+    for (const signal of list) {
+      if (SIGNAL_MATCHER_BY_RAW.has(signal)) continue;
+      const lower = signal.toLocaleLowerCase('en');
+      const regex = SHORT_ACRONYM_PATTERN.test(lower)
+        ? new RegExp(`(?<![\\p{L}\\p{N}_])${lower}(?![\\p{L}\\p{N}_])`, 'iu')
+        : null;
+      SIGNAL_MATCHER_BY_RAW.set(signal, { lower, regex });
+    }
+  }
+}
+
 function includesSignal(text: string, signals: string[]): string | null {
   return signals.find(signal => {
+    const precomputed = SIGNAL_MATCHER_BY_RAW.get(signal);
+    if (precomputed) {
+      return precomputed.regex ? precomputed.regex.test(text) : text.includes(precomputed.lower);
+    }
     const lower = signal.toLocaleLowerCase('en');
     // Short acronyms (e.g. jse/lse/tsx/smi/hose) must match on token
     // boundaries. Raw substring matching turns ordinary words into false
@@ -300,7 +344,7 @@ function includesSignal(text: string, signals: string[]): string | null {
     // Johannesburg exchange; 'false'/'pulse'/'else' is not the London
     // exchange; 'those' is not the Ho Chi Minh exchange; 'smith' is not the
     // Swiss Market Index). Longer phrases keep substring behavior.
-    if (/^[a-z]{2,4}$/.test(lower)) {
+    if (SHORT_ACRONYM_PATTERN.test(lower)) {
       return new RegExp(`(?<![\\p{L}\\p{N}_])${lower}(?![\\p{L}\\p{N}_])`, 'iu').test(text);
     }
     return text.includes(lower);
@@ -333,9 +377,8 @@ function escapeRegExpLiteral(value: string): string {
  */
 function domicileNameVariants(country: string): string[] {
   const canonical = canonicalCountry(country);
-  const fromAliases = Object.entries(COUNTRY_ALIASES)
-    .filter(([, target]) => canonicalCountry(target) === canonical)
-    .map(([alias]) => alias.trim().toLocaleLowerCase('en'));
+  const fromAliases = (ALIAS_SPELLINGS_BY_CANONICAL.get(canonical) || [])
+    .map(alias => alias.trim().toLocaleLowerCase('en'));
   const localized = (BARE_COUNTRY_NAME_VARIANTS[canonical] || []).map(variant =>
     variant.trim().toLocaleLowerCase('en')
   );
@@ -343,6 +386,72 @@ function domicileNameVariants(country: string): string[] {
   const names = [...new Set([base, ...fromAliases, ...localized])].filter(name => name.length >= 3);
   // Longest first so 'czech republic' wins over its 'czech' prefix in matches.
   return names.sort((a, b) => b.length - a.length);
+}
+
+interface DomicileMatcher {
+  canonical: string;
+  normalizedKey: string;
+  regex: RegExp | null;
+}
+
+const DOMICILE_BOUNDARY_BEFORE = '(?<![\\p{L}\\p{N}_])';
+const DOMICILE_BOUNDARY_AFTER = '(?![\\p{L}\\p{N}_])';
+const DYNAMIC_DOMICILE_MATCHER_CACHE_LIMIT = 512;
+const STATIC_DOMICILE_MATCHERS = new Map<string, DomicileMatcher>();
+const STATIC_DOMICILE_SUBJECTS: DomicileMatcher[] = [];
+const DYNAMIC_DOMICILE_MATCHER_CACHE = new Map<string, DomicileMatcher>();
+
+function buildDomicileMatcher(canonical: string, normalizedKey: string): DomicileMatcher {
+  const names = domicileNameVariants(canonical);
+  if (names.length === 0) return { canonical, normalizedKey, regex: null };
+  // Unicode-aware word boundaries around the name alternation: JS \b is
+  // ASCII-only, so a localized name starting (or ending) in a non-ASCII
+  // letter ('česká republika-based') would never match with \b. The
+  // preposition keywords themselves stay ASCII-\b-anchored. Requires the
+  // 'u' flag for \p{} classes.
+  const namePattern = names.map(escapeRegExpLiteral).join('|');
+  // Bare "from <country>" is deliberately NOT authoritative: content-origin
+  // phrasing ("market reports from Brazil", "news from Mexico") describes
+  // where coverage comes from, not where the creator is domiciled. Only
+  // actor-bound forms (trader/creator from, based in, operates from, ...)
+  // assert domicile. A bare mention still contributes mention-grade
+  // evidence through the normal bio path, which can confirm but never
+  // reject on its own.
+  const regex = new RegExp(
+    `\\b(?:based in|located in|living in|lives in|live in|operates from|operating from|active in|trader from|creator from|trader in)\\s+(?:the\\s+)?(?:${namePattern})${DOMICILE_BOUNDARY_AFTER}|${DOMICILE_BOUNDARY_BEFORE}(?:${namePattern})(?:\\s+|-)(?:based|headquartered|trader|forex trader|crypto trader)\\b`,
+    'iu'
+  );
+  return { canonical, normalizedKey, regex };
+}
+
+{
+  const staticSeen = new Set<string>();
+  for (const name of [
+    ...(SUPPORTED_PRODUCTION_COUNTRIES as readonly string[]),
+    ...Object.keys(COUNTRY_SIGNALS),
+  ]) {
+    const canonical = canonicalCountry(name);
+    const key = normalizeCountryName(canonical);
+    if (staticSeen.has(key)) continue;
+    staticSeen.add(key);
+    const matcher = buildDomicileMatcher(canonical, key);
+    STATIC_DOMICILE_MATCHERS.set(canonical, matcher);
+    STATIC_DOMICILE_SUBJECTS.push(matcher);
+  }
+}
+
+function getDomicileMatcher(canonical: string, normalizedKey: string): DomicileMatcher {
+  const staticMatcher = STATIC_DOMICILE_MATCHERS.get(canonical);
+  if (staticMatcher && staticMatcher.normalizedKey === normalizedKey) return staticMatcher;
+  const cached = DYNAMIC_DOMICILE_MATCHER_CACHE.get(canonical);
+  if (cached && cached.normalizedKey === normalizedKey) return cached;
+  const created = buildDomicileMatcher(canonical, normalizedKey);
+  if (DYNAMIC_DOMICILE_MATCHER_CACHE.size >= DYNAMIC_DOMICILE_MATCHER_CACHE_LIMIT) {
+    const oldestKey = DYNAMIC_DOMICILE_MATCHER_CACHE.keys().next().value;
+    if (oldestKey !== undefined) DYNAMIC_DOMICILE_MATCHER_CACHE.delete(oldestKey);
+  }
+  DYNAMIC_DOMICILE_MATCHER_CACHE.set(canonical, created);
+  return created;
 }
 
 /**
@@ -373,7 +482,7 @@ function matchWindow(text: string, match: string, radius = 80): string {
 }
 
 function addTextEvidence(evidence: CountryInferenceEvidence[], source: CountryEvidenceSource, priority: number, confidence: number, text: string, key: keyof typeof COUNTRY_SIGNALS[string], reason: string, sourceField?: string): void {
-  for (const [country, signals] of Object.entries(COUNTRY_SIGNALS)) {
+  for (const [country, signals] of COUNTRY_SIGNAL_ENTRIES) {
     const match = includesSignal(text, signals[key]);
     if (match) evidence.push({ source, priority, detectedCountry: country, confidence, matchedValue: match, matchedContext: matchWindow(text, match), ...(sourceField ? { sourceField } : {}), reasoning: `${reason}: '${match}' indicates ${country}.` });
   }
@@ -677,8 +786,8 @@ export function assessChannelCountry(
     { sourceField: 'description', text: (input.aboutBio || '').toLocaleLowerCase('en') },
     ...((input.socialBios || []).map(bio => ({ sourceField: 'socialBios' as const, text: bio.toLocaleLowerCase('en') }))),
   ];
-  for (const field of bioFields) {
-    if (!field.text.trim()) continue;
+  const nonEmptyBioFields = bioFields.filter(field => field.text.trim());
+  for (const field of nonEmptyBioFields) {
     const before = evidence.length;
     addTextEvidence(evidence, 'CHANNEL_ABOUT_BIO', 2, 92, field.text, 'bio', 'Channel About/Bio location', field.sourceField);
     // Bare country references are mention-grade, never domicile: a field whose
@@ -710,55 +819,40 @@ export function assessChannelCountry(
   // country is evaluated twice. Supported-country outcomes are unaffected
   // (their mention-grade items already carried equal confidence); gates
   // decide what each attribution means.
-  const domicileSubjects: string[] = [];
-  const domicileSeen = new Set<string>();
-  for (const name of [
-    ...exclusions.map(entry => entry.country_name),
-    ...(SUPPORTED_PRODUCTION_COUNTRIES as readonly string[]),
-    ...Object.keys(COUNTRY_SIGNALS),
-  ]) {
-    const canonical = canonicalCountry(name);
-    const key = normalizeCountryName(canonical);
-    if (domicileSeen.has(key)) continue;
-    domicileSeen.add(key);
-    domicileSubjects.push(canonical);
-  }
-  for (const canonical of domicileSubjects) {
-    const names = domicileNameVariants(canonical);
-    if (names.length === 0) continue;
-    // Unicode-aware word boundaries around the name alternation: JS \b is
-    // ASCII-only, so a localized name starting (or ending) in a non-ASCII
-    // letter ('česká republika-based') would never match with \b. The
-    // preposition keywords themselves stay ASCII-\b-anchored. Requires the
-    // 'u' flag for \p{} classes.
-    const boundaryBefore = '(?<![\\p{L}\\p{N}_])';
-    const boundaryAfter = '(?![\\p{L}\\p{N}_])';
-    const namePattern = names.map(escapeRegExpLiteral).join('|');
-    // Bare "from <country>" is deliberately NOT authoritative: content-origin
-    // phrasing ("market reports from Brazil", "news from Mexico") describes
-    // where coverage comes from, not where the creator is domiciled. Only
-    // actor-bound forms (trader/creator from, based in, operates from, ...)
-    // assert domicile. A bare mention still contributes mention-grade
-    // evidence through the normal bio path, which can confirm but never
-    // reject on its own.
-    const domicileRegex = new RegExp(`\\b(?:based in|located in|living in|lives in|live in|operates from|operating from|active in|trader from|creator from|trader in)\\s+(?:the\\s+)?(?:${namePattern})${boundaryAfter}|${boundaryBefore}(?:${namePattern})(?:\\s+|-)(?:based|headquartered|trader|forex trader|crypto trader)\\b`, 'iu');
-    for (const field of bioFields) {
-      if (!field.text.trim()) continue;
-      const match = field.text.match(domicileRegex);
-      // Deduplicate against an already-authoritative item only: a
-      // mention-grade item for the same country must never suppress the
-      // explicit domicile assertion that actually authorizes exclusion.
-      if (match && !evidence.some(e => e.source === 'CHANNEL_ABOUT_BIO' && !e.domicileMention && normalizeCountryName(e.detectedCountry) === normalizeCountryName(canonical))) {
-        evidence.push({
-          source: 'CHANNEL_ABOUT_BIO',
-          priority: 2,
-          detectedCountry: canonical,
-          confidence: 92,
-          matchedValue: match[0],
-          matchedContext: matchWindow(field.text, match[0]),
-          sourceField: field.sourceField,
-          reasoning: `Channel About/Bio location: '${match[0]}' indicates ${canonical}.`
-        });
+  if (nonEmptyBioFields.length > 0) {
+    const domicileMatchers: DomicileMatcher[] = [];
+    const domicileSeen = new Set<string>();
+    for (const entry of exclusions) {
+      const canonical = canonicalCountry(entry.country_name);
+      const key = normalizeCountryName(canonical);
+      if (domicileSeen.has(key)) continue;
+      domicileSeen.add(key);
+      domicileMatchers.push(getDomicileMatcher(canonical, key));
+    }
+    for (const matcher of STATIC_DOMICILE_SUBJECTS) {
+      if (domicileSeen.has(matcher.normalizedKey)) continue;
+      domicileSeen.add(matcher.normalizedKey);
+      domicileMatchers.push(matcher);
+    }
+    for (const matcher of domicileMatchers) {
+      if (!matcher.regex) continue;
+      for (const field of nonEmptyBioFields) {
+        const match = field.text.match(matcher.regex);
+        // Deduplicate against an already-authoritative item only: a
+        // mention-grade item for the same country must never suppress the
+        // explicit domicile assertion that actually authorizes exclusion.
+        if (match && !evidence.some(e => e.source === 'CHANNEL_ABOUT_BIO' && !e.domicileMention && normalizeCountryName(e.detectedCountry) === matcher.normalizedKey)) {
+          evidence.push({
+            source: 'CHANNEL_ABOUT_BIO',
+            priority: 2,
+            detectedCountry: matcher.canonical,
+            confidence: 92,
+            matchedValue: match[0],
+            matchedContext: matchWindow(field.text, match[0]),
+            sourceField: field.sourceField,
+            reasoning: `Channel About/Bio location: '${match[0]}' indicates ${matcher.canonical}.`
+          });
+        }
       }
     }
   }
@@ -766,7 +860,7 @@ export function assessChannelCountry(
   for (const link of input.officialWebsiteLinks || []) {
     const host = hostname(link);
     if (!host || SOCIAL_HOSTS.some(social => host === social || host.endsWith(`.${social}`))) continue;
-    for (const [country, signals] of Object.entries(COUNTRY_SIGNALS)) {
+    for (const [country, signals] of COUNTRY_SIGNAL_ENTRIES) {
       const match = signals.tlds.find(tld => host.endsWith(tld));
       if (match) evidence.push({ source: 'OFFICIAL_WEBSITE_DOMAIN', priority: 3, detectedCountry: country, confidence: 90, matchedValue: host, sourceField: 'officialWebsiteLinks', reasoning: `Official website hostname '${host}' uses the ${match} country domain for ${country}.` });
     }
@@ -789,7 +883,7 @@ export function assessChannelCountry(
   addTextEvidence(evidence, 'PHONE_NUMBER', 7, 68, content, 'phones', 'International phone prefix', contentField);
   addTextEvidence(evidence, 'PHYSICAL_ADDRESS', 8, 64, content, 'addresses', 'Physical address or city', contentField);
 
-  for (const [country, signals] of Object.entries(COUNTRY_SIGNALS)) {
+  for (const [country, signals] of COUNTRY_SIGNAL_ENTRIES) {
     const matches = signals.language.filter(signal => content.includes(signal.toLocaleLowerCase('en')));
     if (matches.length >= 2) {
       evidence.push({
@@ -992,18 +1086,13 @@ export function assessChannelCountry(
   // (unanimous decisive evidence, priority <= 3, confidence >= 85, no bare
   // mention, no conflict). Weaker LIKELY-level evidence stays fail-open:
   // terminal rejection demands decisive proof, never a bare threshold.
-  const supportedUniverse = new Set(
-    (SUPPORTED_PRODUCTION_COUNTRIES as readonly string[]).map(country =>
-      normalizeCountryName(country),
-    ),
-  );
   if (
     !conflict &&
     topConfidence >= 85 &&
     decisivePriority <= 3 &&
     decisiveEvidence.every(item => item.detectedCountry === detectedCreatorCountry) &&
     decisiveEvidence.some(item => !item.domicileMention) &&
-    !supportedUniverse.has(normalizeCountryName(detectedCreatorCountry))
+    !SUPPORTED_UNIVERSE_SET.has(normalizeCountryName(detectedCreatorCountry))
   ) {
     const reasoning =
       `${detectedCreatorCountry} is outside the supported production universe and cannot enter the catalog.`;
