@@ -247,7 +247,13 @@ function trimText(value: unknown, maxChars: number): string {
   return text.length > maxChars ? text.slice(0, maxChars) : text;
 }
 
-export const ADMISSION_ABOUT_EVIDENCE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+/**
+ * Authoritative untruncated YouTube About evidence (bio + external links) is
+ * reusable for 30 days. PR A 1h live telemetry showed retries re-fetching About
+ * on 91.4% of attempts (336/hr) when the window was 24h, saturating Node CPU
+ * at 100.6% of 1 core (eventLoopLagMaxMs p90 5.9s) while pacer wait was only 1.3%.
+ */
+export const ADMISSION_ABOUT_EVIDENCE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 
 export function isFreshAuthoritativeAboutEvidence(input: {
   aboutEvidenceAuthoritative?: unknown;

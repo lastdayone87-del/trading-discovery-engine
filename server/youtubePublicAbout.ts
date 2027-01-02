@@ -150,8 +150,100 @@ function ensurePacerEmitTimer(): void {
   scheduleNextPacerEmit();
 }
 
+type PacerPriorityLane = 'high' | 'normal';
+
+interface PacerWaiter {
+  lane: PacerPriorityLane;
+  callerClass: PublicAboutCallerClass;
+  enqueuedAtMs: number;
+  deadlineAt?: number;
+  settled: boolean;
+  deadlineTimer?: ReturnType<typeof setTimeout>;
+  resolve: (value: { allowed: boolean; waitMs: number }) => void;
+}
+
+const PACER_HIGH_PRIORITY_CLASSES = new Set<PublicAboutCallerClass>(['admission', 'search']);
+const PACER_MAX_CONSECUTIVE_HIGH = 4;
+
+const pacerHighQueue: PacerWaiter[] = [];
+const pacerNormalQueue: PacerWaiter[] = [];
+let pacerSlotTimer: ReturnType<typeof setTimeout> | null = null;
+let pacerConsecutiveHighGrants = 0;
+
+function pacerLaneForCaller(callerClass: PublicAboutCallerClass): PacerPriorityLane {
+  return PACER_HIGH_PRIORITY_CLASSES.has(callerClass) ? 'high' : 'normal';
+}
+
+function clearPacerQueues(): void {
+  if (pacerSlotTimer) {
+    clearTimeout(pacerSlotTimer);
+    pacerSlotTimer = null;
+  }
+  for (const queue of [pacerHighQueue, pacerNormalQueue]) {
+    while (queue.length > 0) {
+      const waiter = queue.shift()!;
+      if (waiter.deadlineTimer) clearTimeout(waiter.deadlineTimer);
+      if (!waiter.settled) {
+        waiter.settled = true;
+        waiter.resolve({ allowed: false, waitMs: 0 });
+      }
+    }
+  }
+  pacerConsecutiveHighGrants = 0;
+}
+
+function purgeExpiredPacerWaiters(nowMs: number): void {
+  for (const queue of [pacerHighQueue, pacerNormalQueue]) {
+    for (let i = queue.length - 1; i >= 0; i -= 1) {
+      const w = queue[i];
+      if (w.settled || (typeof w.deadlineAt === 'number' && Number.isFinite(w.deadlineAt) && nowMs >= w.deadlineAt)) {
+        queue.splice(i, 1);
+        if (w.deadlineTimer) clearTimeout(w.deadlineTimer);
+        if (!w.settled) {
+          w.settled = true;
+          recordPacerDeadlineRejected(w.callerClass, nowMs);
+          w.resolve({ allowed: false, waitMs: Math.max(0, nowMs - w.enqueuedAtMs) });
+        }
+      }
+    }
+  }
+}
+
+function pickNextPacerWaiter(): PacerWaiter | undefined {
+  const hasHigh = pacerHighQueue.length > 0;
+  const hasNormal = pacerNormalQueue.length > 0;
+  if (!hasHigh && !hasNormal) return undefined;
+  if (hasHigh && (!hasNormal || pacerConsecutiveHighGrants < PACER_MAX_CONSECUTIVE_HIGH)) {
+    pacerConsecutiveHighGrants += 1;
+    return pacerHighQueue.shift();
+  }
+  pacerConsecutiveHighGrants = 0;
+  return pacerNormalQueue.shift();
+}
+
+function schedulePacerSlotTimer(): void {
+  if (pacerSlotTimer) return;
+  if (pacerHighQueue.length === 0 && pacerNormalQueue.length === 0) return;
+  const delayMs = Math.max(0, nextPublicAboutRequestAtMs - Date.now());
+  pacerSlotTimer = setTimeout(() => {
+    pacerSlotTimer = null;
+    const now = Date.now();
+    purgeExpiredPacerWaiters(now);
+    const next = pickNextPacerWaiter();
+    if (!next) return;
+    if (next.deadlineTimer) clearTimeout(next.deadlineTimer);
+    next.settled = true;
+    flushUnusedSlotMs(now);
+    // Strict global 1 req/s spacing regardless of lane priority.
+    nextPublicAboutRequestAtMs = now + PUBLIC_ABOUT_MIN_INTERVAL_MS;
+    next.resolve({ allowed: true, waitMs: Math.max(0, now - next.enqueuedAtMs) });
+    schedulePacerSlotTimer();
+  }, delayMs);
+}
+
 export function resetPublicAboutPacingForTests(): void {
   clearPacerEmitTimer();
+  clearPacerQueues();
   publicAboutCooldownUntilMs = 0;
   nextPublicAboutRequestAtMs = 0;
   pacerTelemetry = createPacerTelemetryState();
@@ -271,16 +363,53 @@ async function pacePublicAboutRequest(
   callerClass: PublicAboutCallerClass = 'other',
 ): Promise<{ allowed: boolean; waitMs: number }> {
   const now = Date.now();
-  const scheduled = Math.max(now, nextPublicAboutRequestAtMs);
-  if (typeof deadlineAt === 'number' && Number.isFinite(deadlineAt) && scheduled >= deadlineAt) {
+  const hasDeadline = typeof deadlineAt === 'number' && Number.isFinite(deadlineAt);
+  const lane = pacerLaneForCaller(callerClass);
+  const sameLaneAhead = lane === 'high' ? pacerHighQueue.length : pacerNormalQueue.length;
+  // Conservative lower bound: never falsely rejects a waiter that could still
+  // start before its deadline under anti-starvation scheduling.
+  const earliestStartMs = Math.max(now, nextPublicAboutRequestAtMs) + sameLaneAhead * PUBLIC_ABOUT_MIN_INTERVAL_MS;
+  if (hasDeadline && earliestStartMs >= deadlineAt) {
     recordPacerDeadlineRejected(callerClass, now);
     return { allowed: false, waitMs: 0 };
   }
-  flushUnusedSlotMs(now);
-  nextPublicAboutRequestAtMs = scheduled + PUBLIC_ABOUT_MIN_INTERVAL_MS;
-  const waitMs = Math.max(0, scheduled - now);
-  if (waitMs > 0) await new Promise(resolve => setTimeout(resolve, waitMs));
-  return { allowed: true, waitMs: Math.max(0, Date.now() - now) };
+  if (
+    !pacerSlotTimer
+    && pacerHighQueue.length === 0
+    && pacerNormalQueue.length === 0
+    && now >= nextPublicAboutRequestAtMs
+  ) {
+    flushUnusedSlotMs(now);
+    nextPublicAboutRequestAtMs = now + PUBLIC_ABOUT_MIN_INTERVAL_MS;
+    if (lane === 'high') pacerConsecutiveHighGrants = Math.min(PACER_MAX_CONSECUTIVE_HIGH, pacerConsecutiveHighGrants + 1);
+    else pacerConsecutiveHighGrants = 0;
+    return { allowed: true, waitMs: 0 };
+  }
+  return new Promise<{ allowed: boolean; waitMs: number }>((resolve) => {
+    const queue = lane === 'high' ? pacerHighQueue : pacerNormalQueue;
+    const waiter: PacerWaiter = {
+      lane,
+      callerClass,
+      enqueuedAtMs: now,
+      deadlineAt: hasDeadline ? deadlineAt : undefined,
+      settled: false,
+      resolve,
+    };
+    if (hasDeadline) {
+      const remainingMs = Math.max(1, deadlineAt - now);
+      waiter.deadlineTimer = setTimeout(() => {
+        if (waiter.settled) return;
+        waiter.settled = true;
+        const idx = queue.indexOf(waiter);
+        if (idx >= 0) queue.splice(idx, 1);
+        recordPacerDeadlineRejected(callerClass, Date.now());
+        resolve({ allowed: false, waitMs: Math.max(0, Date.now() - waiter.enqueuedAtMs) });
+      }, remainingMs);
+      if (typeof waiter.deadlineTimer.unref === 'function') waiter.deadlineTimer.unref();
+    }
+    queue.push(waiter);
+    schedulePacerSlotTimer();
+  });
 }
 
 /** Match inspection short-bio threshold: treat under 20 chars as insufficient About text. */
@@ -832,10 +961,20 @@ export async function fetchLiveYouTubeChannelData(
 export async function fetchPublicAboutEvidence(
   youtubeUrl: string,
   fetchImpl: typeof fetch = fetch,
-  options?: Pick<PublicAboutRequestOptions, 'callerClass' | 'onTiming'>,
+  options?: Pick<PublicAboutRequestOptions, 'callerClass' | 'onTiming' | 'deadlineAt'>,
 ): Promise<{ status: PublicAboutAcquisitionStatus; about?: PublicYouTubeChannelAbout; reason?: string }> {
   if (!youtubeUrl || !youtubeUrl.startsWith('http')) {
     return { status: 'NOT_FOUND', reason: 'INVALID_URL' };
+  }
+  const deadlineAt = typeof options?.deadlineAt === 'number' && Number.isFinite(options.deadlineAt)
+    ? options.deadlineAt
+    : undefined;
+  const remainingTimeoutMs = (): number => deadlineAt === undefined
+    ? 20_000
+    : Math.max(1, Math.min(20_000, deadlineAt - Date.now()));
+  if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
+    recordPacerDeadlineRejected(options?.callerClass ?? 'other');
+    return { status: 'TEMPORARY_FAILURE', reason: 'DEADLINE_EXCEEDED' };
   }
   const cooldownRemaining = publicAboutCooldownRemainingMs();
   if (cooldownRemaining > 0) {
@@ -852,15 +991,20 @@ export async function fetchPublicAboutEvidence(
   const aboutUrl = youtubeChannelAboutUrl(youtubeUrl);
   // Sequential About-then-root (see fetchLiveYouTubeChannelData): root is an
   // independent evidence surface and is always fetched, one at a time.
-  const aboutPage = await fetchPublicYouTubePageDetailed(aboutUrl, 0, fetchImpl, 20_000, undefined, pacingOpts);
-  const rootPage = aboutUrl === youtubeUrl
+  const aboutPage = await fetchPublicYouTubePageDetailed(aboutUrl, 0, fetchImpl, remainingTimeoutMs(), deadlineAt, pacingOpts);
+  const rootSkippedBeforeFetch = aboutUrl !== youtubeUrl && deadlineAt !== undefined && Date.now() >= deadlineAt;
+  const rootPage = aboutUrl === youtubeUrl || rootSkippedBeforeFetch
     ? null
-    : await fetchPublicYouTubePageDetailed(youtubeUrl, 0, fetchImpl, 20_000, undefined, pacingOpts);
+    : await fetchPublicYouTubePageDetailed(youtubeUrl, 0, fetchImpl, remainingTimeoutMs(), deadlineAt, pacingOpts);
+  const rootSkippedByDeadline = rootSkippedBeforeFetch
+    || (rootPage?.status === 'TEMPORARY_FAILURE'
+      && (rootPage.reason === 'DEADLINE_EXCEEDED'
+        || (rootPage.reason === 'TIMEOUT' && deadlineAt !== undefined && Date.now() >= deadlineAt)));
   const pageStatuses = [aboutPage?.status, rootPage?.status].filter(Boolean) as string[];
   const priority: PublicAboutAcquisitionStatus[] = ['RATE_LIMITED', 'CONSENT_BLOCKED', 'TEMPORARY_FAILURE', 'INCOMPLETE_RESPONSE', 'NOT_FOUND'];
   const failureStatus = priority.find(candidate => pageStatuses.includes(candidate) && candidate !== 'NOT_FOUND');
   if (!pageStatuses.includes('AVAILABLE')) {
-    return { status: failureStatus || 'NOT_FOUND', reason: pageStatuses.join(',') };
+    return { status: failureStatus || (rootSkippedByDeadline ? 'TEMPORARY_FAILURE' : 'NOT_FOUND'), reason: rootSkippedByDeadline && !failureStatus ? 'DEADLINE_EXCEEDED' : pageStatuses.join(',') };
   }
   const aboutParsed = aboutPage?.status === 'AVAILABLE' && aboutPage.html
     ? parseYouTubeChannelAboutFromHtml(aboutPage.html, { finalUrl: aboutPage.finalUrl })
@@ -880,15 +1024,17 @@ export async function fetchPublicAboutEvidence(
   const about: PublicYouTubeChannelAbout = {
     ...(bio?.trim() ? { bio } : {}),
     ...(channelLinks.length ? { channelLinks } : {}),
-    ...((failureStatus || truncated) && channelLinks.length === 0 ? { externalLinksIncomplete: true } : {}),
+    ...((failureStatus || truncated || rootSkippedByDeadline) && channelLinks.length === 0 ? { externalLinksIncomplete: true } : {}),
+    ...(rootSkippedByDeadline ? { rootSkippedByDeadline: true } : {}),
     thumbnailUrl: aboutParsed?.thumbnailUrl || rootParsed?.thumbnailUrl,
     ...(subscriberCountText ? { subscriberCountText } : {}),
     ...(truncated ? { truncated: true } : {}),
   };
   if (hasUsableMetadata) return { status: 'AVAILABLE', about };
-  // A successful but empty page cannot erase a failed companion surface.
+  // A successful but empty page cannot erase a failed or deadline-skipped companion surface.
   // Subscriber-only or link-only metadata is usable and already returned above.
   if (failureStatus) return { status: failureStatus, reason: pageStatuses.join(',') };
+  if (rootSkippedByDeadline) return { status: 'TEMPORARY_FAILURE', reason: 'DEADLINE_EXCEEDED' };
   return { status: 'AUTHORITATIVE_EMPTY', about };
 }
 

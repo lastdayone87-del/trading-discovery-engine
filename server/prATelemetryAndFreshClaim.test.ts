@@ -316,6 +316,22 @@ test('scheduler.release() preserves distinct failed backlog turns (capped at 5) 
   assert.equal(sched.reserve(age).primary, 'fresh');
 });
 
+test('scheduler.release() is idempotent for a single backlog plan below the debt cap', () => {
+  const sched = createCommunityRetryLaneScheduler();
+  const age = 30 * 60_000; // <2h => 1-in-4
+  sched.reserve(age);
+  sched.reserve(age);
+  sched.reserve(age);
+  const singleBacklog = sched.reserve(age);
+  assert.equal(singleBacklog.primary, 'backlog');
+  assert.equal(singleBacklog.reservedBacklogTurn, true);
+  // Releasing the exact same plan twice must replay only 1 backlog turn, not 2.
+  sched.release(singleBacklog);
+  sched.release(singleBacklog);
+  assert.equal(sched.reserve(age).primary, 'backlog');
+  assert.equal(sched.reserve(age).primary, 'fresh');
+});
+
 test('telemetry emitters close 60s windows when emitWhenIdle is true', () => {
   const baseNow = Date.now();
   resetCrawlBrowserTelemetryForTests(baseNow);

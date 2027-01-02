@@ -5354,6 +5354,14 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
     const deductTierTime = (startedAt: number) => {
       limits.totalTimeoutMs = Math.max(0, limits.totalTimeoutMs - Math.max(0, Date.now() - startedAt - 2000));
     };
+    const NOT_STARTED_TIER_REASONS = new Set(['disabled', 'semaphore-timeout', 'egress-proxy-unavailable', 'budget-exhausted']);
+    const isNotStartedTierOutcome = (oc: { kind: string; reason?: string } | null | undefined): boolean => {
+      if (!oc) return false;
+      const reason = String(oc.reason || '');
+      return (oc.kind === 'incomplete' && NOT_STARTED_TIER_REASONS.has(reason))
+        || oc.kind === 'deferred'
+        || (oc.kind === 'transient-failure' && reason === 'cooldown');
+    };
     const recordTier = (engine: string, oc: LightweightTierOutcome | null, startedAt: number) => {
       if (!oc) {
         pushTierTrail({
@@ -5366,12 +5374,9 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
         });
         return;
       }
-      const notStartedReasons = new Set(['disabled', 'semaphore-timeout', 'egress-proxy-unavailable', 'budget-exhausted']);
       const disposition: TierTrailEntry['disposition'] = oc.kind === 'hit' || oc.kind === 'complete-no-match' || oc.kind === 'bot-wall'
         ? 'inspected'
-        : (oc.kind === 'incomplete' && notStartedReasons.has(oc.reason))
-          || oc.kind === 'deferred'
-          || (oc.kind === 'transient-failure' && oc.reason === 'cooldown')
+        : isNotStartedTierOutcome(oc)
           ? 'not-started'
           : 'attempted-failed';
       pushTierTrail({
@@ -5547,8 +5552,8 @@ export async function crawlRenderedCommunitySurface(seedUrl: string, budget: Par
         const kind = result?.kind || 'error';
         const reason = String(result?.reason || '');
         const isDeferred = kind === 'deferred';
-        if (isDeferred) {
-          abandonBrowserRender({ windowId: renderStart.windowId, deferred: true });
+        if (isDeferred || isNotStartedTierOutcome(result)) {
+          abandonBrowserRender({ windowId: renderStart.windowId, deferred: isDeferred });
           return result;
         }
         const ok = kind === 'hit' || kind === 'complete-no-match';
